@@ -189,10 +189,8 @@ pub(super) async fn load_state(
         return Ok(LoadOutcome::Done(gate_outcome));
     }
 
-    // 3. (The tick no longer opens the issue queue store:
-    // P6-3a stop-use, #957 — queue tables are ignored until
-    // the P6-3b drop. The step-3.1 OCI recovery below opens
-    // its own keeper connection.)
+    // 3. The tick never opens the issue queue store. The
+    // OCI recovery below opens its own keeper connection.
 
     // 3.1. OCI startup recovery is deliberately before stale-claim
     // handling and before the dispatcher can accept a new claim. The

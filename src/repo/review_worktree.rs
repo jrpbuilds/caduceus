@@ -9,7 +9,7 @@
 //! push-side git operation; the mirror's `origin` remote is only ever
 //! fetched.
 //!
-//! Dir shape (D3): `<repo_storage_root>/worktrees/review/<owner>/<repo>/<run_id>/`
+//! Dir shape: `<repo_storage_root>/worktrees/review/<owner>/<repo>/<run_id>/`
 //! — namespaced under a literal `review/` segment so the review sweep
 //! (GC) can iterate per mirror and no future co-tenant of the flat
 //! `worktrees/` namespace can collide.
@@ -94,10 +94,10 @@ impl ReviewWorktree {
     /// Flow: (1) validate inputs; (2) SHA-anchored re-fetch via
     /// `BareMirror::fetch_sha` (idempotent; surfaces
     /// `HeadShaUnavailable` here — AC 4); (3) resolve the review dir
-    /// (D3); (4) refuse existing path (`WorktreeReuseAfterFailure`);
+    /// (per the dir shape); (4) refuse existing path (`WorktreeReuseAfterFailure`);
     /// (5) `git worktree add --detach <path> <head_sha>` from the
     /// mirror (umask 0o022 → restore); (6) write the metadata sidecar
-    /// (D2); (7) verify `HEAD == head_sha` via
+    /// (metadata sidecar); (7) verify `HEAD == head_sha` via
     /// `git -C <path> rev-parse HEAD` (AC 1 enforcement at runtime);
     /// (8) return the handle. A failure between (5) and (7) tears the
     /// worktree down — no half-materialised state.
@@ -761,10 +761,10 @@ async fn list_review_worktrees_porcelain(
 }
 
 /// Minimal legacy-claim shape the review worktree GC reads:
-/// only the worktree path. (Issue-shaped claim files from
-/// before the P6-3b store drop may still sit in `claims/`;
-/// the GC keeps honouring their `worktree_path` so a fossil
-/// claim file never hides a live review worktree.)
+/// only the worktree path. (Legacy issue-shaped claim files may
+/// still sit in `claims/`; the GC keeps honouring their
+/// `worktree_path` so a fossil claim file never hides a live
+/// review worktree.)
 #[derive(serde::Deserialize)]
 struct LegacyClaimWorktreeRef {
     worktree_path: Option<PathBuf>,

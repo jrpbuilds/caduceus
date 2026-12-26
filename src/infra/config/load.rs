@@ -89,7 +89,7 @@ pub(crate) fn load_raw_from(path: &Path) -> CaduceusResult<RawConfig> {
 }
 
 // The "no `caduceus:` section" signal is the typed
-// `CaduceusError::ConfigMissingSection` variant (CAD-57 S3):
+// `CaduceusError::ConfigMissingSection` variant:
 // both walks match on it directly, so no shared spelling
 // between construction and match sites can drift.
 
@@ -116,7 +116,7 @@ pub(crate) fn caduceus_section(
         // `contains_key` above ⇒ `get` is `Some` on this same
         // immutable map; the `None` arm is unreachable but carries
         // the same typed signal (its former distinct wording was
-        // never observable — CAD-57 S3 reachability check).
+        // never observable; kept for the typed-signal match).
         let section = map
             .get("caduceus")
             .ok_or_else(|| CaduceusError::ConfigMissingSection {
@@ -177,7 +177,7 @@ pub(crate) fn sources_from_env(
 /// mirrors `load_raw_from_candidates`: an explicit
 /// `$CADUCEUS_CONFIG` is authoritative (missing file = hard
 /// error). This duplicates some of the raw loader's precedence
-/// logic; the Phase 6 load-chain collapse should unify them.
+/// logic; a shared loader should unify them.
 pub fn load_config_section_from_env(
     env: &RawEnv,
 ) -> CaduceusResult<(std::path::PathBuf, serde_yaml::Value)> {

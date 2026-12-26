@@ -1,10 +1,10 @@
-//! Check Runs lane executor (Phase 4 PR-A1C): after the sticky
+//! Check Runs lane executor: after the sticky
 //! publication reaches a terminal save, create/adopt the advisory
 //! `caduceus-review` check run for the reviewed head and complete
 //! it with the derived outcome. Also owns the cross-tick lane scan
 //! (crash windows) and the once-per-process startup orphan sweep.
 //!
-//! Sticky-first isolation is normative (R-ISO): lane failures never
+//! Sticky-first isolation is normative: lane failures never
 //! change the publication outcome, never write publication fields,
 //! and never retry inline — retries persist FSM backoff and the
 //! next due tick/scan re-enters. Creation is adopt-first, never a
@@ -52,9 +52,7 @@ pub const EVENT_CHECK_SUPERSEDED: &str = "review_check_superseded";
 /// Lane event: a lane HTTP operation failed; retry persisted.
 pub const EVENT_CHECK_RETRY_SCHEDULED: &str = "review_check_retry_scheduled";
 
-// ---------------------------------------------------------------------------
 // Lane context (per-poll-pass gates + counters)
-// ---------------------------------------------------------------------------
 
 /// Why the lane is disabled for this pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,9 +234,7 @@ pub fn resolve_lane_context(cfg: &Config, cancellation: CancellationToken) -> La
     }
 }
 
-// ---------------------------------------------------------------------------
 // Seed (finalize-time derivation snapshot)
-// ---------------------------------------------------------------------------
 
 /// What the lane pass completes with, derived at finalize time
 /// from the persisted blob (or re-derived identically by the
@@ -280,9 +276,7 @@ impl LaneSeed {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Rendering (findings + spend footer, exact-byte capped)
-// ---------------------------------------------------------------------------
 
 fn finding_location(path: &Option<String>, line: Option<u32>, line_end: Option<u32>) -> String {
     match path {
@@ -415,9 +409,7 @@ fn build_summary(title: &str, finding_lines: &[String], footer: Option<&str>) ->
     out
 }
 
-// ---------------------------------------------------------------------------
-// Intent (F1) + persistence primitives (R-ISO-2/3)
-// ---------------------------------------------------------------------------
+// Intent + persistence primitives
 
 /// Apply `RecordIntent` to the caller-held state clone before the
 /// publication claim, so the intent persists atomically inside
@@ -443,7 +435,7 @@ enum LanePersistError {
     Store(CaduceusError),
 }
 
-/// R-ISO-2 save: fresh-load the row, generation-check, replace
+/// Isolation save: fresh-load the row, generation-check, replace
 /// only the nine check fields, save. Publication fields are
 /// byte-copied from the loaded row, never recomputed.
 fn save_lane_fields(
@@ -604,12 +596,10 @@ fn own_app_id(cfg: &Config) -> Option<u64> {
     cfg.github_app.as_ref().map(|app| app.app_id)
 }
 
-// ---------------------------------------------------------------------------
 // F4 entry (called from finalize after the sticky terminal save)
-// ---------------------------------------------------------------------------
 
 /// Run one lane pass for a just-finalized row. Never fails the
-/// caller: every outcome is contained (R-ISO-1). `external` marks
+/// caller: every outcome is contained (isolation rule). `external` marks
 /// gone-state sticky outcomes (PR closed/merged/404).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_lane_pass_after_sticky(
@@ -641,9 +631,7 @@ pub async fn run_lane_pass_after_sticky(
     .await;
 }
 
-// ---------------------------------------------------------------------------
 // Shared lane pass body (F4 + scan)
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 async fn lane_pass_inner(
@@ -1438,11 +1426,9 @@ fn bind_from_outcome(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Complete step (Running with a bound run id)
-// ---------------------------------------------------------------------------
 
-/// Deadline predicate (design §6.4): the run deadline is
+/// Deadline predicate: the run deadline is
 /// dispatch + `run_timeout_seconds`; `started_at` + timeout
 /// reconstructs it at finalize. `started_at: None` (migrated)
 /// never exceeds.
@@ -1506,7 +1492,7 @@ async fn handle_complete_patch_error(
     let map = ConclusionMap::default();
     match err.class() {
         CheckLaneErrorClass::Validation => {
-            // Zombie recovery (spike readout §4.12): a rejected
+            // Zombie recovery: a rejected
             // complete leaves the run in_progress; supersede-
             // complete it with the small fixed template now.
             match supersede_complete(
@@ -1584,7 +1570,7 @@ async fn handle_complete_patch_error(
             }
             // One retry same-pass (transport refresh already
             // consumed its internal 401 replay; re-PATCH is the
-            // lane-level refresh execution, R-ISO-5 re-adopt does
+            // lane-level refresh execution; the re-adopt rule does
             // not apply to a bound-id PATCH).
             match patch_complete(client, cfg, repository, run_id, conclusion, title, seed).await {
                 Ok(()) => {
@@ -1656,9 +1642,10 @@ fn complete_transition(
 }
 
 /// Complete a Running row: deadline → cancel → GET readback →
-/// PATCH, per design §7.3. GET-first matters only for the
+/// PATCH. GET-first matters only for the
 /// crash-after-PATCH window (completed+matching needs no PATCH);
-/// PV-01 settled re-PATCH-completed as 200, so a mismatch PATCH
+/// a re-PATCH of an already-completed run settles as 200, so a
+/// mismatch PATCH
 /// is always safe.
 #[allow(clippy::too_many_arguments)]
 async fn complete_running(
@@ -1951,7 +1938,7 @@ async fn patch_derived(
     }
 }
 
-/// By-id 404 recovery (§7.3): stamp NotFound (AdoptOnce), adopt
+/// By-id 404 recovery: stamp NotFound (AdoptOnce), adopt
 /// the replacement run if one exists (rebind + PATCH same pass),
 /// else AdoptMissed → Queued → recreate once same pass. The FSM
 /// budget converges repeats to Abandoned across passes.
@@ -1972,7 +1959,7 @@ async fn adopt_recovery(
     // Second consecutive 404 cycle (entry already stamped
     // NotFound by a prior pass): the recreate budget resets on
     // bind, so convergence keys on the retained class marker —
-    // AdoptMissed from Queued abandons (design §7.3).
+    // AdoptMissed from Queued abandons.
     let second_cycle = fields.check_last_error_class == Some(CheckLaneErrorClass::NotFound);
     let (saved, f1, effect) = persist_lane_failure(
         store,
@@ -2141,9 +2128,7 @@ async fn adopt_recovery(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Cross-tick scan (crash windows F4 did not finish)
-// ---------------------------------------------------------------------------
 
 /// Build the lane seed from the persisted history blob for one
 /// due head (scan twin of the finalize-time derivation).
@@ -2382,9 +2367,7 @@ async fn recover_zombie(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Startup orphan sweep (once per process; also the flag-off sweep)
-// ---------------------------------------------------------------------------
 
 /// Sweep counters (logged by the poll step; not folded into the
 /// sticky publication stats).

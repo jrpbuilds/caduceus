@@ -103,7 +103,7 @@ pub async fn list_pull_requests(
 ) -> CaduceusResult<Vec<PullRequestDetail>> {
     // Fallback identity for pagination: GitHub's `Link: rel="next"`
     // URLs use the numeric `/repositories/{id}/…` form, which names
-    // no owner/repo (CAD-152). The hint only fills in where the URL
+    // no owner/repo. The hint only fills in where the URL
     // itself parses to no identity; page 1 always uses its own.
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let initial_path =

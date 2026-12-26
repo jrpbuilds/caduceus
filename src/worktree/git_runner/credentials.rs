@@ -330,7 +330,7 @@ pub fn create_cred_tmp_dir_open_fail_for_tests(root: &Path) -> Option<PathBuf> {
 
 /// Reap stale per-invocation credential dirs under
 /// `<root>/cred-tmp/` left by invocations whose process died
-/// before `CredentialFiles::drop` could run (#834). Only
+/// before `CredentialFiles::drop` could run. Only
 /// subdirectories whose name parses as a ULID (i.e. created by
 /// `create_cred_tmp_dir`) and whose mtime is older than
 /// `max_age` are removed; foreign entries — non-ULID names,

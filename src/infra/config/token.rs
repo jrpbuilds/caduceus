@@ -195,14 +195,14 @@ pub fn resolve_auth_plan(
 }
 
 /// Load error for a config still carrying the deleted YAML
-/// `github_token` rung (Phase 3 slice S3.2b, spec R27 as
-/// amended): points at the App config / env migration paths
+/// `github_token` rung: points at the App config / env
+/// migration paths
 /// only — never the configured value.
 pub const GITHUB_TOKEN_RUNG_REMOVED_MESSAGE: &str = "`github_token` was removed from the config in Phase 3 (S3.2b): never store tokens in YAML — configure the GitHub App (`github_app` block) or set `CADUCEUS_GITHUB_TOKEN` in the environment instead";
 
 /// Deprecation warning emitted when the `gh auth token` rung
-/// resolves a token (Phase 3 slice S3.2a, spec R27 as
-/// amended): the rung is deprecated with load-time warnings
+/// resolves a token: the rung is deprecated with load-time
+/// warnings
 /// and slated for removal. Names the deprecation and the
 /// migration paths only — never credential material (no
 /// token, no runner stderr).
@@ -242,7 +242,7 @@ pub fn resolve_token_chain(
                 // on the CLI run path still land before
                 // logging init (their emission drops); load
                 // records the source on Config and the run
-                // arm re-emits post-init (gen-1 disposition).
+                // arm re-emits post-init.
                 tracing::warn!("{GH_RUNG_DEPRECATION_WARNING}");
                 return Ok(ResolvedToken::new(trimmed, TokenSource::GhCli));
             }

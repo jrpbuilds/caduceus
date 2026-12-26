@@ -1,4 +1,4 @@
-//! GitHub auth seam (Phase 0.2).
+//! GitHub auth seam.
 //!
 //! [`AuthProvider`] abstracts how the HTTP client obtains a bearer
 //! token. Two implementations exist: [`StaticTokenProvider`]
@@ -98,7 +98,7 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
     /// credentials (GitHub App). The transport refuses to fall
     /// back to an unauthenticated request under such a
     /// provider: a request it cannot attribute a credential
-    /// to is an error, never a silent anonymous send (#689).
+    /// to is an error, never a silent anonymous send.
     fn is_github_app(&self) -> bool {
         false
     }

@@ -322,7 +322,7 @@ pub fn prune_run_artifacts_with_ceilings(
         &mut outcome,
     );
 
-    // Capture records (2.1 Step F): same window, freshness
+    // Capture records: same window, freshness
     // floor, and regular-file rule as the runs leg.
     sweep_file_leg(
         collect_files(&state_dir.join(CAPTURE_DIR_NAME), is_capture_name),
@@ -594,8 +594,8 @@ fn tree_stats(root: &Path) -> Option<(SystemTime, u64)> {
 /// same predicates the sweeps prune (operator drops and
 /// foreign files are excluded, exactly as the sweeps exclude
 /// them). The attic directory is fully daemon-governed, so
-/// every regular file under it counts as attic usage, matching
-/// the attic sweep. Unreadable subtrees contribute nothing
+/// every regular file under it counts as attic usage.
+/// Unreadable subtrees contribute nothing
 /// rather than failing the report.
 pub fn disk_class_usage(state_dir: &Path) -> Vec<StateClassUsage> {
     let sum_files = |files: Vec<ClassFile>| StateClassUsage {

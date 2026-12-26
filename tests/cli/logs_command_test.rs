@@ -223,8 +223,9 @@ fn logs_follow_survives_split_and_invalid_utf8() {
 
 #[test]
 fn default_state_dir_is_standalone_xdg_state() {
-    // P6-1/L5: no explicit state_dir resolves under
-    // ~/.local/state/caduceus, never ~/.hermes/caduceus-state.
+    // No explicit state_dir resolves under
+    // ~/.local/state/caduceus (XDG), never the legacy
+    // ~/.hermes/caduceus-state.
     let dir = tempdir("l5-default-state-dir");
     let home = dir.join("home");
     fs::create_dir_all(&home).expect("create home");

@@ -1,26 +1,21 @@
-//! Pure check-lifecycle state machine (Phase 4 PR-A1a).
+//! Pure check-lifecycle state machine.
 //!
 //! Total, I/O-free transitions over the nine persisted check fields
 //! that ride the per-PR [`super::ReviewState`] row. No clock reads
 //! (`now` is an input), no config reads (the conclusion map is an
-//! input), no HTTP types. Callers (PR-A1c wiring) execute the
-//! returned [`CheckEffect`]s; the FSM never touches publication
-//! (sticky) fields.
+//! input), no HTTP types. Callers execute the returned
+//! [`CheckEffect`]s; the FSM never touches publication (sticky)
+//! fields.
 //!
-//! Normative source: `docs/spec/caduceus-3.md` §Check
-//! lifecycle (R26 table) as ruled 2026-12-21. Outcome *derivation*
-//! (which severities count as warnings/blocking, the partial
-//! predicate) is PR-A1c's — this module takes the constructed
-//! [`CheckOutcome`] and flags as given, re-checking only the
-//! partial-never-overrides-Fail hard rule.
+//! Outcome *derivation* (which severities count as
+//! warnings/blocking, the partial predicate) belongs to the wiring
+//! layer — this module takes the constructed [`CheckOutcome`] and
+//! flags as given, re-checking only the partial-never-overrides-Fail
+//! hard rule.
 
 use chrono::{DateTime, Duration, Utc};
 
 use super::{CheckConclusion, CheckLaneErrorClass, CheckState};
-
-// ---------------------------------------------------------------------------
-// Persisted field bundle
-// ---------------------------------------------------------------------------
 
 /// The nine persisted check-lane fields of a `ReviewState` row, as
 /// one bundle so transitions stay pure value-in/value-out.
@@ -89,12 +84,8 @@ impl CheckFields {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Inputs: outcomes, events, conclusion map
-// ---------------------------------------------------------------------------
-
-/// Constructed review outcome handed to `Complete` (PR-A1c derives
-/// this from verdict + run meta). `Partial` is `has_fail = false` by
+/// Constructed review outcome handed to `Complete` (the wiring layer
+/// derives this from verdict + run meta). `Partial` is `has_fail = false` by
 /// construction; the FSM re-checks the flag anyway.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CheckOutcome {
@@ -230,9 +221,8 @@ pub enum CheckEffect {
     RejectStale,
 }
 
-/// The ruled conclusion choices for the J-1 rows (defaults are the
-/// 2026-12-21 rulings; flipping a ruling changes defaults here,
-/// not the FSM).
+/// The ruled conclusion choices for the non-fail rows (flipping a
+/// ruling changes these defaults, not the FSM).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConclusionMap {
     pub pass_warnings: CheckConclusion,
@@ -252,10 +242,6 @@ impl Default for ConclusionMap {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Titles + conclusion derivation
-// ---------------------------------------------------------------------------
-
 /// Cap a title at 255 chars, truncating the variable tail segment
 /// (verdict word / count suffix) so the fixed prefix — and with it
 /// any count digits placed in the tail — survives intact.
@@ -268,7 +254,7 @@ fn cap_title(prefix: &str, tail: &str) -> String {
     format!("{prefix}{}", tail.chars().take(keep).collect::<String>())
 }
 
-/// Title for an outcome (spec rows 1–8). `map` is accepted for
+/// Title for an outcome. `map` is accepted for
 /// signature symmetry with the conclusion rules; titles do not
 /// depend on it.
 pub fn check_title_for(outcome: &CheckOutcome, _map: &ConclusionMap) -> String {
@@ -316,10 +302,6 @@ fn conclusion_for(
         CheckOutcome::Skipped => CheckConclusion::Neutral,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Transitions
-// ---------------------------------------------------------------------------
 
 /// Retry budget (spec): 3 attempts per publish sequence, backoff
 /// 1s/4s/15s honouring `Retry-After` capped at 3600s. The third

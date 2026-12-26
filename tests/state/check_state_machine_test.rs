@@ -1,11 +1,10 @@
-//! PR-A1a pins L01–L60: additive Check Runs state machine.
+//! Pins for the additive Check Runs state machine.
 //!
 //! Pure FSM transitions (conclusion rows, retry budget, adopt
 //! recovery, orphan sweep), JSON serde-default persistence
 //! (envelope stays v1), SQLite v11→v12 conditional migration, and
-//! backend parity — per `docs/spec/caduceus-3.md`
-//! §Check lifecycle (R26, rulings 2026-12-21). Outcome derivation
-//! is PR-A1c's; these pins take constructed outcomes as given.
+//! backend parity. Outcome derivation belongs to the wiring layer;
+//! these pins take constructed outcomes as given.
 
 use caduceus::error::CaduceusError;
 use caduceus::migrate_to_sqlite::{migrate_to_sqlite, LockPolicy, SqliteMigrationOutcome};
@@ -28,9 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-// ---------------------------------------------------------------------------
 // Fixtures / helpers
-// ---------------------------------------------------------------------------
 
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -167,9 +164,7 @@ fn pre_field_envelope(rows: &[(&str, String)]) -> String {
     format!(r#"{{"version":1,"states":{{{}}}}}"#, entries.join(","))
 }
 
-// ---------------------------------------------------------------------------
-// L01–L14: conclusion rows (state, conclusion, effect, title)
-// ---------------------------------------------------------------------------
+// Conclusion rows: state, conclusion, effect, title.
 
 #[test]
 fn conclusion_row01_pass_clean() {
@@ -197,7 +192,7 @@ fn conclusion_row02_pass_warnings() {
         &map(),
     );
     assert_eq!(fields.check_state, CheckState::Completed);
-    // Ruled 2026-12-21 (J-1, R25 exception): neutral.
+    // Ruled neutral (the row's exception from the fail-overrides rule).
     assert_eq!(fields.check_conclusion, Some(CheckConclusion::Neutral));
     assert_eq!(
         fields.check_conclusion,
@@ -492,9 +487,7 @@ fn conclusion_map_flip() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// L15–L28: intent / create / idempotence / reset transitions
-// ---------------------------------------------------------------------------
+// Intent / create / idempotence / reset transitions
 
 #[test]
 fn pre_field_json_decodes_never_started() {
@@ -765,9 +758,7 @@ fn stale_generation_complete_rejected() {
     assert_eq!(effect, CheckEffect::RejectStale);
 }
 
-// ---------------------------------------------------------------------------
-// L29–L43: orphan sweep, retry budget, error taxonomy, invalidation
-// ---------------------------------------------------------------------------
+// Orphan sweep, retry budget, error taxonomy, invalidation
 
 #[test]
 fn orphan_sweep_running() {
@@ -1100,9 +1091,7 @@ fn external_closed_settles_queued_locally() {
     assert_eq!(effect, CheckEffect::LocalTerminal);
 }
 
-// ---------------------------------------------------------------------------
-// L44–L48: JSON persistence
-// ---------------------------------------------------------------------------
+// JSON persistence
 
 #[test]
 fn json_pre_field_fixture_decode() {
@@ -1225,9 +1214,7 @@ fn corrupt_check_fields_rejected() {
     assert!(parse_review_state_map(&text).is_err(), "4097-byte error");
 }
 
-// ---------------------------------------------------------------------------
-// L49–L54: SQLite v12 migration
-// ---------------------------------------------------------------------------
+// SQLite v12 migration
 
 const V11_REVIEW_STATE_DDL: &str = "CREATE TABLE review_state (
     owner TEXT NOT NULL, repo TEXT NOT NULL, pull_request INTEGER NOT NULL,
@@ -1405,9 +1392,7 @@ fn migration_chain_ends_at_v13() {
     assert_eq!((*from, *to), (12, 13));
 }
 
-// ---------------------------------------------------------------------------
-// L55–L60: parity, hybrid shape, enqueue reset, keying, titles, import
-// ---------------------------------------------------------------------------
+// Parity, hybrid shape, enqueue reset, keying, titles, import
 
 #[test]
 fn json_sqlite_parity_roundtrip() {

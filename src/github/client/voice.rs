@@ -70,10 +70,9 @@ pub fn super_err_from_voice(err: VoiceError) -> CaduceusError {
 /// Backwards-compatible alias for [`Client`].
 pub type HttpClient = Client;
 
-// Public-voice validation core (P6-1 severance: keeper-side
-// definitions moved from `crate::finalize::voice` so the review
-// publish path no longer depends on the deletion-side finalize
-// module; `crate::finalize` re-exports these names until P6-2).
+// Public-voice validation core: keeper-side definitions moved
+// from `crate::finalize::voice` so the review publish path does
+// not depend on the deletion-side finalize module.
 /// Default outbound-comment max bytes when the operator has not
 /// overridden the limit. GitHub caps comment bodies at 65 536 bytes
 /// in API v3; the daemon defaults to the same number so a comment

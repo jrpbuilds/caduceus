@@ -129,7 +129,7 @@ impl GitHubAppProvider {
     /// Resolve (minting/exchanging as needed) the installation
     /// token for `repo`. Used by the transport via
     /// [`AuthProvider::bearer_for_repo`] and by the git credential
-    /// pipe (slice 3). Never returns another repo's credential.
+    /// pipe. Never returns another repo's credential.
     pub async fn token_for_repo(&self, repo: &RepositoryId) -> Option<String> {
         match self.token_for_repo_result(repo).await {
             Ok(token) => token,

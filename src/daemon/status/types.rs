@@ -107,35 +107,17 @@ pub struct LiveWorker {
 }
 
 /// Schema version. Bumped when a new field is added so
-/// the `--json` consumer can detect the version.
-///
-/// 7.11.0 — issue-queue surfaces removed (P6-3b, #958):
-/// `phases`, `next_head`, `next_head_earliest_eligibility`,
-/// and `blocked_issues` deleted with the issue queue store;
-/// the `CorruptQueue` diagnostic is gone.
-///
-/// 7.10.0 — readiness keys `bridge`/`harness` retired in
-/// favour of `worker` (`present`/`missing`/`not-applicable`)
-/// for the configured worker argv[1] (P6-1/L7).
-///
-/// 7.9.0 — added `doctor.disk_classes` (per-class artefact
-/// bytes) and `doctor.processor_log_degraded` so status
-/// surfaces the doctor disk/log diagnostics without opening
-/// doctor.json.
-///
-/// 7.8.0 — added `review_phases` (zero-filled auto-review
-/// queue counts) so `caduceus status` / `/caduceus-status`
-/// surface dual-job activity without a second subprocess.
-///
-/// 7.7.0 — added the informational `doctor` field.
-///
-/// 7.6.0 — added `blocked_issues` field on
-/// `StatusReport` carrying dedicated `BlockedEntry`
-/// records for queue entries stuck in `NeedsAttention`
-/// because of a refuse-to-operate condition. The field
-/// is additive: the section is omitted from the human
-/// output when empty, and the JSON array is always
-/// present (empty array on a healthy state).
+/// the `--json` consumer can detect the version. Current
+/// shape: no issue-queue surfaces (`phases`, `next_head`,
+/// `next_head_earliest_eligibility`, `blocked_issues`, and
+/// the `CorruptQueue` diagnostic are gone with the issue
+/// queue store); readiness keys are `worker`
+/// (`present`/`missing`/`not-applicable`) for the configured
+/// worker argv[1]; the informational `doctor` block carries
+/// `disk_classes` (per-class artefact bytes) and
+/// `processor_log_degraded`; `review_phases` surfaces
+/// zero-filled auto-review queue counts so status shows
+/// activity without a second subprocess.
 pub const STATUS_SCHEMA_VERSION: &str = "7.11.0";
 
 /// Staleness threshold for live workers. A heartbeat
@@ -143,5 +125,5 @@ pub const STATUS_SCHEMA_VERSION: &str = "7.11.0";
 /// `fresh`. The contract pins the value at 90 seconds.
 /// Published so tests pin the fresh/stale boundary
 /// against this const instead of duplicating the
-/// threshold literal (#623 item 2).
+/// threshold literal.
 pub const HEARTBEAT_STALE_SECONDS: i64 = 90;

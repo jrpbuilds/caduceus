@@ -32,7 +32,7 @@ pub const CANONICAL_ENV_KEYS: &[&str] = &[
     "CADUCEUS_RESULT_PATH",
 ];
 
-/// Env keys emitted only for binary-worker (#712) resolutions:
+/// Env keys emitted only for binary-worker resolutions:
 /// the host-written prep input path and the container-side
 /// mirror path the `worker-run` entrypoint reads. Reserved in
 /// `sandbox.pass_env` at config load (the resolver's canonical
@@ -46,7 +46,7 @@ pub const BINARY_WORKER_ENV_KEYS: &[&str] = &["CADUCEUS_INPUT_PATH", "CADUCEUS_R
 /// host environment.
 pub const COMPAT_ENV_KEYS: &[&str] = &["HOME", "TMPDIR"];
 
-/// Conditional canonical keys (OCI model parity slice 1, #710):
+/// Conditional canonical keys (declarative stanza fields):
 /// emitted beside the always-present canonical set **only** when
 /// the matching `sandbox:` stanza field is declared, and always
 /// from config — never inherited daemon env. Undeclared ⇒ the
@@ -60,13 +60,13 @@ pub const CONDITIONAL_ENV_KEYS: &[&str] = &[
     "CADUCEUS_SANDBOX_VERIFIER_MODEL",
 ];
 
-/// The worker LLM key name (slice 1, #710). Routed by the
+/// The worker LLM key name. Routed by the
 /// same-name `pass_env` leg. When the dedicated worker value is
 /// unset (or empty) in the daemon environment, the host key
 /// [`HOST_LLM_API_KEY_ENV`] value is copied into this slot at
 /// resolve time (host-key reuse, operator direction); a set
 /// worker value always wins. Equality with the host key loads
-/// (the former C3 distinct-key refusal is removed — see the
+/// (the former distinct-key refusal is removed — see the
 /// config guard in `infra::config` and `docs/auto-review.md`).
 pub const WORKER_LLM_API_KEY_ENV: &str = "CADUCEUS_WORKER_LLM_API_KEY";
 
@@ -91,7 +91,7 @@ pub(super) fn normalize_canonical_value(value: &str) -> String {
     value.replace("\r\n", "\n").replace(['\n', '\r'], " ")
 }
 
-/// Step 10 of `resolve_with_env`: assemble the worker environment
+/// Assemble the worker environment
 /// (resolved `sandbox.pass_env` entries, the canonical `CADUCEUS_*`
 /// set, binary-worker conditional keys, the two compat values, and
 /// the conditional declarative model keys) as a sorted vector.
@@ -104,7 +104,7 @@ pub(super) fn resolve_environment(
     // 10. Environment — frozen sources: the resolved
     //     `sandbox.pass_env` entries, the canonical `CADUCEUS_*`
     //     set, the two compat values, and (only when declared)
-    //     the conditional declarative model keys (slice 1, #710).
+    //     the conditional declarative model keys.
     //     Stored as a sorted map so the env-file byte layout is
     //     deterministic.
     //
@@ -304,7 +304,7 @@ pub(super) fn resolve_environment(
     for (key, value) in [("HOME", "/tmp"), ("TMPDIR", "/tmp")] {
         environment.insert(key.to_string(), value.to_string());
     }
-    // Conditional declarative keys (slice 1, #710): emitted from
+    // Conditional declarative keys: emitted from
     // `sandbox:` config only, never inherited env. Declared ⇒ the
     // config value (already trimmed/validated at load; otherwise
     // verbatim — no normalization). Undeclared ⇒ remove the name

@@ -618,7 +618,7 @@ fn fence_shaped(line: &str) -> bool {
     t.starts_with("```") || t.starts_with("~~~")
 }
 
-/// Back-compat entry point (pre-#835 signature): synth with
+/// Back-compat entry point: synth with
 /// no wall-clock deadline. Prefer `run_synth_with_deadline`
 /// when a deadline is in force.
 pub async fn run_synth<C: ChatClient>(

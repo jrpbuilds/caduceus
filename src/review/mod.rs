@@ -140,7 +140,7 @@ pub const MAX_ENGINE_VERSION_BYTES: usize = 64;
 /// v2 `RunMeta` model names — provider model identifier budget.
 pub const MAX_MODEL_NAME_BYTES: usize = 128;
 /// v3 `RunMetaV3.lane_failures` — entries per run. Lane/cap tuple
-/// single-sourced here (§8.2): lane count 3, merged cap 100,
+/// single-sourced here: lane count 3, merged cap 100,
 /// [`MAX_FINDINGS`] 100; this budget is validator headroom over
 /// the lane count, not a lane-count promise.
 pub const MAX_LANE_FAILURES: usize = 8;
@@ -153,9 +153,7 @@ pub const MAX_LANE_FAILURE_MESSAGE_BYTES: usize = 512;
 /// v3 `RunMetaV3.degraded_reason` — scrubbed at write time.
 pub const MAX_DEGRADED_REASON_BYTES: usize = 512;
 
-// ---------------------------------------------------------------------------
 // Identity
-// ---------------------------------------------------------------------------
 
 /// GitHub repository identity for the review domain: `(owner, repo)`.
 ///
@@ -182,8 +180,8 @@ impl RepositoryId {
         format!("{}/{}", self.owner, self.repo)
     }
 
-    /// Fallback identity hint for paginated GitHub list calls
-    /// (CAD-152): `Link: rel="next"` URLs use the numeric
+    /// Fallback identity hint for paginated GitHub list calls:
+    /// `Link: rel="next"` URLs use the numeric
     /// `/repositories/{id}/…` form, which names no owner/repo, so
     /// paginators thread this hint into the transport for
     /// credential resolution. Returns `None` when either part is
@@ -230,9 +228,7 @@ pub struct ReviewTarget {
     pub merge_base: String,
 }
 
-// ---------------------------------------------------------------------------
 // Per-PR current state
-// ---------------------------------------------------------------------------
 
 /// Publication FSM stage for the sticky PR comment:
 /// `Pending → Publishing → Published | FailedRetryable`.
@@ -246,7 +242,7 @@ pub enum PublicationState {
     FailedRetryable,
 }
 
-/// Local Check Runs lifecycle stage (Phase 4 PR-A1a; R26). The
+/// Local Check Runs lifecycle stage. The
 /// default (`NeverStarted`) is the pre-field decode: queued-
 /// equivalent, distinguished from `Queued` (intent recorded) only
 /// where the transition table needs it. `Abandoned` is the
@@ -265,7 +261,7 @@ pub enum CheckState {
     Abandoned,
 }
 
-/// GitHub Check Runs conclusion vocabulary (PR-A1a subset).
+/// GitHub Check Runs conclusion vocabulary (the check-lane subset).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
@@ -291,7 +287,7 @@ impl CheckConclusion {
     }
 }
 
-/// Check-lane error taxonomy (PR-A1a FSM input). `Retryable`
+/// Check-lane error taxonomy (FSM input). `Retryable`
 /// (429/5xx) and `Transport` share a disposition but keep distinct
 /// log/test identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -348,9 +344,9 @@ pub struct ReviewState {
     pub publication_attempt_count: u32,
     pub next_publish_at: Option<DateTime<Utc>>,
     pub last_publish_error: Option<String>,
-    // --- Check Runs lane (PR-A1a, additive) ---
-    // All nine fields are serde-default + skip-at-default: pre-A1a
-    // rows decode to `NeverStarted` (queued-equivalent) and
+    // Check Runs lane (additive)
+    // All nine fields are serde-default + skip-at-default:
+    // pre-lane rows decode to `NeverStarted` (queued-equivalent) and
     // untouched rows serialise byte-identical to the pre-A1a shape.
     // The JSON envelope version stays 1 (v9/v11 precedent).
     #[serde(default, skip_serializing_if = "check_state_is_never_started")]
@@ -411,9 +407,7 @@ impl ReviewState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Per-run result contract
-// ---------------------------------------------------------------------------
 
 /// Review severity — drives verdict consistency and deterministic
 /// renderer consumption order (blocking → warnings → suggestions).
@@ -493,9 +487,7 @@ pub struct ReviewResult {
     pub review: Option<Review>,
 }
 
-// ---------------------------------------------------------------------------
 // Parse-time contracts (caps + schema version + non-empty)
-// ---------------------------------------------------------------------------
 
 /// Required string: non-empty and at most `max` bytes.
 pub(crate) fn required_string(
@@ -552,16 +544,15 @@ pub fn parse_review_result(json: &str) -> CaduceusResult<ReviewResult> {
     Ok(result)
 }
 
-/// Schema version of the v2 review document (Phase 0.3). Additive
-/// alongside v1: production ingress/finalize stay on v1 until the
-/// Phase 1.4 engine rewire; [`parse_review_result_any`] bridges.
+/// Schema version of the v2 review document. Additive
+/// alongside v1; [`parse_review_result_any`] bridges.
 pub const REVIEW_SCHEMA_VERSION_V2: u32 = 2;
 
-/// Schema version of the v3 review document (Phase 2 §1.4): one
+/// Schema version of the v3 review document: one
 /// bump-or-additive step carrying the verifier-era wire fields.
 /// v2 types stay frozen forever — never edited in place;
 /// [`parse_review_result_any`] migrates v1/v2 blobs forward in
-/// memory and history blobs are never rewritten (R18).
+/// memory and history blobs are never rewritten.
 pub const REVIEW_SCHEMA_VERSION_V3: u32 = 3;
 
 /// Finding category (v2). Daemon-assigned taxonomy threaded through
@@ -580,7 +571,7 @@ pub enum Category {
     Other,
 }
 
-/// Fresh-context verifier judgement for one finding (R22).
+/// Fresh-context verifier judgement for one finding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
@@ -590,7 +581,7 @@ pub enum Verification {
     Uncertain,
 }
 
-/// Per-finding gate stratum (v3, §1.6): which regime produced the
+/// Per-finding gate stratum (v3): which regime produced the
 /// persisted row. `None` on the wire is the migrated/pre-gate
 /// tolerance (regime unknowable post-hoc — never guessed).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -665,7 +656,7 @@ pub struct VerifierOutcomeV3 {
 
 /// One v2 finding. `id` is a daemon-computed fingerprint (see
 /// [`finding_fingerprint`]); `confidence` is post-gate (0..=100);
-/// `legacy` marks in-memory migrations from v1 blobs (R18) and is
+/// `legacy` marks in-memory migrations from v1 blobs and is
 /// the only field with a serde default.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -746,7 +737,7 @@ pub struct TokenUsage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
-    /// Canonical disjoint legs (CAD-119), derived at the wire
+    /// Canonical disjoint legs, derived at the wire
     /// boundary (`extract_usage`) under the OpenAI-wire subset
     /// convention with totals reconciliation. `None` = the
     /// provider did not report the leg — unknown, never assumed
@@ -764,7 +755,7 @@ pub struct TokenUsage {
     /// Charged cost as reported by the gateway (post-discount /
     /// credit semantics vary by provider) in integer micro-USD:
     /// telemetry and divergence signal only — never the judging
-    /// basis under the fairness rule. T5f decision (#737): the
+    /// basis under the fairness rule. Decision: the
     /// field is KEPT for that divergence signal and pinned
     /// unread by every judging/pricing path; removal was
     /// rejected because pre-v13 captures carrying the key must
@@ -782,12 +773,12 @@ pub struct TokenUsage {
     /// total: every leg reported and the derivation
     /// reconciles, or the reported legs alone sum to
     /// `total_tokens` (unreported legs pinned at zero by the
-    /// identity; conditional completeness, #738). See
+    /// identity; conditional completeness). See
     /// [`legs_incomplete_reason`] for the incomplete causes.
     #[serde(default)]
     pub legs_complete: bool,
     /// Per-response tool-call count as parsed from the wire
-    /// (distinct ids after accumulation; T5a). The finder loop
+    /// (distinct ids after accumulation). The finder loop
     /// re-stamps it from the consumed response so non-wire
     /// clients (worker/fake) record the same figure. `0` on
     /// manually constructed rows and pre-v13 payloads. The six
@@ -796,8 +787,8 @@ pub struct TokenUsage {
     /// older readers (defaults restore them on read).
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub tool_calls: u32,
-    /// Absent-leg codes stamped at the wire extract seam
-    /// (T5d); empty only when every leg was reported and the
+    /// Absent-leg codes stamped at the wire extract seam;
+    /// empty only when every leg was reported and the
     /// reported total reconciles (or no total was reported;
     /// also empty on manually constructed rows). Codes, in
     /// emission order: `input_uncached_absent`,
@@ -806,15 +797,15 @@ pub struct TokenUsage {
     /// `legs_sum_mismatch` (which can appear with every leg
     /// present). Non-empty does
     /// NOT imply `legs_complete == false`: under conditional
-    /// completeness (#753) a reconciled row names its absent
+    /// completeness a reconciled row names its absent
     /// legs here while the flag reads true — the coarse
     /// cause mirroring the flag is [`legs_incomplete_reason`],
     /// these codes are the per-leg detail. Visibility only —
     /// nothing keys behaviour off this list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub legs_incomplete_reasons: Vec<String>,
-    /// Finder-loop prompt-part byte sizes at send time (T5e
-    /// prefix-cache measurement hooks, #745 prerequisite):
+    /// Finder-loop prompt-part byte sizes at send time
+    /// (prefix-cache measurement hooks):
     /// prime messages (built once per lane), the history side
     /// (rounds, nudges, tool results as resent after any diet
     /// pass), and the tool-schema payload. Byte counts are a
@@ -830,14 +821,13 @@ pub struct TokenUsage {
     pub prompt_schema_bytes: Option<u32>,
     /// Whether the diet pass shaped at least one newly
     /// appended tool result on its first pass immediately
-    /// before this send (T5e hook; append-only since #745
-    /// 2a — already-sent history never rewrites; loop
-    /// rounds only).
+    /// before this send (append-only — already-sent
+    /// history never rewrites; loop rounds only).
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub diet_rewrote_before_send: bool,
     /// HTTP sends attributable to this one `complete()` call
     /// (1 = first-try success; in-client retries and ladder
-    /// downgrade resends included; H0-ECHO transport echo,
+    /// downgrade resends included; transport echo,
     /// stamped from the consumed response's carrier fields so
     /// non-wire clients record the same figure). `0` = unstamped
     /// (pre-bump row, aggregate row, fake client, blind `None` —
@@ -866,7 +856,7 @@ fn u64_is_zero(value: &u64) -> bool {
 }
 
 impl TokenUsage {
-    /// Stamp one response's H0-ECHO transport echo (HTTP
+    /// Stamp one response's transport echo (HTTP
     /// attempts + retry sleep ms, carried on `ChatResponse`)
     /// onto this usage row. Zero carrier values leave the row
     /// at its unstamped default (key absent on the wire).
@@ -910,7 +900,7 @@ impl TokenUsage {
     /// Sum of the reported canonical legs (unreported legs
     /// count 0) — the left side of the completeness identity
     /// shared by the extract flag, [`legs_incomplete_reason`],
-    /// and the billed-equivalent disclosure (#738).
+    /// and the billed-equivalent disclosure.
     pub fn reported_legs_sum(&self) -> u64 {
         self.input_uncached
             .unwrap_or(0)
@@ -931,9 +921,9 @@ impl TokenUsage {
     }
 }
 
-/// Why a usage's legs read incomplete (#738): reporting-only
+/// Why a usage's legs read incomplete: reporting-only
 /// classification of the extract outcome, cheaper to carry
-/// into captures later (telemetry-gaps T5) than re-deriving
+/// into captures later than re-deriving
 /// from the leg values. `None` from
 /// [`legs_incomplete_reason`] means the legs account for the
 /// total — the same condition `legs_complete` records at
@@ -983,7 +973,7 @@ pub struct RunMeta {
     pub migrated_from_schema_version: Option<u32>,
 }
 
-/// One isolated lane failure (v3, §2.2): bounded lane id, a short
+/// One isolated lane failure (v3): bounded lane id, a short
 /// failure-class discriminant (writers emit only
 /// `terminal`/`infrastructure`/`worker`; the validator accepts
 /// any non-empty bounded string so taxonomy growth never forces
@@ -1096,12 +1086,11 @@ pub struct RunMetaV3 {
     /// (`reporting` until the paired-replay-gated flip).
     #[serde(default)]
     pub leg_weight_stage: String,
-    /// Per-stage token legs (#682): finder lanes pooled /
+    /// Per-stage token legs: finder lanes pooled /
     /// verifier / synth aggregates stamped at meta build.
     /// Visibility only — `None` = stage absent or no
     /// response reported usage (the spend footer renders
-    /// `—`, never zero). Migrated/pre-#682 rows carry
-    /// `None`.
+    /// `—`, never zero). Migrated rows carry `None`.
     #[serde(default)]
     pub finder_usage: Option<TokenUsage>,
     #[serde(default)]
@@ -1216,8 +1205,8 @@ pub fn is_provisional(meta: &RunMetaV3, findings: &[FindingV3]) -> bool {
 }
 
 /// Rubric stratum inferred at read time — never stored on the
-/// wire (§8.2). `engine_version` is provenance only and never a
-/// stratum input (R-8a widening).
+/// wire. `engine_version` is provenance only and never a
+/// stratum input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RubricStratum {
     /// Predates packs (migrated v1 findings).
@@ -1304,7 +1293,7 @@ pub fn finding_fingerprint(
     format!("f_{}", &hex[..32])
 }
 
-/// Migrate a v1 result to v2 in memory (R18): category `Other`,
+/// Migrate a v1 result to v2 in memory: category `Other`,
 /// confidence 70, `legacy: true`, `source_finder` `legacy-v1`,
 /// fingerprint ids over the title, no verifier/evidence/repro.
 /// Nothing is written back; history blobs stay v1.
@@ -1754,8 +1743,8 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
         &result.meta.degraded_reason,
         MAX_DEGRADED_REASON_BYTES,
     )?;
-    // Slice B (#739): the leg-weight stage stamp is a closed
-    // set (empty on pre-Slice-B rows, else a
+    // The leg-weight stage stamp is a closed
+    // set (empty on pre-leg-weight rows, else a
     // LegWeightStage::stamp() value) — anything else is
     // unbounded producer text on an untrusted envelope.
     // Mirrored as literals to keep this validator free of
@@ -1770,7 +1759,7 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
         }
     }
     // Blind runs (usage None) report no per-field counts
-    // (barkley gen-1 S1, first direction, corrected against
+    // (corrected against
     // the aggregation invariant: usage_calls_total may still
     // be > 0 on a blind gateway — only the three *_n must be
     // zero). The converse (usage Some ⇒ total > 0) is
@@ -1778,7 +1767,7 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
     // with all counts zero and no field distinguishes them
     // from a forged native row, so enforcing it would corrupt
     // migrated history at load. The native writer invariant
-    // is pinned at aggregation (T21).
+    // is pinned at aggregation.
     if result.meta.usage.is_none()
         && (result.meta.usage_prompt_n != 0
             || result.meta.usage_completion_n != 0
@@ -1961,7 +1950,7 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
         // Gate-stratum coherence (WA-6), only when stamped.
         match finding.gate {
             Some(GateStratum::Gated) => {
-                // Run-level cross-check (barkley gen-1 S2): a
+                // Run-level cross-check: a
                 // gated stamp is only meaningful when the gate
                 // stage ran for this run.
                 if !result.meta.gate_ran {
@@ -2180,7 +2169,7 @@ pub fn validate_review_result(result: &ReviewResult) -> CaduceusResult<()> {
 /// Why a `Finding.path` is malformed: repo-relative means no
 /// leading `/`, no `..` component, and no control characters (NUL,
 /// newlines, tabs — `char::is_control` covers them all).
-/// Maximum byte length of a repo-relative path (Phase 1 §1.3
+/// Maximum byte length of a repo-relative path (the
 /// RepoTools boundary; the same authority now backs finding
 /// validation).
 pub const MAX_REPO_PATH_BYTES: usize = 4096;
@@ -2349,7 +2338,7 @@ pub fn validate_review_state(state: &ReviewState) -> CaduceusResult<()> {
             "review state: check_run_id must be positive when present".to_string(),
         ));
     }
-    // Cross-field check-lane guards (PR-A1a): a running check must
+    // Cross-field check-lane guards: a running check must
     // carry its run id; a completed check must carry its
     // conclusion; a head binding is required wherever a run could
     // be listed/adopted; a conclusion only persists on terminal

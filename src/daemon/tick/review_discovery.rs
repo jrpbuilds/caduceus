@@ -1,8 +1,7 @@
-//! In-tick Auto Review PR discovery + admission (D3).
+//! In-tick Auto Review PR discovery + admission.
 //!
-//! Step 5.5 of the tick pipeline (between issue polling and the
-//! queue drain): for each watched repo, list pull
-//! requests (`state=all`, client-side filtering per D4), classify
+//! For each watched repo, list pull
+//! requests (`state=all`, client-side filtering), classify
 //! every row through the pure eligibility predicate, and
 //! admit genuinely new head revisions into the review queue.
 //!
@@ -10,12 +9,12 @@
 //! - per-ROW: malformed / ineligible / git errors (incl.
 //!   `HeadShaUnavailable`) log + count + continue;
 //! - per-REPO: list errors (500s, JSON parse) log + count
-//!   `failed_repos` + continue to the next repo - the issue
-//!   loop's break shape (tick/mod.rs) is NOT inherited (AC2);
+//!   `failed_repos` + continue to the next repo - one repo's
+//!   failure never aborts the others;
 //! - circuit-skip: a repo whose PR surface is permanently
 //!   unavailable (`repository_pr_surface` circuit open) is skipped
 //!   with `repos_circuit_open` and no HTTP until the re-probe
-//!   cadence (#455);
+//!   cadence;
 //! - step-level: rate limit + review-store write errors return
 //!   `Err` so the call site can classify and fold the error into
 //!   the tick's `last_error` - the tick NEVER returns early from

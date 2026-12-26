@@ -508,7 +508,7 @@ pub fn is_valid_etag(value: &str) -> bool {
 /// Build the cache key for a given URL + Accept + auth-discriminant
 /// triple. URL is the full URL (after any normalisation); Accept
 /// header is the relevant GitHub media type; the discriminant
-/// namespaces entries per credential (Phase 0.2) so bodies cached
+/// namespaces entries per credential so bodies cached
 /// under one token are never served to another.
 pub fn cache_key(url: &str, accept: &str, auth_discriminant: &str) -> String {
     format!("{url}\u{0}{accept}\u{0}{auth_discriminant}")

@@ -1,4 +1,4 @@
-//! Deterministic static lane (spec §1.1 companion): a small
+//! Deterministic static lane: a small
 //! catalogue of high-precision regex rules over the prep bundle's
 //! added lines. Pure and infallible — same bundle in, same
 //! findings out, sorted by (severity, path, line, id) so the
@@ -160,19 +160,19 @@ fn compiled_rules() -> &'static [CompiledRule] {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaticReport {
     pub findings: Vec<FindingV3>,
-    /// Files actually entered by the scan loop (M10): files the
+    /// Files actually entered by the scan loop: files the
     /// line budget never reached are NOT counted here.
     pub files_scanned: usize,
     /// Changed files never entered because the added-line
-    /// budget ran out first (M10).
+    /// budget ran out first.
     pub files_over_budget: usize,
     /// Findings dropped by the per-rule-per-file cap or the lane
     /// cap (counted, never silent).
     pub hits_dropped: usize,
 }
 
-/// Token shapes in the extended redaction set (D7-6/A1(a),
-/// extended by #518): GitHub personal-access tokens,
+/// Token shapes in the extended redaction set:
+/// GitHub personal-access tokens,
 /// fine-grained PATs, `sk-` keys, bearer credentials, Slack
 /// `xox[baprs]-` tokens, bare JWTs, and unquoted env-style
 /// credential assignments. Minimum lengths keep ordinary
@@ -237,7 +237,7 @@ fn replace_regex_matches(text: &str, regex: &Regex) -> String {
 
 /// Redact private-key body lines: everything between a
 /// `-----BEGIN ... PRIVATE KEY-----` marker (PEM, or the
-/// OpenPGP `... PRIVATE KEY BLOCK-----` variant, #809) and its
+/// OpenPGP `... PRIVATE KEY BLOCK-----` variant) and its
 /// END marker is key material (the header line itself is left for the
 /// credential-pattern pass below). Same-line remainders are
 /// key material too: after a BEGIN marker, and before/after
@@ -250,7 +250,7 @@ fn replace_regex_matches(text: &str, regex: &Regex) -> String {
 /// line whose BEGIN-present remainder crit.1 truncates whole
 /// (body, END marker, trailing all replaced). Residual
 /// uncovered: body material with no BEGIN marker in-window
-/// (crit.2 / #520 E4 family, accepted by record) and
+/// (accepted by record) and
 /// non-literal encodings (`\u000a`, double-escaped `\\n`).
 /// Escaped normalisation is rejected: it would mutate bytes
 /// the token-shape/quote passes and goldens consume.
@@ -326,7 +326,7 @@ fn redact_pem_bodies(text: &str) -> String {
 /// regardless of which rule fired (security B1): a line carrying
 /// two different-shaped credentials must publish neither, and
 /// finder-minted snippets get the same treatment at mint time.
-/// The set is the pinned extended set (A1 condition (a), D7-6):
+/// The set is the pinned extended set:
 /// the credential-assignment/cloud-key/PEM-header patterns plus
 /// PEM body lines and the token shapes above. This is THE
 /// redactor for finder/static snippet minting, model-text
@@ -388,7 +388,7 @@ pub(crate) fn is_test_path(path: &str) -> bool {
         || base.ends_with("test.php")
 }
 
-/// Path-class guard for merge-conflict markers (D7-7/W2-A5):
+/// Path-class guard for merge-conflict markers:
 /// markers in docs/test/snapshot paths are usually quoted
 /// examples, so the marker rule downgrades them to Warning
 /// instead of Blocking. Guarded ⟺ test path (SI6) or a docs
@@ -485,7 +485,7 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                 {
                     severity = Severity::Suggestion;
                 }
-                // Path-class guard (D7-7/W2-A5): merge-conflict
+                // Path-class guard: merge-conflict
                 // markers in guarded paths downgrade to
                 // Warning; the PEM rule is never guarded. The
                 // rank gate keeps the guard monotone — it only

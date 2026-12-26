@@ -1,8 +1,7 @@
 //! Repository discovery for watched repos.
 //!
 //! [`discover_watched_repos`] returns either the configured repo list or the
-//! user's accessible, non-archived repositories. (Label polling for the
-//! ticket path was deleted in P6-2, #956.)
+//! user's accessible, non-archived repositories.
 
 use std::collections::BTreeSet;
 

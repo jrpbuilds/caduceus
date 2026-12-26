@@ -31,7 +31,7 @@ pub mod worktree;
 // without going through `crate::`, so the surface here has to mirror what
 // the pre-restructure `lib.rs` exposed.
 
-// Infra re-exports ---------------------------------------------------------
+// Infra re-exports
 pub use crate::infra::config;
 pub use crate::infra::error;
 pub use crate::infra::fixtures;
@@ -39,24 +39,24 @@ pub use crate::infra::install;
 pub use crate::infra::logging;
 pub use crate::infra::validate;
 
-// GitHub re-exports --------------------------------------------------------
+// GitHub re-exports
 pub use crate::github::client;
 pub use crate::github::issue;
 pub use crate::github::poll;
 
-// Worker re-exports --------------------------------------------------------
+// Worker re-exports
 pub use crate::worker::prompt;
 
-// Runtime re-exports ---------------------------------------------------------
+// Runtime re-exports
 pub use crate::runtime::audit;
 
-// State re-exports ---------------------------------------------------------
+// State re-exports
 pub use crate::state::meta;
 pub use crate::state::migrate_to_sqlite;
 pub use crate::state::retention;
 pub use crate::state::store;
 
-// Daemon re-exports --------------------------------------------------------
+// Daemon re-exports
 pub use crate::daemon::orchestration;
 pub use crate::daemon::signals;
 pub use crate::daemon::status;

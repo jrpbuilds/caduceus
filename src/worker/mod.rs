@@ -1,7 +1,7 @@
 //! Worker contract — the worker-result contract, the prompt-file
 //! writer, and the heartbeat envelope.
 //!
-//! The trusted-host supervisor subsystem was deleted in P6-4; the
+//! The trusted-host supervisor subsystem is gone; the
 //! OCI executor is the sole dispatch path. This module keeps the
 //! target-neutral contract surface (result parsing, env deny
 //! authority, heartbeat envelope) that the daemon and the OCI

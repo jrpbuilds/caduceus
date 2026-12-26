@@ -9,7 +9,7 @@
 //! `failure`/`error`) count as failure; `cancelled`/`stale`
 //! conclusions are transient — a cancelled attempt is superseded
 //! by a rerun, so a rollup whose only non-success evidence is
-//! cancelled/stale runs reads as pending (#874).
+//! cancelled/stale runs reads as pending.
 //!
 //! Pure [`rollup`] takes already-decoded payloads so the truth table
 //! can be unit-tested without HTTP. [`fetch_ci_rollup`] owns the
@@ -277,7 +277,7 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
         // Only cancelled/stale attempts: transient by definition
         // (superseded by a rerun), never a durable red verdict.
         // Reads as pending so the gate admits and the rerun, when
-        // it lands, is observed fresh (#874).
+        // it lands, is observed fresh.
         return CiRollup::Pending;
     }
     if successish {
@@ -298,7 +298,7 @@ enum CheckVerdict {
     /// Genuine failure: `failure` / `timed_out` / `startup_failure`.
     HardFailure,
     /// `cancelled` / `stale`: the attempt was superseded, not red.
-    /// Transient — must never drive a durable CI rejection (#874).
+    /// Transient — must never drive a durable CI rejection.
     TransientFailure,
     Pending,
     Successish,
@@ -416,7 +416,7 @@ async fn fetch_check_runs(
             ))
         },
     )?);
-    // Fallback identity for pagination (CAD-152): numeric
+    // Fallback identity for pagination: numeric
     // `/repositories/{id}/…` Link URLs name no owner/repo.
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let mut collected = CheckRunsPage::default();

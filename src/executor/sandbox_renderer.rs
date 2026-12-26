@@ -88,7 +88,7 @@ pub fn render_with_env_files(
     argv.push(engine.binary_name().to_string());
     argv.push("create".to_string());
 
-    // --- Identity, encoded entirely in the spec by `resolve`'s
+    // Identity, encoded entirely in the spec by `resolve`'s
     //     (engine, engine_mode) matrix. Rootful modes emit
     //     `--user <owner-uid>:<owner-gid>`; rootless modes emit no
     //     `--user` (the engine's user namespace already maps the
@@ -106,7 +106,7 @@ pub fn render_with_env_files(
     argv.push("no-new-privileges".to_string());
     argv.push("--read-only".to_string());
 
-    // --- User namespace, also encoded in the spec: the only value
+    // User namespace, also encoded in the spec: the only value
     //     ever stored is plain `keep-id` (Podman rootless), so the
     //     in-container identity equals the invoking user — the daemon
     //     user, which is the worktree owner. No uid=/gid= mapping is
@@ -116,7 +116,7 @@ pub fn render_with_env_files(
         argv.push(userns.to_string());
     }
 
-    // --- Network mode. This exhaustive `(mode, engine)` match is
+    // Network mode. This exhaustive `(mode, engine)` match is
     //     the only code path that can produce the `--network` token:
     //     `None` renders `--network none` on both engines;
     //     `Unrestricted` renders the engine's default isolated bridge
@@ -138,7 +138,7 @@ pub fn render_with_env_files(
     argv.push("--network".to_string());
     argv.push(network_token.to_string());
 
-    // --- Resource limits (total fields — always emitted).
+    // Resource limits (total fields — always emitted).
     argv.push("--cpus".to_string());
     argv.push(format!("{}", spec.resources().cpus));
     argv.push("--memory".to_string());
@@ -154,7 +154,7 @@ pub fn render_with_env_files(
     // (same bounded-size mechanism as `/tmp`); the standalone
     // `--shm-size` flag was removed as redundant.
 
-    // --- Bounded engine logs. Both entries are emitted for every
+    // Bounded engine logs. Both entries are emitted for every
     //     run on both engines, without an explicit `--log-driver`:
     //     each engine's default driver (Docker `json-file`, Podman
     //     `k8s-file`) accepts `max-size` / `max-file`, so no
@@ -164,11 +164,11 @@ pub fn render_with_env_files(
     argv.push("--log-opt".to_string());
     argv.push(format!("max-file={OCI_LOG_MAX_FILE}"));
 
-    // --- Container name.
+    // Container name.
     argv.push("--name".to_string());
     argv.push(spec.name().to_string());
 
-    // --- Mounts: the two writable host-backed surfaces (`/workspace`,
+    // Mounts: the two writable host-backed surfaces (`/workspace`,
     //     `/output`) plus the optional read-only `.git` shadow at
     //     `/workspace/.git`. The container targets are the fixed
     //     canonical constants the resolver chose; the renderer
@@ -200,13 +200,13 @@ pub fn render_with_env_files(
         ));
     }
 
-    // --- Tmpfs mounts (in spec order).
+    // Tmpfs mounts (in spec order).
     for mount in spec.tmpfs() {
         argv.push("--tmpfs".to_string());
         argv.push(format!("{}:size={}m", mount.target, mount.size_mb));
     }
 
-    // --- Env files (in slice order). Exactly one daemon-private
+    // Env files (in slice order). Exactly one daemon-private
     // env file is supplied in production; it carries the ENTIRE
     // assembled OCI environment.
     for path in env_files {
@@ -214,7 +214,7 @@ pub fn render_with_env_files(
         argv.push(path.display().to_string());
     }
 
-    // --- Environment. The `-e` fallback exists only for callers
+    // Environment. The `-e` fallback exists only for callers
     // that render without env files: a supplied env file is
     // authoritative (it is built from the same `spec.environment`),
     // and emitting `-e` alongside it would put environment values
@@ -290,13 +290,13 @@ pub fn render_with_env_files(
         }
     }
 
-    // --- Labels (spec order — fixed: daemon_id, run_id, issue_id).
+    // Labels (spec order — fixed: daemon_id, run_id, issue_id).
     for (key, value) in spec.labels() {
         argv.push("-l".to_string());
         argv.push(format!("{key}={value}"));
     }
 
-    // --- Entrypoint + image + worker args.
+    // Entrypoint + image + worker args.
     // The image sits at a deterministic structural position — after
     // the last `-l` label and after `--entrypoint` — so no positional
     // splicing is ever needed.

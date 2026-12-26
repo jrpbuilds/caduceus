@@ -231,7 +231,7 @@ fn parse_result_document(
         Some(version) if version == REVIEW_SCHEMA_VERSION_V2 as u64 => {
             match serde_json::from_str::<ReviewResultV2>(json) {
                 Ok(result) => {
-                    // Validate before rendering (#829 G3): a v2 doc
+                    // Validate before rendering: a v2 doc
                     // that deserialises but fails validation (e.g.
                     // success status with no review) surfaces as a
                     // parse error, never as rendered verdict/summary.

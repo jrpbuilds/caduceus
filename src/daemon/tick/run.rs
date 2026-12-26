@@ -110,8 +110,8 @@ pub fn run_blocking(cfg: Config, long_lived: bool) -> CaduceusResult<TickOutcome
     // Open the host-wide lease store once per process. The pool
     // consults this before granting a permit so overlapping cron
     // ticks cannot execute the same target twice or exceed the
-    // configured `worker_parallelism` (closes the SCHED-001
-    // "bounded single-host concurrency" contract gap). The
+    // configured `worker_parallelism` (the bounded
+    // single-host concurrency contract). The
     // per-repo cap (`per_repo_parallelism`, default 1) bounds
     // same-repo overlap independently: effective same-repo
     // concurrency is `min(global permits available, per-repo
@@ -201,7 +201,7 @@ where
 /// Wall-clock window the long-lived loop tolerates a
 /// continuous streak of non-terminal tick errors before
 /// exiting non-zero, so persistent failures surface as a
-/// process exit instead of looping forever (#801). Sized
+/// process exit instead of looping forever. Sized
 /// generously — 60 minutes — so a long transient outage
 /// (e.g. a GitHub secondary rate limit cooling down) does
 /// not trip it at any poll interval; deterministic local
@@ -219,8 +219,8 @@ pub const MAX_CONSECUTIVE_ERROR_WINDOW_SECS: u64 = 60 * 60;
 /// `StoreVersionUnsupported`, `Config`,
 /// `ConfigMissingSection`, and `GitHubApi` 401 — an
 /// unrecoverable credential retry cannot fix) — so
-/// surface them. A `GitHubApi` 404 is deliberately absent
-/// (#833): per-repo poll 404s are diagnosed per-repo
+/// surface them. A `GitHubApi` 404 is deliberately absent:
+/// per-repo poll 404s are diagnosed per-repo
 /// inside the poll and never escape the tick, and any
 /// other escaping 404 is a warn-and-continue remote
 /// failure under the wall-clock window below, not a

@@ -29,7 +29,7 @@ pub const MAX_TOTAL_DIFF_BYTES: usize = 64 * 1024 * 1024;
 /// `SkippedFile.bytes` is `Option<usize>` (unknown size is
 /// `None`, never a misstating 0); v1 numeric bytes still
 /// decode as `Some(n)`. The worker envelope boundary rejects
-/// any other version (#829 gen-1 wire-compat).
+/// any other version.
 pub const PREP_BUNDLE_SCHEMA_VERSION: u32 = 2;
 /// Byte cap for the rendered skip manifest, which rides in
 /// every prompt round and must not blow the prompt budget.
@@ -69,7 +69,7 @@ pub struct SkippedFile {
     pub reason: SkipReason,
     /// Diff bytes where the skip reason measured them (content
     /// skips); `None` when the size was never known (path-only
-    /// skips) — never a misstating 0 (#829 C10). Legacy wire
+    /// skips) — never a misstating 0. Legacy wire
     /// numbers decode as `Some(n)`.
     pub bytes: Option<usize>,
 }
@@ -458,7 +458,7 @@ pub async fn build_prep_timed(
 
 /// [`build_prep`] against an explicit diff-names byte cap:
 /// the seam that lets tests drive the truncated-listing
-/// degraded path (C7) without generating a >16 MiB listing.
+/// degraded path without generating a >16 MiB listing.
 /// Production callers use [`build_prep`] (const cap).
 pub async fn build_prep_with_diff_names_cap(
     mirror: &BareMirror,
@@ -474,7 +474,7 @@ pub async fn build_prep_with_diff_names_cap(
 
 /// [`build_prep`] from a pre-parsed diff-names listing: the seam
 /// that lets tests drive degradation causes real git cannot emit
-/// (unknown status letter, #829 gen-2) at the manifest level.
+/// (an unknown status letter) at the manifest level.
 /// Production callers use [`build_prep`].
 pub async fn build_prep_with_diff_names(
     mirror: &BareMirror,
@@ -531,12 +531,12 @@ async fn build_prep_inner(
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut skipped_files: Vec<SkippedFile> = Vec::new();
     let mut total_diff_bytes: usize = 0;
-    // Slot accounting (#829 C12): deleted entries are name-only
+    // Slot accounting: deleted entries are name-only
     // includes that never consume slots, so a flood of deletions
     // cannot squeeze out included files enumerated after them.
     // Every non-deleted inclusion counts toward the bound —
     // ordinary and mode-only alike — so chmod-only floods are
-    // bounded too (#829 gen-1 on #984).
+    // bounded too.
     let mut included_count: usize = 0;
     for (index, name) in names.into_iter().enumerate() {
         if let Some(token) = cancel {
@@ -563,7 +563,7 @@ async fn build_prep_inner(
             });
             continue;
         }
-        // Rename-from-lockfile/vendor (#829 C8): the orig path
+        // Rename-from-lockfile/vendor: the orig path
         // is classified too, or a renamed lockfile/vendor file
         // leaks its diff under a clean name (the secret-origin
         // check above is the M8 special case of the same rule).
@@ -595,11 +595,11 @@ async fn build_prep_inner(
             });
             continue;
         }
-        // Slot cap before any diff fetch (#829 gen-1 perf): past
+        // Slot cap before any diff fetch: past
         // MAX_CHANGED_FILES non-deleted inclusions, entries are
         // skipped unloaded instead of spawning a diff fetch whose
         // result would be discarded. Deleted entries above are
-        // exempt (name-only, slot-free per C12).
+        // exempt (name-only, slot-free).
         if included_count >= MAX_CHANGED_FILES {
             skipped_files.push(path_skip(None));
             continue;
@@ -659,7 +659,7 @@ async fn build_prep_inner(
     // Degraded listings record the actual cause in the manifest
     // instead of failing the whole run: the tail of the PR is
     // unknown either way, but the reason must not misstate which
-    // bound was hit (#829 gen-1 suggestion).
+    // bound was hit.
     match degradation {
         DiffListingDegradation::TruncatedAtByteCap => {
             skipped_files.push(SkippedFile {

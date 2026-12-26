@@ -1,37 +1,37 @@
-//! Budgeted finder tool loop (Phase 1 §1.5).
+//! Budgeted finder tool loop.
 //!
 //! Rounds, calls, tool bytes, total tokens, and wall-clock
 //! all bound the loop (bucketed by diff size; see below);
 //! tool results are diet-shaped append-only at ingest
-//! (#745 2a) — newly appended results may be truncated
+//! — newly appended results may be truncated
 //! before their first send, but already-sent history is
 //! never rewritten. Cancellation is checked between rounds
 //! and calls.
 //! Enforcement is cooperative: finder, verifier, and
 //! synth sends race the wall-clock deadline (in-flight
-//! futures drop at the deadline, #829 I1), but an in-flight request is not
+//! futures drop at the deadline), but an in-flight request is not
 //! selected against the cancel token, so one request can
 //! still overshoot a cancel by up to the per-request
-//! timeout (300 s, D5). Outcomes stay correct (a merge cancel
+//! timeout (300 s). Outcomes stay correct (a merge cancel
 //! routes to skip once the engine returns).
 //! Tool results are untrusted data on every round. Malformed
 //! tool-call arguments become a per-call tool error
-//! (`Rejected(InvalidArgs)`), never a whole-response failure
-//! (B3). A semantic no-progress detector breaks straight to
+//! (`Rejected(InvalidArgs)`), never a whole-response failure.
+//! A semantic no-progress detector breaks straight to
 //! the final pass only when the same action+observation pair
-//! repeats with zero evidence growth across multiple strikes
-//! (CAD-66): a re-read recovering a diet-truncated result, or
+//! repeats with zero evidence growth across multiple strikes:
+//! a re-read recovering a diet-truncated result, or
 //! any round that grows the evidence set, never trips it.
 //! Convergence nudges key off token spend and detector
 //! stalls — never rounds-left, since rounds are a backstop
 //! — and carry a daemon-side inventory of the lane's
-//! evidence so far (CAD-66 §3). (The lab-gated L2 coverage
+//! evidence so far. (The lab-gated coverage
 //! prototype is the sole rounds-keyed exception; see
 //! `coverage_nudge_should_fire`.) Termination is otherwise
 //! purely model-volunteered and exhaustion becomes the
 //! common path at quadratic resend cost. On exhaustion
 //! exactly one forced final no-tools call asks for findings
-//! from gathered evidence (B9), retried once on transient
+//! from gathered evidence, retried once on transient
 //! failure; if that cannot be decoded the finder degrades
 //! to an empty, explicitly-incomplete outcome — the run
 //! never hangs and never silently drops the review. Only
@@ -66,14 +66,10 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 
 /// Bucketed loop budgets by diff size: (rounds, calls, tool
 /// bytes, total tokens, diet retention keys) per bucket.
-/// Supersedes the #555
-/// file-count tiers (SMALL/MEDIUM/LARGE ≤10/≤50/>50 files,
-/// tokens 500k/1M/2M; history in git) and the interim
-/// #608 AC1 rounds-only raise (40/56/72): rounds and token
-/// walls now land together, because at measured burn rates
-/// the old token walls bound lanes before the raised
-/// rounds budgets (the verifier/gate threshold reads the
-/// same bucket token wall via `budgets.max_tokens`).
+/// Rounds and token walls land together because, at
+/// measured burn rates, token walls bound lanes before
+/// the rounds budgets (the verifier/gate threshold reads
+/// the same bucket token wall via `budgets.max_tokens`).
 ///
 /// Derivation (2026-12-18 v4 captures, 27 runs/81 lanes;
 /// re-rated 2026-12-19 on the v8 refresh, 31 captures/93
@@ -90,8 +86,8 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// 3,954,137 / 5,261,465, rounded to the nearest 100k).
 /// B2/B3 remain provisional: v8 B2 lanes n=14, B3 n=0
 /// (censored by design), so no bucket-stratified rate
-/// exists yet — revisit at >=20-lane refreshes (#608
-/// sunset packet). Sensitivity: at a 35k rate the derived
+/// exists yet — revisit at >=20-lane refreshes.
+/// Sensitivity: at a 35k rate the derived
 /// walls would be 1.43M/1.99M/2.55M/3.39M, binding first
 /// on B0/B1 only.
 /// The walls are per-lane. The pooled review ceiling
@@ -115,18 +111,16 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// NOT calibratable from dogfood captures (captures log
 /// no F/C) — do not present them as measured. Settling
 /// evidence: admission-time F/C logging plus v5 soak
-/// distributions (#581/#608 follow-ups).
+/// distributions.
 ///
 /// Diet retention keys scale with the bucket (5/8/10/12
 /// distinct coverage keys retained verbatim per lane;
 /// design values pending soak diet-excuse rates — not
 /// measured). The retained-byte plateau (80 KiB in
-/// `diet_history`; #746 candidate pending the #740
-/// paired-replay adoption gate) is unchanged across
+/// `diet_history`) is unchanged across
 /// buckets: it is the cost bound, and bucket token walls
-/// are not retuned in the candidate change (the #625
-/// derivation assumed 160 KiB, so walls stay conservative
-/// under the candidate).
+/// are not retuned for it, so the walls stay
+/// conservative.
 /// Micro bucket (≤5 files, ≤250 churn).
 pub const BUCKET_B0: (usize, usize, usize, u64, usize) = (40, 160, 2 * 1024 * 1024, 2_200_000, 5);
 /// Standard bucket (≤15 files, ≤1500 churn).
@@ -149,27 +143,25 @@ pub struct LoopBudgets {
     /// Distinct coverage keys whose newest tool result
     /// stays verbatim in the resent-history diet
     /// (`diet_history`); bucket-scaled (5/8/10/12), with
-    /// the retained-byte bound at 80 KiB in every bucket
-    /// (#746 candidate, pending the #740 adoption gate).
+    /// the retained-byte bound at 80 KiB in every bucket.
     pub diet_retain_keys: usize,
-    /// Token-keyed coverage inventory nudges (#755;
-    /// production posture via `review.coverage_token_nudge`
+    /// Token-keyed coverage inventory nudges (production
+    /// posture via `review.coverage_token_nudge`
     /// at engine entry): one-shot changed-files inventory at
     /// 35% and 65% of the lane token ceiling while under half
     /// the changed set is examined. Firing is capture-recorded
-    /// in the lane tap row. Default `false` until the #825
-    /// soak (arm B6/B7) rules on the landing.
+    /// in the lane tap row. Default `false`.
     pub coverage_token_nudge: bool,
-    /// Saturation-aware clean-exit guard (#755; production
+    /// Saturation-aware clean-exit guard (production
     /// posture via `review.saturation_clean_exit_guard`):
     /// a first model-volunteered final answer at under half
     /// coverage with evidence still growing is refused once —
     /// one coverage inventory nudge, then the loop continues.
     /// Saturated evidence (consecutive zero-growth rounds)
     /// exits clean immediately. Firing is capture-recorded.
-    /// Default `false` until the #825 soak rules.
+    /// Default `false`.
     pub saturation_clean_exit_guard: bool,
-    /// PR-H1 execution-only batching switch: when true, one
+    /// Execution-only batching switch: when true, one
     /// reply's independent calls execute concurrently behind
     /// the run-owned semaphore and serve in call order
     /// (byte-identical to serial given same results).
@@ -202,7 +194,7 @@ impl LoopBudgets {
 
     /// Budgets for a diff under an explicit budget preset
     /// (bucket selection as [`Self::tiered`]). `Frugal` scales
-    /// geometry-preserving (budget-preset design §6.4): rounds
+    /// geometry-preserving: rounds
     /// ×0.6 floored at 30 — the measured pooled t90
     /// rounds-to-clean — with tokens/calls scaled by the same
     /// effective ratio, so token walls still bind after rounds
@@ -274,7 +266,7 @@ impl LoopBudgets {
         // Buckets stay face-value: run_engine converts the
         // wall once at the resolved effective factor (the
         // nominal stage factor would skew scales whenever a
-        // rate card resolves off-nominal; gen-2 #750).
+        // rate card resolves off-nominal).
         budgets
     }
 }
@@ -320,12 +312,12 @@ fn past_deadline(budgets: &LoopBudgets) -> bool {
     budgets.deadline.is_some_and(|d| Instant::now() >= d)
 }
 
-/// Countable tokens for one response (#555, C1
-/// total-preferred): reported `total_tokens` when present,
+/// Countable tokens for one response (total-preferred):
+/// reported `total_tokens` when present,
 /// else the prompt+completion parts sum as a lower bound.
 /// Missing parts count zero (blind gateways never fire).
-/// The single counting implementation, shared by the 2.3
-/// per-stage launch checks (J1(b)) — called, never copied.
+/// The single counting implementation, shared by every
+/// per-stage launch check — called, never copied.
 pub(crate) fn countable_tokens(usage: &TokenUsage) -> u64 {
     if let Some(total) = usage.total_tokens {
         return total;
@@ -336,9 +328,9 @@ pub(crate) fn countable_tokens(usage: &TokenUsage) -> u64 {
         .saturating_add(usage.completion_tokens.unwrap_or(0))
 }
 
-/// Leg-weight enforcement stage in force (Slice B, #739).
+/// Leg-weight enforcement stage in force.
 /// Default `Reporting`: pool and walls charge face-value
-/// totals exactly as before Slice B (all weights 1000, wall
+/// totals exactly (all weights 1000, wall
 /// factor 1_000_000 — identity). Flipping to S1/S2/S3 is
 /// Tier-R/paired-replay gated; the flip is a one-const change
 /// here plus pin updates, never a config knob.
@@ -475,19 +467,19 @@ pub fn weighted_countable_tokens(usage: &TokenUsage, read_milli: u32, write_mill
     u64::try_from((milli + 500) / 1000).unwrap_or(u64::MAX)
 }
 
-/// Verifier minimum carve-out (L4 S2, CAD-118): the finder
+/// Verifier minimum carve-out: the finder
 /// pool never claims the last this-many tokens of the review
 /// ceiling, so the verifier stage always launches with
 /// headroom even when every lane drains early. Sized from
-/// the S1 visibility data (#634): pooled finder spend under
-/// the old per-lane caps never threatened a 100k reserve and
+/// visibility data: pooled finder spend under
+/// per-lane caps never threatened a 100k reserve and
 /// the gate-on verifier-spend distribution does not exist
-/// yet, so the design's 100k figure stands as v1; revisit
+/// yet, so the 100k figure stands as v1; revisit
 /// once soak captures show actual verifier spend. Zero
 /// headroom would starve the stage the ceiling protects.
 pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 
-/// Shared finder token pool cap (L4 S2, CAD-118):
+/// Shared finder token pool cap:
 /// `P = min(ceiling − V, wall × N)` with `V` the verifier
 /// minimum, `wall` one lane's EFFECTIVE token wall
 /// (ceiling- and USD-clamped, as lanes actually run), `N`
@@ -499,12 +491,12 @@ pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 /// ceiling, B1 wall 1.8M × 3 lanes = 5.4M) the wall term
 /// binds below the carve, so the cap equals the summed lane
 /// walls and the cap alone adds no constraint beyond them —
-/// but the S3 drain-stop line sits at cap less the other
+/// but the drain-stop line sits at cap less the other
 /// lanes' held floors, so a fully-contended hot pool still
 /// stops on the pool (the 75% nudge fires earlier, at
 /// pooled ≥ 75% of cap); for B2/B3 the carve binds below
 /// the aggregate walls instead. The
-/// pooled pre-gate cap in `mod.rs` (#640) shares this
+/// pooled pre-gate cap in `mod.rs` shares this
 /// formula's SHAPE at nonzero ceilings but sizes its wall
 /// term from the raw bucket wall (gate-off semantics,
 /// including its zero-ceiling deferral to `wall × lanes`),
@@ -521,20 +513,20 @@ pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize, verifier_minimum: 
     carve.min(wall.saturating_mul(lanes as u64))
 }
 
-/// Shared finder token pool (L4 S2, CAD-118): one counter
+/// Shared finder token pool: one counter
 /// per review, fed by every lane's per-response countable
-/// tokens, plus C-lite floor bookkeeping. Each running lane
+/// tokens, plus floor bookkeeping. Each running lane
 /// holds a floor of 25% of its effective wall (bounded by
 /// its cap share) that other lanes cannot borrow against; a
 /// lane's own floor is always borrowable
 /// by itself, and the floor releases when the lane exits
 /// (deadline-skipped or cancelled-while-queued lanes never
-/// register). S2 shipped the counter (the 75% nudge) and
-/// the register/release bookkeeping; S3 adds the
+/// register). The counter serves the 75% nudge and
+/// the register/release bookkeeping; the
 /// floors-aware drain-stop (`drained_for`, consuming
-/// `borrowable_for`). The pool is observed at round
-/// boundaries and never waited on — lanes acquire nothing
-/// here.
+/// `borrowable_for`) completes it. The pool is observed at
+/// round boundaries and never waited on — lanes acquire
+/// nothing here.
 #[derive(Debug)]
 pub struct FinderPool {
     cap: u64,
@@ -550,12 +542,12 @@ impl FinderPool {
     /// effective (ceiling-clamped) lane token wall `wall`.
     /// The per-lane floor is `min(wall / 4, cap / lanes)`
     /// (integer division; an unlimited wall holds no floor):
-    /// 25% of the effective wall per the C-lite design, but
+    /// 25% of the effective wall, but
     /// never more than an equal cap share, so at zero spend
     /// `borrowable_for` can never drop below a lane's own
     /// floor — with a ceiling below the bucket wall an
     /// unbounded wall/4 floor can exceed the whole cap when
-    /// summed over lanes (gen-2 review, PR #635).
+    /// summed over lanes.
     pub fn new(cap: u64, wall: u64, lanes: usize) -> Self {
         let cap_share = if lanes == 0 { 0 } else { cap / lanes as u64 };
         Self {
@@ -674,7 +666,7 @@ impl FinderPool {
             .saturating_sub(others_held)
     }
 
-    /// Drain-stop line (L4 S3): `lane` stops starting rounds
+    /// Drain-stop line: `lane` stops starting rounds
     /// once nothing borrowable remains to it — pooled spend
     /// has drawn the pool's remaining headroom down to the
     /// other undrained lanes' unreleased floors. Undrained
@@ -696,11 +688,11 @@ impl FinderPool {
     }
 }
 
-/// RAII floor hold (L4 S2, CAD-118): constructing registers
+/// RAII floor hold: constructing registers
 /// the lane's floor; dropping releases it. Every lane exit
 /// — clean return, failure return, and catch-unwind panic —
 /// passes through drop, so the release cannot be missed on
-/// any path (gen-1 review, PR #635). The guard is created
+/// any path. The guard is created
 /// after the deadline skip in `run_engine`, so skipped or
 /// cancelled-while-queued lanes never register.
 #[derive(Debug)]
@@ -722,7 +714,7 @@ impl Drop for FloorGuard<'_> {
     }
 }
 
-/// History-diet retention (CAD-66 §2): distinct coverage
+/// History-diet retention: distinct coverage
 /// keys whose newest tool result stays verbatim in the
 /// resent history; older same-key results are truncated
 /// in place, as are keys beyond the cap. Coverage-first
@@ -743,11 +735,8 @@ impl Drop for FloorGuard<'_> {
 /// alone exceeds it — worst case one 256 KiB file_diff
 /// (~265 KiB wrapped, ≈66k tokens), and then nothing else is
 /// retained. The token ceiling remains the hard outer wall.
-/// (#746 candidate: halved from 160 KiB pending the #740
-/// paired-replay adoption gate; revert = restore the const.)
 const DIET_RETAIN_MAX_BYTES: usize = 80 * 1024;
 /// Byte cap for a dieted tool-result body, marker included.
-/// (#746 candidate: halved from 512 pending the #740 gate.)
 const DIET_TRUNCATE_TO: usize = 256;
 /// Upper bound on the rendered marker (`… {DIET_MARKER} {n}
 /// bytes omitted …]`, `n` up to 20 digits). The kept prefix
@@ -766,7 +755,7 @@ const TOOL_RESULT_PREFIX: &str = "[untrusted tool result]\n```\n";
 const TOOL_RESULT_CLOSING: &str = "\n```";
 const TOOL_RESULT_TRUNCATED_NOTE: &str = "\n[result truncated by the tool]";
 
-/// Diet one retained tool message (#555, #556 A1): truncate
+/// Diet one retained tool message: truncate
 /// INSIDE the fenced body and write the wrapper back closed,
 /// so everything after the tool result — nudges, the
 /// forced-final instruction — sits outside the untrusted
@@ -810,7 +799,7 @@ fn diet_one_tool_message(content: &str) -> String {
     )
 }
 
-/// Coverage key for diet retention (CAD-66 §2): the tool
+/// Coverage key for diet retention: the tool
 /// name plus its principal argument (path, pattern, or
 /// prefix), falling back to the raw arguments when no
 /// principal string parses. The newest result per key is
@@ -826,9 +815,8 @@ fn coverage_key(call: &ToolCall, args: Option<&Value>) -> String {
     format!("{}:{principal}", call.name)
 }
 
-/// History diet (#555, coverage retention CAD-66 §2),
-/// shaped append-only (#745 2a candidate): winner selection
-/// runs over the full history exactly as before, but the
+/// History diet, shaped append-only: winner selection
+/// runs over the full history, but the
 /// truncation pass applies only to messages appended since
 /// the last send (`index >= shape_from`) — bytes already
 /// sent never mutate, so each round's request extends the
@@ -842,7 +830,7 @@ fn coverage_key(call: &ToolCall, args: Option<&Value>) -> String {
 /// 5/8/10/12) and `DIET_RETAIN_MAX_BYTES` retained bytes
 /// (first kept result excepted from the byte bound);
 /// everything else diets to the 256B form at append. Per-key
-/// winners fill the budget in prep priority order (L2 S4:
+/// winners fill the budget in prep priority order
 /// `priority_rank` of the key's principal path, recency as
 /// tie-break) so top-priority examined paths keep their
 /// verbatim slots over newer low-priority reads. Every
@@ -908,7 +896,7 @@ fn diet_history(
         retained_bytes += *len;
     }
     for (i, _, _) in &tool_msgs {
-        // Append-only (#745 2a): messages sent in earlier
+        // Append-only: messages sent in earlier
         // rounds are final form already — never rewrite.
         if *i < shape_from || keep.contains(i) {
             continue;
@@ -926,36 +914,36 @@ fn diet_history(
 }
 
 /// Zero-growth repeats of one action+observation pair that
-/// break the loop to the forced-final pass (CAD-66). Two is
+/// break the loop to the forced-final pass. Two is
 /// stricter than OpenHands' same-pair threshold of four:
 /// each of our rounds costs ~20k prompt tokens against an
 /// unbounded-by-default step budget there, and the token
 /// ceiling stays the hard outer wall either way. Provisional
 /// pending per-lane repeat-run distributions from capture
-/// aggregates (slice 4); revisit when those land.
+/// aggregates; revisit when those land.
 const NO_PROGRESS_STRIKE_LIMIT: u32 = 2;
 /// Zero-growth repeats of one action+observation pair that
 /// break the loop even when intervening evidence-free rounds
 /// reset the strike count (the backstop behind the strike
 /// limit): a lane must not be able to reset strikes forever
 /// without ever covering new ground. Repeats that follow
-/// evidence growth do not advance this counter — live #581
-/// taps (2026-12-18) showed the previous total-occurrence cap
+/// evidence growth do not advance this counter — live
+/// taps showed the previous total-occurrence cap
 /// breaking lanes at rounds 6–10 that were still gathering
 /// evidence; spinning stays bounded by strikes, the token
 /// ceiling, rounds and calls.
 const PAIR_OCCURRENCE_LIMIT: u32 = 4;
 /// Lifetime non-excused occurrences of one action+observation
 /// pair that break the loop regardless of intervening
-/// evidence growth (D3 safeguard): growth-farming a stuck
+/// evidence growth (safeguard): growth-farming a stuck
 /// pair between trivial new reads cannot confer immunity —
 /// the lane still breaks here, bounded-waste, with findings
 /// preserved by the forced-final pass. Provisional pending
 /// the same capture distributions as the strike limit.
 const PAIR_LIFETIME_LIMIT: u32 = 8;
 /// Consecutive rounds with no new evidence (evidence keys +
-/// candidates emitted unchanged) that break the loop (#572
-/// F2): rotating distinct-argument farming never repeats a
+/// candidates emitted unchanged) that break the loop:
+/// rotating distinct-argument farming never repeats a
 /// pair, so strikes and occurrence caps cannot see it — this
 /// bounds the shape they miss. A first (fully excused)
 /// recovery resets the streak; a counted recovery serves no
@@ -967,8 +955,8 @@ const PAIR_LIFETIME_LIMIT: u32 = 8;
 const EVIDENCE_STAGNATION_LIMIT: u32 = 6;
 
 /// Consecutive zero-growth tool rounds at/above which
-/// evidence counts as saturated for the clean-exit guard
-/// (#755): three equal snapshots (the round that last grew
+/// evidence counts as saturated for the clean-exit guard:
+/// three equal snapshots (the round that last grew
 /// evidence plus two flat rounds). Below it, growth is
 /// recent enough that a low-coverage volunteer is sent back
 /// for one more evidence pass.
@@ -979,7 +967,7 @@ const GUARD_SATURATION_STREAK: u32 = 2;
 /// occurred, how many non-excused times it occurred in total
 /// (capture stats), how many of those repeats earned no
 /// evidence growth (the occurrence-cap counter), how many
-/// diet-recovery excuses it has taken (#572 F1: recoveries
+/// diet-recovery excuses it has taken (recoveries
 /// after the first count toward both occurrence counters),
 /// and the tool-call ids of its most recent round (for the
 /// diet-recovery excuse).
@@ -993,7 +981,7 @@ struct PairInfo {
 
 type PairSeenMap = HashMap<(Vec<(String, String)>, u64), PairInfo>;
 
-/// Calibration accumulators for one lane (#581): tapped at
+/// Calibration accumulators for one lane: tapped at
 /// the detector/budget sites in `run_finder_loop` and folded
 /// into a [`FinderLoopStats`] at each return. Observation
 /// only — nothing here feeds a detector decision.
@@ -1011,30 +999,30 @@ struct LoopTaps {
     stall_nudge_fired: bool,
     stall_nudge_outcome: StallNudgeOutcome,
     nudge_pending: bool,
-    // H0-ECHO timing accumulators (observation only): summed
+    // Timing accumulators (observation only): summed
     // executed-tool wall, summed model-send wall (rounds +
     // forced-final; includes in-client retries/backoff), the
     // exact-path batch-saving numerator, and the tool-bearing
     // round count. Wrapped to `Some` at `finish` so launched
-    // lanes always echo (presence baseline, design Addendum A).
+    // lanes always echo (presence baseline).
     tool_exec_ms: u64,
     model_send_ms: u64,
     batch_saving_ms: u64,
     tool_rounds: u32,
-    // #755 coverage posture, stamped at fire time so every
+    // Coverage posture, stamped at fire time so every
     // finish path (clean, exhaustion, forced-final) records
     // the same row.
     coverage_token_nudge_35_fired: bool,
     coverage_token_nudge_65_fired: bool,
     saturation_guard_fired: bool,
-    // J-7d per-lane system-message stamp, seeded once at
+    // Per-lane system-message stamp, seeded once at
     // prime-build (right after `build_messages`) and folded
     // verbatim into every stats row this lane emits.
     system_message_sha256: String,
 }
 
-/// Fold one round's executed tool durations into the H0-ECHO
-/// taps (design Addendum A.3): `tool_rounds += 1` and
+/// Fold one round's executed tool durations into the
+/// timing taps: `tool_rounds += 1` and
 /// `batch_saving_ms += Σ − max` over this round's executed
 /// calls only. Empty vec (no executed call this round —
 /// stubbed tail, break before first execute) folds nothing
@@ -1152,16 +1140,16 @@ fn completion_tokens_u32(usage: &Option<TokenUsage>) -> Option<u32> {
         .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
 }
 
-/// Record one executed call's evidence (CAD-66 §1): a served
+/// Record one executed call's evidence: a served
 /// read/diff path, or a search/list that returned content.
 /// Errors evidence nothing. Keys are the tool name plus its
 /// principal argument, so growth means *new* ground covered,
 /// never the same ground re-served. Range/scope args are
-/// deliberately not keyed (D6 deferred): the tool schemas
+/// deliberately not keyed: the tool schemas
 /// advertise no range parameters (`additionalProperties:
 /// false`) and execution ignores them, so keying on them
 /// would register fresh evidence for identical serves.
-/// Returns whether an evidence key was recorded (the #581
+/// Returns whether an evidence key was recorded (the
 /// serve-miss tap).
 fn record_evidence(
     evidence: &mut HashSet<String>,
@@ -1269,14 +1257,14 @@ fn apply_served(
     *state.tool_bytes >= state.max_tool_bytes
 }
 
-/// L2 coverage-nudge prototype fire condition (B3 lab
-/// soak, CAD-111; L2 design section 2.1(2)): enabled, not
+/// Coverage-nudge prototype fire condition (lab-soak
+/// posture): enabled, not
 /// yet fired, at least 75% through the round budget (keyed
 /// on rounds elapsed, not rounds remaining), and under half
 /// the changed set examined (full changed count, not
 /// capture's sampled priority set). Pure predicate so
 /// the soak runner can pin the boundary matrix without a
-/// live model; the production S2 landing reuses it verbatim.
+/// live model; the production landing reuses it verbatim.
 /// `priority_size` here is the full changed-file count and
 /// `examined_priority` counts distinct changed paths read.
 pub fn coverage_nudge_should_fire(
@@ -1343,8 +1331,8 @@ fn coverage_inventory_text(
     )
 }
 
-/// Lane-local evidence inventory for convergence nudges
-/// (CAD-66 §3, research T4): daemon-side state the model
+/// Lane-local evidence inventory for convergence nudges:
+/// daemon-side state the model
 /// reads instead of reconstructing progress from raw
 /// history. Paths are distinct served read/diff paths in
 /// first-read order (display-capped); searches and emitted
@@ -1391,9 +1379,9 @@ fn final_failure_cause(error: &CaduceusError) -> String {
 }
 
 /// Answer every not-yet-executed call in a response with a
-/// synthetic budget error (spec M3): strict providers reject a
+/// synthetic budget error: strict providers reject a
 /// history whose `tool_calls` go unanswered, which would turn
-/// the B9 forced-final call into a 400 exactly when it matters.
+/// the forced-final call into a 400 exactly when it matters.
 fn answer_remaining(messages: &mut Vec<ChatMessage>, calls: &[ToolCall], from: usize) -> u32 {
     for call in calls.iter().skip(from) {
         messages.push(ChatMessage::tool_result(
@@ -1404,7 +1392,7 @@ fn answer_remaining(messages: &mut Vec<ChatMessage>, calls: &[ToolCall], from: u
     calls.len().saturating_sub(from) as u32
 }
 
-/// Served-size proxy for one message (T5e hooks, #737):
+/// Served-size proxy for one message (lab hooks):
 /// content bytes plus tool-call id/name/arguments bytes, plus
 /// any preserved extra fields serialised. Excludes JSON
 /// framing — a decomposition share proxy, never a token count.
@@ -1429,7 +1417,7 @@ fn message_bytes(message: &ChatMessage) -> usize {
 /// (prime, history) byte sizes of the messages as sent: the
 /// first `prime_len` messages are the once-built prime; every
 /// later message (rounds, nudges, tool results as resent after
-/// any diet pass) is history (T5e).
+/// any diet pass) is history.
 fn prompt_part_bytes(messages: &[ChatMessage], prime_len: usize) -> (u32, u32) {
     let split = prime_len.min(messages.len());
     let sum = |slice: &[ChatMessage]| -> u32 {
@@ -1440,10 +1428,10 @@ fn prompt_part_bytes(messages: &[ChatMessage], prime_len: usize) -> (u32, u32) {
     (sum(&messages[..split]), sum(&messages[split..]))
 }
 
-/// Stamp one send's T5 telemetry onto its usage row (T5a
+/// Stamp one send's telemetry onto its usage row (the
 /// per-response tool-call count from the consumed response —
 /// covering non-wire clients the parse seam cannot see — and
-/// the T5e prompt-part/diet hooks). Blind responses stay
+/// the prompt-part/diet hooks). Blind responses stay
 /// `None`: there is no row to stamp.
 #[allow(clippy::too_many_arguments)]
 fn stamp_send_telemetry(
@@ -1467,7 +1455,7 @@ fn stamp_send_telemetry(
     Some(stamped)
 }
 
-/// One ordered lab tap row (H0-TAP, #871): a single executed
+/// One ordered lab tap row: a single executed
 /// tool call in call (serve) order — never completion order.
 /// `round` is the loop's 0-based round index (the aggregator's
 /// `LabTapRow` grouping convention). `path_arg` is the call's
@@ -1479,7 +1467,7 @@ fn stamp_send_telemetry(
 /// a production gate — only executed calls produce a row
 /// (single-flight duplicates share their leader's execution,
 /// inline errors and stubbed calls never execute), mirroring
-/// the H0-ECHO timing aggregates' executed-only set.
+/// the timing aggregates' executed-only set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabCallTap {
     pub lane: String,
@@ -1489,7 +1477,7 @@ pub struct LabCallTap {
     pub duration_ms: u64,
 }
 
-/// Shared ordered lab tap sink (H0-TAP, #871): append-only,
+/// Shared ordered lab tap sink: append-only,
 /// appended at each executed call's serve point, so rows land
 /// in call order within a lane even when batched completions
 /// reorder. Lab harnesses share one sink across lanes; the
@@ -1569,7 +1557,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         inputs.instruction.as_deref(),
         lane,
     );
-    // T5e hooks (#737): the prime is the once-built prefix
+    // The prime is the once-built prefix
     // above; the tool-schema payload is identical every round,
     // serialised once here for measurement only (never sent
     // from this copy — requests keep calling `tool_defs()`).
@@ -1579,7 +1567,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             .unwrap_or(u32::MAX);
     let changed_paths: HashSet<String> =
         prep.changed_files.iter().map(|f| f.path.clone()).collect();
-    // Prep order is the L2 priority order (S1): diet retention
+    // Prep order is the priority order: diet retention
     // ranks coverage keys by their principal path's position.
     let priority_rank: HashMap<String, usize> = prep
         .changed_files
@@ -1598,11 +1586,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     let mut tool_bytes: usize = 0;
     let mut exhausted_reason: Option<String> = None;
     let mut repair_used = false;
-    // Scaffold inventory state (CAD-66 §3): distinct served
+    // Scaffold inventory state: distinct served
     // read/diff paths and executed search count.
     let mut paths_read: Vec<String> = Vec::new();
     let mut searches_run: usize = 0;
-    // Semantic no-progress detector state (CAD-66): distinct
+    // Semantic no-progress detector state: distinct
     // evidence served so far, candidate items emitted on
     // repair-continue rounds, dieted tool-call ids, per-pair
     // repeat memory, and the consecutive zero-growth strike
@@ -1610,18 +1598,18 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     let mut evidence: HashSet<String> = HashSet::new();
     let mut candidates_emitted: usize = 0;
     let mut dieted_ids: HashSet<String> = HashSet::new();
-    // Append-only shaping frontier (#745 2a): messages
+    // Append-only shaping frontier: messages
     // before this index are in final form and never resent
     // differently; advances to `messages.len()` each round
     // after the shaping pass.
     let mut shape_from: usize = 0;
     // Tool-call id -> diet coverage key, recorded per
     // executed call so the diet can retain the newest result
-    // per distinct path/pattern (CAD-66 §2).
+    // per distinct path/pattern.
     let mut coverage_keys: HashMap<String, String> = HashMap::new();
     let mut pair_seen: PairSeenMap = HashMap::new();
     let mut strikes: u32 = 0;
-    // Evidence-stagnation streak (#572 F2): consecutive tool
+    // Evidence-stagnation streak: consecutive tool
     // rounds whose evidence snapshot did not move.
     let mut stagnation_streak: u32 = 0;
     let mut prev_snapshot: usize = 0;
@@ -1630,7 +1618,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     let finder_rates =
         crate::infra::config::review_usd_rates(inputs.voice_cfg).and_then(|rates| rates.get(model));
     let mut finder_usd_micro: u64 = 0;
-    // L4 S4 (CAD-118) salvage accumulator: candidates a
+    // Salvage accumulator: candidates a
     // tool round already emitted (harvested below), ridden
     // out on LaneFailure and on degraded forced-final Ok
     // returns so emitted evidence is not discarded. Live
@@ -1643,14 +1631,14 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     let mut token_nudged_80 = false;
     let mut pool_nudged = false;
     let mut coverage_nudged = false;
-    // Token-keyed coverage nudges + clean-exit guard (#755):
+    // Token-keyed coverage nudges + clean-exit guard:
     // one-shot flags; the taps carry the capture-row stamps.
     let mut cov_token_nudged_35 = false;
     let mut cov_token_nudged_65 = false;
     let mut saturation_guard_fired = false;
-    // #581 calibration taps (observation only) and the
+    // Calibration taps (observation only) and the
     // explicit break-reason mirror of `exhausted_reason`.
-    // J-7d: stamp this lane's system-message hash at
+    // Stamp this lane's system-message hash at
     // prime-build (the `build_messages` call above); the
     // operator instruction is excluded by construction.
     let mut taps = LoopTaps {
@@ -1675,23 +1663,23 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             break_reason = LoopBreakReason::Deadline;
             break;
         }
-        // Token ceiling (#555): launch-point checks only —
-        // at cap, break to the B9 forced-final pass below
+        // Token ceiling: launch-point checks only —
+        // at cap, break to the forced-final pass below
         // (bounded retry path, exactly one entry); at 50%/80%
         // of the ceiling, nudge once each while tools remain
-        // permitted, carrying the scaffold inventory (CAD-66
-        // §3). Blind gateways (no usage) count zero and never
+        // permitted, carrying the scaffold inventory.
+        // Blind gateways (no usage) count zero and never
         // fire. Rounds are a backstop only: no nudge keys off
         // rounds-left, which at backstop distance would fire
-        // effectively never (lead objection 3).
+        // effectively never.
         if budgets.max_tokens > 0 && finder_tokens >= budgets.max_tokens {
             exhausted_reason = Some("token budget exhausted".to_string());
             break_reason = LoopBreakReason::Tokens;
             break;
         }
-        // L4 S3 (CAD-118): pool drain-stop. Once nothing
+        // Pool drain-stop. Once nothing
         // borrowable remains to this lane, it stops starting
-        // rounds and takes the B9 forced-final pass below
+        // rounds and takes the forced-final pass below
         // with the distinct `pool` break reason — never the
         // lane-wall `tokens` label when the pool is what
         // bound (posted provenance and calibration censoring
@@ -1744,8 +1732,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 )));
             }
         }
-        // Token-keyed coverage nudges (#755, 35/65%): the
-        // production form of the L2 inventory below, keyed on
+        // Token-keyed coverage nudges (35/65%): the
+        // production form of the coverage inventory below, keyed on
         // lane token spend like the convergence nudges above
         // (rounds stay a backstop). One-shot each, only while
         // under half the changed set is examined; firing is
@@ -1787,14 +1775,14 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 }
             }
         }
-        // L2 coverage-nudge prototype (B3 lab soak, CAD-111;
-        // design section 2.1(2)): one-shot changed-files
+        // Coverage-nudge prototype (lab soak posture):
+        // one-shot changed-files
         // inventory when past 75% of rounds with under half
         // the changed set examined (full changed count, not
         // capture's sampled priority set). Inventory-only
         // wording (no
-        // imperative to stop searching: the anti-thrash bound
-        // in design section 2.5). Off unless the lab runner
+        // imperative to stop searching: the anti-thrash bound).
+        // Off unless the lab runner
         // opts in via budgets.
         if !coverage_nudged && coverage_nudge_prototype {
             let examined_priority = examined_changed_count(&paths_read, &changed_paths);
@@ -1816,7 +1804,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 )));
             }
         }
-        // L4 S2 (CAD-118): shared-pool 75% nudge, once per
+        // Shared-pool 75% nudge, once per
         // lane, at the same launch-point cadence as the token
         // nudges above. The floors-aware drain-stop above
         // ends the lane at the pool line; this nudge is the
@@ -1837,10 +1825,10 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 }
             }
         }
-        // T5e hook: a growing `dieted_ids` set means this
+        // A growing `dieted_ids` set means this
         // pass shaped at least one newly appended result
-        // into diet form before its first send (append-only
-        // since #745 2a: already-sent messages never rewrite).
+        // into diet form before its first send (append-only:
+        // already-sent messages never rewrite).
         let dieted_before = dieted_ids.len();
         diet_history(
             &mut messages,
@@ -1856,10 +1844,10 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
         request.tool_choice = Some("auto".to_string());
-        // D14: tool rounds send reasoning_effort=low until S2
-        // proves high + verbatim thinking_blocks replay.
+        // Tool rounds send reasoning_effort=low until high
+        // effort + verbatim thinking_blocks replay are proven.
         request.reasoning_effort = Some(ReasoningEffort::Low);
-        // H0-ECHO: time the `complete()` await only (excludes
+        // Time the `complete()` await only (excludes
         // request build above and accounting below); includes
         // in-client retries/backoff sleeps and ladder resends.
         let send_start = Instant::now();
@@ -1891,7 +1879,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         salvage_suspects,
                     ));
                 }
-                // Deadline race lost (#829 I1): exhaustion by
+                // Deadline race lost: exhaustion by
                 // wall clock, not a lane failure — a genuine
                 // transport error landing after the deadline
                 // reads the same way (the launch check would
@@ -1958,7 +1946,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             let content = response.content.clone().unwrap_or_default();
             match parse_candidates(&content) {
                 Ok(parsed) => {
-                    // #507: malformed items count as attempted
+                    // Malformed items count as attempted
                     // findings (repair accounting), never as a
                     // document decode failure.
                     candidates_emitted += parsed.item_count;
@@ -1992,9 +1980,9 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                     if had_candidates && captures.is_empty() && !repair_used {
                         repair_used = true;
                         // Emitting candidates is progress: clear
-                        // any no-progress strikes (CAD-66).
+                        // any no-progress strikes.
                         strikes = 0;
-                        // Bounded like single-shot (A1 major 1):
+                        // Bounded like single-shot:
                         // a many-drop reply must not resend a
                         // megabyte repair prompt to the provider.
                         let reasons = super::synth::truncate_bytes(
@@ -2015,8 +2003,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         )));
                         continue;
                     }
-                    // Saturation-aware clean-exit guard
-                    // (#755): a first volunteer at under-half
+                    // Saturation-aware clean-exit guard:
+                    // a first volunteer at under-half
                     // coverage while evidence is still growing
                     // goes back for one evidence pass with the
                     // coverage inventory; saturated evidence
@@ -2094,7 +2082,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 }
             }
         }
-        // L4 S4 (CAD-118) salvage harvest: a tool round's
+        // Salvage harvest: a tool round's
         // content is never parsed on the live path (the
         // tool calls above took precedence), so a lane
         // that emitted findings alongside tool calls and
@@ -2109,7 +2097,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // round outcome is unchanged). Captures are kept
         // to the per-lane keep cap with the excess recorded
         // as over_cap drops (mirroring resolve's own drain
-        // on the live path, gen-1 review PR #686); drop rows
+        // on the live path); drop rows
         // themselves aggregate uncapped, as on the live path.
         if let Some(content) = response.content.as_deref() {
             if !content.trim().is_empty() {
@@ -2154,10 +2142,10 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // The repeat round must execute before it can be
         // judged — action equality alone never trips.
         let mut observations: Vec<(String, String, String)> = Vec::new();
-        // H0-ECHO: this round's executed tool durations (ms),
-        // folded at every round exit (Addendum A.3).
+        // This round's executed tool durations (ms),
+        // folded at every round exit.
         let mut round_durations: Vec<u64> = Vec::new();
-        // PR-H1 batched dispatch: launches run ahead under the
+        // Batched dispatch: launches run ahead under the
         // run-owned semaphore (reply order, single-flight
         // dedupe); serving below is strictly in call order
         // through the same apply_served post-processing as
@@ -2295,7 +2283,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 if let Some(ms) = exec_ms {
                     taps.tool_exec_ms = taps.tool_exec_ms.saturating_add(ms);
                     round_durations.push(ms);
-                    // H0-TAP (#871): record at the serve point
+                    // Record at the serve point
                     // in reply order, so tap order is call
                     // order even when completions reordered.
                     // Only launched leaders carry `exec_ms`;
@@ -2376,7 +2364,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                     .ok()
                     .filter(Value::is_object);
                 let result = match &args_value {
-                    // H0-ECHO tool-exec seam: time the executor
+                    // Tool-exec seam: time the executor
                     // await only. Malformed-args errors and stubbed
                     // calls never enter the timing aggregates.
                     Some(args) => {
@@ -2385,7 +2373,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         let tool_ms = elapsed_ms(tool_start);
                         taps.tool_exec_ms = taps.tool_exec_ms.saturating_add(tool_ms);
                         round_durations.push(tool_ms);
-                        // H0-TAP (#871): serial executions
+                        // Serial executions
                         // serve in call order by construction.
                         record_lab_tap(
                             lab_taps,
@@ -2426,10 +2414,10 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 }
             }
         }
-        // H0-ECHO: normal round exit folds this round's executed
+        // Normal round exit folds this round's executed
         // durations before the detector judges the round.
         fold_tool_round(&mut taps, &mut round_durations);
-        // Semantic no-progress detector (CAD-66, OpenHands
+        // Semantic no-progress detector (OpenHands
         // stuck-detector semantics): a round is a repeat only
         // when its action signature AND its observation digest
         // both match an earlier round. A repeat with zero
@@ -2478,8 +2466,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                     taps.diet_excuses_taken += 1;
                     taps.judge_nudge(false);
                     strikes = 0;
-                    // F1 (#572): the first recovery per pair stays
-                    // fully excused (the A1 case); later recoveries
+                    // The first recovery per pair stays
+                    // fully excused; later recoveries
                     // advance both occurrence counters and the
                     // stagnation streak, so a cyclic re-read loop
                     // across diet-evicted paths breaks via the
@@ -2542,7 +2530,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             };
             break;
         }
-        // Evidence-stagnation bound (#572 F2): a first
+        // Evidence-stagnation bound: a first
         // (fully excused) recovery resets the streak; a
         // counted recovery serves no new evidence and
         // advances it like any zero-growth round, so cycling
@@ -2560,7 +2548,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             break_reason = LoopBreakReason::NoProgressStagnation;
             break;
         }
-        // Stall scaffold (CAD-66 §3, D8): any strike below
+        // Stall scaffold: any strike below
         // the limit nudges with the inventory AND the repeated
         // actions named (tool + principal only, sorted,
         // capped — prompt-side guidance to the emitting
@@ -2652,8 +2640,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
          to you. {} If you have no supported findings, reply {{\"findings\":[]}}.",
         scaffold_inventory(&paths_read, searches_run, candidates_emitted)
     )));
-    // One bounded retry on transient failure (#552 — the
-    // empty-PASS tail where the final synthesis call failed):
+    // One bounded retry on transient failure
+    // (the empty-PASS tail where the final synthesis call failed):
     // a second identical send before degrading. Terminal
     // errors (auth/not-configured class) degrade at once with
     // the cause named; cancellation still propagates
@@ -2682,7 +2670,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // Forced-final findings emission is single-shot strict
         // JSON: reasoning_effort=none (see finder_request).
         final_request.reasoning_effort = Some(ReasoningEffort::None);
-        // H0-ECHO: each forced-final send times into
+        // Each forced-final send times into
         // `model_send_ms`, transient retries included (real sends).
         let final_send_start = Instant::now();
         let final_outcome = super::finder::complete_with_deadline(
@@ -2720,8 +2708,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         }
     }
     let Some(final_response) = final_response else {
-        // Final-call failure degrades instead of hard-aborting
-        // (spec M3, B9 spirit), naming the last failure cause
+        // Final-call failure degrades instead of hard-aborting,
+        // naming the last failure cause
         // when one was observed.
         let cause_suffix = match &final_cause {
             Some(cause) => format!(" ({cause})"),
@@ -2755,7 +2743,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     if !final_response.model.is_empty() {
         model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }
-    // T5e final-pass hooks: no tools are sent on this call
+    // Final-pass hooks: no tools are sent on this call
     // (schema bytes 0) and no diet pass precedes it.
     usage_responses.push(stamp_send_telemetry(
         &final_response.usage,
@@ -2767,11 +2755,10 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         final_response.http_attempts,
         final_response.retry_sleep_ms,
     ));
-    // L4 S3 (CAD-118): the forced-final response is a finder
+    // The forced-final response is a finder
     // call like any other — feed its countable tokens into
     // the shared pool so siblings still looping see the
-    // true pooled spend, not the pre-forced-final total
-    // (gen-1 review, PR #680).
+    // true pooled spend, not the pre-forced-final total.
     if let Some(pool) = pool {
         if let Some(usage) = &final_response.usage {
             pool.add_spent(weighted_countable_tokens(
@@ -2784,8 +2771,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         }
     }
     if let Some(error) = final_response.refusal_error(inputs.secret.as_deref()) {
-        // Final-pass refusal degrades like a final-call failure
-        // (spec M3): the review publishes incomplete with the
+        // Final-pass refusal degrades like a final-call failure:
+        // the review publishes incomplete with the
         // refusal reason named, never a silent empty result.
         return Ok(FinderOutcome {
             captures: salvage_captures,

@@ -25,9 +25,7 @@ use super::types::{ReviewDiscoveryStats, RowAction};
 use super::ForkRemoteResolver;
 use super::{admit_fork_target, admit_target, classify_discovery_row};
 
-// The discovery loop (Task 6)
-
-/// Step 5.5 of the tick: per-repo PR discovery + admission.
+/// Per-repo PR discovery + admission.
 ///
 /// Returns `Err` ONLY for step-level failures (rate limit while
 /// listing; review-store write errors). Everything per-repo /
@@ -36,7 +34,7 @@ use super::{admit_fork_target, admit_target, classify_discovery_row};
 /// `circuit` is the shared PR-surface breaker (`None` disables the
 /// circuit — the legacy test seam). `cache` shares list outcomes with
 /// the rerun listener so each slug is listed at most once per tick.
-#[allow(clippy::too_many_arguments)] // discovery + PR-surface circuit (#455)
+#[allow(clippy::too_many_arguments)] // discovery + PR-surface circuit
 pub(crate) async fn poll_review_step(
     repos: &[String],
     client: &Client,

@@ -69,7 +69,7 @@ pub(super) fn run_config_check(
     }
     // Engine-specific advisory: with `review.engine: in_process`
     // — the default, so an absent engine key counts — the model
-    // is REQUIRED at engine entry (no silent default, B10) —
+    // is REQUIRED at engine entry (no silent default) —
     // say so explicitly instead of leaving the operator to
     // discover a terminal first review. Advisory only; exit
     // semantics unchanged. Legacy-section probe: a pre-3.0 file
@@ -99,7 +99,7 @@ pub(super) fn run_config_check(
         warnings.push(advisory);
     }
 
-    // Egress naming (§2.5 flip): under the in-process engine
+    // Egress naming: under the in-process engine
     // the daemon sends review content to
     // `CADUCEUS_LLM_BASE_URL` directly — name that destination
     // whenever it is set (https here; http origins are named
@@ -110,9 +110,9 @@ pub(super) fn run_config_check(
         }
     }
 
-    // Verifier-model advisory (#779, R04 extension): resolved
+    // Verifier-model advisory: resolved
     // verifier equals resolved finder — explicitly set equal, or
-    // reached via the R04 fallback when the override is unset.
+    // reached via the verifier→model fallback when the override is unset.
     // Gated to the in_process engine: these env vars resolve the
     // verifier only there (the OCI path uses the sandbox stanza),
     // so under any other engine the advisory would warn about
@@ -187,7 +187,7 @@ fn cleartext_http_advisory() -> Option<String> {
     })
 }
 
-/// Egress naming for `doctor --config-check` (§2.5 flip):
+/// Egress naming for `doctor --config-check`:
 /// fires when `CADUCEUS_LLM_BASE_URL` is set and parses, so
 /// the in-process gateway destination is always explicit.
 /// Http origins are named by [`cleartext_http_advisory`]
@@ -216,10 +216,10 @@ fn base_url_egress_advisory() -> Option<String> {
     ))
 }
 
-/// Verifier-model advisory for `doctor --config-check` (#779,
-/// R04 extension): fires when the resolved verifier model equals
+/// Verifier-model advisory for `doctor --config-check`:
+/// fires when the resolved verifier model equals
 /// the resolved finder model — set explicitly equal, or reached
-/// via the R04 fallback (`CADUCEUS_LLM_MODEL_VERIFIER` unset
+/// via the verifier→model fallback (`CADUCEUS_LLM_MODEL_VERIFIER` unset
 /// falls back to `CADUCEUS_LLM_MODEL`). Comparison uses the same
 /// trim-and-drop-empty normalisation as `LlmConfig::from_raw_env`.
 /// No model-strength ordering exists in the codebase, so this
@@ -303,7 +303,7 @@ pub(super) fn run_doctor(
         .build()
         .map_err(|err| CaduceusError::Other(format!("build doctor runtime: {err}")))?;
     let mut report = runtime.block_on(readiness::run_live(&config));
-    // Tick freshness (P6-1/L9): informational only — attached
+    // Tick freshness: informational only — attached
     // after the mandatory verdict is assembled and never feeds it.
     report.tick_freshness = readiness::tick_freshness_report(&config);
     if !skip_canary {

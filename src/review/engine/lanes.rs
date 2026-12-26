@@ -1,4 +1,4 @@
-//! Parallel finder lanes (Phase 2.2): the exclusive category
+//! Parallel finder lanes: the exclusive category
 //! partition, per-lane focus text, and the per-lane keep-cap.
 //!
 //! The partition is exhaustive and exclusive: every
@@ -95,7 +95,7 @@ pub fn lane_for(category: Category) -> &'static LaneDef {
 /// `mod.rs`. The variant and its stratum string ship so
 /// a future sequential launch queue needs no
 /// capture-shape change; the deferral and its flip
-/// evidence are recorded in the synthesis PR (#562).
+/// evidence are recorded alongside the deferral.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneSkip {
     Deadline,

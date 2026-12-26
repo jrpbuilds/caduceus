@@ -296,10 +296,6 @@ fn map_review_phase_to_outcome(phase: ReviewPhase) -> TickOutcome {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Claim-side pipeline
-// ---------------------------------------------------------------------------
-
 /// Run one review claim end-to-end. The drain
 /// loop has already claimed `claimed` (the entry is `InProgress` and
 /// the claim file exists); every fallible step classifies and routes
@@ -388,7 +384,7 @@ pub(crate) async fn run_review_claim(
         .await;
     }
 
-    // First-class binary OCI arm (#712): `engine: oci` with the
+    // First-class binary OCI arm: `engine: oci` with the
     // binary-worker stanza runs the `caduceus worker-run` image
     // over the read-only bare mirror — no worktree, no harness
     // prompt file. The host tail (prep serialization, envelope
@@ -790,7 +786,7 @@ pub(crate) async fn run_review_claim(
     Ok(TickOutcome::Processed)
 }
 
-/// In-process engine dispatch (Phase 1 §1.4 wiring): fork runs
+/// In-process engine dispatch: fork runs
 /// read the quarantine clone as their mirror; other runs ensure
 /// the bare mirror and fetch the head SHA (unavailable SHA
 /// routes through the existing skip handler). No worktree is
@@ -834,7 +830,7 @@ async fn merge_skip_if_killed(
     Ok(true)
 }
 
-/// Coalesced capabilities flush for one tick claim (#503).
+/// Coalesced capabilities flush for one tick claim.
 ///
 /// Created after the chat client is seeded; dropped exactly
 /// once on every exit path out of `run_review_claim_in_process`
@@ -917,8 +913,8 @@ pub fn loop_budgets_for_prep(
     }
 }
 
-/// Record a successful engine outcome on the LLM circuit
-/// (#615 slice 2). Fail-soft like the capability flush: a
+/// Record a successful engine outcome on the LLM circuit.
+/// Fail-soft like the capability flush: a
 /// poisoned/sick circuit store warns and never alters the
 /// claim outcome. `binding` is `None` at test seams that do
 /// not exercise the circuit.
@@ -953,12 +949,12 @@ fn record_llm_success(
     }
 }
 
-/// Record an LLM-originated engine failure (#615 slice 2). The
+/// Record an LLM-originated engine failure. The
 /// predicate is the caller's classification at this arm:
 /// `Infrastructure` (provider 429/5xx exhaustion, transport) is
 /// recorded; `Terminal` (refusal/config) and `Worker` (decode)
 /// never count against the LLM circuit. Fail-soft like
-/// [`record_llm_success`]. L4 S5: zero-Ok partials reach here
+/// [`record_llm_success`]. Zero-Ok partials reach here
 /// with their dominant lane class instead of an error.
 fn record_llm_failure(
     binding: &Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
@@ -1005,7 +1001,7 @@ fn record_llm_failure(
     }
 }
 
-/// L4 S5 (CAD-118) zero-Ok detection over the published
+/// Zero-Ok detection over the published
 /// pair: every lane accounted for as failed or skipped
 /// (no Ok lane reported), mirroring the engine reap's
 /// lane-order partition, AND the publish reviewed nothing
@@ -1040,7 +1036,7 @@ fn zero_ok_dominant_class(
     })
 }
 
-/// Finish routing for a published zero-Ok partial (L4 S5):
+/// Finish routing for a published zero-Ok partial:
 /// the posting and history already landed; route the claim
 /// exactly as the retired NoPublish Err arm did
 /// ([`handle_review_infra_or_retry`] minus the quiet-skip
@@ -1092,7 +1088,7 @@ async fn run_review_claim_in_process(
     cancellation: CancellationToken,
     pr: &crate::github::pr::PullRequestDetail,
     resolve_remote: RemoteResolver,
-    // #615: dispatch-admitted LLM circuit binding; the engine
+    // Dispatch-admitted LLM circuit binding; the engine
     // outcome is recorded through it after `run_engine`.
     llm_binding: Option<crate::daemon::tick::llm_circuit::LlmProbeBinding>,
 ) -> CaduceusResult<TickOutcome> {
@@ -1106,13 +1102,13 @@ async fn run_review_claim_in_process(
     let runner = services.git.clone();
     let run_cancel = cancellation.child_token();
 
-    // Model is required at engine entry (R04/B10): a missing
+    // Model is required at engine entry: a missing
     // model is an operator fault — explicitly Terminal, never
     // retried into a budget burn.
     let model = match cfg.llm.require_model() {
         Ok(model) => model.to_string(),
         Err(err) => {
-            // #547 diagnosability: name the fault in the log before
+            // Name the fault in the log before
             // the terminal return (the claim cycle was previously
             // silent — queued → needs_attention with no event).
             tracing::error!(
@@ -1128,8 +1124,8 @@ async fn run_review_claim_in_process(
     // unresolvable or malformed takes the same Terminal route
     // before prep burns effort — never a silent fallback to
     // unverified. (`require_verifier_model` falls back to the
-    // base model and shape-gates the resolved value (#528
-    // rider), so after `require_model` succeeds the err arm is
+    // base model and shape-gates the resolved value, so
+    // after `require_model` succeeds the err arm is
     // defensive parity, handled identically.)
     let verifier_model = match cfg.llm.require_verifier_model() {
         Ok(verifier_model) => verifier_model.to_string(),
@@ -1138,10 +1134,10 @@ async fn run_review_claim_in_process(
         }
     };
 
-    // Build the chat client before any git prep (spec M1/M5):
+    // Build the chat client before any git prep:
     // a base-URL/config fault is terminal-classified here, so
     // a bad value fails once instead of re-running prep on
-    // every infra requeue. Per-request timeout is the D5 code
+    // every infra requeue. Per-request timeout is the code
     // constant; the run deadline below is run_timeout_seconds.
     let chat_client = Arc::new(
         match crate::llm::client::ReqwestChatClient::new(
@@ -1157,7 +1153,7 @@ async fn run_review_claim_in_process(
     );
 
     // Seed the client ladder from persisted capability rows
-    // (#503) and arm the coalesced flush guard: dropped on
+    // and arm the coalesced flush guard: dropped on
     // every exit path below (success, engine error, infra
     // routing), it persists this run's live bumps and strikes
     // exactly once. Derivation-keyed lookup for the configured
@@ -1174,7 +1170,7 @@ async fn run_review_claim_in_process(
                 "capabilities cache load degraded; seeding empty"
             );
         }
-        // One derivation for both dispatch arms (#905): the
+        // One derivation for both dispatch arms: the
         // OCI arm stamps these same levels onto the worker
         // envelope instead of seeding a local client.
         for (seeded_model, level) in caps::seeded_levels(
@@ -1219,7 +1215,7 @@ async fn run_review_claim_in_process(
             state_dir: guard.state_dir().to_path_buf(),
             client: Arc::clone(&chat_client),
             entries,
-            // Interim finder-strike signal (#503 boundary): the
+            // Interim finder-strike signal: the
             // real count — post-repair decode failures on a run
             // seeded below text tier — lands with 2.1 against
             // this same hand-off. Zero until then.
@@ -1228,7 +1224,7 @@ async fn run_review_claim_in_process(
         }
     };
 
-    // Merge watch parity with the OCI arm (spec M7): a PR
+    // Merge watch parity with the OCI arm: a PR
     // merged mid-run cancels the engine promptly and the run
     // finishes skip instead of recording history.
     let mut merge_watch = if crate::infra::config::cancel_on_merge(&cfg) {
@@ -1317,7 +1313,7 @@ async fn run_review_claim_in_process(
     };
 
     // Prior findings from the most recent other-head history
-    // row. A corrupt blob degrades to empty + trace (M14) —
+    // row. A corrupt blob degrades to empty + trace —
     // never fails prep.
     let prior_findings = {
         let rows = review_store
@@ -1414,21 +1410,21 @@ async fn run_review_claim_in_process(
             ),
             coverage_nudge_prototype: false,
             started_at: Some(started_at),
-            // Stamped by the engine at completion (spec M6);
+            // Stamped by the engine at completion;
             // sampling here would pre-date the run itself.
             finished_at: None,
             prep_timings: Some(prep_timings),
         },
     )
     .await;
-    // #615 slice 2: record the LLM outcome at the engine arm,
+    // Record the LLM outcome at the engine arm,
     // BEFORE any merge-kill return — the engine outcome is real
     // provider signal even when the claim then skips as merged
-    // (pinned by the F4 dispatch test). Success is recorded
+    // Success is recorded
     // here too, so a later GitHub publish failure never counts
     // against the LLM circuit. Fail-soft: recording never
     // alters the claim outcome.
-    // L4 S5 (CAD-118): a nothing-reviewed zero-Ok engine Ok
+    // A nothing-reviewed zero-Ok engine Ok
     // (see zero_ok_dominant_class) is the honest partial —
     // it publishes below, but it is NOT provider success:
     // record by the dominant lane class (first failure in
@@ -1475,7 +1471,7 @@ async fn run_review_claim_in_process(
                 ..
             } = &err
             {
-                // PR-H5a full (v16): stamp the regime on a
+                // Full provenance (v16): stamp the regime on a
                 // clone — the partial is borrowed out of
                 // the error, and this seam only persists
                 // in-process captures.
@@ -1507,7 +1503,7 @@ async fn run_review_claim_in_process(
     // failure is harmless (retention prunes it), while a blob
     // without its capture would be a sweep gap. A refused
     // write warns and never alters the publish path.
-    // PR-H5a full (v16): this seam stamps the in-process
+    // Full provenance (v16): this seam stamps the in-process
     // regime (assembly leaves it absent).
     let mut capture = capture;
     capture.execution_regime = Some("in_process".to_string());
@@ -1581,7 +1577,7 @@ async fn run_review_claim_in_process(
             }
         }
     }
-    // L4 S5 (CAD-118): the zero-Ok partial published above
+    // The zero-Ok partial published above
     // routes its claim by dominant lane class instead of
     // Done — infrastructure requeues with backoff, terminal
     // surfaces NeedsAttention, worker burns retry budget —
@@ -1605,7 +1601,7 @@ async fn run_review_claim_in_process(
     Ok(TickOutcome::Processed)
 }
 
-/// Binary OCI dispatch (#712, slice 3/5): the permanent
+/// Binary OCI dispatch: the permanent
 /// `engine: oci` host tail for the first-class binary
 /// worker. Host-side prep mirrors the in-process arm
 /// (mirror, discussion, prior findings, `build_prep_timed`), the
@@ -1639,7 +1635,7 @@ async fn run_review_claim_oci_binary(
     let run_cancel = cancellation.child_token();
 
     // Resolved model strings dispatched host-side (the worker
-    // cross-checks them against the stanza emission, #710/#711);
+    // cross-checks them against the stanza emission);
     // a missing model is an operator fault — Terminal, exactly
     // like the in-process arm.
     let model = match cfg.llm.require_model() {
@@ -1748,7 +1744,7 @@ async fn run_review_claim_oci_binary(
     };
 
     // Prior findings from the most recent other-head history
-    // row; a corrupt blob degrades to empty + trace (M14).
+    // row; a corrupt blob degrades to empty + trace.
     let prior_findings = {
         let rows = review_store
             .history_for_pull_request(&target.repository, target.pull_request)
@@ -1804,14 +1800,14 @@ async fn run_review_claim_oci_binary(
     // Serialize the input envelope host-side and write it into
     // the run output mount before dispatch (the probe preserves
     // pre-existing output-dir contents). The redaction secret
-    // is never serialized (C1 omit-and-disclose).
+    // is never serialized (omit-and-disclose).
     let budgets = loop_budgets_for_prep(
         &prep,
         std::time::Instant::now() + std::time::Duration::from_secs(cfg.run_timeout_seconds),
         crate::infra::config::review_budget_preset(&cfg),
         &crate::infra::config::review_expert_limits(&cfg),
     );
-    // Ladder seeds for the worker (#905): same derivation the
+    // Ladder seeds for the worker: same derivation the
     // in-process arm seeds from, loaded from the same caps
     // file the sandbox cannot read itself.
     let ladder_levels = {
@@ -1853,11 +1849,11 @@ async fn run_review_claim_oci_binary(
                 .cloned()
                 .unwrap_or_default();
             wire.usd_pricing_lookup = crate::infra::config::usd_pricing_lookup(&cfg);
-            // PR-H1 parity: stamp the host-resolved batching
+            // Batching parity: stamp the host-resolved batching
             // switch so the worker engine runs the same
             // dispatch the host flag selects.
             wire.tool_batching = crate::infra::config::tool_batching(&cfg);
-            // #755 parity: stamp the host-resolved coverage
+            // Parity: stamp the host-resolved coverage
             // posture so the worker engine nudges/guards the
             // same way the trusted-host path does.
             wire.coverage_token_nudge = crate::infra::config::coverage_token_nudge(&cfg);
@@ -2230,7 +2226,7 @@ pub async fn run_review_claim_for_tests(
 }
 
 /// [`run_review_claim_for_tests`] with an explicit LLM circuit
-/// binding (#615 slice 2 pins).
+/// binding.
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "test-seams")]
 pub async fn run_review_claim_for_tests_with_llm_binding(

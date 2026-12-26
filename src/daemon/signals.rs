@@ -141,7 +141,7 @@ pub async fn wait_for_signal_on(
 /// watcher, drain the pool, then cancel `cancellation`.
 /// Returns after the cancel; the spawned watcher keeps owning
 /// the signal streams, so a second signal escalates to
-/// self-SIGKILL even if the caller drops this future (#878).
+/// self-SIGKILL even if the caller drops this future.
 /// Callers await the tick future after this returns so it can
 /// observe the cancellation and finish finalization instead of
 /// being dropped at the cancel instant.
@@ -178,7 +178,7 @@ pub async fn listen_on(
     // (e.g. the caller's `select!` completing on the tick arm
     // during drain/grace) — shutdown never depends solely on
     // the cancellation token once the operator has signalled
-    // twice (#878). Detached on purpose: not awaited here.
+    // twice. Detached on purpose: not awaited here.
     tokio::spawn(async move {
         if let Ok(second) = wait_for_signal_on(&mut int_stream, &mut term_stream).await {
             warn!(

@@ -39,13 +39,13 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
     let now = Utc::now();
     let age_cutoff = gc_age_cutoff(now, older_than_days)?;
 
-    // Step 1: collect the set of worktree paths that are
+    // Collect the set of worktree paths that are
     // currently in use: a worktree is "in use" if any
     // heartbeat file is recent. We read the directory and build an in-memory
     // set; this is O(n) where n = total claims + heartbeats.
     let in_use = collect_in_use_worktree_paths(state_dir, config).await?;
 
-    // Step 2: for each repository, run `git worktree list
+    // For each repository, run `git worktree list
     // --porcelain` and act on each entry. We compute the
     // repo path from the config the same way `create` does,
     // so the GC is consistent with the worker-side path
@@ -168,7 +168,7 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
             }
         }
 
-        // Step 3: orphan directories under the per-repo state
+        // Orphan directories under the per-repo state
         // directory that git no longer tracks. We only act on
         // canonical children that are not symlinks, are not in the
         // registered list, are old, and are not in use.
@@ -265,8 +265,8 @@ pub(crate) async fn list_worktrees_porcelain(
 }
 
 /// Collect canonical worktree paths that are currently
-/// referenced by a fresh heartbeat. (P6-3a stop-use: issue
-/// claim files under `claims/` are no longer consulted.) The result is used to exclude worktrees from
+/// referenced by a fresh heartbeat. (Legacy issue claim files
+/// under `claims/` are not consulted.) The result is used to exclude worktrees from
 /// GC. Freshness for heartbeats is the mtime within the
 /// last hour (twice the documented heartbeat interval).
 async fn collect_in_use_worktree_paths(
@@ -274,8 +274,6 @@ async fn collect_in_use_worktree_paths(
     config: &Config,
 ) -> CaduceusResult<std::collections::HashSet<PathBuf>> {
     let mut paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    // (P6-3a stop-use: issue claim files under `claims/` are
-    // no longer consulted to protect worktrees from GC.)
 
     // Heartbeats. A heartbeat is fresh if its mtime is
     // within the last hour; the documented heartbeat

@@ -5,7 +5,7 @@
 //! A `GET /repos/{owner}/{repo}/pulls` 404 for a repo whose
 //! `GET /repos/{owner}/{repo}` still succeeds (or also 404s/403s) is a
 //! persistent signal: retrying every tick produces unbounded WARN noise
-//! and wasted API calls (#455). Transient failures (5xx, IO, JSON
+//! and wasted API calls. Transient failures (5xx, IO, JSON
 //! parse, inconclusive probes) stay on the existing per-repo
 //! `failed_repos` path and never touch the circuit.
 //!
@@ -327,7 +327,7 @@ pub fn observe_unavailable_locked(
 /// Returns [`RepoList`]. `Err` is reserved for step-level
 /// [`CaduceusError::RateLimited`]. Logging for a conclusive 404 runs
 /// only on a cache miss (first pass that touches the slug this tick).
-#[allow(clippy::too_many_arguments)] // fixed list-or-skip surface (#455)
+#[allow(clippy::too_many_arguments)] // fixed list-or-skip surface
 pub async fn list_or_skip(
     repo: &str,
     owner: &str,

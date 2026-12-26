@@ -1,11 +1,10 @@
-//! G-4 outcome derivation (Phase 4 PR-A1c): pure mapping from a
-//! persisted review blob to the A1a [`CheckOutcome`] the lane
+//! Outcome derivation: pure mapping from a
+//! persisted review blob to the [`CheckOutcome`] the lane
 //! completes with. Tick-stable by construction — the same blob
 //! always derives the same outcome, title inputs, and `has_fail`,
 //! so scan retries re-derive byte-identical completions.
 //!
-//! Precedence (top-down, first match wins; spec §Check lifecycle
-//! as amended by the A1c design §6):
+//! Precedence (top-down, first match wins):
 //! ExecutionError > Fail > Degraded > Skipped > Partial >
 //! PassWarnings > PassClean. `has_fail` is always recomputed from
 //! severities — the stored verdict word is never trusted for it.
@@ -89,8 +88,8 @@ pub fn derive_check_outcome(
     if review.summary.contains(SCOPE_ZERO_SEGMENT) {
         return (CheckOutcome::Skipped, false);
     }
-    // 5. Partial — CAD-94 partial segment, folded with the
-    //    provisional derivation (G-4b adopted: a provisional row
+    // 5. Partial — partial segment, folded with the
+    //    provisional derivation (a provisional row
     //    at finalize is a finished run whose verifier never ran;
     //    Partial is its honest terminal label, never in_progress).
     if review.summary.contains(PARTIAL_SEGMENT) || super::is_provisional(meta, &review.findings) {

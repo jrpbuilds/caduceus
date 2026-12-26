@@ -130,7 +130,7 @@ pub(crate) fn validate_pr_env(pr: &ReviewTarget) -> CaduceusResult<()> {
 /// Credential or daemon-internal name the worker must never see;
 /// deny always wins over the allowlist. `pub(crate)` so the OCI
 /// env paths reuse this single deny authority instead of copying it.
-/// Matching is case-insensitive (#829 G4): a lowercase/mixed-case
+/// Matching is case-insensitive: a lowercase/mixed-case
 /// variant of a denied credential name is denied exactly like the
 /// canonical uppercase form.
 pub(crate) fn denied_name(name: &OsStr) -> bool {

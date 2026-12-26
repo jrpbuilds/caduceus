@@ -76,7 +76,7 @@ pub struct WorkerBudgetsWire {
     /// to the pre-existing wire; flag-on requires the matching worker.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tool_batching: bool,
-    /// Host-resolved #755 coverage posture: token-keyed
+    /// Host-resolved coverage posture: token-keyed
     /// inventory nudges and the saturation clean-exit guard.
     /// Flag-off envelopes stay byte-identical to the
     /// pre-existing wire; flag-on requires the matching worker.

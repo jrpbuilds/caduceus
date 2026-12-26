@@ -49,10 +49,8 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn default_state_dir() -> PathBuf {
-    // P6-1/L5: the standalone default leaves the Hermes home tree.
-    // An explicit `state_dir` in config is unaffected; operators
-    // relying on the old default must set `state_dir` (or copy
-    // state) — release-noted in docs/release-notes.md.
+    // XDG state-home convention for standalone installs; an explicit
+    // `state_dir` in config overrides it.
     expand_leading_tilde(PathBuf::from("~/.local/state/caduceus"))
 }
 
@@ -152,7 +150,7 @@ pub(crate) fn validate_digest_image_ref(
 
 /// Positive allowlist validator for the `api_base` configuration value.
 ///
-/// Per the GH-001 contract (api_base rules below), `api_base` MUST be either the literal
+/// `api_base` MUST be either the literal
 /// `https://api.github.com` or an `https://` URL whose path is
 /// `/api/v3` (or `/api/v3/...`). Anything else — `http://`,
 /// `bitbucket.example.com`, custom path-prefixed proxies, malformed
@@ -251,9 +249,8 @@ pub(crate) fn validate_feedback_author_allowlist(values: &[String], errors: &mut
     }
 }
 
-/// OCI `sandbox.pass_env` deny validation (spec "Config-time pass_env
-/// deny validation"; design D2). Uses the SHARED `denied_name`
-/// authority — no copied credential-name table.
+/// OCI `sandbox.pass_env` deny validation. Uses the SHARED
+/// `denied_name` authority — no copied credential-name table.
 ///
 /// Every rejection is PRESENCE-INDEPENDENT (a name-shape property,
 /// checked whether or not the variable currently exists):

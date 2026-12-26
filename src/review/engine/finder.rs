@@ -1,7 +1,7 @@
 //! Single-finder prompt, candidate decode, and evidence resolution.
 //! Trust: system message trusted; prep untrusted (fenced, escaped,
 //! scrubbed, secret-redacted); snippets minted daemon-side from
-//! tool-served lines. See docs/spec/caduceus-3.md contract.
+//! tool-served lines.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -174,11 +174,11 @@ pub struct FinderLoopStats {
     pub token_nudge_80_fired: bool,
     /// The shared-pool 75% nudge fired for this lane.
     pub pool_nudge_fired: bool,
-    /// Token-keyed coverage inventory nudges (#755) fired
+    /// Token-keyed coverage inventory nudges fired
     /// for this lane at 35% / 65% of the lane token ceiling.
     pub coverage_token_nudge_35_fired: bool,
     pub coverage_token_nudge_65_fired: bool,
-    /// The saturation-aware clean-exit guard (#755) refused
+    /// The saturation-aware clean-exit guard refused
     /// a first volunteer for this lane.
     pub saturation_guard_fired: bool,
     pub final_pass_ran: bool,
@@ -974,7 +974,7 @@ fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     let mut request = ChatRequest::new(model, messages);
     request.response_format = Some(strict_response_format());
     // Strict emission needs reasoning off: thinking-on corrupts strict
-    // JSON on some providers. See docs/spec/caduceus-3.md.
+    // JSON on some providers.
     request.reasoning_effort = Some(ReasoningEffort::None);
     request
 }
@@ -1439,7 +1439,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         }
         // Echo the failed reply first so the model sees what it sent
         // before the note; one push covers both failure kinds. The
-        // echo is scrubbed and bounded (#840): raw credential-shaped
+        // echo is scrubbed and bounded: raw credential-shaped
         // or secret-bearing text never rides the repair request.
         messages.push(ChatMessage::assistant(repair_echo(
             &content,

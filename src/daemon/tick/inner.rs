@@ -97,12 +97,11 @@ pub async fn tick_inner(
     )
     .await;
 
-    // 6. The ticket-path claim drain was deleted in P6-2 (#956):
-    //    in-flight issue entries are ignored entirely (P6-3a
-    //    stop-use, #957), so the only drain left is the
-    //    review dispatch at step 6.5a below. The PR step's error
-    //    still seeds the fold slots so a step-level failure is
-    //    persisted by the tick-finish paths (D14).
+    // 6. The only claim drain left is the review dispatch
+    //    below: in-flight issue entries are ignored entirely.
+    //    The PR step's error still seeds the fold slots so a
+    //    step-level failure is persisted by the tick-finish
+    //    paths.
     let services = Arc::new(services);
     let meta = Arc::new(meta);
     let client: Arc<Client> = Arc::clone(&services.github);
@@ -148,9 +147,8 @@ fn persist(
     poll_interval_seconds: u64,
     last_error: Option<&CaduceusError>,
 ) -> CaduceusResult<TickOutcome> {
-    // 7. Persist the final tick outcome. Issue polling (the only
-    //    source of cached-304 outcomes) was deleted in P6-2
-    //    (#956), so a tick with nothing to fold reports IdleEmpty.
+    // 7. Persist the final tick outcome. A tick with nothing
+    //    to fold reports IdleEmpty.
     let outcome = TickOutcome::IdleEmpty;
     finish_tick_outcome(
         gate,

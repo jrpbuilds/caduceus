@@ -39,8 +39,8 @@ pub(super) async fn dispatch_reviews(
     mut last_error: Option<CaduceusError>,
     worker_parallelism: usize,
 ) -> CaduceusResult<(Option<u16>, Option<CaduceusError>)> {
-    // 6.5a. Review-claim drain (D3 Option 1 — strict
-    //      phase order): after the issue drain, claim eligible review
+    // Review-claim drain (strict
+    //      phase order): claim eligible review
     //      entries through the SAME worker pool (`pool.admit` — never
     //      bypassed) and SAME JoinSet, counting against
     //      `max_reviews_per_tick`. Runs
@@ -63,7 +63,7 @@ pub(super) async fn dispatch_reviews(
                 crate::worktree::git_https_remote(&api_base, owner, repo)
             })
         };
-        // LLM-provider circuit origin (#615 slice 1): normalised
+        // LLM-provider circuit origin: normalised
         // once per tick with the identical derivation capability
         // seeding uses in-claim. `None` (unset or unnormalisable
         // `base_url`) skips the gate — the client build inside
@@ -149,13 +149,13 @@ pub(super) async fn dispatch_reviews(
                 continue 'review_dispatch;
             }
 
-            // 6.5a.2b. LLM-provider circuit (#615): same requeue
+            // LLM-provider circuit: same requeue
             // contract as the legacy scopes, but the synthesized
             // error carries the actual admission detail (origin
             // scope_id, retry_after, probe_in_flight) instead of
             // hardcoded constants. After K consecutive failed
             // probes the claim sweeps to NeedsAttention instead
-            // of requeueing (slice 3, hybrid D4). Forced-probe
+            // of requeueing. Forced-probe
             // marks are deferred until pool admission succeeds so
             // a blocked repo/provider circuit or a saturated pool
             // cannot burn the 2-hour slot.
@@ -256,14 +256,14 @@ pub(super) async fn dispatch_reviews(
                 }
             };
 
-            // 6.5a.3. Admit the entry to the worker pool. Review
+            // Admit the entry to the worker pool. Review
             //         claims MUST NOT bypass `pool.admit` — the
             //         shared pool enforces `in_flight <=
             //         worker_parallelism`, at most
             //         `per_repo_parallelism` concurrent targets per
             //         repo, and host-wide per-revision exclusion
             //         via the lease keyed by this exact
-            //         `(repo, PR, head_sha)` (#578 / SCHED-001).
+            //         `(repo, PR, head_sha)`.
             //         Distinct PRs/revisions of one repo therefore
             //         overlap up to the per-repo cap; the identical
             //         revision is refused (requeued), never run

@@ -38,7 +38,7 @@ pub enum RowAction {
     /// Head is durably CI-rejected but not otherwise held. A SHA's
     /// check runs mutate on rerun, so the rejection is re-checked
     /// at the CI gate: cleared and admitted once the rollup is no
-    /// longer Failure, retained while it stays red (#874).
+    /// longer Failure, retained while it stays red.
     RecheckCi,
     /// Closed / merged - never admitted, NO event.
     Ineligible,
@@ -79,7 +79,7 @@ pub struct ReviewDiscoveryStats {
     /// Watched repos skipped because the `repository_pr_surface`
     /// circuit is open (PRs-disabled / gone / access lost). Distinct
     /// from `failed_repos` so a permanent exclusion does not mask a
-    /// new per-tick failure (#455).
+    /// new per-tick failure.
     pub repos_circuit_open: u32,
     pub budget_exhausted: bool,
 }

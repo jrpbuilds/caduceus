@@ -1,14 +1,14 @@
-//! Within-run finding dedupe (Phase 1 §1.6) over the merged LLM +
+//! Within-run finding dedupe over the merged LLM +
 //! static lanes.
 //!
-//! Merge discipline (adversarial-review M2): a cluster's
+//! Merge discipline: a cluster's
 //! representative is its highest-priority member (Tier-A
 //! static first, then confidence, then static-lane
 //! preference, then severity, then title/id for determinism)
 //! and contributes severity, confidence, title,
 //! body, position, and `source_finder` verbatim — merging never
 //! manufactures a finding no lane emitted (no cross-member max
-//! severity/confidence blending; that seam belongs to the Phase 2
+//! severity/confidence blending; that seam belongs to the
 //! verifier/gate over captured candidates, not to dedupe).
 //! Remediation/repro fall back to the next member only when the
 //! representative has none, unless exempt. Evidence unions
@@ -24,9 +24,9 @@ use crate::review::{category_wire_name, FindingV3, Severity};
 /// static lane's [`Tier`] under its dedupe-facing name).
 pub use crate::review::engine::static_analysis::Tier as StaticTier;
 
-/// Findings persisted per run (R20 applied to the single Phase 1
-/// lane; the finder conversion cap uses the same bound — the
-/// (3, 100, 100) tuple per DV-4: conversion, dedupe truncate,
+/// Findings persisted per run; the finder conversion cap uses
+/// the same bound — the
+/// (3, 100, 100) tuple: conversion, dedupe truncate,
 /// and the persisted cap share this one bound in 2.1).
 pub const MAX_FINDINGS_PER_RUN: usize = 100;
 
@@ -179,8 +179,8 @@ type SortKey = (
 );
 
 fn sort_key(finding: &FindingV3) -> SortKey {
-    // None path/line sort LAST within their key (step spec
-    // None-last, #829 G1): the bool probe sorts present values
+    // None path/line sort LAST within their key
+    // (None-last): the bool probe sorts present values
     // (false) before absent ones (true).
     (
         severity_rank(finding.severity),

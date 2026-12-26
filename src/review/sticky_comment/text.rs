@@ -71,7 +71,7 @@ pub(super) fn format_duration(meta: &RunMetaV3) -> Option<String> {
 /// Escape a table cell: pipes would break the grid, newlines would
 /// break the row. Model-supplied text never reaches the grid raw.
 pub(super) fn escape_table_cell(text: &str) -> String {
-    // Display-boundary credential redaction (N3): paths and
+    // Display-boundary credential redaction: paths and
     // titles render through here; a credential-shaped filename
     // component must not publish even though the same name is
     // visible in the PR file list.
@@ -433,8 +433,8 @@ pub(super) fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3
     ordered
 }
 
-/// Per-stage token figure for a spend-footer stage row
-/// (#682): the stage aggregate's reported total, else its
+/// Per-stage token figure for a spend-footer stage row:
+/// the stage aggregate's reported total, else its
 /// prompt/completion parts prefixed with a partial
 /// qualifier (`≥`); `—` when the stage leg is absent or
 /// reported nothing (never a fabricated zero). Totals are
@@ -444,7 +444,7 @@ pub(super) fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3
 /// some reporting response lacked a total, so the parts
 /// may undercount the stage (a blind total-only call
 /// contributes nothing to the parts) — hence the qualifier
-/// rather than a bare figure (gen-3 #802, option C).
+/// rather than a bare figure.
 pub(super) fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> String {
     let Some(usage) = usage else {
         return "—".to_string();

@@ -1,6 +1,6 @@
 //! In-tick trusted-comment re-review listener.
 //!
-//! Step 5.55 of the tick pipeline: for each watched repo's open PRs,
+//! For each watched repo's open PRs,
 //! scan the PR's issue comments for the configured `rerun_command`
 //! (default `/caduceus review`). A comment whose normalized line equals
 //! the command, authored by someone on `Config.feedback_author_allowlist`,
@@ -151,7 +151,7 @@ fn emit_rerun_skipped_in_progress(repo: &str, pr: u64, author: &str, head_sha: &
     );
 }
 
-// Pure matcher + trust check (Task 2, — no I/O, no logging)
+// Pure matcher + trust check — no I/O, no logging
 
 /// Normalize one text line: trim surrounding whitespace, collapse
 /// internal runs of whitespace to a single space, and fold case.
@@ -216,10 +216,6 @@ pub(crate) fn is_bot_authored(comment: &PrComment) -> bool {
     comment.author_is_bot
 }
 
-// ---------------------------------------------------------------------------
-// Stats + budget (Task 4 fills the step function)
-// ---------------------------------------------------------------------------
-
 /// Per-tick cap on explicit re-review admissions. Explicit requests do
 /// NOT consume `max_reviews_per_tick` (the auto-discovery budget);
 /// this small constant prevents a flood of trigger comments from
@@ -242,7 +238,7 @@ pub struct ReviewRerunStats {
     pub failed_prs: u32,
     pub failed_repos: u32,
     /// Watched repos skipped because the `repository_pr_surface`
-    /// circuit is open (#455). Sibling of
+    /// circuit is open. Sibling of
     /// [`crate::daemon::tick::review_discovery::ReviewDiscoveryStats::repos_circuit_open`].
     pub repos_circuit_open: u32,
     pub budget_exhausted: bool,
@@ -324,7 +320,7 @@ pub(crate) async fn list_pr_comments(
     repo: &str,
     pr_number: u64,
 ) -> CaduceusResult<Vec<PrComment>> {
-    // Fallback identity for pagination (CAD-152): numeric
+    // Fallback identity for pagination: numeric
     // `/repositories/{id}/…` Link URLs name no owner/repo.
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let path =
@@ -417,9 +413,7 @@ fn trigger_already_consumed(
     }
 }
 
-// The listener step (Task 4, isolation tiers)
-
-/// Step 5.55 of the tick: trusted-comment re-review listener.
+/// Trusted-comment re-review listener.
 ///
 /// For each watched repo's open PRs (re-listed here — step 5.5 does
 /// not expose its list), scan the PR's issue comments for the
@@ -449,8 +443,8 @@ fn trigger_already_consumed(
 /// tiers).
 ///
 /// `circuit` / `cache` mirror the discovery step so a PRs-disabled
-/// repo is skipped once per tick across both passes (#455).
-#[allow(clippy::too_many_arguments)] // rerun + PR-surface circuit (#455)
+/// repo is skipped once per tick across both passes.
+#[allow(clippy::too_many_arguments)] // rerun + PR-surface circuit
 pub(crate) async fn poll_rerun_step(
     repos: &[String],
     client: &Client,
@@ -777,7 +771,7 @@ pub async fn poll_rerun_step_for_tests(
 
 /// Extended test seam: injectable PR-surface circuit, clock, and
 /// shared list cache (for the list-once and circuit lifecycle tests).
-#[allow(clippy::too_many_arguments)] // mirrors poll_rerun_step (#455)
+#[allow(clippy::too_many_arguments)] // mirrors poll_rerun_step
 #[cfg(feature = "test-seams")]
 pub async fn poll_rerun_step_for_tests_with_surface(
     repos: &[String],

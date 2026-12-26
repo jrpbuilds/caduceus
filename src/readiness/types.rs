@@ -153,8 +153,8 @@ pub struct GithubAppDiagnostic {
     pub detail: String,
 }
 
-/// Tick-freshness diagnostic (P6-1/L9 port of the former
-/// chat-only "has it run recently?" check, rulings Q4=A).
+/// Tick-freshness diagnostic (port of the former
+/// chat-only "has it run recently?" check).
 /// Informational like the canary: never part of the mandatory
 /// verdict. `age_seconds` measures from the last tick start
 /// (the deleted Python surface used `last_tick_started`); the
@@ -265,7 +265,7 @@ pub struct ReadinessReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_github_app: Option<GithubAppDiagnostic>,
     /// Derived engine kind for operator display (`doctor`
-    /// only, #728): computed at the executor seam via
+    /// only): computed at the executor seam via
     /// `resolved_engine_kind`, never a stored token echoed
     /// back. Absent on dispatch-path reports that skip
     /// diagnostics.
@@ -356,7 +356,7 @@ pub fn usd_pricing_report(cfg: &Config) -> Option<UsdPricingReport> {
                     None => "unresolved".to_string(),
                 },
             };
-            // Fetched prompt-size tiers (#822) surface on the
+            // Fetched prompt-size tiers surface on the
             // source label: the resolved card's strictly-greater
             // thresholds, ascending as stored.
             let source = match model.and_then(|m| ar.usd_rates.get(m)) {

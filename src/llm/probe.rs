@@ -135,7 +135,7 @@ pub struct ProbeReport {
     pub diagnostic: Option<String>,
     /// Invalid capabilities rows dropped at load this run
     /// (`LoadedCapabilities::dropped_rows`). Run-level (the load
-    /// is run-level) and always present, zero included (#527).
+    /// is run-level) and always present, zero included.
     pub capabilities_dropped_rows: u64,
     pub models: Vec<ModelProbeReport>,
     pub warnings: Vec<String>,
@@ -413,7 +413,7 @@ struct ModelRun {
     /// tier refused loudly (no tier passed, none dropped
     /// silently — a fail-drop tier would have set
     /// `serving_fail_drop` instead). Names the exit-1 loud
-    /// structured failure (#526).
+    /// structured failure.
     structured_fail_loud: bool,
 }
 
@@ -499,7 +499,7 @@ async fn probe_model(
         } else if outcome.error_status != Some(400) {
             // Transport/terminal failure: nothing further is
             // learned this run. A 401 at any point suppresses the
-            // row outright (C1 option B): credential state is not
+            // row outright: credential state is not
             // capability evidence, and earlier verdicts from this
             // run are discarded. Other terminal failures keep
             // any verdicts already recorded; the model is
@@ -887,7 +887,7 @@ pub async fn run_probe(
     // failures name the transport/persist fault; a serving-tier
     // FAIL-DROP names the tier failure; tools_unusable names the
     // tools failure; all_structured_fail_loud names the level-3
-    // loud structured failure (#526 — an exit-1 path must never
+    // loud structured failure (an exit-1 path must never
     // render `diagnostic: none`); a higher-tier FAIL-DROP alone
     // is the exit-0 loud warning.
     let mut diagnostic: Option<String> = None;

@@ -1,5 +1,4 @@
-//! Tool execution seam and batched dispatch (PR-H1,
-//! CAD-200/#861).
+//! Tool execution seam and batched dispatch.
 //!
 //! [`ToolExecutor`] abstracts the four finder tools so the
 //! reply-batch scheduler below can run independent calls
@@ -32,7 +31,7 @@ use crate::llm::types::ToolCall;
 /// underived guess. The derived value, citing the H0
 /// contention readout (batch-size distribution, duration
 /// shapes, modelled contended wall, and the concurrent-subprocess
-/// ceiling), replaces this placeholder at the PR-H1-ON gate;
+/// ceiling), replaces this placeholder at the batching gate;
 /// pins pass explicit widths to the scheduler directly.
 pub const TOOL_BATCH_WIDTH: usize = 1;
 

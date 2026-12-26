@@ -49,7 +49,7 @@ pub fn render_human_styled(
     width: usize,
 ) -> String {
     // Neutralize state-derived text once, before dispatch, so
-    // every human renderer inherits the pass (#884); the JSON
+    // every human renderer inherits the pass; the JSON
     // path keeps raw values.
     let (owned_report, owned_diagnostic) = neutralized(report, diagnostic);
     let report = &owned_report;
@@ -61,7 +61,7 @@ pub fn render_human_styled(
 }
 
 /// Neutralize terminal-hostile characters in state-derived
-/// text (#884): queue/meta strings (`last_error`, diagnostics,
+/// text: queue/meta strings (`last_error`, diagnostics,
 /// worker fields) reach the terminal verbatim from both human
 /// renderers and can carry ANSI/OSC escape sequences. Each
 /// C0/C1/DEL control char (`char::is_control`), Unicode
@@ -185,7 +185,7 @@ pub fn render_json(report: &StatusReport) -> CaduceusResult<String> {
 /// reporter is read-only; it does not take the daemon
 /// lock. The CLI host passes `--json` to switch output
 /// format, and maps the returned diagnostic to the
-/// correct process exit code per `RUN-005`.
+/// correct process exit code.
 ///
 /// `state_backend` is forwarded to [`super::build::build_report`]
 /// so review phase counts use the same backend as the daemon.

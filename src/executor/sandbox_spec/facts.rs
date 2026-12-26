@@ -2,9 +2,7 @@ use std::path::PathBuf;
 
 use super::types::{EngineMode, GitShadowKind};
 
-// ---------------------------------------------------------------------------
 // RuntimeFacts — inputs to the resolution step
-// ---------------------------------------------------------------------------
 
 /// Runtime facts that the daemon knows before resolution: what to run,
 /// where files live, and what the daemon identity is.
@@ -60,7 +58,7 @@ pub struct RuntimeFacts {
     /// target-aware: PR worktrees are admitted ONLY under this root
     /// (issue worktrees keep the `workdir_base` rule).
     pub review_worktree_root: Option<PathBuf>,
-    /// Binary-worker mode (#712): the container runs the
+    /// Binary-worker mode: the container runs the
     /// `caduceus worker-run` image entrypoint over a read-only
     /// bare-mirror mount instead of the harness worker over a
     /// read-write worktree. Probed from the stanza signal
@@ -77,7 +75,7 @@ pub struct RuntimeFacts {
     /// binary-worker PR runs; `None` otherwise. Fork PRs mount
     /// the quarantine clone as the bare mirror, outside the
     /// mirror layout, so the binary-mode allow-list ALSO admits
-    /// the mount host path under this root (gen-1 finding: the
+    /// the mount host path under this root (the
     /// quarantine path never matched the mirror root alone).
     pub quarantine_root: Option<PathBuf>,
 }

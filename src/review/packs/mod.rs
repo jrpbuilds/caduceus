@@ -1,11 +1,9 @@
-//! Prompt packs: trusted-zone instruction assets for the 3.0
-//! in-process engine. Phase 0 ships the registry + core pack only
-//! (R46: core + PHP/Laravel in 3.0.0; further packs are
-//! evidence-driven, Phase 7). The assets stay plain registered
-//! assets with no selection layer (#781).
+//! Prompt packs: trusted-zone instruction assets for the
+//! in-process engine. The registry ships the core pack only;
+//! further packs are evidence-driven.
 //!
-//! Rendering contract (enforced by Phase 1 engine prompt assembly,
-//! documented here so 0.5 content is written against it):
+//! Rendering contract (enforced by engine prompt assembly,
+//! documented here so pack content is written against it):
 //! - Packs render in the TRUSTED zone (daemon-authored, like the
 //!   operator instruction), never in the untrusted diff/discussion zone.
 //! - The output-schema section always renders AFTER the packs.
@@ -14,7 +12,7 @@
 //!
 //! Packs are compile-time embedded markdown (`include_str!`) under
 //! `src/review/packs/` — no new top-level directory (AGENTS.md).
-//! The legacy `review_prompt.rs` path is untouched in Phase 0.
+//! The legacy `review_prompt.rs` path renders no pack text.
 
 /// One prompt pack: finder instructions plus verifier instructions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,23 +22,15 @@ pub struct PackDef {
     pub verifier_markdown: &'static str,
 }
 
-/// Rubric pack version (Phase 2 §1.3): the `u32` stamped into
-/// `RunMetaV3.rubric_version` once the 2.1 gate PR lands pack v1
-/// prose and first emission. Human rendering is `"v1"`; the wire
-/// type is never a string. Schema-PR-era writers stamp `None`.
+/// Rubric pack version: the `u32` stamped into
+/// `RunMetaV3.rubric_version` iff the engine gate was entered
+/// (absent otherwise). Human rendering is `"v1"`; the wire type
+/// is never a string.
 pub const RUBRIC_VERSION: u32 = 1;
 
-/// The core pack — always selected in Phase 0.
+/// The core pack — always selected.
 pub const CORE_PACK: PackDef = PackDef {
     id: "core",
     finder_markdown: include_str!("core_finder.md"),
     verifier_markdown: include_str!("core_verifier.md"),
 };
-
-/// Every registered pack, in registration order.
-pub const ALL_PACKS: &[PackDef] = &[CORE_PACK];
-
-/// Every registered pack, in registration order.
-pub fn all_packs() -> &'static [PackDef] {
-    ALL_PACKS
-}

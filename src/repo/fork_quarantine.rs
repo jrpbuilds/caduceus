@@ -169,7 +169,7 @@ impl ForkQuarantine {
         // mirror primitive; no refspec beyond the base branch is
         // fetched, so the quarantine starts from trusted objects only.
         // The clone resolves a per-repo credential for the BASE
-        // repository through the git-transport pipe (CAD-152, the
+        // repository through the git-transport pipe (the
         // same fail-closed semantics as `BareMirror` fetch): under
         // a GitHub App provider a resolution failure denies the
         // credential entirely — never the seeded operator token.
@@ -238,7 +238,7 @@ impl ForkQuarantine {
     ///
     /// `fork_identity` is the credential scope for `fork_url` (the
     /// fork's owner/repo): the fetch resolves a per-repo credential
-    /// for it through the git-transport pipe (CAD-152, same
+    /// for it through the git-transport pipe (same
     /// fail-closed semantics as `BareMirror` fetch) — under a
     /// GitHub App provider a resolution failure denies the
     /// credential entirely, never falling back to the seeded token.

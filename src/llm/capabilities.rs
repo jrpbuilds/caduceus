@@ -238,9 +238,7 @@ pub fn capabilities_path(state_dir: &Path) -> PathBuf {
     state_dir.join(CAPABILITIES_FILE_NAME)
 }
 
-// ---------------------------------------------------------------------
-// Tick seeding + coalesced flush (#503)
-// ---------------------------------------------------------------------
+// Tick seeding + coalesced flush
 
 /// Raise `live_level` on a tick-side row copy, stamping the bump
 /// and flipping probe provenance to `probe+live` when the tick
@@ -299,7 +297,7 @@ pub fn seeded_level(
 /// row. Origin normalisation, key fingerprint, verifier
 /// fallback/dedup, and derivation-keyed lookup all happen
 /// here so every seeding arm (in-process tick, OCI envelope)
-/// derives identical seeds from the same loaded file (#905).
+/// derives identical seeds from the same loaded file.
 /// An unnormalisable origin seeds nothing.
 pub fn seeded_levels(
     file: &CapabilitiesFile,

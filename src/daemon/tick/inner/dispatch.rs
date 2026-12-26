@@ -1,10 +1,7 @@
-//! Tick phase: the fold of finished in-flight tasks (step 6.6).
-//! Extracted mechanically from `tick_inner`.
-//!
-//! The step-6 issue-claim dispatch loop was deleted in
-//! P6-2 (#956) with the ticket path: in-flight issue
-//! entries are ignored (P6-3a stop-use), and the
-//! review-claim drain lives in `review_dispatch`.
+//! Tick phase: the fold of finished in-flight tasks.
+//! In-flight issue entries are ignored (the issue queue
+//! is dead), and the review-claim drain lives in
+//! `review_dispatch`.
 
 use tokio::task::JoinSet;
 

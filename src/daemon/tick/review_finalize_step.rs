@@ -1,7 +1,6 @@
 //! In-tick review publication finalizer poll.
 //!
-//! Step 5.6 of the tick pipeline (after PR discovery, before the issue
-//! drain): scan the review store for due finalizations
+//! After PR discovery: scan the review store for due finalizations
 //! ([`crate::state::review::ReviewStore::due_finalizations`]) and run
 //! the publication FSM ([`crate::review::finalize_review`]) for each.
 //! After the sticky loop, run the check-lane scan
@@ -137,7 +136,7 @@ async fn poll_publication_with_ctx(
     Ok(stats)
 }
 
-/// Step 5.6: finalize due review publications. Per-entry isolation —
+/// Finalize due review publications. Per-entry isolation —
 /// one bad entry is logged + counted; the poll continues. Lane
 /// gates resolve once per pass and thread into every finalizer
 /// and scan call.
