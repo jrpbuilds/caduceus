@@ -170,8 +170,8 @@ pub(crate) fn validate_digest_image_ref(
 /// # Loopback accommodation (test-only)
 ///
 /// The validator additionally accepts `http://` URLs whose host is a
-/// loopback address (`localhost`, `127.0.0.1`, or any address in
-/// `127.0.0.0/8`). This is a **test-only** accommodation: the
+/// loopback address (`localhost`, or any IPv4/IPv6 loopback). This is a
+/// **test-only** accommodation: the
 /// integration test suite (`tests/integration/integration_test.rs`) spawns the
 /// real `caduceus` binary against a wiremock HTTP server, and
 /// configuring wiremock with a self-signed TLS cert is out of scope
@@ -195,11 +195,15 @@ pub fn validate_api_base(value: &str) -> Result<(), String> {
         return Err("api_base must not be empty".to_string());
     }
     let url = url::Url::parse(trimmed).map_err(|_| "api_base is not a valid URL".to_string())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("api_base must not contain userinfo".to_string());
+    }
     let host = url.host_str().unwrap_or("");
-    let is_loopback = match url.host_str() {
-        Some("localhost") => true,
-        Some(h) => h == "127.0.0.1" || h.starts_with("127."),
-        _ => false,
+    let is_loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        None => false,
     };
     if url.scheme() != "https" && !is_loopback {
         return Err("api_base scheme must be https".to_string());

@@ -738,3 +738,120 @@ fn create_cred_tmp_dir_open_failure_unlinks_mkdir_orphan() {
         "no orphaned cred-tmp/<ulid>/ after open failure: {leftovers:?}"
     );
 }
+
+const STRIPPED_GIT_ENV: &[&str] = &[
+    "CADUCEUS_LLM_API_KEY",
+    "CADUCEUS_WORKER_LLM_API_KEY",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GITHUB_TOKEN",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+];
+
+async fn git_child_var(runner: &GitRunner, name: &str) -> Option<String> {
+    let output = runner
+        .run_args_raw(
+            "env-probe",
+            [
+                "-c",
+                "alias.caduceus-printenv=!printenv",
+                "caduceus-printenv",
+                name,
+            ],
+        )
+        .await
+        .expect("git env probe completes");
+    if output.status != Some(0) {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// Ambient daemon secrets and git override variables must not
+/// reach git children: `build_command` clears the environment
+/// and re-applies only the documented allowlist.
+#[tokio::test]
+#[serial_test::serial]
+async fn git_children_do_not_inherit_non_allowlisted_env() {
+    let saved = snapshot_env(STRIPPED_GIT_ENV);
+    std::env::set_var("CADUCEUS_LLM_API_KEY", "llm-secret-canary");
+    std::env::set_var("CADUCEUS_WORKER_LLM_API_KEY", "worker-secret-canary");
+    std::env::set_var("GIT_CONFIG_COUNT", "1");
+    std::env::set_var("GIT_CONFIG_KEY_0", "caduceus.canary");
+    std::env::set_var("GIT_CONFIG_VALUE_0", "leaked-config");
+    std::env::set_var("GIT_SSH_COMMAND", "ssh -i /tmp/stolen-key");
+    std::env::set_var("GIT_PROXY_COMMAND", "proxy-canary");
+    std::env::set_var("GITHUB_TOKEN", "ghp_canary_token");
+    std::env::set_var("GIT_DIR", "/tmp/hostile-git-dir");
+    std::env::set_var("GIT_WORK_TREE", "/tmp/hostile-work-tree");
+
+    let root = tempdir("runner-env-clear");
+    let mut cfg = Config::test_defaults(&root);
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+
+    let mut leaked = Vec::new();
+    for name in [
+        "CADUCEUS_LLM_API_KEY",
+        "CADUCEUS_WORKER_LLM_API_KEY",
+        "GIT_CONFIG_COUNT",
+        "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
+        "GITHUB_TOKEN",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+    ] {
+        if let Some(value) = git_child_var(&runner, name).await {
+            leaked.push(format!("{name}={value}"));
+        }
+    }
+
+    let listed = runner
+        .run_args_raw("config-canary", ["config", "--get", "caduceus.canary"])
+        .await
+        .expect("git config --get completes");
+    restore_env(&saved);
+    assert!(
+        leaked.is_empty(),
+        "non-allowlisted env leaked into git child: {leaked:?}"
+    );
+    assert_ne!(
+        listed.status,
+        Some(0),
+        "ambient GIT_CONFIG_COUNT must not inject caduceus.canary"
+    );
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        !stdout.contains("leaked-config"),
+        "GIT_CONFIG_COUNT value leaked: {stdout}"
+    );
+}
+
+/// `extras` cannot re-introduce a `DENIED_INHERITED_VARS` name
+/// after `env_clear`.
+#[tokio::test]
+#[serial_test::serial]
+async fn extras_cannot_reintroduce_denied_inherited_vars() {
+    let saved = snapshot_env(&["GITHUB_TOKEN"]);
+    std::env::set_var("GITHUB_TOKEN", "ghp_extras_canary");
+
+    let root = tempdir("runner-extras-deny");
+    let mut cfg = Config::test_defaults(&root);
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::with_allowlist(&cfg, vec!["GITHUB_TOKEN".to_string()]);
+    let seen = git_child_var(&runner, "GITHUB_TOKEN").await;
+    restore_env(&saved);
+    assert!(
+        seen.is_none(),
+        "extras reintroduced GITHUB_TOKEN into git child: {seen:?}"
+    );
+}

@@ -244,12 +244,15 @@ pub fn reset_registry_refresh_throttle_for_tests() {
 /// Test seam: registry endpoint override via process env
 /// (`CADUCEUS_MODELS_DEV_URL`), so load/startup-leg tests
 /// can point the registry fetch at a wiremock and never
-/// touch the live catalog. Unset/blank = the public URL.
+/// touch the live catalog. Unset, blank, or invalid overrides
+/// fall back to the public URL. Valid overrides are HTTPS, or
+/// HTTP on a loopback/LAN host, and must not contain userinfo.
 pub fn registry_url() -> String {
     std::env::var("CADUCEUS_MODELS_DEV_URL")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+        .filter(|v| crate::llm::client::validate_gateway_base_url(v).is_ok())
         .unwrap_or_else(|| REGISTRY_URL.to_string())
 }
 
@@ -753,6 +756,11 @@ async fn read_capped(mut response: reqwest::Response, cap: u64) -> CaduceusResul
 /// never followed, bounded body, no retries (a refresh is
 /// best-effort and the previous cache stands on failure).
 pub async fn fetch_registry_index(url: &str, timeout: Duration) -> CaduceusResult<RegistryIndex> {
+    crate::llm::client::validate_gateway_base_url(url).map_err(|reason| {
+        CaduceusError::Other(format!(
+            "registry fetch: refusing unvalidated URL: {reason}"
+        ))
+    })?;
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(
             crate::github::client::http_helpers::CONNECT_TIMEOUT_SECONDS,

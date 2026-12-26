@@ -1762,3 +1762,52 @@ fn highest_tier_only_no_per_key_stacking_from_lower_tiers() {
     let (micro, _, _) = judge_response(Some(&prompt_usage(1_000_001)), Some(&card));
     assert_eq!(micro, 5_020_005);
 }
+
+// ---------- CADUCEUS_MODELS_DEV_URL validation ----------
+
+#[test]
+#[serial_test::serial]
+fn registry_url_accepts_loopback_http_override() {
+    let saved = std::env::var_os("CADUCEUS_MODELS_DEV_URL");
+    std::env::set_var("CADUCEUS_MODELS_DEV_URL", "http://127.0.0.1:9/api.json");
+    let url = caduceus::llm::registry::registry_url();
+    match saved {
+        Some(value) => std::env::set_var("CADUCEUS_MODELS_DEV_URL", value),
+        None => std::env::remove_var("CADUCEUS_MODELS_DEV_URL"),
+    }
+    assert_eq!(url, "http://127.0.0.1:9/api.json");
+}
+
+#[test]
+#[serial_test::serial]
+fn registry_url_rejects_unvalidated_override() {
+    let saved = std::env::var_os("CADUCEUS_MODELS_DEV_URL");
+    std::env::set_var("CADUCEUS_MODELS_DEV_URL", "http://evil.example/api.json");
+    let public_http = caduceus::llm::registry::registry_url();
+    std::env::set_var(
+        "CADUCEUS_MODELS_DEV_URL",
+        "https://user:pass@models.dev/api.json",
+    );
+    let userinfo = caduceus::llm::registry::registry_url();
+    match saved {
+        Some(value) => std::env::set_var("CADUCEUS_MODELS_DEV_URL", value),
+        None => std::env::remove_var("CADUCEUS_MODELS_DEV_URL"),
+    }
+    assert_eq!(public_http, caduceus::llm::registry::REGISTRY_URL);
+    assert_eq!(userinfo, caduceus::llm::registry::REGISTRY_URL);
+}
+
+#[tokio::test]
+async fn fetch_registry_index_refuses_unvalidated_url() {
+    let err = caduceus::llm::registry::fetch_registry_index(
+        "http://evil.example/api.json",
+        Duration::from_secs(1),
+    )
+    .await
+    .expect_err("unvalidated registry URL must be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unvalidated URL"),
+        "refusal must be explicit, got: {msg}"
+    );
+}
