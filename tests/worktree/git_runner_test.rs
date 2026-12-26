@@ -691,3 +691,50 @@ fn cred_files_anchor_to_validated_dir_after_parent_swap() {
         "nothing created under the swapped symlink target"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unlinkat_dir_checked_removes_empty_and_refuses_nonempty() {
+    use caduceus::worktree::git_runner::unlinkat_dir_checked_for_tests;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir("unlinkat-dir");
+    let parent = root.join("cred-tmp");
+    std::fs::create_dir_all(&parent).expect("seed parent");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).expect("parent mode");
+
+    let empty = parent.join("empty");
+    std::fs::create_dir(&empty).expect("seed empty dir");
+    unlinkat_dir_checked_for_tests(&parent, "empty").expect("empty dir removed");
+    assert!(!empty.exists(), "empty dir gone after unlinkat");
+
+    let full = parent.join("full");
+    std::fs::create_dir(&full).expect("seed non-empty dir");
+    std::fs::write(full.join("leftover"), b"x").expect("plant leftover");
+    assert!(
+        unlinkat_dir_checked_for_tests(&parent, "full").is_err(),
+        "non-empty dir must not be removed"
+    );
+    assert!(full.exists(), "non-empty dir remains after failed unlinkat");
+}
+
+#[cfg(unix)]
+#[test]
+fn create_cred_tmp_dir_open_failure_unlinks_mkdir_orphan() {
+    use caduceus::worktree::git_runner::create_cred_tmp_dir_open_fail_for_tests;
+
+    let root = tempdir("create-open-fail");
+    assert!(
+        create_cred_tmp_dir_open_fail_for_tests(&root).is_none(),
+        "forced post-mkdir open failure returns None"
+    );
+    let parent = root.join("cred-tmp");
+    let leftovers: Vec<_> = std::fs::read_dir(&parent)
+        .expect("cred-tmp parent exists after create attempt")
+        .flatten()
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no orphaned cred-tmp/<ulid>/ after open failure: {leftovers:?}"
+    );
+}

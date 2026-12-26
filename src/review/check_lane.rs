@@ -959,12 +959,20 @@ async fn supersede_running(
     }
 }
 
+/// Cap on distinct predecessor heads listed in one supersede pass.
+///
+/// History retains every force-pushed head, so without a cap
+/// GitHub list-call volume grows 1:1 with that count. Heads are
+/// newest-first; a pass lists at most this many newest heads,
+/// then still creates the successor. Older heads beyond the cap
+/// were superseded on earlier ticks.
+pub const MAX_PREDECESSOR_HEADS: usize = 32;
+
 /// Predecessor heads for supersession: every distinct head at a
 /// history generation below *generation* for this PR, greatest
 /// generation first (history retains the head key after the
-/// enqueue reset clears state fields). Every predecessor must be
-/// superseded before the successor POST: an older generation's
-/// live run would otherwise linger as Running on the PR.
+/// enqueue reset clears state fields). The supersede pass lists
+/// at most [`MAX_PREDECESSOR_HEADS`] of these newest heads.
 fn predecessor_heads(
     store: &ReviewStore,
     repository: &RepositoryId,
@@ -985,10 +993,12 @@ fn predecessor_heads(
     heads
 }
 
-/// Supersede-complete every predecessor head's live run(s)
-/// before our own POST. Returns false when the pass must abort
-/// (any retryable predecessor failure — the scan recomputes and
-/// retries; terminal classes log and proceed).
+/// Supersede-complete the newest predecessor heads' live run(s)
+/// before our own POST, listing at most [`MAX_PREDECESSOR_HEADS`].
+/// Returns false when the pass must abort (any retryable
+/// predecessor failure — the scan recomputes and retries;
+/// terminal classes log and proceed). A historical head count
+/// above the cap does not abort.
 #[allow(clippy::too_many_arguments)]
 async fn supersede_predecessor(
     client: &Client,
@@ -999,23 +1009,33 @@ async fn supersede_predecessor(
     own_head_sha: &str,
     generation: u64,
 ) -> bool {
-    for pred_head in predecessor_heads(store, repository, pr, generation) {
-        if pred_head.eq_ignore_ascii_case(own_head_sha) {
-            continue;
-        }
-        let owner = repository.owner.as_str();
-        let repo_name = repository.repo.as_str();
-        let conclusion = ConclusionMap::default().superseded_running;
-        let proceed_on = |class: CheckLaneErrorClass| {
-            matches!(
-                class,
-                CheckLaneErrorClass::Forbidden
-                    | CheckLaneErrorClass::Validation
-                    | CheckLaneErrorClass::NotFound
-            )
-        };
-        let proceed = match list_adopt(client, owner, repo_name, &pred_head, own_app_id(cfg)).await
-        {
+    let owner = repository.owner.as_str();
+    let repo_name = repository.repo.as_str();
+    let conclusion = ConclusionMap::default().superseded_running;
+    let app_id = own_app_id(cfg);
+    let proceed_on = |class: CheckLaneErrorClass| {
+        matches!(
+            class,
+            CheckLaneErrorClass::Forbidden
+                | CheckLaneErrorClass::Validation
+                | CheckLaneErrorClass::NotFound
+        )
+    };
+    let mut heads = predecessor_heads(store, repository, pr, generation);
+    heads.retain(|pred_head| !pred_head.eq_ignore_ascii_case(own_head_sha));
+    if heads.len() > MAX_PREDECESSOR_HEADS {
+        warn!(
+            target: "caduceus",
+            repo = repository.full_name(),
+            pr = pr,
+            cap = MAX_PREDECESSOR_HEADS,
+            heads = heads.len(),
+            "predecessor head count exceeds cap; truncating to newest heads"
+        );
+        heads.truncate(MAX_PREDECESSOR_HEADS);
+    }
+    for pred_head in heads {
+        let proceed = match list_adopt(client, owner, repo_name, &pred_head, app_id).await {
             Ok(AdoptOutcome::Absent) => true,
             Ok(AdoptOutcome::Adopted(detail)) => match detail.require_id() {
                 Ok(run_id) => {

@@ -1,5 +1,12 @@
+#[cfg(unix)]
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+
+#[cfg(unix)]
+thread_local! {
+    static FAIL_CRED_TMP_OPENAT: Cell<bool> = const { Cell::new(false) };
+}
 
 /// How an invocation gets its credential: seeded PAT, fresh
 /// provider token, or explicitly none (`Denied`: fail-closed
@@ -118,6 +125,9 @@ fn mkdirat_checked(dir_fd: &std::fs::File, name: &str, mode: u32) -> std::io::Re
 #[allow(unsafe_code)]
 fn openat_dir(dir_fd: &std::fs::File, name: &str) -> Option<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
+    if FAIL_CRED_TMP_OPENAT.with(Cell::get) {
+        return None;
+    }
     let cname = std::ffi::CString::new(name).ok()?;
     // SAFETY: both pointers are valid for the call.
     let fd = unsafe {
@@ -284,6 +294,38 @@ pub fn write_token_file_fd_for_tests(
 #[doc(hidden)]
 pub fn cred_tmp_parent_metadata_ok_for_tests(is_dir: bool, uid: u32, euid: u32, mode: u32) -> bool {
     cred_tmp_parent_metadata_ok(is_dir, uid, euid, mode)
+}
+
+/// Test seam: `unlinkat_dir_checked` against a caller-owned
+/// parent so empty vs non-empty removal is pinnable, including
+/// that `AT_REMOVEDIR` is still set (an empty dir would
+/// otherwise fail `EISDIR`).
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn unlinkat_dir_checked_for_tests(parent: &Path, name: &str) -> std::io::Result<()> {
+    let parent_fd = open_validated_parent_fd(parent).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "cred-tmp parent untrusted",
+        )
+    })?;
+    unlinkat_dir_checked(&parent_fd, name)
+}
+
+/// Test seam: force the post-`mkdirat` `openat_dir` step to
+/// fail so the unlinkat cleanup path is observable.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn create_cred_tmp_dir_open_fail_for_tests(root: &Path) -> Option<PathBuf> {
+    struct ResetOpenFail;
+    impl Drop for ResetOpenFail {
+        fn drop(&mut self) {
+            FAIL_CRED_TMP_OPENAT.with(|flag| flag.set(false));
+        }
+    }
+    FAIL_CRED_TMP_OPENAT.with(|flag| flag.set(true));
+    let _reset = ResetOpenFail;
+    create_cred_tmp_dir(root).map(|(path, _fd)| path)
 }
 
 /// Reap stale per-invocation credential dirs under
