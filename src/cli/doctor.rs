@@ -359,6 +359,9 @@ async fn run_canary(
     let mut canary_sandbox = sandbox.clone();
     canary_sandbox.image = image;
     canary_sandbox.pull_policy = caduceus::config::OciPullPolicy::IfMissing;
+    // Diagnostic canary must not inherit host secrets or sandbox egress.
+    canary_sandbox.pass_env.clear();
+    canary_sandbox.network = caduceus::config::SandboxNetwork::None;
     canary_config.sandbox = Some(canary_sandbox);
 
     let run_id = format!("doctor-canary-{}", uuid::Uuid::new_v4().simple());

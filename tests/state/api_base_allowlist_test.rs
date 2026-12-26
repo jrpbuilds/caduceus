@@ -119,3 +119,32 @@ fn error_does_not_contain_raw_value() {
         "error message leaks credential: {err}"
     );
 }
+
+#[test]
+fn accepts_loopback_http_ipv4_and_localhost() {
+    assert!(validate_api_base("http://127.0.0.1/").is_ok());
+    assert!(validate_api_base("http://localhost/").is_ok());
+    assert!(validate_api_base("http://[::1]/").is_ok());
+}
+
+#[test]
+fn rejects_loopback_prefix_dns_bypass() {
+    let err = validate_api_base("http://127.attacker.example/").unwrap_err();
+    assert!(
+        err.contains("scheme must be https"),
+        "127.attacker.example must not count as loopback, got: {err}"
+    );
+}
+
+#[test]
+fn rejects_api_base_userinfo() {
+    let err = validate_api_base("https://user:pass@api.github.com/").unwrap_err();
+    assert!(
+        err.contains("userinfo"),
+        "embedded credentials must be rejected, got: {err}"
+    );
+    assert!(
+        !err.contains("user:pass"),
+        "error message leaks userinfo: {err}"
+    );
+}

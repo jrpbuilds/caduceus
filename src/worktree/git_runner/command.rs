@@ -85,6 +85,9 @@ pub(crate) fn build_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Drop the daemon environment before re-applying the allowlist so
+    // secrets and git override vars cannot leak into the child.
+    command.env_clear();
     if let Some(c) = cwd {
         command.current_dir(c);
         // From cwd, so ambient GIT_DIR cannot redirect operations.
@@ -99,11 +102,13 @@ pub(crate) fn build_command(
     // inherited GIT_CONFIG_GLOBAL is operator intent (like PATH
     // or HOME) and is respected; only the implicit read is off.
     command.env("GIT_CONFIG_NOSYSTEM", "1");
-    if std::env::var_os("GIT_CONFIG_GLOBAL")
-        .map(|value| value.is_empty())
-        .unwrap_or(true)
-    {
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        Some(value) if !value.is_empty() => {
+            command.env("GIT_CONFIG_GLOBAL", value);
+        }
+        _ => {
+            command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        }
     }
     // Own process-group leader, so timeout/cancel can SIGKILL
     // the whole group. `process_group(0)` is the safe-API
@@ -116,11 +121,6 @@ pub(crate) fn build_command(
     // Git must fail loudly on a would-be prompt instead of
     // hanging; the daemon never presents credentials.
     command.env("GIT_TERMINAL_PROMPT", "0");
-    // Scrub credential vars before the allowlist: they must
-    // never reach git's credential subsystem.
-    for name in DENIED_INHERITED_VARS {
-        command.env_remove(name);
-    }
     // Allowlist on top of the empty default: keep only
     // whitelisted names (defaults are the documented baseline).
     for name in DEFAULT_INHERITED_ALLOWLIST {
@@ -128,10 +128,27 @@ pub(crate) fn build_command(
             command.env(name, value);
         }
     }
+    // LC_* besides LC_ALL still affect git's locale-sensitive output.
+    for (key, value) in std::env::vars_os() {
+        let Some(name) = key.to_str() else {
+            continue;
+        };
+        if name.starts_with("LC_") {
+            command.env(name, value);
+        }
+    }
     for name in extras {
+        if DENIED_INHERITED_VARS.contains(&name.as_str()) {
+            continue;
+        }
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
+    }
+    // Belt-and-suspenders: extras and LC_* must never restore a
+    // denied credential name after the allowlist is applied.
+    for name in DENIED_INHERITED_VARS {
+        command.env_remove(name);
     }
     (command, credential_files)
 }
