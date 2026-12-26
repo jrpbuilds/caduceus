@@ -125,14 +125,20 @@ contended tick exits `0` and the cadence gate paces the rest.
 
 ## RPM and deb
 
-RPM and deb packages (built from `packaging/`) install the binary, both
-units, the `caduceus` system user, config and environment skeletons, and
-a man page:
+RPM and deb packages from `packaging/` install the binary, units, system
+user, config skeletons, and a man page
+([packaging/README.md](../packaging/README.md)). Verify published files
+(`PUBKEY` is the release public key) before install:
 
-- RPM for Fedora/Rocky/RHEL, deb for Ubuntu LTS — spec, control files, and
-  the locked FHS layout are in [packaging/README.md](../packaging/README.md).
-- Removing a package never deletes `/var/lib/caduceus`; purge by hand after
-  stopping the service.
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+gpg --verify SHA256SUMS.asc SHA256SUMS
+gpg --verify caduceus_<version>_amd64.deb.asc caduceus_<version>_amd64.deb
+rpm --import PUBKEY
+rpm -K caduceus-<version>-1.*.rpm
+```
+
+Removing a package never deletes `/var/lib/caduceus`; purge by hand after stopping the service.
 
 ## Next steps
 
@@ -140,5 +146,4 @@ a man page:
    `sandbox:` for the OCI engine.
 2. Follow [operations.md](operations.md) for the run/status/doctor/gc loop
    and troubleshooting.
-3. Command and exit-code reference: [cli.md](cli.md). State repair:
-   [recovery.md](recovery.md).
+3. Command and exit-code reference: [cli.md](cli.md). State repair: [recovery.md](recovery.md).

@@ -1,0 +1,33 @@
+# EL9 builder for the glibc 2.34 package floor (RHEL 9 / Rocky 9).
+# Distro rustc on EL9 is older than Cargo.toml rust-version, so this image
+# pins the official Rust 1.97.0 standalone tarball to match that field.
+#
+# Base digest is the docker.io/rockylinux/rockylinux:9 OCI index
+# sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
+# (skopeo inspect, 2026-12-26). dnf packages come from that digest-pinned
+# rockylinux:9 base image. The Rust tarball SHA-256 is the official
+# static.rust-lang.org digest for rust-1.97.0-x86_64-unknown-linux-gnu.tar.xz
+# (fetched and verified 2026-12-26).
+FROM docker.io/rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
+
+RUN dnf -y install gcc gcc-c++ make git curl ca-certificates tar gzip xz binutils \
+    && dnf clean all
+
+ENV CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/bin:$PATH
+
+# Official standalone tarball; rustup is not used.
+ARG RUST_DIST=rust-1.97.0-x86_64-unknown-linux-gnu
+ARG RUST_SHA256=1cf17e4905b841d4c8e3f76467ac148d55fb3f54bf213c86f0d287a36471d904
+RUN curl --proto '=https' --tlsv1.2 -fsSLO \
+        "https://static.rust-lang.org/dist/${RUST_DIST}.tar.xz" \
+    && echo "${RUST_SHA256}  ${RUST_DIST}.tar.xz" | sha256sum -c - \
+    && tar -xJf "${RUST_DIST}.tar.xz" \
+    && "./${RUST_DIST}/install.sh" --prefix=/usr/local --without=rust-docs \
+    && rm -rf "${RUST_DIST}" "${RUST_DIST}.tar.xz" \
+    && mkdir -p "$CARGO_HOME" \
+    && rustc --version | grep -q '^rustc 1.97.0' \
+    && cargo --version | grep -q '^cargo 1.97.0' \
+    && chmod -R a+rX /usr/local "$CARGO_HOME"
+
+WORKDIR /src

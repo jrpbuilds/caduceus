@@ -12,6 +12,8 @@ set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 spec="$repo_root/packaging/rpm/caduceus.spec"
+builder="$repo_root/packaging/rpm/build-rpm.sh"
+signer="$repo_root/packaging/sign-packages.sh"
 binary="${CADUCEUS_PACKAGE_BINARY:-}"
 
 die() {
@@ -43,15 +45,20 @@ owner_of() {
 [ -n "$binary" ] || die "CADUCEUS_PACKAGE_BINARY is unset"
 [ -f "$binary" ] || die "binary not found: $binary"
 [ -f "$spec" ] || die "spec not found: $spec"
+[ -x "$builder" ] || die "rpm builder not executable: $builder"
+[ -x "$signer" ] || die "signer not executable: $signer"
 
 need_cmd rpmspec
 need_cmd rpmbuild
 need_cmd rpm
+need_cmd rpmsign
 need_cmd git
 need_cmd dnf
 need_cmd sed
 need_cmd tar
 need_cmd awk
+need_cmd gpg
+need_cmd install
 
 read_cargo_version() {
     awk '
@@ -103,24 +110,11 @@ mismatch_version="$(read_spec_version "$mismatch_spec")"
 [ "$mismatch_version" = "0.0.0" ] || die "negative test setup failed: rewritten spec Version is '$mismatch_version'"
 echo "mismatch correctly rejected: spec=$mismatch_version cargo=$cargo_version"
 
-echo "== stage sources =="
-if [ -n "${CADUCEUS_SOURCE_TGZ:-}" ]; then
-    [ -f "$CADUCEUS_SOURCE_TGZ" ] || die "CADUCEUS_SOURCE_TGZ not found: $CADUCEUS_SOURCE_TGZ"
-    cp "$CADUCEUS_SOURCE_TGZ" "$topdir/SOURCES/caduceus-${version}.tar.gz"
-else
-    git config --global --add safe.directory "$repo_root" || true
-    git -C "$repo_root" archive --format=tar.gz --prefix="caduceus-${version}/" HEAD \
-        > "$topdir/SOURCES/caduceus-${version}.tar.gz"
-fi
-install -m0755 "$binary" "$topdir/SOURCES/caduceus-${version}-x86_64-binary"
-
-echo "== rpmbuild =="
-rpmbuild -bb --define "_topdir $topdir" "$spec" 2>&1 | tee /tmp/caduceus-rpmbuild.log
-if grep -q 'source_date_epoch_from_changelog' /tmp/caduceus-rpmbuild.log; then
-    die "rpmbuild warned that %changelog has no entries for %source_date_epoch_from_changelog"
-fi
-rpm_path="$(find "$topdir/RPMS" -name "caduceus-${version}-*.rpm" -print -quit)"
-[ -n "$rpm_path" ] && [ -f "$rpm_path" ] || die "rpmbuild produced no caduceus RPM"
+echo "== build RPM via packaging/rpm/build-rpm.sh =="
+export RPMBUILD_TOPDIR="$topdir"
+rpm_path="$topdir/caduceus-${version}.rpm"
+"$builder" "$binary" "$version" "$rpm_path"
+[ -f "$rpm_path" ] || die "build-rpm.sh produced no caduceus RPM"
 assert_eq "$(rpm -qp --qf '%{VERSION}\n' "$rpm_path")" "$cargo_version" "built RPM Version vs Cargo.toml"
 assert_eq "$(rpm -qp --qf '%{PACKAGER}\n' "$rpm_path")" "Jake Paine <jrp.builds@proton.me>" "built RPM Packager"
 
@@ -215,11 +209,163 @@ grep -qE '%post.*scriptlet failed' /tmp/caduceus-rpm-failpost.log \
 rpm -e caduceus >/dev/null 2>&1 || true
 
 echo "== rebuild the good RPM after the negative cases =="
-rm -f "$topdir"/RPMS/*/caduceus-"${version}"-*.rpm
+rm -f "$topdir"/RPMS/*/caduceus-"${version}"-*.rpm "$rpm_path"
 install -m0755 "$binary" "$topdir/SOURCES/caduceus-${version}-x86_64-binary"
-rpmbuild -bb --define "_topdir $topdir" "$spec"
-rpm_path="$(find "$topdir/RPMS" -name "caduceus-${version}-*.rpm" -print -quit)"
-[ -n "$rpm_path" ] && [ -f "$rpm_path" ] || die "rebuild produced no caduceus RPM"
+"$builder" "$binary" "$version" "$rpm_path"
+[ -f "$rpm_path" ] || die "rebuild produced no caduceus RPM"
+
+echo "== fail-closed: unsigned local RPM fails rpm -K =="
+# Fedora 45 rpm -K exits nonzero for an unsigned package
+# ("digests SIGNATURES NOT OK"). dnf local install of that same
+# unsigned rpmbuild output is exercised later and must still succeed.
+if rpm -K "$rpm_path" >/tmp/caduceus-rpm-unsigned.log 2>&1; then
+    die "rpm -K accepted an unsigned RPM"
+fi
+grep -q 'SIGNATURES NOT OK' /tmp/caduceus-rpm-unsigned.log \
+    || die "unsigned rpm -K did not report SIGNATURES NOT OK: $(cat /tmp/caduceus-rpm-unsigned.log)"
+
+echo "== signing: ephemeral throwaway key =="
+gpg_home="$(mktemp -d "${TMPDIR:-/tmp}/caduceus-gnupg.XXXXXX")"
+export GNUPGHOME="$gpg_home"
+chmod 700 "$GNUPGHOME"
+printf '%s\n' 'pinentry-mode loopback' > "$GNUPGHOME/gpg.conf"
+printf '%s\n' 'allow-loopback-pinentry' > "$GNUPGHOME/gpg-agent.conf"
+cat > "$GNUPGHOME/keygen" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Jake Paine
+Name-Email: jrp.builds@proton.me
+Expire-Date: 1d
+%commit
+EOF
+gpg --batch --generate-key "$GNUPGHOME/keygen"
+gpg_fpr="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+[ -n "$gpg_fpr" ] || die "ephemeral GPG key generation produced no fingerprint"
+
+echo "== fail-closed: signing without CADUCEUS_GPG_KEY fails =="
+if env -u CADUCEUS_GPG_KEY "$signer" "$rpm_path" >/tmp/caduceus-rpm-nokey.log 2>&1; then
+    die "sign-packages.sh succeeded without CADUCEUS_GPG_KEY"
+fi
+
+echo "== sign RPM and verify with a temp rpm db =="
+signed_rpm="$topdir/caduceus-${version}-signed.rpm"
+cp "$rpm_path" "$signed_rpm"
+CADUCEUS_GPG_KEY="$gpg_fpr" "$signer" "$signed_rpm"
+pubkey="$topdir/caduceus-ci.asc"
+gpg --batch --export --armor "$gpg_fpr" > "$pubkey"
+rpmdb="$topdir/rpmdb"
+rm -rf "$rpmdb"
+mkdir -p "$rpmdb"
+rpm --dbpath "$rpmdb" --initdb
+rpm --dbpath "$rpmdb" --import "$pubkey"
+rpm --dbpath "$rpmdb" -K "$signed_rpm" | tee /tmp/caduceus-rpm-signed-k.log
+grep -q 'signatures OK' /tmp/caduceus-rpm-signed-k.log \
+    || die "signed RPM did not verify with rpm -K"
+
+echo "== fail-closed: tampered RPM fails rpm -K =="
+tampered_rpm="$topdir/caduceus-${version}-tampered.rpm"
+cp "$signed_rpm" "$tampered_rpm"
+# Byte 64 is still inside the 96-byte RPM lead; rpm 6 on Fedora 45 ignores
+# lead corruption. Flip the last payload byte so the digest check fails.
+tamper_off=$(( $(stat -c '%s' "$tampered_rpm") - 1 ))
+printf 'X' | dd of="$tampered_rpm" bs=1 seek="$tamper_off" conv=notrunc status=none
+if rpm --dbpath "$rpmdb" -K "$tampered_rpm" >/tmp/caduceus-rpm-tampered.log 2>&1; then
+    die "rpm -K accepted a tampered RPM"
+fi
+
+echo "== fail-closed: two secret keys in one GNUPGHOME =="
+# Unrelated key is generated first so a whole-keyring fingerprint pick
+# would sign with the wrong identity. Duplicate maintainer UIDs make
+# lookup by CADUCEUS_MAINTAINER ambiguous and must fail closed.
+two_key_home="$(mktemp -d "${TMPDIR:-/tmp}/caduceus-gnupg-two.XXXXXX")"
+export GNUPGHOME="$two_key_home"
+chmod 700 "$GNUPGHOME"
+printf '%s\n' 'pinentry-mode loopback' > "$GNUPGHOME/gpg.conf"
+printf '%s\n' 'allow-loopback-pinentry' > "$GNUPGHOME/gpg-agent.conf"
+cat > "$GNUPGHOME/keygen-unrelated" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Unrelated Signer
+Name-Email: unrelated@example.com
+Expire-Date: 1d
+%commit
+EOF
+cat > "$GNUPGHOME/keygen-maint" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Jake Paine
+Name-Email: jrp.builds@proton.me
+Expire-Date: 1d
+%commit
+EOF
+gpg --batch --generate-key "$GNUPGHOME/keygen-unrelated"
+gpg --batch --generate-key "$GNUPGHOME/keygen-maint"
+gpg --batch --generate-key "$GNUPGHOME/keygen-maint"
+if CADUCEUS_GPG_KEY='Jake Paine <jrp.builds@proton.me>' "$signer" "$rpm_path" \
+    >/tmp/caduceus-rpm-ambiguous.log 2>&1; then
+    die "sign-packages.sh accepted an ambiguous maintainer UID lookup"
+fi
+grep -q 'exactly one secret key' /tmp/caduceus-rpm-ambiguous.log \
+    || die "ambiguous lookup did not fail closed: $(cat /tmp/caduceus-rpm-ambiguous.log)"
+
+echo "== key-file import signs with the imported key fingerprint =="
+rm -rf "$two_key_home"
+two_key_home="$(mktemp -d "${TMPDIR:-/tmp}/caduceus-gnupg-two.XXXXXX")"
+export GNUPGHOME="$two_key_home"
+chmod 700 "$GNUPGHOME"
+printf '%s\n' 'pinentry-mode loopback' > "$GNUPGHOME/gpg.conf"
+printf '%s\n' 'allow-loopback-pinentry' > "$GNUPGHOME/gpg-agent.conf"
+cat > "$GNUPGHOME/keygen-unrelated" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Unrelated Signer
+Name-Email: unrelated@example.com
+Expire-Date: 1d
+%commit
+EOF
+cat > "$GNUPGHOME/keygen-maint" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Jake Paine
+Name-Email: jrp.builds@proton.me
+Expire-Date: 1d
+%commit
+EOF
+gpg --batch --generate-key "$GNUPGHOME/keygen-unrelated"
+gpg --batch --generate-key "$GNUPGHOME/keygen-maint"
+unrelated_fpr="$(gpg --batch --list-secret-keys --with-colons -- 'unrelated@example.com' | awk -F: '$1 == "fpr" { print $10; exit }')"
+maint_fpr="$(gpg --batch --list-secret-keys --with-colons -- 'jrp.builds@proton.me' | awk -F: '$1 == "fpr" { print $10; exit }')"
+first_fpr="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+[ -n "$unrelated_fpr" ] && [ -n "$maint_fpr" ] || die "two-key setup produced no fingerprints"
+[ "$first_fpr" = "$unrelated_fpr" ] || die "two-key keyring first fingerprint is not the unrelated key"
+maint_keyfile="$topdir/caduceus-maintainer.sec"
+gpg --batch --export-secret-keys --armor "$maint_fpr" > "$maint_keyfile"
+keyfile_rpm="$topdir/caduceus-${version}-keyfile.rpm"
+cp "$rpm_path" "$keyfile_rpm"
+CADUCEUS_GPG_KEY="$maint_keyfile" "$signer" "$keyfile_rpm"
+maint_pub="$topdir/caduceus-maint.asc"
+unrelated_pub="$topdir/caduceus-unrelated.asc"
+gpg --batch --export --armor "$maint_fpr" > "$maint_pub"
+gpg --batch --export --armor "$unrelated_fpr" > "$unrelated_pub"
+maint_db="$topdir/rpmdb-maint"
+unrelated_db="$topdir/rpmdb-unrelated"
+rm -rf "$maint_db" "$unrelated_db"
+mkdir -p "$maint_db" "$unrelated_db"
+rpm --dbpath "$maint_db" --initdb
+rpm --dbpath "$unrelated_db" --initdb
+rpm --dbpath "$maint_db" --import "$maint_pub"
+rpm --dbpath "$unrelated_db" --import "$unrelated_pub"
+rpm --dbpath "$maint_db" -K "$keyfile_rpm" | tee /tmp/caduceus-rpm-keyfile-k.log
+grep -q 'signatures OK' /tmp/caduceus-rpm-keyfile-k.log \
+    || die "key-file signature did not verify with the imported maintainer key"
+if rpm --dbpath "$unrelated_db" -K "$keyfile_rpm" >/tmp/caduceus-rpm-keyfile-wrong.log 2>&1; then
+    die "key-file import signed with the unrelated keyring fingerprint"
+fi
 
 echo "== install =="
 # Official Fedora container images set tsflags=nodocs, which would skip the

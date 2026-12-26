@@ -49,6 +49,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: validate packaging scripts
+        run: |
+          set -euo pipefail
+          test -f packaging/el9/Containerfile
+          bash -n packaging/el9/build-binary.sh
+          bash -n packaging/rpm/build-rpm.sh
+          bash -n packaging/sign-packages.sh
+          bash -n scripts/packaging-ci-rpm.sh
+          bash -n scripts/packaging-ci-deb.sh
       - name: compile glibc-floor stub
         run: |
           set -euo pipefail
@@ -60,9 +69,10 @@ jobs:
             "$ROCKY_IMAGE" \
             bash -lc '
               set -euo pipefail
-              dnf -y install gcc glibc-devel
+              dnf -y install gcc glibc-devel binutils
               gcc -O2 -o /out/caduceus /src/scripts/packaging-ci-stub.c
               test -x /out/caduceus
+              bash /src/packaging/el9/build-binary.sh --verify-only /out/caduceus
             '
       - name: parse, build, install, and smoke-test the RPM
         run: |
@@ -76,7 +86,12 @@ jobs:
             "$FEDORA_IMAGE" \
             bash -lc '
               set -euo pipefail
-              dnf -y install rpm-build systemd-rpm-macros binutils git gzip findutils tar
+              dnf -y install rpm-build rpm-sign systemd-rpm-macros binutils git gzip findutils tar gnupg2
+              bash packaging/el9/build-binary.sh --verify-only /pkg/caduceus
+              if bash packaging/el9/build-binary.sh --verify-only /usr/bin/ls; then
+                echo "error: --verify-only accepted Fedora /usr/bin/ls above the glibc 2.34 floor" >&2
+                exit 1
+              fi
               bash scripts/packaging-ci-rpm.sh
             '
 
@@ -89,6 +104,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: validate packaging scripts
+        run: |
+          set -euo pipefail
+          test -f packaging/el9/Containerfile
+          bash -n packaging/el9/build-binary.sh
+          bash -n packaging/rpm/build-rpm.sh
+          bash -n packaging/sign-packages.sh
+          bash -n scripts/packaging-ci-rpm.sh
+          bash -n scripts/packaging-ci-deb.sh
       - name: compile glibc-floor stub
         run: |
           set -euo pipefail
@@ -100,9 +124,10 @@ jobs:
             "$ROCKY_IMAGE" \
             bash -lc '
               set -euo pipefail
-              dnf -y install gcc glibc-devel
+              dnf -y install gcc glibc-devel binutils
               gcc -O2 -o /out/caduceus /src/scripts/packaging-ci-stub.c
               test -x /out/caduceus
+              bash /src/packaging/el9/build-binary.sh --verify-only /out/caduceus
             '
       - name: build, install, and smoke-test the deb
         run: |
@@ -118,6 +143,11 @@ jobs:
               set -euo pipefail
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
-              apt-get install -y -qq --no-install-recommends dpkg-dev binutils rpm
+              apt-get install -y -qq --no-install-recommends dpkg-dev binutils rpm gnupg
+              bash packaging/el9/build-binary.sh --verify-only /pkg/caduceus
+              if bash packaging/el9/build-binary.sh --verify-only /usr/bin/ls; then
+                echo "error: --verify-only accepted Ubuntu /usr/bin/ls above the glibc 2.34 floor" >&2
+                exit 1
+              fi
               bash scripts/packaging-ci-deb.sh
             '

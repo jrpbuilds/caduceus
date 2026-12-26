@@ -11,6 +11,7 @@ set -euo pipefail
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 builder="$repo_root/packaging/debian/build-deb.sh"
+signer="$repo_root/packaging/sign-packages.sh"
 binary="${CADUCEUS_PACKAGE_BINARY:-}"
 
 die() {
@@ -42,6 +43,7 @@ owner_of() {
 [ -n "$binary" ] || die "CADUCEUS_PACKAGE_BINARY is unset"
 [ -f "$binary" ] || die "binary not found: $binary"
 [ -x "$builder" ] || die "deb builder not executable: $builder"
+[ -x "$signer" ] || die "signer not executable: $signer"
 
 need_cmd dpkg-deb
 need_cmd dpkg
@@ -50,6 +52,8 @@ need_cmd readelf
 need_cmd rpmspec
 need_cmd sed
 need_cmd awk
+need_cmd gpg
+need_cmd sha256sum
 
 spec="$repo_root/packaging/rpm/caduceus.spec"
 [ -f "$spec" ] || die "spec not found: $spec"
@@ -104,6 +108,138 @@ echo "== build deb =="
 [ -f "$deb_path" ] || die "build-deb.sh produced no deb"
 assert_eq "$(dpkg-deb -f "$deb_path" Version)" "$version" "deb Version vs Cargo.toml"
 assert_eq "$(dpkg-deb -f "$deb_path" Version)" "$spec_version" "deb Version vs RPM spec Version"
+
+echo "== signing: ephemeral throwaway key =="
+gpg_home="$(mktemp -d "${TMPDIR:-/tmp}/caduceus-gnupg.XXXXXX")"
+export GNUPGHOME="$gpg_home"
+chmod 700 "$GNUPGHOME"
+printf '%s\n' 'pinentry-mode loopback' > "$GNUPGHOME/gpg.conf"
+printf '%s\n' 'allow-loopback-pinentry' > "$GNUPGHOME/gpg-agent.conf"
+cat > "$GNUPGHOME/keygen" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Jake Paine
+Name-Email: jrp.builds@proton.me
+Expire-Date: 1d
+%commit
+EOF
+gpg --batch --generate-key "$GNUPGHOME/keygen"
+gpg_fpr="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+[ -n "$gpg_fpr" ] || die "ephemeral GPG key generation produced no fingerprint"
+
+sums_path="$out_dir/SHA256SUMS"
+( cd "$out_dir" && sha256sum "$(basename -- "$deb_path")" > SHA256SUMS )
+
+echo "== fail-closed: signing without CADUCEUS_GPG_KEY fails =="
+if env -u CADUCEUS_GPG_KEY "$signer" "$deb_path" "$sums_path" >/tmp/caduceus-deb-nokey.log 2>&1; then
+    die "sign-packages.sh succeeded without CADUCEUS_GPG_KEY"
+fi
+
+echo "== sign deb and SHA256SUMS =="
+CADUCEUS_GPG_KEY="$gpg_fpr" "$signer" "$deb_path" "$sums_path"
+[ -f "${deb_path}.asc" ] || die "missing ${deb_path}.asc"
+[ -f "${sums_path}.asc" ] || die "missing ${sums_path}.asc"
+gpg --batch --verify "${deb_path}.asc" "$deb_path"
+gpg --batch --verify "${sums_path}.asc" "$sums_path"
+
+echo "== fail-closed: tampered deb fails gpg --verify =="
+tampered_deb="$out_dir/tampered.deb"
+cp "$deb_path" "$tampered_deb"
+printf 'X' | dd of="$tampered_deb" bs=1 seek=64 conv=notrunc status=none
+if gpg --batch --verify "${deb_path}.asc" "$tampered_deb" >/tmp/caduceus-deb-tampered.log 2>&1; then
+    die "gpg --verify accepted a tampered deb"
+fi
+
+echo "== fail-closed: tampered SHA256SUMS fails gpg --verify =="
+tampered_sums="$out_dir/SHA256SUMS.tampered"
+cp "$sums_path" "$tampered_sums"
+printf '\n# tampered\n' >> "$tampered_sums"
+if gpg --batch --verify "${sums_path}.asc" "$tampered_sums" >/tmp/caduceus-deb-tampered-sums.log 2>&1; then
+    die "gpg --verify accepted a tampered SHA256SUMS"
+fi
+
+echo "== fail-closed: two secret keys in one GNUPGHOME =="
+# Unrelated key is generated first so a whole-keyring fingerprint pick
+# would sign with the wrong identity. Duplicate maintainer UIDs make
+# lookup by CADUCEUS_MAINTAINER ambiguous and must fail closed.
+two_key_home="$(mktemp -d "${TMPDIR:-/tmp}/caduceus-gnupg-two.XXXXXX")"
+export GNUPGHOME="$two_key_home"
+chmod 700 "$GNUPGHOME"
+printf '%s\n' 'pinentry-mode loopback' > "$GNUPGHOME/gpg.conf"
+printf '%s\n' 'allow-loopback-pinentry' > "$GNUPGHOME/gpg-agent.conf"
+cat > "$GNUPGHOME/keygen-unrelated" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Unrelated Signer
+Name-Email: unrelated@example.com
+Expire-Date: 1d
+%commit
+EOF
+cat > "$GNUPGHOME/keygen-maint" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Jake Paine
+Name-Email: jrp.builds@proton.me
+Expire-Date: 1d
+%commit
+EOF
+gpg --batch --generate-key "$GNUPGHOME/keygen-unrelated"
+gpg --batch --generate-key "$GNUPGHOME/keygen-maint"
+gpg --batch --generate-key "$GNUPGHOME/keygen-maint"
+if CADUCEUS_GPG_KEY='Jake Paine <jrp.builds@proton.me>' "$signer" "$deb_path" \
+    >/tmp/caduceus-deb-ambiguous.log 2>&1; then
+    die "sign-packages.sh accepted an ambiguous maintainer UID lookup"
+fi
+grep -q 'exactly one secret key' /tmp/caduceus-deb-ambiguous.log \
+    || die "ambiguous lookup did not fail closed: $(cat /tmp/caduceus-deb-ambiguous.log)"
+
+echo "== key-file import signs with the imported key fingerprint =="
+rm -rf "$two_key_home"
+two_key_home="$(mktemp -d "${TMPDIR:-/tmp}/caduceus-gnupg-two.XXXXXX")"
+export GNUPGHOME="$two_key_home"
+chmod 700 "$GNUPGHOME"
+printf '%s\n' 'pinentry-mode loopback' > "$GNUPGHOME/gpg.conf"
+printf '%s\n' 'allow-loopback-pinentry' > "$GNUPGHOME/gpg-agent.conf"
+cat > "$GNUPGHOME/keygen-unrelated" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Unrelated Signer
+Name-Email: unrelated@example.com
+Expire-Date: 1d
+%commit
+EOF
+cat > "$GNUPGHOME/keygen-maint" <<'EOF'
+%no-protection
+Key-Type: RSA
+Key-Length: 3072
+Name-Real: Jake Paine
+Name-Email: jrp.builds@proton.me
+Expire-Date: 1d
+%commit
+EOF
+gpg --batch --generate-key "$GNUPGHOME/keygen-unrelated"
+gpg --batch --generate-key "$GNUPGHOME/keygen-maint"
+unrelated_fpr="$(gpg --batch --list-secret-keys --with-colons -- 'unrelated@example.com' | awk -F: '$1 == "fpr" { print $10; exit }')"
+maint_fpr="$(gpg --batch --list-secret-keys --with-colons -- 'jrp.builds@proton.me' | awk -F: '$1 == "fpr" { print $10; exit }')"
+first_fpr="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+[ -n "$unrelated_fpr" ] && [ -n "$maint_fpr" ] || die "two-key setup produced no fingerprints"
+[ "$first_fpr" = "$unrelated_fpr" ] || die "two-key keyring first fingerprint is not the unrelated key"
+maint_keyfile="$out_dir/caduceus-maintainer.sec"
+gpg --batch --export-secret-keys --armor "$maint_fpr" > "$maint_keyfile"
+keyfile_deb="$out_dir/caduceus-keyfile.deb"
+cp "$deb_path" "$keyfile_deb"
+CADUCEUS_GPG_KEY="$maint_keyfile" "$signer" "$keyfile_deb"
+[ -f "${keyfile_deb}.asc" ] || die "missing ${keyfile_deb}.asc"
+sig_fpr="$(gpg --batch --status-fd 1 --verify "${keyfile_deb}.asc" "$keyfile_deb" \
+    | awk '/VALIDSIG/ { print $3; exit }')"
+[ "$sig_fpr" = "$maint_fpr" ] \
+    || die "key-file import signed with $sig_fpr, want imported fingerprint $maint_fpr"
+[ "$sig_fpr" != "$unrelated_fpr" ] \
+    || die "key-file import signed with the unrelated keyring fingerprint"
 
 echo "== payload, modes, conffiles =="
 dpkg-deb -c "$deb_path" | tee /tmp/caduceus-deb-files.txt
