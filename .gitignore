@@ -30,6 +30,8 @@ planning/*/.progress.lock
 config.local.*
 .env
 .env.local
+CLAUDE.local.md
+.claude/
 
 # Caduceus runtime artefacts.
 #

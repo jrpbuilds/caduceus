@@ -1,4 +1,4 @@
-# OCI live certification (issue #252)
+# OCI live certification
 
 This page is the certification report for the live adversarial Docker
 suite and its CI gating model. It answers three questions: **what is
@@ -17,7 +17,7 @@ of hostile actions, or the daemon-side state that proves containment.
 "Pure" = no engine needed (runs on every CI leg); "Live" = a real
 Docker/Podman engine behind `CADUCEUS_RUN_ISOLATION_TESTS`.
 
-| # | Checklist item (issue #252) | Test | Kind |
+| # | Checklist item | Test | Kind |
 |---|---|---|---|
 | 1 | Cannot read host sentinel outside allowed mounts | `oci_isolation_live_test.rs::host_sentinel_unreachable_live` | Live |
 | 2 | Cannot access daemon state; cannot access other repositories | `oci_isolation_live_test.rs::daemon_state_and_other_repos_unreachable_live` | Live |
@@ -56,7 +56,7 @@ cause). The pure `missing_pass_env_aborts_pre_create` test proves the
 frozen I9 semantics — resolution aborts with a typed error before any
 `docker create`.
 
-## Security adversarial corpus (issue #324, DAR §11.3)
+## Security adversarial corpus
 
 The prompt-side of the review isolation posture is proven hermetically
 by an enumerated corpus of prompt-injection vectors:
@@ -174,11 +174,10 @@ PR-gate mitigation, not a coverage reduction).
   values are intentionally visible to the worker. The suite proves
   they do not **leak** to argv/logs/Debug/host-paths, not that they
   are hidden from the worker.
-- **Rootless Docker on GitHub runners is fragile** (issue #252
-  acknowledges runner support); it is a nightly + release leg. A
-  rootless-only regression can land on `main` before the nightly
-  catches it. Mitigation: the rootful PR gate covers the same
-  invariants; rootless divergence is limited to identity/userns
+- **Rootless Docker on GitHub runners is fragile;** it is a nightly
+  + release leg. A rootless-only regression can land on `main` before
+  the nightly catches it. Mitigation: the rootful PR gate covers the
+  same invariants; rootless divergence is limited to identity/userns
   mapping.
 - **Podman Tier-2 is nightly and a reduced set;** Podman-specific
   divergences outside the core contract are not caught until release

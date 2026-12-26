@@ -1,0 +1,77 @@
+name: Bug report
+description: Report a Caduceus daemon, CLI, or review defect.
+title: "[Bug]: "
+labels: ["type/bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for filing a bug. Search existing issues first.
+
+        Do **not** paste tokens, API keys, private keys, or unredacted
+        config, logs, or `caduceus status --json` output. Those artifacts
+        can contain secrets. Redact them before attaching anything. See
+        `docs/recovery.md` and `SECURITY.md`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction steps
+      description: Exact commands, config shape, and the smallest sequence that fails.
+      placeholder: |
+        1. caduceus doctor --config-check
+        2. caduceus run
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: caduceus --version
+      description: Paste the full version string.
+      placeholder: caduceus 3.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Review engine
+      description: Value of `review.engine` for the failing run.
+      options:
+        - in_process
+        - oci
+        - review disabled / not applicable
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and runtime
+      description: Distribution or macOS version, plus Docker or Podman if using `oci`.
+      placeholder: Fedora 43, in_process
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Config (redacted)
+      description: Relevant YAML with secrets removed. Never paste tokens or private keys.
+      render: yaml
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and status (redacted)
+      description: |
+        `caduceus status --json` and daemon log excerpts, with tokens and
+        secrets removed.
+      render: text
+    validations:
+      required: false

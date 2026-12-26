@@ -200,4 +200,26 @@ fn workflow_keeps_hardened_shape() {
         from = at + 1;
     }
     assert!(checkouts >= 2, "expected resolve and test checkouts");
+    assert!(
+        workflow.contains("types: [opened, synchronize, reopened, ready_for_review]"),
+        "trigger types must include ready_for_review so undrafted PRs run attribution"
+    );
+    for ignored in [
+        "'**.md'",
+        "'.github/ISSUE_TEMPLATE/**'",
+        "'CODE_OF_CONDUCT.md'",
+        "'LICENSE'",
+    ] {
+        assert!(
+            workflow.contains(ignored),
+            "missing docs/community paths-ignore entry: {ignored}"
+        );
+    }
+    assert_eq!(
+        workflow
+            .matches("github.event.pull_request.draft == false || github.event.action == 'ready_for_review'")
+            .count(),
+        3,
+        "all three jobs must carry the draft/ready_for_review guard"
+    );
 }

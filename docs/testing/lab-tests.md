@@ -129,7 +129,7 @@ practice:
 ### 3.1 Performing a live soak run (spending, opt-in)
 
 The soak runner is ignored by default and spends nothing; a live run
-requires Jake's per-gate GO and the live env (see the runner header):
+requires explicit maintainer sign-off per gate and the live env (see the runner header):
 
 ```bash
 CADUCEUS_LAB_SOAK_LIVE=1 CADUCEUS_LLM_BASE_URL=<v1 url> \

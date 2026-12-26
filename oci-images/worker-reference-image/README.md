@@ -1,5 +1,9 @@
 # caduceus-worker-reference image
 
+This image is a test contract fixture, not a production worker. Operators
+running `review.engine: oci` pin `ghcr.io/jrpbuilds/caduceus-worker` (see
+[../worker-image/README.md](../worker-image/README.md)).
+
 The minimal deterministic reference worker image for the Caduceus OCI
 worker contract. It proves the contract end to end — canonical
 `CADUCEUS_*` environment reading, `/workspace` access, schema-valid

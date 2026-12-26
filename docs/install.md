@@ -54,9 +54,10 @@ exits 0 without running a tick.
 `caduceus setup` writes a minimal non-secret skeleton at
 `~/.config/caduceus/config.yaml` (mode 0600), never overwrites an existing
 file, and refuses to run while `$CADUCEUS_CONFIG` is set. The skeleton is
-already flat 3.0 shape (no `caduceus:` wrapper) with a placeholder
-`sandbox:` block; for the default `in_process` review engine, replace
-that block with `watched_repos:` and `review:`:
+already flat 3.0 shape (no `caduceus:` wrapper) with an active
+`review: { engine: in_process }` block (`sandbox:` is commented out). Add
+`watched_repos:` if you are not using GitHub App auto-discovery, and export
+the `CADUCEUS_LLM_*` variables:
 
 ```yaml
 poll_interval_seconds: 120
