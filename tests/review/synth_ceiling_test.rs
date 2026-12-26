@@ -891,7 +891,7 @@ async fn synth_f9_scrub_only_change_is_accepted_scrubbed() {
             .as_ref()
             .expect("review")
             .summary
-            .contains("«redacted»"),
+            .contains("<redacted>"),
         "scrubbed replacement ships instead: {}",
         result.review.as_ref().expect("review").summary
     );

@@ -7,7 +7,8 @@
 //!   daemon-side tree listing to a blob OID — model text never
 //!   reaches a `<sha>:<path>` rev spec, and nothing is ever read
 //!   from the filesystem.
-//! - Secret files (`.env*` except `.env.example`) are denied in
+//! - Secret files (`is_secret_path`: `.env*` except documented
+//!   placeholders, plus key/credential filenames) are denied in
 //!   reads, listings, and search hits.
 //! - Every output is capped; truncation is reported, never
 //!   silent.

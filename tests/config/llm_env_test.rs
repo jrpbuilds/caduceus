@@ -195,6 +195,29 @@ fn scrub_and_logging_redact_llm_api_key() {
 }
 
 #[test]
+fn distinct_worker_llm_api_key_is_registered_and_scrubbed() {
+    let worker = "worker-distinct-canary-1083";
+    let env = RawEnv {
+        caduceus_worker_llm_api_key: Some(worker.to_string()),
+        caduceus_llm_api_key: Some("host-distinct-canary-1083".to_string()),
+        ..RawEnv::default()
+    };
+    let _ = LlmConfig::from_raw_env(&env);
+    let echoed = format!("gateway echoed {worker} and host-distinct-canary-1083");
+    let scrubbed = scrub(&echoed);
+    let logged = redact(&echoed);
+    assert!(
+        !scrubbed.contains(worker),
+        "worker key survived scrub: {scrubbed}"
+    );
+    assert!(
+        !logged.contains(worker),
+        "worker key survived logging redact: {logged}"
+    );
+    assert!(!scrub("CADUCEUS_WORKER_LLM_API_KEY=worker-distinct-canary-1083").contains(worker));
+}
+
+#[test]
 fn canonical_llm_env_vars_are_daemon_only() {
     assert_eq!(
         CANONICAL_LLM_ENV_VARS,

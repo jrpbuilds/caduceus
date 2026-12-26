@@ -156,7 +156,7 @@ fn table_row_and_details_block_render_together() {
         ),
         "details: {a}"
     );
-    assert!(a.contains("```\nlet password"), "evidence fence: {a}");
+    assert!(a.contains("```\nlet «redacted»"), "evidence fence: {a}");
     assert!(
         a.contains("**Remediation:**\n\nuse env"),
         "remediation: {a}"
@@ -1449,7 +1449,7 @@ body text
 `src/main.rs:12-12`
 
 ```
-let password = "hunter2";
+let «redacted»
 ```
 
 **Remediation:**
@@ -1496,7 +1496,7 @@ body text
 `src/main.rs:12-12`
 
 ```
-let password = "hunter2";
+let «redacted»
 ```
 
 **Remediation:**
@@ -1710,7 +1710,7 @@ fn w_f_a4_truncation_reserve_undisturbed() {
     let big_review = review(vec![huge_a, huge_b]);
     let full = full_meta();
     let body = render_sticky_comment_v3(&input(&big_review, Some(&full)));
-    assert_eq!(body.len(), 41_038, "truncation point unmoved");
+    assert_eq!(body.len(), 41_029, "truncation point unmoved");
     let tail = format!("{FOOTER_FULL}{}\n", marker_for_generation(1));
     assert!(
         body.ends_with(&tail),

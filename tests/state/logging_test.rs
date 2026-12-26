@@ -157,6 +157,33 @@ fn redact_handles_multiple_assignments_in_one_line() {
     assert_eq!(out.matches("<redacted>").count(), 2);
 }
 
+#[test]
+fn redact_matches_scrub_for_colon_json_and_token_shapes() {
+    use caduceus::error::scrub;
+    let cases = [
+        "GITHUB_TOKEN: ghp_colonsecretvalue",
+        r#""GITHUB_TOKEN": "ghp_jsonsecretvalue""#,
+        "CADUCEUS_WORKER_LLM_API_KEY=worker_secret_value",
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY=app_private_key_value",
+        "git stderr: remote: ghp_bareforeign token",
+        "clone https://user:s3cretpass@github.com/org/repo.git",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+    ];
+    for input in cases {
+        let logged = redact(input);
+        let scrubbed = scrub(input);
+        assert_eq!(logged, scrubbed, "logging::redact must delegate to scrub");
+        assert!(
+            logged.contains("<redacted>"),
+            "expected redaction for {input:?}, got {logged:?}"
+        );
+    }
+    assert!(!redact("GITHUB_TOKEN: ghp_colonsecretvalue").contains("ghp_colonsecretvalue"));
+    assert!(!redact(r#""GITHUB_TOKEN": "ghp_jsonsecretvalue""#).contains("ghp_jsonsecretvalue"));
+    assert!(!redact("token ghp_bareforeignxx").contains("ghp_bareforeignxx"));
+    assert!(!redact("https://user:s3cretpass@github.com/org/repo.git").contains("s3cretpass"));
+}
+
 // `init()` lifecycle — single global install.
 // The first serial test exercises the happy path; subsequent serial
 // tests assert the documented fast-fail behaviour.

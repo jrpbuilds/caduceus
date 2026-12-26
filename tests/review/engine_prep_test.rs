@@ -18,8 +18,52 @@ fn secret_paths_are_only_dotenv_except_example() {
     assert!(is_secret_path("app/.env.production"));
     assert!(!is_secret_path(".env.example"));
     assert!(!is_secret_path("app/.env.example"));
+    assert!(!is_secret_path(".env.sample"));
+    assert!(!is_secret_path("app/.env.template"));
     assert!(!is_secret_path("src/main.rs"));
     assert!(!is_secret_path("environment.rs"));
+}
+
+#[test]
+fn secret_paths_cover_key_and_credential_files() {
+    for path in [
+        "id_rsa",
+        "home/.ssh/id_ed25519",
+        "id_ecdsa",
+        "keys/id_dsa",
+        "certs/server.pem",
+        "tls/private.key",
+        "store.p12",
+        "store.pfx",
+        "store.jks",
+        "vault.kdbx",
+        "home/.aws/credentials",
+        ".aws/credentials",
+        "home/.gnupg/secring.gpg",
+        ".netrc",
+        ".git-credentials",
+        "home/.kube/config",
+        ".npmrc",
+        ".pypirc",
+        "home/.docker/config.json",
+        "gcp/service-account.json",
+        "gcp/service-account-prod.json",
+        "app/aws-credentials.json",
+        "secrets.yaml",
+        "config/secrets.yml",
+    ] {
+        assert!(is_secret_path(path), "expected secret path: {path}");
+    }
+    for path in [
+        "src/main.rs",
+        "id_rsa.pub",
+        "docs/credentials.md",
+        "environment.rs",
+        ".env.example",
+        "app/.env.sample",
+    ] {
+        assert!(!is_secret_path(path), "benign path blocked: {path}");
+    }
 }
 
 #[test]
