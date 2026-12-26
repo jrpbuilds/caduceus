@@ -942,6 +942,19 @@ fn usd_cache_read_optional_when_ceiling_unset() {
 }
 
 #[test]
+fn usd_missing_cache_read_rejected_when_show_spend() {
+    let err = load_usd(
+        "  show_spend: true\n  usd_rates:\n    \
+         deepseek-flash-latest: { input: \"0.30\", output: \"1.20\" }\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect_err("cache_read rate is required while spend is displayed");
+    let msg = format!("{err}");
+    assert!(msg.contains("cache_read"), "got: {msg}");
+}
+
+#[test]
 fn usd_missing_input_rate_rejected() {
     let err = load_usd(
         "  usd_ceiling: 1.50\n  usd_rates:\n    \

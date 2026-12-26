@@ -37,7 +37,7 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> CaduceusResult<u64> {
     let state_dir = &config.state_dir;
     let now = Utc::now();
-    let age_cutoff = now - chrono::Duration::days(older_than_days as i64);
+    let age_cutoff = gc_age_cutoff(now, older_than_days)?;
 
     // Step 1: collect the set of worktree paths that are
     // currently in use: a worktree is "in use" if any
@@ -547,6 +547,25 @@ pub async fn prune_legacy_registrations(config: &Config) {
             .await;
         }
     }
+}
+
+/// Cutoff instant for worktree GC. Rejects day counts that cannot
+/// be represented as a `chrono::Duration` so a large `u64` never
+/// wraps negative or panics.
+pub fn gc_age_cutoff(now: DateTime<Utc>, older_than_days: u64) -> CaduceusResult<DateTime<Utc>> {
+    let days = i64::try_from(older_than_days).map_err(|_| CaduceusError::Worktree {
+        context: "gc",
+        stderr: format!("older_than_days {older_than_days} is outside the supported range"),
+    })?;
+    let duration = chrono::Duration::try_days(days).ok_or_else(|| CaduceusError::Worktree {
+        context: "gc",
+        stderr: format!("older_than_days {older_than_days} is outside the supported range"),
+    })?;
+    now.checked_sub_signed(duration)
+        .ok_or_else(|| CaduceusError::Worktree {
+            context: "gc",
+            stderr: format!("older_than_days {older_than_days} is outside the supported range"),
+        })
 }
 
 /// mtime as a `DateTime<Utc>`, or `None` if it cannot be

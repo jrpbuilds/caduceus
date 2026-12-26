@@ -531,7 +531,7 @@ pub async fn gc_review_worktrees(
     Storage::new(cfg.repo_storage_root.clone()).validate_root()?;
 
     let now = Utc::now();
-    let age_cutoff = now - chrono::Duration::days(older_than_days as i64);
+    let age_cutoff = crate::worktree::gc_age_cutoff(now, older_than_days)?;
 
     let mut total_removed: u64 = 0;
     for repo in &cfg.watched_repos {
