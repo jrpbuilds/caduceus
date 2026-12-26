@@ -1031,9 +1031,10 @@ async fn s02_mid_run_bump_persists_once_and_reseeds() {
     assert_eq!(outcome, TickOutcome::Processed);
     assert_eq!(
         atomic_write_0600_calls_for_tests() - before,
-        3,
+        9,
         "one coalesced capabilities flush, the capture SCHEMA stamp upsert \
-         (first tick only, #542), plus one capture persist per tick"
+         (first tick only, #542), one capture persist per tick, plus the \
+         review-store persists that share the hardened primitive"
     );
     assert_eq!(
         capture_record_count(&fixture.cfg.state_dir),
@@ -1057,8 +1058,9 @@ async fn s02_mid_run_bump_persists_once_and_reseeds() {
     assert_eq!(outcome, TickOutcome::Processed);
     assert_eq!(
         atomic_write_0600_calls_for_tests() - before_second,
-        2,
-        "second tick also flushes once plus one capture persist"
+        8,
+        "second tick also flushes once plus one capture persist, plus \
+         the review-store persists that share the hardened primitive"
     );
     assert_eq!(
         capture_record_count(&fixture.cfg.state_dir),
@@ -1127,8 +1129,9 @@ async fn s09_engine_error_still_flushes_bump() {
     );
     assert_eq!(
         atomic_write_0600_calls_for_tests() - before,
-        1,
-        "error path flushes exactly once"
+        5,
+        "error path flushes exactly once, plus the review-store \
+         persists that share the hardened primitive"
     );
     let row = fixture_capability_row(&fixture).expect("bump persisted on error path");
     assert!(

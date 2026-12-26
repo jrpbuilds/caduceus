@@ -6,7 +6,7 @@
 //! legacy issue `claims/` directory.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
@@ -20,10 +20,10 @@ use super::{
     REVIEW_CLAIM_FILE_VERSION,
 };
 
-/// Directory under `<state_dir>/claims` where malformed/future-stamped
-/// claim files are quarantined. The reaper never silently deletes
-/// anything — corrupt claims are moved here and the queue file is left
-/// untouched.
+/// Directory under `<state_dir>/review-claims` where
+/// malformed/future-stamped claim files are quarantined. The reaper
+/// never silently deletes anything — corrupt claims are moved here
+/// and the queue file is left untouched.
 pub const CLAIMS_CORRUPT_DIRNAME: &str = "corrupt";
 
 /// A timestamp more than this many seconds in the future is
@@ -48,27 +48,59 @@ pub struct ReapReport {
     /// entries, or unlinked for residue phases). A sub-count
     /// of `count`.
     pub stale_reaped: u32,
-    /// Claim files moved into `claims/corrupt/`. A sub-count of
-    /// `count`.
+    /// Claim files moved into `review-claims/corrupt/`. A sub-count
+    /// of `count`.
     pub quarantined: u32,
 }
 
+/// Resolve the quarantine directory, creating it when missing.
+/// A symlinked or non-directory `corrupt` entry is refused: the
+/// artefact install must never follow a link out of the claims dir.
+fn ensure_corrupt_dir(claims_dir: &Path) -> CaduceusResult<PathBuf> {
+    let corrupt = claims_dir.join(CLAIMS_CORRUPT_DIRNAME);
+    let refuse = |stderr: String| CaduceusError::Queue {
+        context: "reap",
+        stderr,
+    };
+    match fs::symlink_metadata(&corrupt) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(refuse(format!(
+            "refusing to quarantine through symlinked corrupt dir: {}",
+            corrupt.display()
+        ))),
+        Ok(meta) if !meta.is_dir() => Err(refuse(format!(
+            "refusing to quarantine through non-directory corrupt entry: {}",
+            corrupt.display()
+        ))),
+        Ok(_) => Ok(corrupt),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&corrupt)
+                .map_err(|err| refuse(format!("create {}: {err}", corrupt.display())))?;
+            let meta = fs::symlink_metadata(&corrupt)
+                .map_err(|err| refuse(format!("stat {}: {err}", corrupt.display())))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(refuse(format!(
+                    "refusing to quarantine through symlinked corrupt dir: {}",
+                    corrupt.display()
+                )));
+            }
+            Ok(corrupt)
+        }
+        Err(err) => Err(refuse(format!("stat {}: {err}", corrupt.display()))),
+    }
+}
+
 /// Quarantine a malformed or future-stamped claim file by
-/// moving it into `<claims>/corrupt/`. The original bytes are
-/// preserved verbatim; the file name is suffixed with the
-/// current timestamp so a re-quarantine of the same path does
-/// not overwrite an existing artefact.
+/// moving it into `<review-claims>/corrupt/`. The original bytes are
+/// preserved verbatim; the file name is suffixed with the current
+/// timestamp so a re-quarantine of the same path does not overwrite
+/// an existing artefact.
 fn quarantine_claim(
     claims_dir: &Path,
     path: &Path,
     bytes: &[u8],
     reason: &str,
 ) -> CaduceusResult<()> {
-    let corrupt = claims_dir.join(CLAIMS_CORRUPT_DIRNAME);
-    fs::create_dir_all(&corrupt).map_err(|err| CaduceusError::Queue {
-        context: "reap",
-        stderr: format!("create {}: {err}", corrupt.display()),
-    })?;
+    let corrupt = ensure_corrupt_dir(claims_dir)?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%S%3fZ");
     let basename = path
         .file_name()
@@ -128,6 +160,7 @@ pub async fn reap_stale_review_claims(
 
     let age_cutoff = now - chrono::Duration::seconds(stale_run_hours.saturating_mul(3600) as i64);
     let future_cutoff = now + chrono::Duration::seconds(FUTURE_TIMESTAMP_TOLERANCE_SECS);
+    let mut stale: Vec<(PathBuf, ReviewClaimFileBody)> = Vec::new();
 
     for entry in entries {
         let entry = match entry {
@@ -185,39 +218,59 @@ pub async fn reap_stale_review_claims(
         let body: ReviewClaimFileBody = match serde_json::from_slice(&bytes) {
             Ok(b) => b,
             Err(err) => {
-                let _ = quarantine_claim(
+                match quarantine_claim(
                     &claims_dir,
                     &path,
                     &bytes,
                     &format!("malformed JSON: {err}"),
-                );
-                report.quarantined += 1;
-                report.count += 1;
-                report
-                    .errors
-                    .push(format!("malformed {} → quarantined: {err}", path.display()));
+                ) {
+                    Ok(()) => {
+                        report.quarantined += 1;
+                        report.count += 1;
+                        report
+                            .errors
+                            .push(format!("malformed {} → quarantined: {err}", path.display()));
+                    }
+                    Err(qerr) => {
+                        report.errors.push(format!(
+                            "malformed {} → not quarantined: {err} (quarantine: {qerr})",
+                            path.display()
+                        ));
+                    }
+                }
                 continue;
             }
         };
         if body.version != REVIEW_CLAIM_FILE_VERSION {
-            let _ = quarantine_claim(
+            match quarantine_claim(
                 &claims_dir,
                 &path,
                 &bytes,
                 &format!("unsupported claim version {}", body.version),
-            );
-            report.quarantined += 1;
-            report.count += 1;
-            report.errors.push(format!(
-                "version mismatch in {}: got {}, expected {}",
-                path.display(),
-                body.version,
-                REVIEW_CLAIM_FILE_VERSION
-            ));
+            ) {
+                Ok(()) => {
+                    report.quarantined += 1;
+                    report.count += 1;
+                    report.errors.push(format!(
+                        "version mismatch in {}: got {}, expected {}",
+                        path.display(),
+                        body.version,
+                        REVIEW_CLAIM_FILE_VERSION
+                    ));
+                }
+                Err(qerr) => {
+                    report.errors.push(format!(
+                        "version mismatch in {}: got {}, expected {} (not quarantined: {qerr})",
+                        path.display(),
+                        body.version,
+                        REVIEW_CLAIM_FILE_VERSION
+                    ));
+                }
+            }
             continue;
         }
         if body.started_at > future_cutoff {
-            let _ = quarantine_claim(
+            match quarantine_claim(
                 &claims_dir,
                 &path,
                 &bytes,
@@ -225,14 +278,24 @@ pub async fn reap_stale_review_claims(
                     "started_at {} is more than {FUTURE_TIMESTAMP_TOLERANCE_SECS}s in the future",
                     body.started_at
                 ),
-            );
-            report.quarantined += 1;
-            report.count += 1;
-            report.errors.push(format!(
-                "future started_at in {}: {}",
-                path.display(),
-                body.started_at
-            ));
+            ) {
+                Ok(()) => {
+                    report.quarantined += 1;
+                    report.count += 1;
+                    report.errors.push(format!(
+                        "future started_at in {}: {}",
+                        path.display(),
+                        body.started_at
+                    ));
+                }
+                Err(qerr) => {
+                    report.errors.push(format!(
+                        "future started_at in {}: {} (not quarantined: {qerr})",
+                        path.display(),
+                        body.started_at
+                    ));
+                }
+            }
             continue;
         }
         // Recent enough that the staleness rule does not
@@ -250,67 +313,98 @@ pub async fn reap_stale_review_claims(
             // has been running longer than the threshold.
             continue;
         }
-        // Stale. Reap.
-        match reap_one_stale_review_claim(&claims_dir, &path, &body, now).await {
-            Ok(()) => {
-                report.stale_reaped += 1;
-                report.count += 1;
-            }
-            Err(err) => {
-                report
-                    .errors
-                    .push(format!("stale reap failed for {}: {err}", path.display()));
-            }
-        }
+        stale.push((path, body));
+    }
+
+    if !stale.is_empty() {
+        reap_stale_claims_batch(state_dir, stale, now, &mut report);
     }
 
     Ok(report)
 }
 
-/// Reap a single stale review claim. The caller has already
-/// determined staleness; this is the per-file teardown. The queue
-/// revert mirrors the former issue reaper: an `InProgress` entry is
-/// returned to `Queued` with `next_attempt_at = now` and `attempts`
-/// untouched (no retry-budget burn). For any other phase the claim
-/// is just residue — it is unlinked and the phase is left alone.
-///
-/// No worktree teardown here (Decision 4): review
-/// worktrees are reclaimed by the step-3.5 `gc_review_worktrees`
-/// sweep, so the reaper stays `&Config`-free.
-async fn reap_one_stale_review_claim(
-    claims_dir: &Path,
-    claim_path: &Path,
-    body: &ReviewClaimFileBody,
+/// Reap every stale claim collected by one scan pass. The store is
+/// opened and the queue snapshot loaded once for the whole batch:
+/// `InProgress` entries are reverted in a single load/persist, and
+/// their claim files are unlinked only after that persist succeeds —
+/// a crash in between leaves stale claims whose entries are already
+/// `Queued`, which the next pass unlinks as residue without
+/// re-reverting. Orphaned claims (no entry) and claims for entries
+/// in any other phase are residue: unlinked with the phase left
+/// alone. No worktree teardown here: review worktrees are reclaimed
+/// by the step-3.5 `gc_review_worktrees` sweep, so the reaper stays
+/// `&Config`-free.
+fn reap_stale_claims_batch(
+    state_dir: &Path,
+    stale: Vec<(PathBuf, ReviewClaimFileBody)>,
     now: DateTime<Utc>,
-) -> CaduceusResult<()> {
-    // 1. Find the queue entry. If no entry exists, the claim is
-    //    orphaned — there is nothing to revert. Unlink the
-    //    claim and return.
-    let parent = claims_dir.parent().unwrap_or(claims_dir);
-    let store = ReviewStore::open(parent)?;
-    let snapshot = store.review_queue_snapshot()?;
-    let key = review_queue_key(&body.target);
-    let entry = match snapshot.entries.get(&key) {
-        Some(e) => e,
-        None => {
-            // Orphaned claim with no queue entry. Unlink and
-            // continue.
-            let _ = fs::remove_file(claim_path);
-            return Ok(());
+    report: &mut ReapReport,
+) {
+    let store = match ReviewStore::open(state_dir) {
+        Ok(store) => store,
+        Err(err) => {
+            for (path, _) in &stale {
+                report
+                    .errors
+                    .push(format!("stale reap failed for {}: {err}", path.display()));
+            }
+            return;
+        }
+    };
+    let snapshot = match store.review_queue_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            for (path, _) in &stale {
+                report
+                    .errors
+                    .push(format!("stale reap failed for {}: {err}", path.display()));
+            }
+            return;
         }
     };
 
-    // 2. Update the queue. If the entry is `InProgress`, return
-    //    to `Queued` without incrementing attempts. For any
-    //    other phase, leave the phase alone (the entry is
-    //    already durable) — the claim file is just residue.
-    if entry.phase == ReviewPhase::InProgress {
-        store.revert_stale_claim_for_reap(&key, &body.run_id, now)?;
+    let mut reverts: Vec<(String, String)> = Vec::new();
+    let mut revert_paths: Vec<PathBuf> = Vec::new();
+    let mut residue_paths: Vec<PathBuf> = Vec::new();
+    for (path, body) in stale {
+        let key = review_queue_key(&body.target);
+        match snapshot.entries.get(&key) {
+            Some(entry) if entry.phase == ReviewPhase::InProgress => {
+                reverts.push((key, body.run_id));
+                revert_paths.push(path);
+            }
+            _ => residue_paths.push(path),
+        }
     }
 
-    // 3. Unlink the claim file. The state is already durable
-    //    by this point; a final unlink failure surfaces as a
-    //    reaper warning, not a fatal error.
-    let _ = fs::remove_file(claim_path);
-    Ok(())
+    if reverts.is_empty() {
+        for path in residue_paths {
+            let _ = fs::remove_file(path);
+            report.stale_reaped += 1;
+            report.count += 1;
+        }
+        return;
+    }
+
+    match store.revert_stale_claims_for_reap(&reverts, now) {
+        Ok(()) => {
+            for path in revert_paths.into_iter().chain(residue_paths) {
+                let _ = fs::remove_file(path);
+                report.stale_reaped += 1;
+                report.count += 1;
+            }
+        }
+        Err(err) => {
+            for path in &revert_paths {
+                report
+                    .errors
+                    .push(format!("stale reap failed for {}: {err}", path.display()));
+            }
+            for path in residue_paths {
+                let _ = fs::remove_file(path);
+                report.stale_reaped += 1;
+                report.count += 1;
+            }
+        }
+    }
 }
