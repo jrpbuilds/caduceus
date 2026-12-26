@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use super::static_analysis::is_test_path;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::mirror::{BareMirror, DiffListingDegradation, DiffName, MAX_DIFF_NAMES_BYTES};
-use crate::review::{Category, ReviewResultV3, ReviewTarget, Severity};
+use crate::review::{
+    find_ascii_case_insensitive, Category, ReviewResultV3, ReviewTarget, Severity,
+};
 use crate::worktree::GitRunner;
 
 /// Per-file diff ceiling; a larger diff is skipped whole.
@@ -178,17 +180,6 @@ pub fn sort_changed_files_by_priority(files: &mut [ChangedFile]) {
             .then_with(|| path_priority_class(&a.path).cmp(&path_priority_class(&b.path)))
             .then_with(|| a.path.cmp(&b.path))
     });
-}
-
-// ASCII-case-insensitive search on the original bytes, so offsets
-// stay on char boundaries (a lowercased copy can change byte lengths).
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    h.windows(n.len())
-        .position(|window| window.eq_ignore_ascii_case(n))
 }
 
 // Path text safe for summary/sticky: neutralise control chars,

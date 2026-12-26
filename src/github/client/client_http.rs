@@ -1,7 +1,7 @@
 //! Conditional GET transport for [`Client`]: ETag caching, redirect
 //! walking, and the refresh-once 401 replay.
 
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{HeaderValue, AUTHORIZATION};
 use url::Url;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -9,9 +9,8 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 use super::cache::{cache_key, is_valid_etag, CacheEntry};
 use super::client_core::Client;
 use super::http_helpers::{
-    header_value, join_path, map_status_with_headers, read_bounded_body, same_origin, split_query,
-    BODY_TOO_LARGE_SENTINEL, GITHUB_API_VERSION_VALUE, MAX_BODY_BYTES, MAX_REDIRECTS,
-    USER_AGENT_PREFIX,
+    github_headers, header_value, map_status_with_headers, read_response_body, same_origin,
+    MAX_REDIRECTS,
 };
 use super::response::Response;
 
@@ -19,12 +18,7 @@ impl Client {
     /// Conditional GET of *url_path* joined onto `api_base`;
     /// successful bodies are cached and reused verbatim on 304.
     pub async fn get(&self, url_path: &str, accept: &str) -> CaduceusResult<Response> {
-        let (path_only, query) = split_query(url_path);
-        let mut url = self.base_url.clone();
-        join_path(&mut url, path_only)?;
-        if !query.is_empty() {
-            url.set_query(Some(query));
-        }
+        let url = self.url_from_api_path(url_path)?;
         self.get_url(&url, accept).await
     }
 
@@ -74,19 +68,7 @@ impl Client {
         let mut sent_bearer: Option<String> = None;
 
         while hop <= MAX_REDIRECTS {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                USER_AGENT,
-                header_value(&format!(
-                    "{USER_AGENT_PREFIX}/{}",
-                    env!("CARGO_PKG_VERSION")
-                )),
-            );
-            headers.insert(ACCEPT, header_value(accept));
-            headers.insert(
-                HeaderName::from_static("x-github-api-version"),
-                header_value(GITHUB_API_VERSION_VALUE),
-            );
+            let mut headers = github_headers(accept);
             if hop == 0 {
                 // Hop 0 only: redirect hops carry no credential.
                 if let Some(token) = &override_bearer {
@@ -143,16 +125,7 @@ impl Client {
             // consumes the response (it takes ownership).
             let headers_snapshot = response.headers().clone();
             last_headers = headers_snapshot.clone();
-            let body = match read_bounded_body(response).await {
-                Ok(bytes) => bytes,
-                Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => {
-                    return Err(CaduceusError::Other(format!(
-                        "response body exceeds {} bytes",
-                        MAX_BODY_BYTES
-                    )));
-                }
-                Err(err) => return Err(err),
-            };
+            let body = read_response_body(response).await?;
             last_body = Some(body.clone());
 
             match status {

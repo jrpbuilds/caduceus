@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::{
-    RepositoryId, ReviewTarget, MAX_REF_BYTES, MAX_REPO_COMPONENT_BYTES, MAX_RUN_ID_BYTES,
-    MAX_SHA_BYTES,
+    required_string, RepositoryId, ReviewTarget, MAX_REF_BYTES, MAX_REPO_COMPONENT_BYTES,
+    MAX_RUN_ID_BYTES, MAX_SHA_BYTES,
 };
 use crate::worktree::GitRunner;
 
@@ -424,24 +424,6 @@ fn review_worktree_path(
         .join(owner)
         .join(repo)
         .join(run_id))
-}
-
-/// Required string: non-empty and at most `max` bytes (same shape as
-/// `review::validate_review_target`'s helper; the review-module
-/// helpers are private so this is a local copy).
-fn required_string(scope: &str, field: &str, value: &str, max: usize) -> CaduceusResult<()> {
-    if value.is_empty() {
-        return Err(CaduceusError::Config(format!(
-            "{scope}: {field} must not be empty"
-        )));
-    }
-    if value.len() > max {
-        return Err(CaduceusError::Config(format!(
-            "{scope}: {field} exceeds limit of {max} bytes (got {})",
-            value.len()
-        )));
-    }
-    Ok(())
 }
 
 /// Cap validation for a [`ReviewWorktreeMetadata`] document.

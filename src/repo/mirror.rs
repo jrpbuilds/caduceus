@@ -359,21 +359,7 @@ impl BareMirror {
     /// Check whether a commit SHA is present in the mirror's object
     /// store. Uses `git cat-file -e <sha>^{commit}` (local, no network).
     async fn sha_present(&self, runner: &GitRunner, sha: &str) -> CaduceusResult<bool> {
-        let output = runner
-            .run_args(
-                "mirror-cat-file",
-                [
-                    "-C",
-                    &self.path.to_string_lossy(),
-                    "cat-file",
-                    "-e",
-                    "--",
-                    &format!("{sha}^{{commit}}"),
-                ],
-            )
-            .await?;
-        // cat-file -e exits 0 if the object exists, 1 if not.
-        Ok(output.status == Some(0))
+        repo_sha_present(runner, &self.path, "mirror-cat-file", sha, true).await
     }
 
     /// Compute the merge base of two SHAs inside the mirror:
@@ -391,29 +377,15 @@ impl BareMirror {
     ) -> CaduceusResult<String> {
         check_sha("mirror-merge-base", base_sha)?;
         check_sha("mirror-merge-base", head_sha)?;
-        let output = runner
-            .run_args(
-                "mirror-merge-base",
-                [
-                    "-C",
-                    &self.path.to_string_lossy(),
-                    "merge-base",
-                    "--",
-                    base_sha,
-                    head_sha,
-                ],
-            )
-            .await?;
-        if output.cancelled {
-            return Err(CaduceusError::Cancelled);
-        }
-        if output.timed_out || output.status != Some(0) {
-            return Err(CaduceusError::Git {
-                operation: "mirror-merge-base",
-                stderr: output.stderr,
-            });
-        }
-        Ok(output.stdout.trim().to_string())
+        repo_merge_base(
+            runner,
+            &self.path,
+            "mirror-merge-base",
+            base_sha,
+            head_sha,
+            true,
+        )
+        .await
     }
 
     /// List every blob in the tree at `sha` (`git ls-tree -r -z`).
@@ -897,4 +869,55 @@ pub fn parse_diff_names_output(
         }
     }
     (names, degradation)
+}
+
+/// Local `git cat-file -e <sha>^{commit}` presence check.
+/// *end_of_options* inserts `--` before the object argument.
+pub(super) async fn repo_sha_present(
+    runner: &GitRunner,
+    repo_path: &Path,
+    operation: &'static str,
+    sha: &str,
+    end_of_options: bool,
+) -> CaduceusResult<bool> {
+    let path = repo_path.to_string_lossy();
+    let object = format!("{sha}^{{commit}}");
+    let mut args = vec!["-C", path.as_ref(), "cat-file", "-e"];
+    if end_of_options {
+        args.push("--");
+    }
+    args.push(&object);
+    let output = runner.run_args(operation, args).await?;
+    // cat-file -e exits 0 if the object exists, 1 if not.
+    Ok(output.status == Some(0))
+}
+
+/// `git merge-base <base_sha> <head_sha>` inside *repo_path*.
+/// *end_of_options* inserts `--` before the two SHAs.
+pub(super) async fn repo_merge_base(
+    runner: &GitRunner,
+    repo_path: &Path,
+    operation: &'static str,
+    base_sha: &str,
+    head_sha: &str,
+    end_of_options: bool,
+) -> CaduceusResult<String> {
+    let path = repo_path.to_string_lossy();
+    let mut args = vec!["-C", path.as_ref(), "merge-base"];
+    if end_of_options {
+        args.push("--");
+    }
+    args.push(base_sha);
+    args.push(head_sha);
+    let output = runner.run_args(operation, args).await?;
+    if output.cancelled {
+        return Err(CaduceusError::Cancelled);
+    }
+    if output.timed_out || output.status != Some(0) {
+        return Err(CaduceusError::Git {
+            operation,
+            stderr: output.stderr,
+        });
+    }
+    Ok(output.stdout.trim().to_string())
 }

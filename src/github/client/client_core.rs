@@ -103,6 +103,16 @@ impl Client {
         &self.base_url
     }
 
+    pub(super) fn url_from_api_path(&self, url_path: &str) -> CaduceusResult<Url> {
+        let (path_only, query) = super::http_helpers::split_query(url_path);
+        let mut url = self.base_url.clone();
+        super::http_helpers::join_path(&mut url, path_only)?;
+        if !query.is_empty() {
+            url.set_query(Some(query));
+        }
+        Ok(url)
+    }
+
     pub fn timeout(&self) -> Duration {
         self.timeout
     }

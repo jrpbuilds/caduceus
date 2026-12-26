@@ -9,8 +9,11 @@ use std::sync::{Mutex, OnceLock};
 use serde::Deserialize;
 use url::Url;
 
+use crate::github::client::http_helpers::join_api_path as join_client_api_path;
 use crate::github::issue::COMMENTS_PER_PAGE;
-use crate::github::link_header::{last_url_from_link_header, next_url_from_link_header};
+use crate::github::link_header::{
+    last_url_from_link_header, next_url_from_link_header, synthesize_next_page_query,
+};
 use crate::github::{Client, Response, ACCEPT_VALUE};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
@@ -290,7 +293,7 @@ pub async fn find_sticky_comment_by_marker_for_identity(
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let path =
         format!("/repos/{owner}/{repo}/issues/{pr_number}/comments?per_page={COMMENTS_PER_PAGE}");
-    let first_url = join_api_path(client, &path);
+    let first_url = join_client_api_path(client.base_url(), &path);
     let first = fetch_marker_page(client, &first_url, hint.as_ref(), 1).await?;
     match target {
         MarkerTarget::Latest => {
@@ -418,8 +421,8 @@ async fn find_exact_marker_from_last_page(
     visited.insert(first_url.as_str().to_string());
     if let Some(last) = last_page_number(client, response) {
         for page in (2..=last).rev() {
-            let url = join_api_path(
-                client,
+            let url = join_client_api_path(
+                client.base_url(),
                 &format!(
                     "/repos/{owner}/{repo}/issues/{pr_number}/comments\
                      ?per_page={COMMENTS_PER_PAGE}&page={page}"
@@ -521,17 +524,6 @@ fn last_page_number(client: &Client, response: &Response) -> Option<u32> {
     Some(raw_last.min(MAX_MARKER_PAGES))
 }
 
-/// Join an API path (with optional query) onto the client's base URL.
-fn join_api_path(client: &Client, path: &str) -> Url {
-    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
-    let mut url = client.base_url().clone();
-    url.set_path(path_only);
-    if !query.is_empty() {
-        url.set_query(Some(query));
-    }
-    url
-}
-
 /// Parse the `Link: rel="next"` header and build the same-origin
 /// next page URL, synthesizing `page=N&per_page=…` when the
 /// header omits a query (mirrors `fetch_comments` so test
@@ -540,18 +532,8 @@ fn next_page_url(client: &Client, response: &Response, next_page_number: u32) ->
     use reqwest::header::LINK;
     let header = response.headers.get(LINK)?.to_str().ok()?;
     let next_url = next_url_from_link_header(header)?;
-    let parsed = if next_url.contains("page=") {
-        Url::parse(&next_url).ok()?
-    } else {
-        let (path, query) = next_url.split_once('?').unwrap_or((&next_url, ""));
-        let extra = format!("page={next_page_number}&per_page={COMMENTS_PER_PAGE}");
-        let combined = if query.is_empty() {
-            format!("{path}?{extra}")
-        } else {
-            format!("{path}?{query}&{extra}")
-        };
-        Url::parse(&combined).ok()?
-    };
+    let raw = synthesize_next_page_query(&next_url, next_page_number, COMMENTS_PER_PAGE);
+    let parsed = Url::parse(&raw).ok()?;
     if !same_origin(client.base_url(), &parsed) {
         tracing::warn!(
             next_url = %parsed,

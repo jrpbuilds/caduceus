@@ -71,6 +71,25 @@ pub fn last_url_from_link_header(header: &str) -> Option<String> {
     url_for_rel(header, "last")
 }
 
+/// Keep *next_url* when it already names a page; otherwise append
+/// `page=` / `per_page=` so fixtures that omit a query still paginate.
+pub(crate) fn synthesize_next_page_query(
+    next_url: &str,
+    next_page_number: u32,
+    per_page: u32,
+) -> String {
+    if next_url.contains("page=") {
+        return next_url.to_string();
+    }
+    let (path, query) = next_url.split_once('?').unwrap_or((next_url, ""));
+    let extra = format!("page={next_page_number}&per_page={per_page}");
+    if query.is_empty() {
+        format!("{path}?{extra}")
+    } else {
+        format!("{path}?{query}&{extra}")
+    }
+}
+
 /// Parse `Link: rel="next"` and require the URL to share `api_base`'s
 /// scheme, host, and effective port. `Ok(None)` means the last page.
 /// A cross-origin or unparseable next URL is a hard error so the hop

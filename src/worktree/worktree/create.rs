@@ -13,7 +13,7 @@ use tracing::info;
 use crate::github::issue::IssueKey;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::worktree::{GitRunner, RepositoryInfo};
+use crate::worktree::{run_id_problem, GitRunner, RepositoryInfo, RunIdProblem};
 
 use super::handle::{canonicalize_dir, Worktree};
 use super::preflight::{inspect_existing, remove_worktree_for_retry};
@@ -347,31 +347,21 @@ async fn create_locked(
 /// value flows safely into a path basename and a git branch
 /// suffix.
 fn validate_run_id(run_id: &str) -> CaduceusResult<()> {
-    if run_id.is_empty() {
-        return Err(CaduceusError::Worktree {
+    match run_id_problem(run_id) {
+        None => Ok(()),
+        Some(RunIdProblem::Empty) => Err(CaduceusError::Worktree {
             context: "create",
             stderr: "invalid run_id: empty".to_string(),
-        });
-    }
-    if run_id.len() > 64 {
-        return Err(CaduceusError::Worktree {
+        }),
+        Some(RunIdProblem::TooLong { len }) => Err(CaduceusError::Worktree {
             context: "create",
-            stderr: format!(
-                "invalid run_id: {} chars exceeds 64-char limit",
-                run_id.len()
-            ),
-        });
-    }
-    if !run_id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(CaduceusError::Worktree {
+            stderr: format!("invalid run_id: {len} chars exceeds 64-char limit"),
+        }),
+        Some(RunIdProblem::InvalidChars) => Err(CaduceusError::Worktree {
             context: "create",
             stderr: format!(
                 "invalid run_id {run_id:?}: only ASCII letters, digits, '-', and '_' are allowed"
             ),
-        });
+        }),
     }
-    Ok(())
 }

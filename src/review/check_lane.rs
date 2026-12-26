@@ -597,16 +597,6 @@ fn client_error_text(err: &CheckClientError) -> String {
     err.to_string()
 }
 
-fn conclusion_wire(conclusion: CheckConclusion) -> &'static str {
-    match conclusion {
-        CheckConclusion::Success => "success",
-        CheckConclusion::Failure => "failure",
-        CheckConclusion::Neutral => "neutral",
-        CheckConclusion::Cancelled => "cancelled",
-        CheckConclusion::TimedOut => "timed_out",
-    }
-}
-
 fn own_app_id(cfg: &Config) -> Option<u64> {
     cfg.github_app.as_ref().map(|app| app.app_id)
 }
@@ -1757,7 +1747,7 @@ async fn complete_running(
     match detail {
         Some(detail) if detail.status.as_deref() == Some("completed") => {
             let upstream = detail.conclusion.as_deref().unwrap_or("");
-            if upstream == conclusion_wire(conclusion) {
+            if upstream == conclusion.wire() {
                 // Crash-after-PATCH window: already completed as
                 // derived — persist locally, send nothing.
                 if persist_or_abort(
@@ -1931,7 +1921,7 @@ async fn patch_derived(
                     repo = repository.full_name(),
                     pr = pr,
                     run_id = run_id,
-                    conclusion = conclusion_wire(conclusion),
+                    conclusion = conclusion.wire(),
                     "check run completed"
                 );
             }

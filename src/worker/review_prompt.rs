@@ -336,7 +336,6 @@ fn push_instruction(out: &mut String, instruction: &str) {
 
 // ---------------------------------------------------------------------------
 // Untrusted sections (3-6) — escape → measure → truncate → fence
-// ---------------------------------------------------------------------------
 
 /// Head-truncate escaped text at a UTF-8 char boundary to `budget`
 /// bytes. Exactly-at-budget input is returned unchanged.

@@ -1,6 +1,6 @@
 //! HTTP helper functions and constants used by the GitHub API client.
 
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, RETRY_AFTER, USER_AGENT};
 use url::Url;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -34,6 +34,33 @@ pub const HTTP_CACHE_MAX_ENTRIES: usize = 512;
 pub const HTTP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) const BODY_TOO_LARGE_SENTINEL: &str = "caduceus::github::body_too_large";
+
+pub(crate) fn github_headers(accept: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        USER_AGENT,
+        header_value(&format!(
+            "{USER_AGENT_PREFIX}/{}",
+            env!("CARGO_PKG_VERSION")
+        )),
+    );
+    headers.insert(ACCEPT, header_value(accept));
+    headers.insert(
+        HeaderName::from_static("x-github-api-version"),
+        header_value(GITHUB_API_VERSION_VALUE),
+    );
+    headers
+}
+
+pub(crate) async fn read_response_body(response: reqwest::Response) -> CaduceusResult<Vec<u8>> {
+    match read_bounded_body(response).await {
+        Ok(bytes) => Ok(bytes),
+        Err(CaduceusError::Other(msg)) if msg == BODY_TOO_LARGE_SENTINEL => Err(
+            CaduceusError::Other(format!("response body exceeds {MAX_BODY_BYTES} bytes")),
+        ),
+        Err(err) => Err(err),
+    }
+}
 
 pub(crate) async fn read_bounded_body(response: reqwest::Response) -> CaduceusResult<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::new();
@@ -163,6 +190,19 @@ pub(crate) fn same_origin(base: &Url, candidate: &Url) -> bool {
     base.scheme() == candidate.scheme()
         && base.host_str() == candidate.host_str()
         && base.port_or_known_default() == candidate.port_or_known_default()
+}
+
+/// Join an API path (with optional query) onto *base* by replacing
+/// the path. Distinct from [`join_path`], which appends relative
+/// segments onto the existing base path.
+pub(crate) fn join_api_path(base: &Url, path: &str) -> Url {
+    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+    let mut url = base.clone();
+    url.set_path(path_only);
+    if !query.is_empty() {
+        url.set_query(Some(query));
+    }
+    url
 }
 
 pub(crate) fn join_path(base: &mut Url, path: &str) -> CaduceusResult<()> {

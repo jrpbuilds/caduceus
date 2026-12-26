@@ -63,8 +63,9 @@ use url::Url;
 use crate::daemon::orchestration::{Clock, SystemClock};
 use crate::daemon::tick::pr_surface::{self, PrListCache, RepoList};
 use crate::daemon::tick::review_discovery::prepare_review_target;
+use crate::github::client::http_helpers::join_api_path as join_client_api_path;
 use crate::github::issue::COMMENTS_PER_PAGE;
-use crate::github::link_header::next_url_from_link_header;
+use crate::github::link_header::{next_url_from_link_header, synthesize_next_page_query};
 use crate::github::pr::{fetch_pull_request, PullRequestDetail};
 use crate::github::{Client, Response, ACCEPT_VALUE};
 use crate::infra::config::Config;
@@ -323,7 +324,7 @@ pub(crate) async fn list_pr_comments(
     let path =
         format!("/repos/{owner}/{repo}/issues/{pr_number}/comments?per_page={COMMENTS_PER_PAGE}");
     let mut page = 0usize;
-    let mut url: Option<Url> = Some(join_api_path(client, &path));
+    let mut url: Option<Url> = Some(join_client_api_path(client.base_url(), &path));
     let mut all = Vec::new();
     while let Some(current) = url.take() {
         if page >= STICKY_MARKER_SEARCH_MAX_PAGES {
@@ -355,21 +356,10 @@ pub(crate) async fn list_pr_comments(
     Ok(all)
 }
 
-/// Join an API path (with optional query) onto the client's base URL.
-fn join_api_path(client: &Client, path: &str) -> Url {
-    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
-    let mut url = client.base_url().clone();
-    url.set_path(path_only);
-    if !query.is_empty() {
-        url.set_query(Some(query));
-    }
-    url
-}
-
 /// Parse the `Link: rel="next"` header and build the next page URL,
 /// synthesizing `page=N&per_page=…` when the header omits a query
 /// (mirrors `sticky_comment.rs`'s `next_page_url` so test fixtures
-/// stay simple).
+/// stay simple). Cross-origin or unparseable next URLs are errors.
 fn next_page_url(
     client: &Client,
     response: &Response,
@@ -383,17 +373,7 @@ fn next_page_url(
     let Some(next_url) = next_url_from_link_header(header) else {
         return Ok(None);
     };
-    let raw = if next_url.contains("page=") {
-        next_url
-    } else {
-        let (path, query) = next_url.split_once('?').unwrap_or((&next_url, ""));
-        let extra = format!("page={next_page_number}&per_page={COMMENTS_PER_PAGE}");
-        if query.is_empty() {
-            format!("{path}?{extra}")
-        } else {
-            format!("{path}?{query}&{extra}")
-        }
-    };
+    let raw = synthesize_next_page_query(&next_url, next_page_number, COMMENTS_PER_PAGE);
     same_origin_next_url(client.base_url(), &raw)
 }
 

@@ -45,18 +45,6 @@ const MAX_WRAPPED_MESSAGE_CHARS: usize = 512;
 
 pub use crate::review::{CheckConclusion, CheckLaneErrorClass};
 
-/// Exhaustive conclusion → wire-string translation. `skipped` is
-/// never emitted: skipped outcomes map to `neutral` in the A1a FSM.
-fn conclusion_wire(conclusion: CheckConclusion) -> &'static str {
-    match conclusion {
-        CheckConclusion::Success => "success",
-        CheckConclusion::Failure => "failure",
-        CheckConclusion::Neutral => "neutral",
-        CheckConclusion::Cancelled => "cancelled",
-        CheckConclusion::TimedOut => "timed_out",
-    }
-}
-
 /// Payload for completing a run. There is deliberately no
 /// `annotations` field — omission by construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -449,7 +437,7 @@ pub async fn complete_check_run(
     }
     let payload = serde_json::to_vec(&serde_json::json!({
         "status": "completed",
-        "conclusion": conclusion_wire(conclusion),
+        "conclusion": conclusion.wire(),
         "output": output_json,
     }))
     .map_err(|err| {

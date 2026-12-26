@@ -26,3 +26,5 @@ pub use crate::worktree::{
     create as create_worktree, find_main_clone, remove as remove_worktree, GitOutput, GitRunner,
     RepositoryInfo, Worktree, GIT_OUTPUT_BYTE_CAP,
 };
+
+pub(crate) use worktree::{run_id_problem, RunIdProblem};

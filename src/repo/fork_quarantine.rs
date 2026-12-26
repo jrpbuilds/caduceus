@@ -42,7 +42,7 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::{RepositoryId, ReviewTarget};
 use crate::worktree::GitRunner;
 
-use super::mirror::BareMirror;
+use super::mirror::{repo_merge_base, repo_sha_present, BareMirror};
 
 /// Directory name of the quarantine root under `state_dir`.
 pub const FORK_QUARANTINE_DIRNAME: &str = "fork-quarantine";
@@ -295,28 +295,15 @@ impl ForkQuarantine {
         base_sha: &str,
         head_sha: &str,
     ) -> CaduceusResult<String> {
-        let output = runner
-            .run_args(
-                "fork-quarantine-merge-base",
-                [
-                    "-C",
-                    &self.path.to_string_lossy(),
-                    "merge-base",
-                    base_sha,
-                    head_sha,
-                ],
-            )
-            .await?;
-        if output.cancelled {
-            return Err(CaduceusError::Cancelled);
-        }
-        if output.timed_out || output.status != Some(0) {
-            return Err(CaduceusError::Git {
-                operation: "fork-quarantine-merge-base",
-                stderr: output.stderr,
-            });
-        }
-        Ok(output.stdout.trim().to_string())
+        repo_merge_base(
+            runner,
+            &self.path,
+            "fork-quarantine-merge-base",
+            base_sha,
+            head_sha,
+            false,
+        )
+        .await
     }
 
     /// Present the quarantine clone as a [`BareMirror`] so the
@@ -504,19 +491,7 @@ impl ForkQuarantine {
 
     /// `git cat-file -e <sha>^{commit}` — local presence check.
     async fn sha_present(&self, runner: &GitRunner, sha: &str) -> CaduceusResult<bool> {
-        let output = runner
-            .run_args(
-                "fork-quarantine-cat-file",
-                [
-                    "-C",
-                    &self.path.to_string_lossy(),
-                    "cat-file",
-                    "-e",
-                    &format!("{sha}^{{commit}}"),
-                ],
-            )
-            .await?;
-        Ok(output.status == Some(0))
+        repo_sha_present(runner, &self.path, "fork-quarantine-cat-file", sha, false).await
     }
 
     fn write_marker(path: &Path, marker: &QuarantineMarker) -> CaduceusResult<()> {

@@ -3,7 +3,8 @@
 //! rendering, and token figures.
 
 use crate::review::{
-    category_wire_name, Finding, FindingV3, Review, ReviewV3, RunMetaV3, Severity,
+    category_wire_name, find_ascii_case_insensitive, Finding, FindingV3, Review, ReviewV3,
+    RunMetaV3, Severity,
 };
 
 use super::marker::REVIEW_MARKER_PREFIX;
@@ -85,23 +86,6 @@ pub(super) fn escape_table_cell(text: &str) -> String {
 /// the caduceus marker prefix and any `</details>` closer are
 /// broken with a zero-width space so finding text can neither
 /// fake a sticky marker nor close a details block early.
-/// ASCII-case-insensitive search returning a byte offset into
-/// `haystack` itself. Needles here are pure ASCII, and ASCII
-/// bytes never occur inside a multibyte UTF-8 sequence, so the
-/// returned offset (and offset + needle len) always land on
-/// char boundaries. Searching a `to_lowercase()` copy instead
-/// would be unsound: lowercasing can change byte lengths
-/// (e.g. U+212A → 'k'), shifting offsets into mid-char
-/// positions of the original (security round 3 audit).
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    h.windows(n.len())
-        .position(|window| window.eq_ignore_ascii_case(n))
-}
-
 pub(super) fn neutralise_model_text(text: &str) -> String {
     let marked = text.replace(REVIEW_MARKER_PREFIX, "<!--\u{200b}caduceus-auto-review");
     // Break every HTML-tag shape that could reshape the
