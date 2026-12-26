@@ -1450,18 +1450,26 @@ fn network_none_unreachable_live() {
 /// Unrestricted networking works (egress succeeds) AND is the
 /// engine's isolated bridge — never host networking.
 ///
-/// The probe target is `example.com` over plain HTTP (serves 200
-/// directly, no redirect): the assertion only needs egress through
-/// the bridge NAT, and must not depend on third-party TLS. The
-/// previous `http://1.1.1.1/` probe followed Cloudflare's
-/// redirect into TLS, which busybox wget rejected in CI
-/// (Dec 2026), reddening this required check deterministically.
+/// Egress is proven by any well-formed HTTP response line over
+/// plain HTTP (`HTTP/1.`/`HTTP/2`, any status — busybox wget
+/// exits non-zero on non-2xx and a redirect would drag it into
+/// TLS, so its exit code must never be the verdict), or, failing
+/// even that, by clean TCP connects. Neither path depends on a
+/// third party returning a particular status or on TLS.
 #[test]
 #[cfg_attr(not(env = "CADUCEUS_RUN_ISOLATION_TESTS"), ignore)]
 fn unrestricted_not_host_live() {
     let fx = live_fixture_with(
         GitShadowKind::File,
-        "wget -T 5 -O /dev/null http://example.com/ && echo EGRESS-OK; \
+        "probe=$(wget -S -T 5 -O /dev/null http://example.com/ 2>&1); \
+         printf '%s\\n' \"$probe\"; \
+         case \"$probe\" in \
+           *HTTP/1.*|*HTTP/2*) echo EGRESS-OK ;; \
+           *) if nc -w 5 example.com 80 </dev/null >/dev/null 2>&1 \
+                || nc -w 5 1.1.1.1 53 </dev/null >/dev/null 2>&1; then \
+                echo EGRESS-OK-TCP; \
+              fi ;; \
+         esac; \
          ip route 2>/dev/null | head -3; exit 0",
         |cfg| {
             cfg.sandbox.as_mut().expect("sandbox").network = SandboxNetwork::Unrestricted;
@@ -1482,9 +1490,11 @@ fn unrestricted_not_host_live() {
 
     let (code, logs) = run_container(&fx);
     assert_eq!(code, 0, "unrestricted egress must work; logs: {logs}");
+    // EGRESS-OK-TCP extends the EGRESS-OK stamp, so one check
+    // covers both probe outcomes (HTTP response line or TCP connect).
     assert!(
         logs.contains("EGRESS-OK"),
-        "unrestricted mode must reach the network; logs: {logs}"
+        "unrestricted mode must reach the network (HTTP response line or TCP connect); logs: {logs}"
     );
 }
 
