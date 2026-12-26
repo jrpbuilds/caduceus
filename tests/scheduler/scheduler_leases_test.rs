@@ -454,6 +454,72 @@ fn gc_expired_failure_is_error() {
     );
 }
 
+#[test]
+fn renew_refuses_expired_lease() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    ls.acquire("owner/repo#renew-exp", "holder-A", Duration::from_secs(60))
+        .expect("acquire");
+    force_lease_row(dir.path(), "owner/repo#renew-exp", 0, "held");
+
+    let result = ls.renew("owner/repo#renew-exp", "holder-A", Duration::from_secs(120));
+    assert!(
+        matches!(result, Err(CaduceusError::LeaseStale { context, .. }) if context == "renew"),
+        "expired lease must not renew, got {result:?}"
+    );
+
+    let conn = store::open_in(dir.path()).expect("reopen");
+    let expires_at: i64 = conn
+        .query_row(
+            "SELECT expires_at FROM leases WHERE issue_key = 'owner/repo#renew-exp'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read expires_at");
+    assert_eq!(expires_at, 0, "renew must not resurrect an expired lease");
+}
+
+#[test]
+fn verify_fencing_token_refuses_expired_lease() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    let lease = ls
+        .acquire("owner/repo#verify-exp", "holder-A", Duration::from_secs(60))
+        .expect("acquire");
+    force_lease_row(dir.path(), "owner/repo#verify-exp", 0, "held");
+
+    let result = ls.verify_fencing_token("owner/repo#verify-exp", "holder-A", lease.fencing_token);
+    assert!(
+        matches!(
+            result,
+            Err(CaduceusError::LeaseStale { context, .. }) if context == "verify_fencing_token"
+        ),
+        "expired lease must fail verify, got {result:?}"
+    );
+}
+
+#[test]
+fn verify_fencing_token_propagates_read_errors() {
+    let dir = temp_state_dir();
+    let ls = open_lease_store(dir.path());
+    {
+        let conn = store::open_in(dir.path()).expect("open to break schema");
+        conn.execute("DROP TABLE leases", [])
+            .expect("drop leases table");
+    }
+    let result = ls.verify_fencing_token("owner/repo#missing-table", "holder-A", 1);
+    match result {
+        Err(CaduceusError::LeaseStale { context, stderr }) => {
+            assert_eq!(context, "verify_fencing_token");
+            assert!(
+                !stderr.contains("no lease found"),
+                "SQLite read errors must propagate, not collapse to missing lease: {stderr}"
+            );
+        }
+        other => panic!("expected LeaseStale from read error, got {other:?}"),
+    }
+}
+
 /// Acquire must fail closed when the existing lease row cannot
 /// be decoded: a swallowed SELECT error used to fall through
 /// to the unconditional upsert and steal the lease. The row

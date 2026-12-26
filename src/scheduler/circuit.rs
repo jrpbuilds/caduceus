@@ -14,9 +14,11 @@
 //! * **Open** — the circuit is rejecting admissions. After a
 //!   configurable open interval it transitions to HalfOpen for a
 //!   single probe.
-//! * **HalfOpen** — exactly one probe admission is permitted. If
-//!   the probe succeeds the circuit resets to Closed; if it fails
-//!   the circuit returns to Open.
+//! * **HalfOpen** — exactly one probe admission is permitted. The
+//!   probe stays in flight until `record_probe_result` or until
+//!   [`HALF_OPEN_PROBE_SECONDS`] elapses (crash/abandon recovery).
+//!   If the probe succeeds the circuit resets to Closed; if it
+//!   fails the circuit returns to Open.
 //!
 //! # Backoff
 //!
@@ -27,10 +29,15 @@
 
 use std::str::FromStr;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::daemon::orchestration::Clock;
 use crate::infra::error::{CaduceusError, CaduceusResult};
+
+/// Seconds a half-open probe mark occupies the single-flight slot.
+/// 2× the default 3600s run timeout so a live probe cannot be
+/// restamped, while a crashed probe re-arms.
+pub const HALF_OPEN_PROBE_SECONDS: i64 = 7200;
 
 /// The state of a single circuit breaker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +254,29 @@ impl CircuitStore {
         Ok(())
     }
 
+    /// Claim the forced-probe slot only when no fresh mark is in
+    /// flight. Returns `true` when this caller won the stamp.
+    pub fn try_claim_forced_probe(
+        &self,
+        scope: &str,
+        scope_id: &str,
+        clock: &dyn Clock,
+        pending_seconds: i64,
+    ) -> CaduceusResult<bool> {
+        let now = clock.now_unix();
+        let stale_before = now.saturating_sub(pending_seconds);
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE circuit_state SET last_probe_at = ?1
+                 WHERE scope = ?2 AND scope_id = ?3
+                   AND (last_probe_at IS NULL OR last_probe_at <= ?4)",
+                params![now, scope, scope_id, stale_before],
+            )
+            .map_err(|e| CaduceusError::Other(format!("circuit forced-probe claim: {e}")))?;
+        Ok(affected == 1)
+    }
+
     /// Record an infrastructure failure for the given scope and
     /// scope_id. Returns the updated [`CircuitRecord`].
     ///
@@ -278,7 +308,7 @@ impl CircuitStore {
         .map_err(|e| CaduceusError::Other(format!("circuit upsert failure: {e}")))?;
 
         // Read back the current state.
-        let record = Self::read_record(&tx, scope, scope_id)?;
+        let record = Self::require_record(&tx, scope, scope_id)?;
 
         // Check threshold: if consecutive_failures >= threshold,
         // transition to Open.
@@ -294,7 +324,7 @@ impl CircuitStore {
         tx.commit()
             .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
 
-        Self::read_record(&self.conn, scope, scope_id)
+        Self::require_record(&self.conn, scope, scope_id)
     }
 
     /// Try to admit an entry for the given scope and scope_id.
@@ -312,80 +342,109 @@ impl CircuitStore {
         clock: &dyn Clock,
     ) -> CaduceusResult<AdmissionResult> {
         let now = clock.now_unix();
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| CaduceusError::Other(format!("circuit tx start: {e}")))?;
 
-        let record = match Self::read_record(&self.conn, scope, scope_id) {
-            Ok(r) => r,
-            Err(_) => return Ok(AdmissionResult::NoCircuit),
+        let Some(record) = Self::read_record(&tx, scope, scope_id)? else {
+            tx.commit()
+                .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
+            return Ok(AdmissionResult::NoCircuit);
         };
 
-        match record.state {
-            CircuitState::Closed => Ok(AdmissionResult::Admitted),
+        let result = match record.state {
+            CircuitState::Closed => AdmissionResult::Admitted,
             CircuitState::Open => {
                 let opened_at = record.opened_at.unwrap_or(now);
                 let open_interval = self.config.open_interval_seconds as i64;
                 let max_degraded = self.config.max_degraded_seconds as i64;
 
-                // Check max degraded age first.
                 if now >= opened_at + max_degraded {
-                    return Ok(AdmissionResult::MaxDegradedAgeExceeded);
-                }
-
-                if now >= opened_at + open_interval {
-                    // Transition to HalfOpen for a probe.
-                    let tx = self
-                        .conn
-                        .unchecked_transaction()
-                        .map_err(|e| CaduceusError::Other(format!("circuit tx start: {e}")))?;
-                    tx.execute(
-                        "UPDATE circuit_state SET state = 'half_open', last_probe_at = ?1
-                         WHERE scope = ?2 AND scope_id = ?3",
-                        params![now, scope, scope_id],
-                    )
-                    .map_err(|e| {
-                        CaduceusError::Other(format!("circuit half-open transition: {e}"))
-                    })?;
-                    tx.commit()
-                        .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
-                    Ok(AdmissionResult::Admitted)
+                    AdmissionResult::MaxDegradedAgeExceeded
+                } else if now >= opened_at + open_interval {
+                    let affected = tx
+                        .execute(
+                            "UPDATE circuit_state SET state = 'half_open', last_probe_at = ?1
+                             WHERE scope = ?2 AND scope_id = ?3 AND state = 'open'",
+                            params![now, scope, scope_id],
+                        )
+                        .map_err(|e| {
+                            CaduceusError::Other(format!("circuit half-open transition: {e}"))
+                        })?;
+                    if affected == 1 {
+                        AdmissionResult::Admitted
+                    } else {
+                        Self::lost_probe_race(&tx, scope, scope_id, now)?
+                    }
                 } else {
-                    let retry_after = opened_at + open_interval - now;
-                    Ok(AdmissionResult::CircuitOpen {
-                        retry_after,
+                    AdmissionResult::CircuitOpen {
+                        retry_after: opened_at + open_interval - now,
                         probe_in_flight: false,
-                    })
+                    }
                 }
             }
             CircuitState::HalfOpen => {
-                // Check if a probe is already in flight.
-                let record = Self::read_record(&self.conn, scope, scope_id)?;
-                // If the probe was recently set, treat as in-flight.
-                // We use a small window: if last_probe_at is within
-                // the last 5 seconds, consider it a probe in flight.
-                // This is a heuristic to prevent multiple concurrent
-                // probes on the same circuit.
                 if let Some(last_probe) = record.last_probe_at {
-                    if now - last_probe < 5 {
-                        return Ok(AdmissionResult::CircuitOpen {
-                            retry_after: 5 - (now - last_probe),
+                    let elapsed = now - last_probe;
+                    if elapsed < HALF_OPEN_PROBE_SECONDS {
+                        AdmissionResult::CircuitOpen {
+                            retry_after: HALF_OPEN_PROBE_SECONDS - elapsed,
                             probe_in_flight: true,
-                        });
+                        }
+                    } else {
+                        Self::claim_half_open_probe(&tx, scope, scope_id, now)?
                     }
+                } else {
+                    Self::claim_half_open_probe(&tx, scope, scope_id, now)?
                 }
-                // This IS the probe.
-                let tx = self
-                    .conn
-                    .unchecked_transaction()
-                    .map_err(|e| CaduceusError::Other(format!("circuit tx start: {e}")))?;
-                tx.execute(
-                    "UPDATE circuit_state SET last_probe_at = ?1
-                     WHERE scope = ?2 AND scope_id = ?3",
-                    params![now, scope, scope_id],
-                )
-                .map_err(|e| CaduceusError::Other(format!("circuit probe mark: {e}")))?;
-                tx.commit()
-                    .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
-                Ok(AdmissionResult::Admitted)
             }
+        };
+
+        tx.commit()
+            .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
+        Ok(result)
+    }
+
+    fn claim_half_open_probe(
+        tx: &rusqlite::Transaction<'_>,
+        scope: &str,
+        scope_id: &str,
+        now: i64,
+    ) -> CaduceusResult<AdmissionResult> {
+        let stale_before = now.saturating_sub(HALF_OPEN_PROBE_SECONDS);
+        let affected = tx
+            .execute(
+                "UPDATE circuit_state SET last_probe_at = ?1
+                 WHERE scope = ?2 AND scope_id = ?3 AND state = 'half_open'
+                   AND (last_probe_at IS NULL OR last_probe_at <= ?4)",
+                params![now, scope, scope_id, stale_before],
+            )
+            .map_err(|e| CaduceusError::Other(format!("circuit probe mark: {e}")))?;
+        if affected == 1 {
+            Ok(AdmissionResult::Admitted)
+        } else {
+            Self::lost_probe_race(tx, scope, scope_id, now)
+        }
+    }
+
+    fn lost_probe_race(
+        tx: &rusqlite::Transaction<'_>,
+        scope: &str,
+        scope_id: &str,
+        now: i64,
+    ) -> CaduceusResult<AdmissionResult> {
+        match Self::read_record(tx, scope, scope_id)? {
+            Some(record) if record.state == CircuitState::Closed => Ok(AdmissionResult::Admitted),
+            Some(record) => {
+                let retry_after = record
+                    .last_probe_at
+                    .map(|marked| (HALF_OPEN_PROBE_SECONDS - (now - marked)).max(0))
+                    .unwrap_or(HALF_OPEN_PROBE_SECONDS);
+                Ok(AdmissionResult::CircuitOpen {
+                    retry_after,
+                    probe_in_flight: record.state == CircuitState::HalfOpen,
+                })
+            }
+            None => Ok(AdmissionResult::NoCircuit),
         }
     }
 
@@ -472,13 +531,10 @@ impl CircuitStore {
         Ok(entries)
     }
 
-    /// Look up a single circuit record.
+    /// Look up a single circuit record. Missing rows are `Ok(None)`;
+    /// unreadable or corrupt rows fail closed.
     pub fn get_record(&self, scope: &str, scope_id: &str) -> CaduceusResult<Option<CircuitRecord>> {
-        let result = Self::read_record(&self.conn, scope, scope_id);
-        match result {
-            Ok(r) => Ok(Some(r)),
-            Err(_) => Ok(None),
-        }
+        Self::read_record(&self.conn, scope, scope_id)
     }
 
     /// Borrow the underlying connection (for testing).
@@ -486,12 +542,24 @@ impl CircuitStore {
         &self.conn
     }
 
-    fn read_record(
+    fn require_record(
         conn: &Connection,
         scope: &str,
         scope_id: &str,
     ) -> CaduceusResult<CircuitRecord> {
-        let record = conn
+        Self::read_record(conn, scope, scope_id)?.ok_or_else(|| {
+            CaduceusError::Other(format!(
+                "circuit row missing after write for {scope}:{scope_id}"
+            ))
+        })
+    }
+
+    fn read_record(
+        conn: &Connection,
+        scope: &str,
+        scope_id: &str,
+    ) -> CaduceusResult<Option<CircuitRecord>> {
+        let result = conn
             .query_row(
                 "SELECT scope, scope_id, state, consecutive_failures,
                         last_failure_at, opened_at, last_probe_at
@@ -514,7 +582,16 @@ impl CircuitStore {
                     })
                 },
             )
-            .map_err(|e| CaduceusError::Other(format!("circuit read record: {e}")))?;
-        Ok(record)
+            .optional()
+            .map_err(|e| {
+                tracing::error!(
+                    scope,
+                    scope_id,
+                    error = %e,
+                    "circuit record unreadable; failing closed"
+                );
+                CaduceusError::Other(format!("circuit read record: {e}"))
+            })?;
+        Ok(result)
     }
 }

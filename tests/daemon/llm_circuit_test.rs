@@ -9,8 +9,9 @@
 //! the D3 stage-indexing rule (indexed from threshold crossing).
 
 use caduceus::daemon::tick::llm_circuit::{
-    admit, observe_failure, observe_success, scope_id_for, stage_delay_seconds, LlmAdmission,
-    LLM_PROVIDER_SCOPE, MAX_DEGRADED_PROBE_FAILURES, PROBE_PENDING_SECONDS,
+    admit, admit_deferring_forced_probe_mark, observe_failure, observe_success, scope_id_for,
+    stage_delay_seconds, LlmAdmission, LLM_PROVIDER_SCOPE, MAX_DEGRADED_PROBE_FAILURES,
+    PROBE_PENDING_SECONDS,
 };
 use caduceus::llm::capabilities::normalise_origin;
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
@@ -493,5 +494,21 @@ fn probe_success_resets_count() {
     assert_eq!(
         admit(&store, &clock, &origin()).expect("admit"),
         LlmAdmission::Go { probing: false }
+    );
+}
+
+#[test]
+fn deferred_forced_probe_does_not_stamp_until_claimed() {
+    let (store, clock) = circuit_store();
+    seed_open(&store, &clock);
+    clock.advance(86_400);
+    assert_eq!(
+        admit_deferring_forced_probe_mark(&store, &clock, &origin()).expect("admit"),
+        LlmAdmission::Go { probing: true }
+    );
+    assert_eq!(
+        row(&store).last_probe_at,
+        None,
+        "deferred admit must not burn the forced-probe slot"
     );
 }

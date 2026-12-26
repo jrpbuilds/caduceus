@@ -103,20 +103,13 @@ pub(super) async fn dispatch_reviews(
             // 6.5a.2. Circuit-breaker probe (same shape as the issue
             //         arm, keyed on the repository full name).
             let repo_key = claimed.entry.target.repository.full_name();
-            let (repo_admit, provider_admit, llm_admission) = {
+            let (repo_admit, provider_admit) = {
                 let store = circuit_store.lock().map_err(|_| {
                     CaduceusError::Other("circuit mutex poisoned during review admit".into())
                 })?;
-                let llm_admission = match &llm_origin {
-                    Some(origin) => {
-                        Some(llm_circuit::admit(&store, services.clock.as_ref(), origin)?)
-                    }
-                    None => None,
-                };
                 (
                     store.try_admit("repository", &repo_key, services.clock.as_ref())?,
                     store.try_admit("provider", "github", services.clock.as_ref())?,
-                    llm_admission,
                 )
             };
 
@@ -162,7 +155,23 @@ pub(super) async fn dispatch_reviews(
             // scope_id, retry_after, probe_in_flight) instead of
             // hardcoded constants. After K consecutive failed
             // probes the claim sweeps to NeedsAttention instead
-            // of requeueing (slice 3, hybrid D4).
+            // of requeueing (slice 3, hybrid D4). Forced-probe
+            // marks are deferred until pool admission succeeds so
+            // a blocked repo/provider circuit or a saturated pool
+            // cannot burn the 2-hour slot.
+            let llm_admission = {
+                let store = circuit_store.lock().map_err(|_| {
+                    CaduceusError::Other("circuit mutex poisoned during review admit".into())
+                })?;
+                match &llm_origin {
+                    Some(origin) => Some(llm_circuit::admit_deferring_forced_probe_mark(
+                        &store,
+                        services.clock.as_ref(),
+                        origin,
+                    )?),
+                    None => None,
+                }
+            };
             let llm_probing = match &llm_admission {
                 None => false,
                 Some(llm_circuit::LlmAdmission::Go { probing }) => *probing,
@@ -288,6 +297,50 @@ pub(super) async fn dispatch_reviews(
                     continue 'review_dispatch;
                 }
             };
+
+            if let (true, Some(origin)) = (llm_probing, llm_origin.as_deref()) {
+                let claimed_slot = {
+                    let store = circuit_store.lock().map_err(|_| {
+                        CaduceusError::Other(
+                            "circuit mutex poisoned during forced-probe claim".into(),
+                        )
+                    })?;
+                    let row = store.get_record(llm_circuit::LLM_PROVIDER_SCOPE, origin)?;
+                    if row
+                        .as_ref()
+                        .is_some_and(|r| r.state == crate::scheduler::circuit::CircuitState::Open)
+                    {
+                        llm_circuit::claim_forced_probe(&store, services.clock.as_ref(), origin)?
+                    } else {
+                        true
+                    }
+                };
+                if !claimed_slot {
+                    drop(admit);
+                    let log_path = state_dir.join("processor.log");
+                    let mut guard = ReviewRunGuard::new(
+                        claimed.claim.clone(),
+                        Arc::clone(&review_store),
+                        log_path,
+                        claimed.entry.target.clone(),
+                        review_runner.clone(),
+                    );
+                    let err = CaduceusError::CircuitOpen {
+                        scope: llm_circuit::LLM_PROVIDER_SCOPE,
+                        scope_id: origin.to_string(),
+                        retry_after: llm_circuit::PROBE_PENDING_SECONDS,
+                        probe_in_flight: true,
+                    };
+                    let class = classify_error(&err);
+                    let outcome =
+                        handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
+                    let _ = outcome;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
+                }
+            }
 
             // 6.5a.4. Spawn `run_review_claim` into the SAME JoinSet.
             let log_path = state_dir.join("processor.log");

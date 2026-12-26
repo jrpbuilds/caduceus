@@ -436,3 +436,106 @@ async fn llm_circuit_exhausted_sweeps_claims_to_needs_attention() {
         "sweep spends zero LLM tokens; saw {paths:?}"
     );
 }
+
+fn seed_llm_max_degraded(state_dir: &std::path::Path, origin: &str) {
+    let conn = caduceus::state::store::open_in(state_dir).expect("state connection opens");
+    let store = caduceus::scheduler::circuit::CircuitStore::new(
+        conn,
+        caduceus::scheduler::circuit::CircuitConfig::test_defaults(),
+    );
+    for _ in 0..3 {
+        store
+            .record_failure("provider", origin, &SystemClock)
+            .expect("seed LLM failure");
+    }
+    store
+        .conn()
+        .execute(
+            "UPDATE circuit_state SET opened_at = opened_at - 86400
+             WHERE scope = 'provider' AND scope_id = ?1",
+            rusqlite::params![origin],
+        )
+        .expect("age LLM circuit to max degraded");
+}
+
+fn llm_last_probe_at(state_dir: &std::path::Path, origin: &str) -> Option<i64> {
+    let conn = caduceus::state::store::open_in(state_dir).expect("state connection opens");
+    conn.query_row(
+        "SELECT last_probe_at FROM circuit_state WHERE scope = 'provider' AND scope_id = ?1",
+        rusqlite::params![origin],
+        |row| row.get(0),
+    )
+    .expect("read LLM last_probe_at")
+}
+
+/// A repository circuit block must not stamp the LLM forced-probe
+/// mark: the claim never reached the provider gate.
+#[tokio::test]
+async fn repo_circuit_block_does_not_burn_llm_forced_probe() {
+    let base = tempdir("review-drain-llm-probe-repo-block");
+    let server = MockServer::start().await;
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
+    cfg.llm.base_url = Some(server.uri());
+    cfg.git_timeout_seconds = 30;
+    seed_review_entries(&cfg.state_dir, 1);
+
+    let origin = caduceus::daemon::tick::llm_circuit::scope_id_for(cfg.llm.base_url.as_deref())
+        .expect("fake LLM origin normalises");
+    seed_llm_max_degraded(&cfg.state_dir, &origin);
+    {
+        let conn = caduceus::state::store::open_in(&cfg.state_dir).expect("state connection opens");
+        let store = caduceus::scheduler::circuit::CircuitStore::new(
+            conn,
+            caduceus::scheduler::circuit::CircuitConfig::from_config(&cfg),
+        );
+        for _ in 0..3 {
+            store
+                .record_failure("repository", "owner/r", &SystemClock)
+                .expect("seed repo failure");
+        }
+    }
+
+    run_tick(cfg.clone(), &server, make_pool(&cfg))
+        .await
+        .expect("tick completes");
+
+    assert_eq!(
+        llm_last_probe_at(&cfg.state_dir, &origin),
+        None,
+        "repo-blocked claim must not consume the LLM forced-probe slot"
+    );
+}
+
+/// Pool saturation after a deferred LLM admit must leave the
+/// forced-probe slot free for a later successful admission.
+#[tokio::test]
+async fn pool_saturation_does_not_burn_llm_forced_probe() {
+    let base = tempdir("review-drain-llm-probe-pool");
+    let server = MockServer::start().await;
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
+    cfg.llm.base_url = Some(server.uri());
+    cfg.worker_parallelism = 1;
+    cfg.max_reviews_per_tick = 0;
+    cfg.git_timeout_seconds = 30;
+    seed_review_entries(&cfg.state_dir, 1);
+
+    let origin = caduceus::daemon::tick::llm_circuit::scope_id_for(cfg.llm.base_url.as_deref())
+        .expect("fake LLM origin normalises");
+    seed_llm_max_degraded(&cfg.state_dir, &origin);
+
+    let pool = make_pool(&cfg);
+    let _held_permit = pool
+        .admit("repo:owner/r", "owner/r")
+        .await
+        .expect("test holds the only permit");
+
+    run_tick(cfg.clone(), &server, pool)
+        .await
+        .expect("tick completes");
+
+    assert_eq!(
+        llm_last_probe_at(&cfg.state_dir, &origin),
+        None,
+        "pool-saturated claim must not consume the LLM forced-probe slot"
+    );
+}

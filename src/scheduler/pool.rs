@@ -12,7 +12,7 @@
 //! same-repo fan-out. [`Admission`] guards release every gate on drop.
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -97,6 +97,9 @@ impl std::fmt::Debug for Admission {
     }
 }
 
+type SharedLeaseStore = Arc<Mutex<LeaseStore>>;
+type LazyLeaseStore = Arc<Mutex<Option<SharedLeaseStore>>>;
+
 /// Gates are in-memory (reset on restart), except the optional lease
 /// store, which persists per-target exclusion across processes.
 pub struct Pool {
@@ -108,9 +111,10 @@ pub struct Pool {
     excl_map: RepoExclusionMap,
     draining: std::sync::Mutex<bool>,
     drain_config: DrainConfig,
-    /// Lazily opened on first admission (`OnceLock`) so idle ticks
-    /// never touch disk or create `state.db`.
-    lease_store: Option<Arc<OnceLock<Arc<Mutex<LeaseStore>>>>>,
+    /// Lazily opened on first admission so idle ticks never touch
+    /// disk or create `state.db`. Open failures stay uncached so a
+    /// later admit can retry instead of panicking the tick.
+    lease_store: Option<LazyLeaseStore>,
     lease_store_dir: Option<PathBuf>,
     worker_lease_ttl: Duration,
     /// `pid@start_unix_secs`: a recycled PID cannot collide with a stale lease.
@@ -151,7 +155,7 @@ impl Pool {
     /// ticks never create `state.db`. `worker_lease_ttl` bounds the
     /// leak if a worker panics before its `LeaseGuard` drops.
     pub fn with_lease_store_dir(mut self, state_dir: PathBuf, worker_lease_ttl: Duration) -> Self {
-        self.lease_store = Some(Arc::new(OnceLock::new()));
+        self.lease_store = Some(Arc::new(Mutex::new(None)));
         self.lease_store_dir = Some(state_dir);
         self.worker_lease_ttl = worker_lease_ttl;
         self
@@ -164,9 +168,7 @@ impl Pool {
         store: Arc<Mutex<LeaseStore>>,
         worker_lease_ttl: Duration,
     ) -> Self {
-        let cell = Arc::new(OnceLock::new());
-        let _ = cell.set(Arc::clone(&store));
-        self.lease_store = Some(cell);
+        self.lease_store = Some(Arc::new(Mutex::new(Some(store))));
         self.lease_store_dir = None;
         self.worker_lease_ttl = worker_lease_ttl;
         self
@@ -218,17 +220,7 @@ impl Pool {
             }
         }
 
-        let lease_guard = if let Some(store_cell) = &self.lease_store {
-            let store_arc = if let Some(dir) = &self.lease_store_dir {
-                store_cell.get_or_init(|| {
-                    let opened = LeaseStore::open(dir).expect("lease store open");
-                    Arc::new(Mutex::new(opened))
-                })
-            } else {
-                store_cell
-                    .get()
-                    .expect("lease store should be pre-seeded by with_lease_store")
-            };
+        let lease_guard = if let Some(store_arc) = self.lease_store_handle()? {
             let lease = {
                 let mut store = store_arc.lock().expect("lease store lock");
                 match store.acquire(issue_key, &self.worker_owner_id, self.worker_lease_ttl) {
@@ -243,7 +235,7 @@ impl Pool {
                 }
             };
             Some(LeaseGuard::new(
-                Arc::clone(store_arc),
+                Arc::clone(&store_arc),
                 lease.issue_key,
                 lease.owner_id,
                 lease.fencing_token,
@@ -384,5 +376,31 @@ impl Pool {
         let max = self.max_permits;
         let available = self.semaphore.available_permits() as u32;
         max.saturating_sub(available)
+    }
+
+    fn lease_store_handle(&self) -> Result<Option<Arc<Mutex<LeaseStore>>>, CaduceusError> {
+        let Some(cell) = &self.lease_store else {
+            return Ok(None);
+        };
+        let mut slot = cell.lock().map_err(|_| {
+            CaduceusError::Other("lease store slot poisoned during pool admit".into())
+        })?;
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let Some(dir) = &self.lease_store_dir else {
+            return Err(CaduceusError::Other(
+                "lease store should be pre-seeded by with_lease_store".into(),
+            ));
+        };
+        let opened = LeaseStore::open(dir)?;
+        let arc = Arc::new(Mutex::new(opened));
+        *slot = Some(Arc::clone(&arc));
+        Ok(Some(arc))
+    }
+
+    /// Exclusion keys currently retained (tests pin map bounding).
+    pub fn exclusion_len(&self) -> usize {
+        self.excl_map.len()
     }
 }
