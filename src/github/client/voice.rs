@@ -152,12 +152,5 @@ pub fn validate_comment(text: &str, cfg: &Config) -> Result<(), VoiceError> {
 /// a hard failure (no retry). Used by the finalization helpers
 /// when they receive a `VoiceError::Forbidden` or `VoiceError::TooLong`.
 pub fn terminal_from_voice(err: VoiceError) -> CaduceusError {
-    match err {
-        VoiceError::Forbidden { found } => {
-            CaduceusError::Other(format!("public-voice: forbidden term matched: {found:?}"))
-        }
-        VoiceError::TooLong { limit } => {
-            CaduceusError::Other(format!("public-voice: text exceeds limit of {limit} bytes"))
-        }
-    }
+    super_err_from_voice(err)
 }

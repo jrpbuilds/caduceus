@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::worktree::GitRunner;
+use crate::worktree::{run_id_problem, GitRunner, RunIdProblem};
 
 use super::mirror::BareMirror;
 
@@ -33,28 +33,21 @@ pub struct Worktree {
 /// non-empty; max 64 chars. Shared with `review_worktree` (one
 /// definition — the review path validates run ids with the same rule).
 pub(crate) fn validate_run_id(run_id: &str) -> CaduceusResult<()> {
-    if run_id.is_empty() {
-        return Err(CaduceusError::Worktree {
+    match run_id_problem(run_id) {
+        None => Ok(()),
+        Some(RunIdProblem::Empty) => Err(CaduceusError::Worktree {
             context: "repo-create",
             stderr: "run_id must not be empty".to_string(),
-        });
-    }
-    if run_id.len() > 64 {
-        return Err(CaduceusError::Worktree {
+        }),
+        Some(RunIdProblem::TooLong { len }) => Err(CaduceusError::Worktree {
             context: "repo-create",
-            stderr: format!("run_id length {} exceeds 64-char limit", run_id.len()),
-        });
-    }
-    if !run_id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(CaduceusError::Worktree {
+            stderr: format!("run_id length {len} exceeds 64-char limit"),
+        }),
+        Some(RunIdProblem::InvalidChars) => Err(CaduceusError::Worktree {
             context: "repo-create",
             stderr: format!("run_id {run_id:?} contains invalid characters"),
-        });
+        }),
     }
-    Ok(())
 }
 
 impl Worktree {

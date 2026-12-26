@@ -58,6 +58,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
+/// ASCII-case-insensitive search returning a byte offset into
+/// `haystack` itself. Needles here are pure ASCII, and ASCII
+/// bytes never occur inside a multibyte UTF-8 sequence, so the
+/// returned offset (and offset + needle len) always land on
+/// char boundaries. Searching a `to_lowercase()` copy instead
+/// would be unsound: lowercasing can change byte lengths
+/// (e.g. U+212A → 'k'), shifting offsets into mid-char
+/// positions of the original.
+pub(crate) fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|window| window.eq_ignore_ascii_case(n))
+}
+
 /// Schema version of the [`ReviewResult`] document. Bumped on any
 /// breaking change to the wire shape. The v1 parser
 /// ([`parse_review_result`]) rejects documents carrying any other
@@ -258,6 +275,20 @@ pub enum CheckConclusion {
     Neutral,
     Cancelled,
     TimedOut,
+}
+
+impl CheckConclusion {
+    /// GitHub Check Runs `conclusion` wire string. `skipped` is never
+    /// emitted: skipped outcomes map to `neutral` in the lane FSM.
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Neutral => "neutral",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        }
+    }
 }
 
 /// Check-lane error taxonomy (PR-A1a FSM input). `Retryable`
@@ -467,7 +498,12 @@ pub struct ReviewResult {
 // ---------------------------------------------------------------------------
 
 /// Required string: non-empty and at most `max` bytes.
-fn required_string(scope: &str, field: &str, value: &str, max: usize) -> CaduceusResult<()> {
+pub(crate) fn required_string(
+    scope: &str,
+    field: &str,
+    value: &str,
+    max: usize,
+) -> CaduceusResult<()> {
     if value.is_empty() {
         return Err(CaduceusError::Config(format!(
             "{scope}: {field} must not be empty"
