@@ -1,9 +1,8 @@
 //! Stale review-claim reaping: scans `<state_dir>/review-claims/`,
 //! quarantines malformed/future-stamped claim files into
 //! `review-claims/corrupt/`, and reverts `InProgress` review
-//! entries whose claim process is dead. Moved here from the issue
-//! queue reaper in P6-3b (#958); this pass never touches the
-//! legacy issue `claims/` directory.
+//! entries whose claim process is dead. This pass never touches
+//! the legacy issue `claims/` directory.
 
 use std::collections::HashSet;
 use std::fs;
@@ -125,16 +124,16 @@ fn quarantine_claim(
 /// Reap stale REVIEW claims and quarantine malformed/future-stamped
 /// ones. Review claim files live under
 /// `<state_dir>/review-claims/` — deliberately separate from the
-/// issue `claims/` dir — so the issue reaper never parses a review
-/// body as an issue body. The liveness rule is identical
+/// issue `claims/` dir, so the two claim domains never mix.
+/// The liveness rule is identical
 /// (`IDENTITY.is_alive` + [`process_start_identity`] match + age
 /// cutoff); the only divergences are the body type
 /// ([`ReviewClaimFileBody`]) and the queue lookup key
 /// (`review_queue_key(&target)`).
 ///
 /// The queue mutation is serialised by the review store's exclusive
-/// `review.lock` section, matching the issue reaper's `state.lock`
-/// discipline. Runs under the tick's `LeaderToken`.
+/// `review.lock` section, mirroring the metadata store's
+/// `state.lock` discipline. Runs under the tick's `LeaderToken`.
 pub async fn reap_stale_review_claims(
     state_dir: &Path,
     now: DateTime<Utc>,
@@ -173,7 +172,7 @@ pub async fn reap_stale_review_claims(
             }
         };
         let path = entry.path();
-        // Reject symlinks, exactly like the issue reaper — never
+        // Reject symlinks — never
         // follow a link out of the review claims dir.
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,

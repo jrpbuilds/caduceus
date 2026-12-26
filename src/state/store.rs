@@ -8,7 +8,7 @@
 //!
 //! - `schema_version` — single-row version table (envelope check).
 //! - `queue_entries` / `claims` — issue-queue tables, dropped
-//!   in v13 (P6-3b, #958).
+//!   in v13.
 //! - `state_meta` — arbitrary key-value metadata (replaces
 //!   `state_meta.json`).
 //! - `checkpoints` — durable finalization checkpoints per run.
@@ -117,7 +117,7 @@ use crate::infra::error::{store_version_guidance, CaduceusError, CaduceusResult}
 ///
 /// ## v12
 ///
-/// - `review_state` gains the nine PR-A1a check-lane columns
+/// - `review_state` gains the nine check-lane columns
 ///   (`check_state` … `check_next_attempt_at`): the pure
 ///   check-lifecycle FSM state, additive `#[serde(default)]` +
 ///   skip-at-default on the JSON side (envelope stays 1, v9/v11
@@ -128,13 +128,13 @@ use crate::infra::error::{store_version_guidance, CaduceusError, CaduceusResult}
 ///
 /// ## v13
 ///
-/// - P6-3b (#958) drops the issue-queue tables `queue_entries`
+/// - v13 drops the issue-queue tables `queue_entries`
 ///   and `claims`. `claims` carries the FK into `queue_entries`,
 ///   so it drops first. The v12→v13 step is unconditional:
 ///   every pre-v13 store carries both tables (created by
 ///   `apply_schema` at v1), and `DROP TABLE IF EXISTS` keeps it
-///   idempotent. This is the Phase 6 point of no return: a
-///   pre-P6-3b binary refuses a v13 store with
+///   idempotent. This is a point of no return: a
+///   pre-v13 binary refuses a v13 store with
 ///   `StoreVersionUnsupported` (higher-version rejection), so
 ///   rollback across the bump is closed.
 pub const SCHEMA_VERSION: i64 = 13;
@@ -367,7 +367,7 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
             // SCHEMA_VERSION. A step fires iff the store's current
             // version equals the step's `from`; one transaction + one
             // schema_version row write per step keeps the chain
-            // idempotent and crash-resumable (D2).
+            // idempotent and crash-resumable.
             let mut current = existing_version;
             for step in SQLITE_MIGRATIONS {
                 if current == STALE_SCHEMA_VERSION && step.from == STALE_SCHEMA_VERSION + 1 {
@@ -819,7 +819,7 @@ fn m_v10_v11(tx: &Transaction) -> CaduceusResult<()> {
     Ok(())
 }
 
-/// Migrate from schema v11 to v12: add the nine PR-A1a check-lane
+/// Migrate from schema v11 to v12: add the nine check-lane
 /// columns to `review_state`. CONDITIONAL like `m_v10_v11`: a
 /// pre-v8 store reaches this step before `apply_schema` has
 /// created `review_state`, so the step is a no-op when the table
@@ -873,7 +873,7 @@ fn m_v11_v12(tx: &Transaction) -> CaduceusResult<()> {
 }
 
 /// Migrate from schema v12 to v13: drop the issue-queue tables
-/// `claims` and `queue_entries` (P6-3b, #958). `claims` carries
+/// `claims` and `queue_entries`. `claims` carries
 /// the FK into `queue_entries`, so it drops first. Unconditional
 /// and idempotent (`IF EXISTS`): every pre-v13 store has both
 /// tables from `apply_schema` at v1.

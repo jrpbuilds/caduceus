@@ -278,7 +278,7 @@ fn verdict_color_for(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Uniform mutation envelope (#475, `review/1.2`): merge
+/// Uniform mutation envelope (`review/1.2`): merge
 /// `action` + `dry_run` into the outcome object so every
 /// `reset` / `reprocess` / `remove` `--json` payload — dry-run
 /// or live — shares one keyable shape. Wrapper keys are

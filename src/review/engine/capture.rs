@@ -28,78 +28,14 @@ use crate::review::{
 };
 
 /// Capture record schema version (own versioning, bumped
-/// only with a writer-side shape change). v2 adds the
-/// non-Option `span_read` outcome on every row; v1 rows
-/// carry no such key, absent by version definition. v3
-/// adds the lane-strata fields (order 6); v4 adds the
-/// per-lane loop stats (#581); v5 adds the truncated-result
-/// count to each stats row (D6); v6 adds pooled
-/// finder-spend attribution (L4-S1: per-lane `finder_tokens`
-/// on stats rows plus pooled/dominant/ceiling/wall on the
-/// record — visibility only, nothing enforces against
-/// these fields); v7 adds the `no_progress_stagnation`
-/// break reason (#572 F2); v8 is the consolidated bump:
-/// USD legs/witnesses plus #562 slice-6 producers and USD
-/// visibility echoes (CAD-119; serde-defaulted, so v≤7
-/// payloads still read), the `review_run_id` claim stamp
-/// (GT2), and the `degraded_reason` echo (CP4 P2) — that
-/// combined diff landed as a single assignment at 8. v9
-/// adds `pool_nudge_fired` to each stats row (L4-S2: the
-/// shared-pool 75% nudge, CAD-118 — visibility only; the
-/// pool still does not stop lanes); v10 adds the `pool`
-/// break reason (L4-S3: the pool drain-stop is the first
-/// pool-applied stop — a new break-reason value on the wire
-/// mirrors the v7 precedent); v11 added the leg-weight
-/// stamp echo (`leg_weight_stage` + `leg_weight_stamp`;
-/// serde-defaulted, visibility only — paired-replay arm
-/// reconstruction) and the L2-S5 prep facts
-/// (changed/reviewable file counts, total churn,
-/// priority-set size, sampled flag, plus
-/// `examined_priority_count` per stats row; CAD-111) on
-/// parallel branches; the #749 merge ships the prep facts
-/// as v12 (which also carries the T5b diff-size echoes:
-/// `reviewable_files`/`total_churn` are the #737 bucket
-/// inputs under their shorter names); v13 adds the remaining
-/// T5 telemetry echoes (#737): per-response
-/// `tool_calls`/`legs_incomplete_reasons` and finder
-/// prompt-part/diet hooks on the usage rows, the synth usage
-/// list, per-lane cache-leg aggregates, the `budget_preset`
-/// echo, and the denormalised PR/head/merge-base trio (all
-/// serde-defaulted, visibility only); v14 adds the #682
-/// per-stage usage/USD legs on the run meta (finder pooled /
-/// verifier / synth token aggregates plus per-stage judged
-/// micro, serde-defaulted, visibility only); v15 adds the
-/// H0-ECHO timing/retry echoes (CAD-191, visibility only):
-/// per-lane `tool_exec_ms`/`model_send_ms`/`batch_saving_ms`
-/// (`Option`, `Some(0)` = echoed measured zero on launched
-/// lanes, absent = pre-bump) plus `tool_rounds` on the stats
-/// rows, per-run `prep_ms`/`prep_listing_ms`/`prep_fetch_ms`/
-/// `verifier_ms`/`synth_ms` stage walls (`Option`: absent =
-/// stage never entered or unmeasured) and the closed-set
-/// `route_class` echo on the record, and per-response
-/// `http_attempts`/`retry_sleep_ms` on the usage rows
-/// (serde-defaulted, skip-at-default); v15 also carries
-/// the J-7d two-hash template stamps (`system_template_sha256`
-/// on the record, `system_message_sha256` on each stats row;
-/// serde-defaulted, skip-at-empty — empty = pre-stamp
-/// cohort, read as `hash_unavailable` by the aggregator);
-/// v15 also carries the minimal PR-H5a provenance stamps
-/// (`worker_binary_sha256` stamped at assembly from the
-/// assembling process's own exe, `image_digest` host-stamped
-/// under OCI at envelope persist; both serde-defaulted
-/// `Option`, absent = unstamped / no image in regime);
-/// v16 adds the full PR-H5a provenance fields (#860):
-/// `image_repo_digest` (the `repo_digests` entry the pin
-/// verified against) and `image_pin_digest` (the digest
-/// half of the configured ref), both host-stamped under
-/// OCI at envelope persist, plus `execution_regime`
-/// (`in_process` | `oci_binary`, host-stamped at the
-/// persist seams; assembly leaves it absent) — all
-/// serde-defaulted `Option`, skip-at-`None`; v17 adds
-/// `usd_unavailable_n` on the record (responses judged
-/// Unavailable for lack of a rate card; serde-defaulted,
-/// skip-at-zero, visibility only);
-/// the current assignment is 17.
+/// only with a writer-side shape change). Every field added
+/// after v1 is serde-defaulted and skipped at its default, so
+/// payloads written by older schema versions still decode;
+/// `deny_unknown_fields` on the record is what makes the
+/// version the compatibility contract. Visibility/telemetry
+/// fields added over time (pooled spend, USD legs, timing
+/// echoes, provenance stamps) are never read by enforcement.
+/// The current assignment is 17.
 pub const CAPTURE_SCHEMA_VERSION: u32 = 17;
 /// Capture directory name under the daemon state dir. The
 /// retention prune and a snapshot test pin the same literal.
@@ -225,7 +161,7 @@ pub struct CaptureRecord {
     /// Closed-set route-class echo; empty = unstamped. Never raw URL.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub route_class: String,
-    /// Run-level template stamp (J-7d, v15): sha256 hex over
+    /// Run-level template stamp (v15): sha256 hex over
     /// the lane-invariant template bytes (core pack ‖ schema
     /// section, exactly as assembled in `build_messages`) —
     /// the H0-AGG no-pooling cell axis. Empty = unstamped
@@ -237,7 +173,7 @@ pub struct CaptureRecord {
     /// assembly-time stamping equals prime-build stamping).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system_template_sha256: String,
-    /// Provenance stamp (PR-H5a minimal, v15): sha256 hex of
+    /// Provenance stamp (minimal, v15): sha256 hex of
     /// the binary that ran this review, stamped at assembly
     /// by the assembling process itself — the worker under
     /// OCI (assembly runs in the container), the daemon
@@ -249,7 +185,7 @@ pub struct CaptureRecord {
     /// at stamp time — never fabricated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_binary_sha256: Option<String>,
-    /// Acquired OCI image identity (PR-H5a minimal, v15):
+    /// Acquired OCI image identity (minimal, v15):
     /// the runtime-inspection image id of the image the
     /// worker ran in, host-stamped at envelope persist from
     /// the executor's acquisition facts. Distinct from the
@@ -260,7 +196,7 @@ pub struct CaptureRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
     /// Repository digest the configured pin verified
-    /// against (PR-H5a full, v16): the `repo_digests`
+    /// against (full, v16): the `repo_digests`
     /// entry carrying the pin's manifest digest, selected
     /// by the same rule `verify_digest` uses and
     /// host-stamped under OCI at envelope persist.
@@ -270,7 +206,7 @@ pub struct CaptureRecord {
     /// entry matched (unreachable post-verification).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_repo_digest: Option<String>,
-    /// Configured pin digest half (PR-H5a full, v16):
+    /// Configured pin digest half (full, v16):
     /// `sha256:<manifest>` from the configured image
     /// ref, host-stamped under OCI at envelope persist,
     /// so pin == suffix(`image_repo_digest`) is checkable
@@ -278,7 +214,7 @@ pub struct CaptureRecord {
     /// in-process and on pre-v16 rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pin_digest: Option<String>,
-    /// Execution regime (PR-H5a full, v16): `in_process`
+    /// Execution regime (full, v16): `in_process`
     /// or `oci_binary`, stamped by the host persist seam
     /// that wrote the row — the seam is the regime
     /// authority; assembly leaves it absent and an
@@ -430,15 +366,15 @@ pub struct CaptureLaneLoopStats {
     /// Serde-defaulted so pre-existing rows decode.
     #[serde(default)]
     pub pool_nudge_fired: bool,
-    /// Serde-defaulted so pre-existing rows decode (#755
-    /// token-keyed coverage nudges at 35%/65% of the lane
+    /// Serde-defaulted so pre-existing rows decode
+    /// (token-keyed coverage nudges at 35%/65% of the lane
     /// token ceiling).
     #[serde(default)]
     pub coverage_token_nudge_35_fired: bool,
     #[serde(default)]
     pub coverage_token_nudge_65_fired: bool,
-    /// Serde-defaulted so pre-existing rows decode (#755
-    /// saturation-aware clean-exit guard refusals).
+    /// Serde-defaulted so pre-existing rows decode
+    /// (saturation-aware clean-exit guard refusals).
     #[serde(default)]
     pub saturation_guard_fired: bool,
     pub final_pass_ran: bool,
@@ -1044,10 +980,10 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         verifier_ms: input.verifier_ms,
         synth_ms: input.synth_ms,
         route_class: input.route_class,
-        // J-7d template stamp: pure function of this
+        // Template stamp: pure function of this
         // binary's template constants (see the field doc).
         system_template_sha256: super::finder::system_template_sha256(),
-        // PR-H5a minimal provenance: this process ran the
+        // Minimal provenance: this process ran the
         // engine (daemon in-process, worker under OCI), so
         // its own exe is the worker binary. The image
         // digest is host-known and stamped at envelope

@@ -4,7 +4,7 @@ use crate::infra::config::ReviewConfig;
 
 use super::types::{HeldShas, RowAction, RowDecision};
 
-// Pure eligibility classifier (Task 4, - no I/O, no logging, never
+// Pure eligibility classifier - no I/O, no logging, never
 // panics on any wire shape; mirrors classify_fork's contract)
 
 /// Classify one `/pulls` row through the eligibility order:
@@ -117,7 +117,7 @@ pub(crate) fn classify_discovery_row(
     //    SHA mutate on rerun, so a durable rejection must not
     //    short-circuit before the CI gate. It routes to
     //    `RecheckCi`, which re-fetches the rollup at the gate and
-    //    clears the record once the head is no longer red (#874).
+    //    clears the record once the head is no longer red.
     let already_held = held.active.iter().any(|sha| sha == head_sha)
         || held.last_reviewed.as_deref() == Some(head_sha);
     if already_held {

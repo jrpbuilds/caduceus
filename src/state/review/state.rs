@@ -37,9 +37,7 @@ use crate::review::{
 };
 use crate::state::identity::process_start_identity;
 
-// ---------------------------------------------------------------------------
 // Parse / serialize (pure functions; the test seam)
-// ---------------------------------------------------------------------------
 
 /// Parse + validate `review_queue.json` from text. Strict at every
 /// layer: unknown fields rejected by serde, envelope version must
@@ -189,9 +187,7 @@ fn validate_ci_rejection(row: &CiRejection) -> CaduceusResult<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Connection handle
-// ---------------------------------------------------------------------------
 
 /// Versioned `review_state.json` envelope: one `ReviewState` per
 /// `(repo, pr)`, keyed by the lowercase [`review_state_key`] form.
@@ -220,9 +216,7 @@ enum ReviewConn<'a> {
     Sqlite(&'a rusqlite::Connection),
 }
 
-// ---------------------------------------------------------------------------
 // ReviewStore facade
-// ---------------------------------------------------------------------------
 
 /// Back-end implementation for [`ReviewStore`].
 #[derive(Debug)]
@@ -302,7 +296,7 @@ impl ReviewStore {
         self.claims_dir.clone()
     }
 
-    // --- load helpers ------------------------------------------------------
+    // load helpers
 
     fn load_queue(&self, conn: &ReviewConn) -> CaduceusResult<ReviewQueueState> {
         match conn {
@@ -363,7 +357,7 @@ impl ReviewStore {
         }
     }
 
-    // --- CI rejections ----------------------------------------
+    // CI rejections
 
     /// Head SHAs recorded as CI-failed for one `(repo, pr)`.
     pub fn ci_rejected_head_shas(
@@ -432,7 +426,7 @@ impl ReviewStore {
         })
     }
 
-    // --- review queue ------------------------------------------------------
+    // review queue
 
     /// Snapshot the review queue (validated load; never writes).
     pub fn review_queue_snapshot(&self) -> CaduceusResult<ReviewQueueState> {
@@ -872,7 +866,7 @@ impl ReviewStore {
         })
     }
 
-    // --- review state ------------------------------------------------------
+    // review state
 
     /// Upsert the per-`(repo, pr)` state row. CAS guard:
     /// rejects the write when `state.review_generation` is LOWER than
@@ -963,7 +957,7 @@ impl ReviewStore {
     /// bound to the current generation, retry debt elapsed),
     /// plus Validation-abandoned rows carrying a run id (zombie
     /// recovery — a rejected complete leaves the upstream run
-    /// live; PR-A1c readout §4.12). Read-only scan over the
+    /// live; zombie recovery). Read-only scan over the
     /// state map; deterministic `(repo, pr)` order.
     pub fn due_check_publications(
         &self,
@@ -1093,7 +1087,7 @@ impl ReviewStore {
         })
     }
 
-    // --- same-SHA dedup (AC5) ----------------------------------------------
+    // same-SHA dedup (AC5)
 
     /// True when the exact `(repo, pr, head_sha)` is already
     /// completed (`ReviewState.last_reviewed_head_sha == Some(sha)`)
@@ -1125,7 +1119,7 @@ impl ReviewStore {
         })
     }
 
-    // --- operator mutations (CLI parity with queue) ------------------------
+    // operator mutations (CLI parity with queue)
 
     /// Operator recovery: move a terminal review
     /// (`Failed` | `Skipped` | `NeedsAttention`) back to `Queued`
@@ -1338,7 +1332,7 @@ impl ReviewStore {
         })
     }
 
-    // --- review history ----------------------------------------------------
+    // review history
 
     /// Append one completed run. Rejects a duplicate
     /// `review_run_id`: an idempotent re-append of the SAME run is an
@@ -1468,7 +1462,7 @@ impl ReviewStore {
         })
     }
 
-    // --- lock helpers -------------------------------------------------------
+    // lock helpers
 
     /// Shared-section read. JSON takes a shared `review.lock` flock;
     /// SQLite opens a fresh connection (WAL allows concurrent
@@ -1558,7 +1552,7 @@ impl ReviewStore {
         }
     }
 
-    // --- persist helpers ----------------------------------------------------
+    // persist helpers
 
     fn persist_queue(&self, conn: &ReviewConn, queue: &ReviewQueueState) -> CaduceusResult<()> {
         match conn {
@@ -1617,9 +1611,7 @@ impl ReviewStore {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Claim helpers
-// ---------------------------------------------------------------------------
 
 fn write_and_sync_claim(file: &std::fs::File, body: &[u8]) -> CaduceusResult<()> {
     use std::io::Write;
@@ -1774,9 +1766,7 @@ fn into_lock_error(err: std::io::Error) -> CaduceusError {
     CaduceusError::Io(err)
 }
 
-// ---------------------------------------------------------------------------
 // JSON load helpers
-// ---------------------------------------------------------------------------
 
 fn read_utf8(path: &Path, what: &str) -> CaduceusResult<String> {
     let bytes = fs::read(path).map_err(|err| CaduceusError::StateCorrupt {
@@ -1821,9 +1811,7 @@ pub(crate) fn load_ci_rejections_json(path: &Path) -> CaduceusResult<CiRejection
     }
 }
 
-// ---------------------------------------------------------------------------
 // SQLite row mapping
-// ---------------------------------------------------------------------------
 
 fn corrupt(path: &Path, message: String) -> CaduceusError {
     CaduceusError::StateCorrupt {
@@ -2518,7 +2506,7 @@ pub fn prune_expired_review_history(
         return Ok((0, 0));
     }
     // The 36_500-day bound above keeps this subtraction inside
-    // chrono's representable range (same idiom as the attic sweep).
+    // chrono's representable range.
     let cutoff = Utc::now() - chrono::TimeDelta::days(retention_days as i64);
     if use_sqlite {
         prune_expired_review_history_sqlite(state_dir, &cutoff.to_rfc3339())

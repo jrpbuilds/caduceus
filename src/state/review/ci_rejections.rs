@@ -5,7 +5,7 @@
 //! a SHA's check runs mutate on rerun (`filter=latest`), so a
 //! rejected head is re-fetched at the CI gate each poll and its
 //! record cleared as soon as the rollup is no longer Failure
-//! (#874). This is a sibling of the three review-era files — never
+//! (mutating on rerun). This is a sibling of the three review-era files — never
 //! written onto `ReviewState.last_reviewed_head_sha` (that field means
 //! a review finished and would bump generation on the first real
 //! review).

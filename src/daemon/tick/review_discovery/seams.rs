@@ -24,7 +24,7 @@ use super::{admit_target, classify_discovery_row};
 
 /// Public test seam for the review step. Same body as
 /// `poll_review_step` with the circuit disabled (`None`) and a
-/// fresh empty list cache — preserves the pre-#455 signature.
+/// fresh empty list cache — preserves the legacy signature.
 pub async fn poll_review_step_for_tests(
     repos: &[String],
     client: &Client,
@@ -53,7 +53,7 @@ pub async fn poll_review_step_for_tests(
 
 /// Extended test seam: same body as [`poll_review_step`] with an
 /// injectable PR-surface circuit, clock, and shared list cache.
-#[allow(clippy::too_many_arguments)] // mirrors poll_review_step (#455)
+#[allow(clippy::too_many_arguments)] // mirrors poll_review_step
 pub async fn poll_review_step_for_tests_with_surface(
     repos: &[String],
     client: &Client,

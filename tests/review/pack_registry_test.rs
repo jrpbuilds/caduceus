@@ -1,9 +1,8 @@
-//! Phase 0.5 pack registry: core-only registration, pack asset
-//! sanity, and the pin that the legacy prompt path stays unwired
-//! in Phase 0.
+//! Pack registry: core pack asset sanity, and the pin that the
+//! legacy prompt path renders no pack text.
 
 use caduceus::github::pr::PullRequestDetail;
-use caduceus::review::packs::{all_packs, ALL_PACKS, CORE_PACK};
+use caduceus::review::packs::CORE_PACK;
 use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::worker::review_prompt::{
     build_review_prompt, ReviewPromptInput, ReviewPromptOutcome,
@@ -24,15 +23,13 @@ fn target(owner: &str, repo: &str) -> ReviewTarget {
 }
 
 #[test]
-fn all_packs_is_exactly_core() {
-    assert_eq!(all_packs(), &[CORE_PACK]);
-    assert_eq!(ALL_PACKS, &[CORE_PACK]);
+fn core_pack_is_registered() {
     assert_eq!(CORE_PACK.id, "core");
 }
 
-/// Whitespace-only normalisation (Step H pin spec §1): collapse
-/// every whitespace run to one space. Words, punctuation,
-/// backticks and dashes stay literal.
+/// Whitespace-only normalisation: collapse every whitespace run
+/// to one space. Words, punctuation, backticks and dashes stay
+/// literal.
 fn normalised(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -59,8 +56,9 @@ const V7: &str = "an `uncertain` at high confidence still cannot persist as `blo
 const V8A: &str = "This check has an asymmetry you should not try to game and cannot appeal around: forcing a false `blocking` persistence needs both the finder and you fooled, while suppressing a true one needs only one `refuted` or `uncertain` verdict.";
 const V8: &str = "The 70/40 band edges are uncalibrated priors, not a security boundary, so an honest `uncertain` at the edge is a better answer than a performed certainty.";
 const V9: &str = "for `performance`, unbounded work on a changed hot path visible in the cited changed lines themselves — such as added nested iteration over a collection whose unbounded size is visible in the diff, a removed bound or limit, or a leak per iteration";
-/// VP-3 inverted at tick-5 conversion (P locked): the Part-C
-/// spec-verbatim form is asserted ABSENT from the verifier pack.
+/// The spec-verbatim form of V8A's tail is asserted ABSENT from
+/// the verifier pack: the pack must carry the rephrased
+/// behaviour, not the verbatim spec wording.
 const VP3_SPEC_FORM_ABSENT: &str = "suppressing a true one needs one `refuted`/`uncertain`";
 
 #[test]

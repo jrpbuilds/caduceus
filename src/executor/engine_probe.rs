@@ -160,7 +160,7 @@ pub async fn probe_runtime_facts_with_daemon_id(
     } else {
         None
     };
-    // Binary-worker facts (#712): same PR-target gating as the
+    // Binary-worker facts: same PR-target gating as the
     // review root, plus the stanza signal; the mirror root
     // mirrors the bare-mirror layout (`<repo_storage_root>/mirrors`,
     // `repo::mirror::BareMirror::ensure`).

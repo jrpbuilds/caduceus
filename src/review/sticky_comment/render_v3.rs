@@ -24,7 +24,7 @@ const TRUNCATION_NOTICE: &str = "_Additional findings truncated to fit the comme
 /// cap]`): the note's worst-case length at the 100-finding
 /// merge cap, reserved alongside the collapsed heading so
 /// the note always fits when some collapsed findings are
-/// omitted (#829 F1).
+/// omitted.
 const COLLAPSED_NOTE_RESERVE: usize = 96;
 
 /// Whether the mode renders the update banner on re-publication:
@@ -66,10 +66,6 @@ fn short_sha(sha: &str) -> &str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Canonical v3 renderer (pure) — Phase 1 §1.7 shape, Phase 2 canonical
-// ---------------------------------------------------------------------------
-
 /// Inputs to the canonical v3 sticky renderer. Mirrors the former
 /// v1 render input field for field; `meta` is the native engine
 /// provenance (`None` in unit tests that only pin layout).
@@ -92,7 +88,7 @@ pub struct RenderInputV3<'a> {
     /// Display-only confidence collapse threshold (config
     /// `review.min_display_confidence`): persisted
     /// findings below it render inside one collapsed section
-    /// after the table/details; `None` = show all (#829).
+    /// after the table/details; `None` = show all.
     pub min_display_confidence: Option<u8>,
 }
 
@@ -215,7 +211,7 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
         ));
     }
     footer.push('\n');
-    // Compact cost budget line (#811): pooled
+    // Compact cost budget line: pooled
     // judged spend at cents level against the
     // ceiling when configured. The per-rung source
     // split stays in capture/logs; the table above
@@ -235,7 +231,7 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
             footer.push_str(&format!("Cost ${}\n", fmt_cents(meta.usd_pooled_micro)));
         }
     }
-    // Compact pooled tokens line (#811): face
+    // Compact pooled tokens line: face
     // input/output per-field sums from the pooled
     // usage, plus the stamped cached reads (`~` when
     // read coverage was incomplete). Untracked
@@ -262,9 +258,9 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
 }
 
 /// Render the canonical v3 sticky body beside the retained v1
-/// renderer (the v2 renderer retired here: v1/v2 blobs migrate
-/// to canonical v3 before rendering). Mockup A (verdict-first,
-/// #723) shape: an emoji verdict heading carrying finding
+/// renderer (v1/v2 blobs migrate
+/// to canonical v3 before rendering). Verdict-first
+/// shape: an emoji verdict heading carrying finding
 /// counts, one muted meta line (short linked SHA, plus stopped
 /// lanes only when a lane actually stopped), the unchanged
 /// update banner and stale-revision notice, a degraded
@@ -273,9 +269,9 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
 /// collapsible details block each (category + confidence ride
 /// in the details summary), and a Spend & tokens footer table
 /// whose Total row carries the pooled figures and whose
-/// stage rows carry the per-stage legs (#682). Same byte
+/// stage rows carry the per-stage legs. Same byte
 /// budget as the sticky renderer ([`STICKY_COMMENT_MAX_BYTES`]).
-/// Provisional labelling follows the single WA-2 derivation
+/// Provisional labelling follows the single derivation
 /// ([`crate::review::is_provisional`]);
 /// a meta-less render stays provisional.
 pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
@@ -284,7 +280,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         .meta
         .map(|meta| crate::review::is_provisional(meta, &review.findings))
         .unwrap_or(true);
-    // Verdict-first heading (Mockup A): emoji decoration with the
+    // Verdict-first heading: emoji decoration with the
     // verdict word always present, finding counts riding the same
     // line, provisional suffix last. Counts describe the whole
     // review; budget-dropped findings still surface via the
@@ -346,7 +342,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     }
     head.push_str(&heading);
     head.push('\n');
-    // Muted meta line (Mockup A): short linked SHA replaces the
+    // Muted meta line: short linked SHA replaces the
     // 40-char wall; stopped lanes appear only when a lane
     // actually stopped (a routine all-clean run says nothing).
     let short = short_sha(input.reviewed_head_sha);
@@ -393,7 +389,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
             head.push_str(".\n");
         }
     }
-    // Degraded state (Mockup A): one alert under the header —
+    // Degraded state: one alert under the header —
     // its own blockquote block so GitHub renders the alert —
     // instead of a footer suffix nobody scans to. Marker alone
     // on its line, then a bold event lead over the bare note:
@@ -410,12 +406,12 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         }
     }
 
-    // Spend & tokens footer (Mockup A, #723): stage rows carry
-    // the models plus their per-stage token/cached/USD legs
-    // (#682, #811); absent legs render `—` (never zero), with
+    // Spend & tokens footer: stage rows carry
+    // the models plus their per-stage token/cached/USD legs;
+    // absent legs render `—` (never zero), with
     // the pooled figures in the Total row. The Cost USD
     // column appears only when judged spend or a ceiling was
-    // recorded. Below the table sit two compact lines (#811):
+    // recorded. Below the table sit two compact lines:
     // the cost budget at cents level and one pooled
     // Input/Output/Cached tokens line.
     // Rendered only when `input.show_spend` (config, default
@@ -444,13 +440,13 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     });
     let footer_len = footer.as_ref().map_or(0, String::len);
 
-    // Confidence collapse (#829): below-threshold findings
+    // Confidence collapse: below-threshold findings
     // render inside one collapsed section after the
     // above-threshold details. Only the heading (+ omission-
     // note reserve) is reserved up front, so heading/count
     // always survives the byte cap (never a false "clean");
     // below-threshold details are admitted against the same
-    // remaining budget at emit time (#829 F1 — a pre-rendered
+    // remaining budget at emit time (a pre-rendered
     // full block could overflow the cap outright).
     // Code-browser link context (repo slug + reviewed SHA);
     // absent slug keeps plain-text locations.
@@ -493,7 +489,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let mut out = String::with_capacity(head.len() + review.summary.len());
     out.push_str(&head);
 
-    // Extended-redact before neutralising (B1): migrated
+    // Extended-redact before neutralising: migrated
     // summaries were minted under the pre-extension narrow set.
     let mut summary = neutralise_model_text(
         &crate::review::engine::static_analysis::redact_all_credential_patterns(&review.summary),
@@ -537,14 +533,14 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         | --- | --- | --- |\n";
     // Budget whole units (row + details), but render every
     // row first and every details block after the table: in
-    // GFM an intervening HTML block terminates the table
-    // (spec M11). Order within each section is severity order.
+    // GFM an intervening HTML block terminates the table.
+    // Order within each section is severity order.
     let mut units: Vec<(String, String)> = Vec::new();
     // +1 charges the blank newline emitted between the table
-    // and the details blocks when any unit is admitted (spec
-    // M11 residual: exact-boundary renders must not overflow
+    // and the details blocks when any unit is admitted
+    // (exact-boundary renders must not overflow
     // the 64KiB voice cap by one byte). No thematic-break
-    // separators between details blocks (Mockup A): the
+    // separators between details blocks: the
     // bordered collapsed blocks separate themselves.
     let mut units_cost = TABLE_HEADER.len() + 1;
     let mut dropped = false;
@@ -575,7 +571,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         // units loop stops admission on units_cost but never
         // decrements `remaining`, so admitting below details
         // against uncharged remaining double-spends the same
-        // bytes (#829 F1 residual). The header row is charged
+        // bytes. The header row is charged
         // only when units were actually emitted.
         let mut budget = remaining.saturating_sub(if units.is_empty() { 0 } else { units_cost });
         let mut admitted = 0usize;

@@ -1,4 +1,4 @@
-//! Host-side OCI binary tail (slice 3/5, #712): the
+//! Host-side OCI binary tail: the
 //! permanent `engine: oci` host path for the first-class
 //! binary worker. The host serializes the prep input
 //! envelope into the run's `/output` mount before dispatch
@@ -66,7 +66,7 @@ use crate::review::{
 };
 
 /// Output-envelope schema version. The producer (`worker-
-/// run`, #711) stamps the inner result's v3 version onto
+/// run`) stamps the inner result's v3 version onto
 /// the outer envelope; the host tail accepts exactly that
 /// version and rejects anything else as unsupported.
 pub const ENVELOPE_SCHEMA_VERSION: u32 = REVIEW_SCHEMA_VERSION_V3;
@@ -85,7 +85,7 @@ pub const PREP_INPUT_FILE_NAME: &str = "prep-input.json";
 /// (`CADUCEUS_REPO_PATH`).
 pub const CONTAINER_MIRROR_PATH: &str = "/mirror";
 
-// Capture cardinality caps (C2): the byte cap alone does
+// Capture cardinality caps: the byte cap alone does
 // not bound row counts — a tiny-row bomb under the byte
 // cap must still reject. Values sit well above producer
 // maxima (dedupe keeps ≤100 clusters; lanes are a closed
@@ -105,8 +105,7 @@ pub const MAX_ENVELOPE_TRUNCATED_COUNT: u32 = 1_000_000;
 pub const MAX_ENVELOPE_SUSPECT_DECODE_FAILURES: u32 = 1_000_000;
 
 /// The binary-worker stanza signal: the operator declared
-/// `sandbox.model` (the
-/// slice-1 declarative stanza field, #710 — the primary
+/// `sandbox.model` (the primary
 /// signal), and the dedicated worker key is routed via
 /// same-name `sandbox.pass_env` (the key leg: without it
 /// `worker-run` cannot call the gateway). The harness
@@ -139,19 +138,18 @@ pub fn review_executed_via_oci(cfg: &Config) -> bool {
 /// The resolved engine kind for operator display (`doctor`).
 ///
 /// Derivation lives here at the executor seam — the one
-/// agreed home for engine selection (#728 derive-and-strike,
-/// Jake 2026-12-20): the single stored `oci` engine token
+/// agreed home for engine selection: the single stored `oci` engine token
 /// selects the OCI layer, binary-worker vs harness is
 /// derived from the stanza signal in [`binary_worker_mode`],
 /// and there is no distinct `oci_in_process` token anywhere
 /// in config/doctor/spec surfaces. The in-process engine
 /// wins first, mirroring [`review_executed_via_oci`].
 ///
-/// One-agreed-pattern clarification (#728): engine
+/// One-agreed-pattern clarification: engine
 /// derivation at the executor seam (this function, consumed
 /// by tick dispatch, finalize provenance, the engine probe,
 /// and doctor) and identity derivation at the auth
-/// trait/provider (#699/#707 bot login) — one pattern
+/// trait/provider (bot login) — one pattern
 /// across layers, each layer deriving at its own seam,
 /// never a second derivation path within a layer.
 pub fn resolved_engine_kind(cfg: &Config) -> &'static str {
@@ -461,7 +459,7 @@ pub fn parse_worker_output_envelope_file(
     })?;
 
     // Capture schema-version gate BEFORE the typed parse
-    // (gen-1 finding): a future-schema capture must surface
+    // (a known failure shape): a future-schema capture must surface
     // the typed schema-version rejection, never an
     // arbitrary `deny_unknown_fields` shape error from
     // deserializing fields this binary does not know.
@@ -595,7 +593,7 @@ fn scrub_capture_host_side(capture: &mut CaptureRecord, secret: Option<&str>) {
 }
 
 /// Re-apply the producer-side scrubs to the published
-/// result host-side (gen-1 finding: the tail scrubbed only
+/// result host-side (the tail scrubbed only
 /// the capture, but the result is the artifact that
 /// publishes). Field set mirrors the in-process producer
 /// scrubs: synth summary (uncapped), finding evidence
@@ -670,12 +668,12 @@ pub fn persist_envelope_capture(
     image_repo_digest: Option<&str>,
     image_pin_digest: Option<&str>,
 ) -> CapturePersist {
-    // Host-known echoes (H0-ECHO): `route_class` derives from the
+    // Host-known echoes: `route_class` derives from the
     // host config (the container value, built from forwarded env,
     // may be empty or diverge — host wins when it has a value),
     // and prep timings were measured host-side where prep ran.
     // Container-stamped stage/lane timings stay worker-reported.
-    // PR-H5a minimal: `image_digest` is the acquired
+    // Minimal provenance: `image_digest` is the acquired
     // runtime-inspection id threaded from the executor; the
     // host stamps it when present (worker assembly leaves it
     // `None`). `worker_binary_sha256` is deliberately NOT
@@ -689,7 +687,7 @@ pub fn persist_envelope_capture(
     if let Some(digest) = image_digest.filter(|value| !value.is_empty()) {
         host_stamped.image_digest = Some(digest.to_string());
     }
-    // PR-H5a full (v16): repo/pin stamp present-wins like
+    // Full provenance (v16): repo/pin stamp present-wins like
     // `image_digest`; `execution_regime` is stamped
     // unconditionally — this seam only persists envelope
     // (OCI) captures, so it is the regime authority and
@@ -893,7 +891,7 @@ fn capture_run_id_shape_ok(run_id: &str) -> bool {
     run_id.len() == 26 && run_id.bytes().all(|byte| ULID_ALPHABET.contains(&byte))
 }
 
-/// `sha256:<64 hex>` shape (PR-H5a full): the digest
+/// `sha256:<64 hex>` shape (full provenance): the digest
 /// half compares case-insensitively at selection time,
 /// so the shape admits either hex case.
 fn sha256_digest_shape(value: &str) -> bool {
@@ -973,12 +971,12 @@ pub fn validate_capture_coherence(
     // Lane-failure echo under the producer transform:
     // assembly copies the wire records verbatim except
     // the message, which it re-scrubs capped at 80 B. The
-    // container producer ran with `secret: None` (C1), so
+    // container producer ran with `secret: None`, so
     // the expected transform is the cap-only scrub; the
     // host secret is re-applied to BOTH copies after
     // coherence (`scrub_capture_host_side` /
     // `scrub_result_host_side`), never as an equality with
-    // a secret-bearing expectation (gen-1 finding: a
+    // a secret-bearing expectation (a
     // secret in the message must intake scrubbed, not
     // reject as incoherent).
     let expected_failures: Vec<LaneFailureRecord> = meta
@@ -1068,7 +1066,7 @@ pub fn validate_capture_coherence(
         )?;
     }
 
-    // PR-H5a full (v16): provenance shapes are bounded
+    // Full provenance (v16): provenance shapes are bounded
     // when present — a malformed repo/pin/regime value
     // in an envelope is an intake rejection, not a
     // persisted row. Assembly leaves all three absent;
@@ -1200,7 +1198,7 @@ pub fn validate_capture_coherence(
     // Per-lane caps BEFORE the concatenation clone: a
     // tiny-row envelope under the 10 MiB byte cap must
     // reject on cardinality without first cloning every
-    // response (gen-2 finding).
+    // response (a second known failure shape).
     for (index, lane_usage) in capture.finder_lane_usage_responses.iter().enumerate() {
         if lane_usage.usage_responses.len() > MAX_ENVELOPE_RESPONSES_PER_LANE {
             return Err(coherence_err(format!(

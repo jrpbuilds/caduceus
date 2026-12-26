@@ -130,7 +130,7 @@ impl GitHubAppConfig {
     /// returned value is secret: callers register it with
     /// `register_secret_value` and never log it. Errors name only
     /// the source (path or env var name), never key material. A
-    /// key file wider than 0600 is refused before reading (S3.3);
+    /// key file wider than 0600 is refused before reading;
     /// env-sourced keys are unaffected.
     pub fn load_private_key_pem(&self, env: &dyn token::TokenEnv) -> CaduceusResult<String> {
         if let Some(path) = &self.private_key_path {
@@ -161,7 +161,7 @@ impl GitHubAppConfig {
 }
 
 /// Read the PEM at *path*, refusing a file wider than 0600
-/// before any key material is read (R28 as amended, S3.3):
+/// before any key material is read:
 /// group/other permission bits are an operator
 /// misconfiguration that fails at load rather than loading
 /// silently. The mode is taken from the opened handle so the
@@ -198,7 +198,7 @@ fn read_private_key_file(path: &Path) -> CaduceusResult<String> {
 }
 
 /// Refuse a key file carrying any group/other permission bits
-/// — wider than 0600 (R28 as amended, S3.3). 0600 and tighter
+/// — wider than 0600. 0600 and tighter
 /// (e.g. 0400) load; anything readable by group or other is
 /// refused by name and mode only.
 #[cfg(unix)]
@@ -324,8 +324,7 @@ pub const DEFAULT_TOKEN_CEILING: u64 = 6_000_000;
 
 /// Default per-review token ceiling under the `frugal` budget
 /// preset: half the recommended ceiling, still above typical
-/// (converging) pooled spend so ordinary reviews never bind
-/// (budget-preset design §6.4).
+/// (converging) pooled spend so ordinary reviews never bind.
 pub const DEFAULT_TOKEN_CEILING_FRUGAL: u64 = 3_000_000;
 
 /// Serde default for [`ReviewConfig::token_ceiling`]: payloads
@@ -364,9 +363,9 @@ pub struct SandboxConfig {
     pub network: SandboxNetwork,
     pub pass_env: Vec<String>,
     /// Declarative worker model (`sandbox.model`): emitted to the
-    /// worker as `CADUCEUS_SANDBOX_MODEL` only when declared
-    /// (OCI model parity slice 1, #710). Undeclared ⇒ the key is
-    /// absent from the worker env; never serialised as null.
+    /// worker as `CADUCEUS_SANDBOX_MODEL` only when declared.
+    /// Undeclared ⇒ the key is absent from the worker env; never
+    /// serialised as null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Declarative worker gateway base URL (`sandbox.base_url`):
@@ -386,9 +385,9 @@ pub struct SandboxConfig {
 
 impl SandboxConfig {
     /// Resolved verifier model for the worker: the declared
-    /// `verifier_model`, else `model`, else `None` (slice 1
-    /// fallback, #710). Resolution-side only — an undeclared
-    /// verifier emits no `CADUCEUS_SANDBOX_VERIFIER_MODEL` key.
+    /// `verifier_model`, else `model`, else `None`.
+    /// Resolution-side only — an undeclared verifier emits no
+    /// `CADUCEUS_SANDBOX_VERIFIER_MODEL` key.
     pub fn resolved_verifier_model(&self) -> Option<&str> {
         self.verifier_model.as_deref().or(self.model.as_deref())
     }
@@ -494,10 +493,10 @@ pub struct ReviewConfig {
     /// from the previous generation's. Absent key = `Update`;
     /// unknown value = hard config error (the lesson).
     pub publication_mode: PublicationMode,
-    /// Engine selector: `in_process` (default since the §2.5
-    /// flip) or `oci` (permanently selectable rollback).
+    /// Engine selector: `in_process` (default) or `oci`
+    /// (permanently selectable rollback).
     pub engine: ReviewEngine,
-    /// Display-only confidence collapse (#829): persisted
+    /// Display-only confidence collapse: persisted
     /// findings with confidence BELOW this threshold (percent,
     /// 0..=100) render inside one collapsed section at the
     /// end of the sticky (count + threshold in the heading;
@@ -528,35 +527,34 @@ pub struct ReviewConfig {
     /// provenance line renders either way.
     #[serde(default)]
     pub show_spend: bool,
-    /// PR-H1 execution-only tool batching (CAD-200): when
-    /// true, independent calls in one finder reply execute
-    /// concurrently (prompts, schemas, and budgets unchanged)
-    /// and serve in call order. Default `false` (serial
-    /// dispatch); rollback is flipping this off — the serial
-    /// path is byte-identical and no state migrates.
+    /// Execution-only tool batching: when true, independent
+    /// calls in one finder reply execute concurrently
+    /// (prompts, schemas, and budgets unchanged) and serve in
+    /// call order. Default `false` (serial dispatch); rollback
+    /// is flipping this off — the serial path is byte-identical
+    /// and no state migrates.
     #[serde(default)]
     pub tool_batching: bool,
     /// Token-keyed coverage inventory nudges at 35%/65% of
-    /// the lane token ceiling (#755), under-half coverage
-    /// only. Default `false`; rollback is flipping this off.
+    /// the lane token ceiling, under-half coverage only.
+    /// Default `false`; rollback is flipping this off.
     #[serde(default)]
     pub coverage_token_nudge: bool,
-    /// Saturation-aware clean-exit guard (#755): refuse a
+    /// Saturation-aware clean-exit guard: refuse a
     /// first model-volunteered exit at under-half coverage
     /// while evidence is still growing. Default `false`;
     /// rollback is flipping this off.
     #[serde(default)]
     pub saturation_clean_exit_guard: bool,
     /// Publish the advisory GitHub Check Run alongside the sticky
-    /// comment. Default `true` (spec ruling: absent key and absent
-    /// block both resolve on); the dogfood live config holds
-    /// `false` until the P1/P2 enablement readout lands.
+    /// comment. Default `true`: absent key and absent block
+    /// both resolve on.
     #[serde(default)]
     pub checks_enabled: bool,
     /// How often the in-flight merge watcher polls GitHub while a
     /// worker runs. Default `30`. Must be `> 0`.
     pub merge_poll_interval_seconds: u64,
-    /// Per-review token ceiling across all stages (spec D6):
+    /// Per-review token ceiling across all stages:
     /// counted per response (prompt+completion), checked only
     /// at stage launch points; crossing it skips later stages
     /// at their launch checks and the review reports partial
@@ -580,7 +578,7 @@ pub struct ReviewConfig {
     #[serde(default)]
     pub limits: ExpertLimits,
     /// Per-review USD ceiling in integer micro-USD, judged at
-    /// standard undiscounted rates (CAD-119); `None` = unset
+    /// standard undiscounted rates; `None` = unset
     /// (governor off, no USD line anywhere). Derived at load
     /// from the YAML dollar value; never accumulated in floats.
     #[serde(default)]
@@ -624,8 +622,8 @@ pub enum UsdRateSource {
     Stale { fetched_at_unix: i64 },
 }
 
-/// Standard-rate card for one configured model id (CAD-119,
-/// fairness basis): manufacturer-list undiscounted prices as
+/// Standard-rate card for one configured model id (fairness
+/// basis): manufacturer-list undiscounted prices as
 /// integer nano-USD per million tokens, per canonical leg
 /// category. `cache_write` defaults to `input` and `reasoning`
 /// to `output` at pricing time when unset.
@@ -642,7 +640,7 @@ pub struct UsdRates {
     #[serde(default)]
     pub long_context: Option<UsdLongContextRates>,
     /// Fetched prompt-size tiers (gateway `pricing.overrides`
-    /// `min_prompt_tokens` entries, #822): the tier with the
+    /// `min_prompt_tokens` entries): the tier with the
     /// highest threshold strictly below a response's total
     /// prompt tokens prices that response, unset legs
     /// inheriting the base card. Empty for hand-written cards
@@ -675,8 +673,8 @@ pub struct UsdLongContextRates {
     pub reasoning_nano: Option<u64>,
 }
 
-/// One fetched prompt-size tier of a standard-rate card
-/// (#822): applies when a response's total prompt tokens are
+/// One fetched prompt-size tier of a standard-rate card:
+/// applies when a response's total prompt tokens are
 /// STRICTLY greater than `threshold_tokens` (the publisher's
 /// `min_prompt_tokens` semantics — note the inclusive
 /// threshold of the hand-written `UsdLongContextRates`
@@ -699,13 +697,12 @@ pub struct UsdContextTier {
     pub reasoning_nano: Option<u64>,
 }
 
-/// Which review engine executes admitted reviews (Phase 1 §1.4
-/// wiring): `in_process` (default since the §2.5 flip) runs
-/// the static engine inside the daemon tick; `oci` keeps the
-/// shipped sandbox worker path byte-for-byte and stays
-/// permanently selectable as the rollback. Absent key =
-/// `InProcess`; unknown value = hard config error. Renamed to
-/// `review.engine` in Phase 6.
+/// Which review engine executes admitted reviews
+/// (`review.engine`): `in_process` (default) runs the static
+/// engine inside the daemon tick; `oci` keeps the shipped
+/// sandbox worker path byte-for-byte and stays permanently
+/// selectable as the rollback. Absent key = `InProcess`;
+/// unknown value = hard config error.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewEngine {
@@ -734,7 +731,7 @@ pub enum PublicationMode {
 /// scales the diff-derived bucket walls and picks the default
 /// token ceiling. `Recommended` (default) leaves every derived
 /// value untouched; `Frugal` applies the geometry-preserving
-/// scale derived in the budget-preset design (§6.4: rounds
+/// scale (rounds
 /// floored at the measured pooled t90, tokens/calls scaled by
 /// the same effective ratio, ceiling default halved); `Expert`
 /// keeps recommended walls and honours [`ExpertLimits`]
@@ -752,7 +749,7 @@ pub enum BudgetPreset {
 impl BudgetPreset {
     /// Lowercase config/wire name (`recommended` / `frugal` /
     /// `expert`), exhaustive so a future variant cannot ride
-    /// an unrecorded echo (capture `budget_preset`, #737).
+    /// an unrecorded echo (capture `budget_preset`).
     pub fn as_str(self) -> &'static str {
         match self {
             BudgetPreset::Recommended => "recommended",
@@ -936,9 +933,9 @@ pub struct Config {
     pub comment_forbidden_strings: Vec<String>,
     pub github_token: Option<String>,
     /// True when `github_token` was filled by the `gh auth
-    /// token` rung during load (S3.2a deprecation tracking:
-    /// the load-time warning can precede logging setup, so
-    /// the CLI re-emits it after init from this flag).
+    /// token` rung during load (the load-time warning can
+    /// precede logging setup, so the CLI re-emits it after
+    /// init from this flag).
     /// Recomputed every load; never persisted.
     #[serde(skip)]
     pub github_token_from_gh_rung: bool,
@@ -985,10 +982,10 @@ pub struct Config {
     /// TTL in seconds for the per-repo worker lease enforced by
     /// `Pool::admit` across the host. Bounds the worst-case leak
     /// when a worker panics between acquire and the RAII Drop of
-    /// the `LeaseGuard`. Default 600. The contract label
-    /// `contract/SCHED-001` ("bounded single-host concurrency")
-    /// relies on this lease to keep overlapping cron ticks from
-    /// exceeding `worker_parallelism`.
+    /// the `LeaseGuard`. Default 600. The bounded
+    /// single-host-concurrency contract relies on this lease to
+    /// keep overlapping cron ticks from exceeding
+    /// `worker_parallelism`.
     pub worker_lease_ttl_seconds: u64,
     /// Maximum time in milliseconds for a scheduler transaction.
     /// Default 100.
@@ -1017,7 +1014,7 @@ pub struct Config {
     pub repo_storage_root: PathBuf,
     /// The authoritative OCI sandbox section. `Some` for every
     /// loaded config except the in-process review engine, which
-    /// never executes the sandbox worker (spec M2).
+    /// never executes the sandbox worker.
     pub sandbox: Option<SandboxConfig>,
     /// Review configuration. `None` = block absent = disabled;
     /// `Some` = the operator declared a `review:` section (its
@@ -1025,30 +1022,30 @@ pub struct Config {
     /// GitHub label is reserved but inert — no daemon code
     /// polls it and PR eligibility never requires it.
     pub review: Option<ReviewConfig>,
-    /// LLM engine settings resolved from `CADUCEUS_LLM_*` env vars
-    /// (Phase 0.4). Never part of the YAML schema.
+    /// LLM engine settings resolved from `CADUCEUS_LLM_*` env
+    /// vars. Never part of the YAML schema.
     #[serde(skip)]
     pub llm: LlmConfig,
 }
 
-/// LLM engine configuration (Phase 0.4 scaffolding).
+/// LLM engine configuration.
 ///
-/// Env-only by design (R04): `CADUCEUS_LLM_MODEL` is required for
-/// the future in-process engine (no silent default model),
+/// Env-only by design: `CADUCEUS_LLM_MODEL` is required for the
+/// in-process engine (no silent default model),
 /// `CADUCEUS_LLM_API_KEY` stays out of YAML, worker env, and logs
-/// (`Debug` redacts it; `scrub` redacts assignments). Phase 0 reads
-/// these permissively — a missing model does not fail the legacy
-/// OCI path; `doctor --config-check` warns instead.
+/// (`Debug` redacts it; `scrub` redacts assignments). Load reads
+/// these permissively — a missing model does not fail load;
+/// `doctor --config-check` warns instead.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct LlmConfig {
     /// `$CADUCEUS_LLM_BASE_URL` — optional at load; the in-process
-    /// engine treats `None` as NotConfigured/terminal (B10: no
+    /// engine treats `None` as NotConfigured/terminal (no
     /// silent public-provider default).
     pub base_url: Option<String>,
     /// `$CADUCEUS_LLM_MODEL` — required by the in-process engine
-    /// (no silent default, R04); Phase 0 load does not enforce.
+    /// (no silent default); config load does not enforce.
     pub model: Option<String>,
-    /// `$CADUCEUS_LLM_MODEL_VERIFIER` — optional override (R04);
+    /// `$CADUCEUS_LLM_MODEL_VERIFIER` — optional override;
     /// falls back to `model`. No synth override in v1.
     pub verifier_model: Option<String>,
     /// `$CADUCEUS_LLM_API_KEY` — secret; never Debug-printed,
@@ -1067,12 +1064,12 @@ impl std::fmt::Debug for LlmConfig {
     }
 }
 
-/// Longest legal model id, in characters (#528): real registry ids
+/// Longest legal model id, in characters: real registry ids
 /// (hosted, vendor-prefixed, local-server names) are token-shaped
 /// and stay far below this; longer values are paste accidents.
 const MAX_MODEL_ID_CHARS: usize = 256;
 
-/// Shape gate for a present model id (#528 option A): no whitespace
+/// Shape gate for a present model id: no whitespace
 /// or control characters, at most [`MAX_MODEL_ID_CHARS`] characters.
 /// Charset-permissive beyond that — provider id variance (slashes,
 /// colons, dots, underscores, hypothetical unicode local names) is
@@ -1092,12 +1089,12 @@ fn validate_model_shape(field: &str, value: &str) -> Result<(), String> {
 }
 
 impl LlmConfig {
-    /// Resolve from the captured [`RawEnv`] snapshot. Permissive
-    /// in Phase 0: values are stored trimmed; empty/whitespace-only
-    /// values normalise to `None`. No URL validation yet — the
-    /// Phase 1 client validates `base_url` when it consumes it.
+    /// Resolve from the captured [`RawEnv`] snapshot. Permissive:
+    /// values are stored trimmed; empty/whitespace-only
+    /// values normalise to `None`. No URL validation here — the
+    /// client validates `base_url` when it consumes it.
     /// Model shape is gated separately (`Config::from_raw` load +
-    /// the `require_*` engine-entry riders, #528); this constructor
+    /// the `require_*` engine-entry riders); this constructor
     /// stays infallible.
     pub fn from_raw_env(env: &RawEnv) -> Self {
         let clean = |v: &Option<String>| {
@@ -1111,7 +1108,7 @@ impl LlmConfig {
             verifier_model: clean(&env.caduceus_llm_model_verifier),
             api_key: clean(&env.caduceus_llm_api_key),
         };
-        // B11: register the resolved key value so `scrub`/`redact`
+        // Register the resolved key value so `scrub`/`redact`
         // catch bare echoes, not just `NAME=value` shapes.
         if let Some(api_key) = &llm.api_key {
             crate::infra::error::register_secret_value(api_key);
@@ -1124,16 +1121,16 @@ impl LlmConfig {
         llm
     }
 
-    /// Verifier model, falling back to the base model (R04).
+    /// Verifier model, falling back to the base model.
     pub fn model_for_verifier(&self) -> Option<&str> {
         self.verifier_model.as_deref().or(self.model.as_deref())
     }
 
-    /// Engine-entrypoint enforcement (Phase 1 calls this; Phase 0
-    /// load/doctor must not hard-fail on `None`). A present but
-    /// malformed value also fails here (#528 rider), so hand-built
-    /// configs that bypass `from_raw` still surface Terminal at
-    /// engine entry instead of as an opaque provider error.
+    /// Engine-entrypoint enforcement (load/doctor must not
+    /// hard-fail on `None`). A present but malformed value also
+    /// fails here, so hand-built configs that bypass `from_raw`
+    /// still surface Terminal at engine entry instead of as an
+    /// opaque provider error.
     pub fn require_model(&self) -> CaduceusResult<&str> {
         let model = self.model.as_deref().ok_or_else(|| {
             CaduceusError::Config(
@@ -1146,8 +1143,8 @@ impl LlmConfig {
     }
 
     /// Verifier model at engine entry: the override when set, else
-    /// the base model (R04 fallback), shape-gated like
-    /// [`Self::require_model`] (#528 rider) — a shape error names
+    /// the base model, shape-gated like
+    /// [`Self::require_model`] — a shape error names
     /// the field the resolved value actually came from.
     pub fn require_verifier_model(&self) -> CaduceusResult<&str> {
         match (&self.verifier_model, &self.model) {
@@ -1168,7 +1165,7 @@ impl LlmConfig {
     }
 }
 
-/// Presence-tracking deserializer for the P6-2 removed-key carriers:
+/// Presence-tracking deserializer for removed-key carriers:
 /// absent stays `None` (via `#[serde(default)]` at the field), while
 /// an explicitly present key maps to `Some(...)` even when its value
 /// is null. Plain `Option<Option<T>>` cannot express this in YAML,
@@ -1288,7 +1285,7 @@ pub struct RawConfig {
     #[serde(default, deserialize_with = "de_presence_option")]
     pub workdir_base: Option<Option<PathBuf>>,
     pub watched_repos: Option<Vec<String>>,
-    /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub worker_command: Option<Option<Vec<String>>>,
     /// Rename intercept carrier (never resolved); see `archive_on_retry`.
@@ -1310,13 +1307,13 @@ pub struct RawConfig {
     pub stale_run_hours: Option<u64>,
     pub worktree_gc_older_than_days: Option<u64>,
     pub worktree_gc_disabled: Option<bool>,
-    /// P6-2 intercept carrier (never resolved): presence hard-fails
-    /// load with the named migration message (already enforced).
-    /// The outer `Option` tracks key presence (absent vs
+    /// Removed-key intercept carrier (never resolved): presence
+    /// hard-fails load with the named migration message (already
+    /// enforced). The outer `Option` tracks key presence (absent vs
     /// explicit null) so valued and null occurrences hard-fail alike.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub archive_on_retry: Option<Option<bool>>,
-    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub attic_retention_days: Option<Option<u64>>,
     /// Rename intercept carrier (never resolved); see `archive_on_retry`.
@@ -1324,21 +1321,21 @@ pub struct RawConfig {
     pub max_retries_per_issue: Option<Option<u32>>,
     pub max_attempts_per_review: Option<u32>,
     pub retry_backoff_seconds: Option<u64>,
-    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub ticket_label_code: Option<Option<String>>,
-    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub remove_label_on_completion: Option<Option<bool>>,
     pub feedback_author_allowlist: Option<Vec<String>>,
-    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub comment_ignore_patterns: Option<Option<Vec<String>>>,
     pub comment_forbidden_strings: Option<Vec<String>>,
-    /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub worker_env_allowlist: Option<Option<Vec<String>>>,
-    /// Deleted YAML token rung (S3.2b): retained only so a
+    /// Deleted YAML token rung: retained only so a
     /// config still carrying the key fails load in `from_raw`
     /// with the migration message — `deny_unknown_fields`
     /// would otherwise surface a generic serde error. Presence
@@ -1350,7 +1347,7 @@ pub struct RawConfig {
     /// present and fails validation instead of disabling App auth.
     #[serde(default, deserialize_with = "de_presence_github_app")]
     pub github_app: Option<RawGitHubAppConfig>,
-    /// P6-2 intercept carriers (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carriers (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub git_author_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "de_presence_option")]
@@ -1359,7 +1356,7 @@ pub struct RawConfig {
     pub dry_run: Option<bool>,
     pub worker_parallelism: Option<u32>,
     pub per_repo_parallelism: Option<u32>,
-    /// P6-2 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub max_issues_per_tick: Option<Option<u32>>,
     pub max_reviews_per_tick: Option<u32>,
@@ -1374,12 +1371,13 @@ pub struct RawConfig {
     pub circuit_open_interval_seconds: Option<u64>,
     pub circuit_max_degraded_seconds: Option<u64>,
     pub repo_storage_root: Option<PathBuf>,
-    /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
-    /// Kept as a string so the historical `trusted_host` value can
-    /// be special-cased with its named message.
+    /// Removed-key intercept carrier (never resolved); see
+    /// `archive_on_retry`. Kept as a string so the historical
+    /// `trusted_host` value can be special-cased with its named
+    /// message.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub executor_mode: Option<Option<String>>,
-    /// P6-4 intercept carrier (never resolved); see `archive_on_retry`.
+    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub reduced_containment_acknowledged: Option<Option<bool>>,
 
@@ -1840,12 +1838,12 @@ impl Config {
         // Sandbox section. Documented invariant (3.0 review is
         // OCI-only): the `sandbox:` section is REQUIRED with a
         // valid `sandbox.image`, except for the in-process review
-        // engine, which never executes the sandbox worker (spec
-        // M2); only an explicit `oci` engine keeps the
-        // requirement. An absent engine key inside a present
-        // block resolves in-process (the §2.5 flipped default),
-        // matching the resolver below. With no block at all the
-        // requirement stands unless the engine is in-process.
+        // engine, which never executes the sandbox worker; only
+        // an explicit `oci` engine keeps the requirement. An
+        // absent engine key inside a present block resolves
+        // in-process (the flipped default), matching the
+        // resolver below. With no block at all the requirement
+        // stands unless the engine is in-process.
         let engine_in_process = raw.review.is_some()
             && matches!(
                 raw.review.as_ref().and_then(|ar| ar.engine.as_deref()),
@@ -1971,7 +1969,7 @@ impl Config {
                     ReviewEngine::InProcess
                 }
             };
-            // Display threshold (#829): absent = the low
+            // Display threshold: absent = the low
             // default 40 (Medium and above — gate-decided
             // findings are all ≥40, so only rare gate-exempt
             // sub-40 rows collapse, count + expand retained);
@@ -2032,7 +2030,7 @@ impl Config {
             if token_ceiling == 0 {
                 errors.push("review.token_ceiling must be > 0".to_string());
             }
-            // USD ceiling (CAD-119): YAML dollars convert once to
+            // USD ceiling: YAML dollars convert once to
             // integer micro-USD; the accounting itself never
             // touches floats. Rates are standard (undiscounted)
             // manufacturer-list decimal $/Mtok strings parsed
@@ -2079,14 +2077,12 @@ impl Config {
                 // comment text (logs/capture retain them).
                 show_spend,
                 tool_batching: raw_ar.tool_batching.unwrap_or(false),
-                // Default OFF — #755 coverage posture soaks
-                // behind the #825 gate before any rollout.
+                // Default OFF — coverage posture soaks before
+                // any rollout.
                 coverage_token_nudge: raw_ar.coverage_token_nudge.unwrap_or(false),
                 saturation_clean_exit_guard: raw_ar.saturation_clean_exit_guard.unwrap_or(false),
-                // Default ON (spec ruling) — the advisory check
-                // lane; opposite polarity to show_spend above.
-                // Dogfood config holds false until the P1/P2
-                // enablement readout lands.
+                // Default ON — the advisory check lane;
+                // opposite polarity to show_spend above.
                 checks_enabled: raw_ar.checks_enabled.unwrap_or(true),
                 merge_poll_interval_seconds,
                 token_ceiling,
@@ -2200,7 +2196,7 @@ impl Config {
         if worker_parallelism == 0 {
             errors.push("worker_parallelism must be > 0".to_string());
         }
-        // Per-repo concurrency cap (#578). Default 1 = today's
+        // Per-repo concurrency cap. Default 1 = today's
         // one-worker-per-repo behaviour. Unlike the tick-budget
         // zeros below, `0` has no unbounded meaning here (a repo
         // cap of zero would silently block every worker), so it
@@ -2245,7 +2241,7 @@ impl Config {
             errors.push("circuit_max_degraded_seconds must be > 0".to_string());
         }
 
-        // #528 option A: present-but-malformed model ids fail load
+        // Present-but-malformed model ids fail load
         // through the same accumulated-error surface as every other
         // field. Unset/blank (normalised to `None` by
         // `from_raw_env`) stays legal at load — presence is
@@ -2284,7 +2280,7 @@ impl Config {
                 && !crate::llm::pricing::refresh_throttled()
             {
                 // Shared ≤30s startup budget across both
-                // fetches (#823): gateway first (route-exact),
+                // fetches: gateway first (route-exact),
                 // registry second only if a stage model still
                 // does not resolve and budget remains.
                 let leg_started = std::time::Instant::now();
@@ -2400,7 +2396,7 @@ impl Config {
             }
         }
 
-        // USD stage-model coverage (CAD-119): while a ceiling is
+        // USD stage-model coverage: while a ceiling is
         // set, every configured stage model needs a standard-rate
         // entry — silent free-riding on unknown rates is the
         // silent-failure class load validation exists to remove.
@@ -2573,8 +2569,8 @@ impl Config {
 
     /// Panics for hand-built Configs that bypass from_raw in OCI
     /// paths. Loaded configs may still have `sandbox == None`
-    /// when the review engine is `in_process` (spec M2 /
-    /// NB1) — such callers must guard on `cfg.sandbox.is_some()`
+    /// when the review engine is `in_process` — such callers
+    /// must guard on `cfg.sandbox.is_some()`
     /// (tick reconcile does) or take the `assert_live` dispatch
     /// path, which fails cleanly.
     pub fn sandbox(&self) -> &SandboxConfig {
@@ -2749,7 +2745,7 @@ impl Config {
     }
 
     /// Load configuration from a single, explicit file path with a
-    /// pre-captured environment snapshot (#547).
+    /// pre-captured environment snapshot.
     ///
     /// This is the CLI seam for `$CADUCEUS_CONFIG`: the caller
     /// captures [`RawEnv::from_process_env()`] once and passes it
@@ -2789,7 +2785,7 @@ impl Config {
         Ok(config)
     }
 
-    /// CLI load seam (#547): capture the process environment
+    /// CLI load seam: capture the process environment
     /// once, then resolve the explicit `$CADUCEUS_CONFIG` file
     /// when set (with the captured env, so env-only LLM config
     /// survives instead of silently blanking) or fall through
@@ -2810,7 +2806,7 @@ impl Config {
     /// and gives the test control over the environment and the
     /// ``gh auth token`` runner so token resolution is deterministic.
     ///
-    /// Warning (#547): despite the name, the environment control
+    /// Warning: despite the name, the environment control
     /// here is the token-resolution [`TokenEnv`] only — the load
     /// context env (`RawEnv`) is still [`RawEnv::default()`], so
     /// env-only LLM config does NOT resolve through this entry
@@ -2845,7 +2841,7 @@ impl Config {
     /// tests should use [`Config::load_with_context`] for full
     /// deterministic control.
     ///
-    /// Warning (#547): like [`Config::load_from`], the load context
+    /// Warning: like [`Config::load_from`], the load context
     /// env here is [`RawEnv::default()`] — env-only LLM config
     /// resolves to `None` through this entry point, and the direct
     /// process-env `CADUCEUS_DRY_RUN` read is a backwards-compat
@@ -2897,7 +2893,7 @@ impl Config {
     /// reason and a hint are surfaced).
     pub fn resolve_github_token(&self, env: &dyn TokenEnv) -> CaduceusResult<ResolvedToken> {
         let resolved = resolve_token_chain(self, env, &RealGhRunner)?;
-        // #547: log the resolution path (source name only, never
+        // Log the resolution path (source name only, never
         // the value) at this single choke point so both client
         // builds surface which rung produced the token.
         tracing::info!(
@@ -2960,14 +2956,14 @@ pub fn usd_pricing_lookup(cfg: &Config) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether PR-H1 execution-only tool batching is enabled
+/// Whether execution-only tool batching is enabled
 /// (`review.tool_batching`). Default `false` (also when
 /// the block is absent): the serial dispatch serves.
 pub fn tool_batching(cfg: &Config) -> bool {
     cfg.review().map(|ar| ar.tool_batching).unwrap_or(false)
 }
 
-/// Whether the #755 token-keyed (35%/65%) coverage inventory
+/// Whether the token-keyed (35%/65%) coverage inventory
 /// nudges are enabled (`review.coverage_token_nudge`).
 /// Default `false` (also when the block is absent).
 pub fn coverage_token_nudge(cfg: &Config) -> bool {
@@ -2976,7 +2972,7 @@ pub fn coverage_token_nudge(cfg: &Config) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the #755 saturation-aware clean-exit guard is
+/// Whether the saturation-aware clean-exit guard is
 /// enabled (`review.saturation_clean_exit_guard`).
 /// Default `false` (also when the block is absent).
 pub fn saturation_clean_exit_guard(cfg: &Config) -> bool {
@@ -2993,7 +2989,7 @@ pub fn checks_enabled(cfg: &Config) -> bool {
     cfg.review().map(|ar| ar.checks_enabled).unwrap_or(true)
 }
 
-/// Per-review token ceiling across all stages (spec D6). The
+/// Per-review token ceiling across all stages. The
 /// resolved `review.token_ceiling` when a block is present;
 /// an absent block (e.g. `Config::test_defaults`) resolves the
 /// recommended-preset default so engine launch checks always see
@@ -3080,7 +3076,7 @@ impl Config {
 
 /// The USD stage models whose rates the ceiling governs:
 /// finder (`llm.model`) and verifier (resolved, falling back
-/// to the finder model — R04). Shared by load validation and
+/// to the finder model). Shared by load validation and
 /// the doctor pricing-source row so both name the same set.
 pub fn usd_stage_models(llm: &LlmConfig) -> [(&'static str, Option<&str>); 2] {
     [
@@ -3093,7 +3089,7 @@ pub fn usd_stage_models(llm: &LlmConfig) -> [(&'static str, Option<&str>); 2] {
 }
 
 /// Parse one decimal $/Mtok rate string exactly into integer
-/// nano-USD per million tokens (CAD-119). Accepts plain
+/// nano-USD per million tokens. Accepts plain
 /// non-negative decimals (`"0.30"`, `"1"`, `".5"`); rejects
 /// signs, exponents, sub-nano precision (more than 9 fractional
 /// digits) and overflow rather than rounding silently.
@@ -3315,15 +3311,15 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
     let network = raw.network.unwrap_or_default();
     let resources = resolve_sandbox_resources(raw.resources.unwrap_or_default(), errors);
     let pass_env = raw.pass_env.unwrap_or_default();
-    // OCI pass_env deny validation (design D2): presence-independent
+    // OCI pass_env deny validation: presence-independent
     // — a denied credential name, a reserved canonical/compat key, or
     // a malformed name fails config load regardless of whether the
     // variable exists in the daemon environment.
     validate_sandbox_pass_env(&pass_env, errors);
 
-    // Declarative model fields (OCI model parity slice 1, #710):
-    // explicit-but-empty is a load error, never silently
-    // undeclared; declared values are stored trimmed (padding
+    // Declarative model fields: explicit-but-empty is a load
+    // error, never silently undeclared; declared values are
+    // stored trimmed (padding
     // never reaches the worker env) and otherwise verbatim.
     let declared_field =
         |value: Option<String>, field: &'static str, errors: &mut Vec<String>| -> Option<String> {
@@ -3365,7 +3361,7 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
             } else {
                 match crate::llm::client::validate_gateway_base_url(&trimmed) {
                     // Stored trimmed-verbatim (a trailing slash is
-                    // kept): emission must not normalize (slice 1 B16).
+                    // kept): emission must not normalize.
                     Ok(_) => Some(trimmed),
                     Err(reason) => {
                         errors.push(format!("sandbox.base_url {reason}"));
@@ -3381,10 +3377,9 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
     // source value must exist in the daemon environment — the
     // dedicated `CADUCEUS_WORKER_LLM_API_KEY` when set (it wins),
     // otherwise the host `CADUCEUS_LLM_API_KEY`, which the sandbox
-    // resolver copies into the worker slot at resolve time. Equal
-    // values load: the former C3 distinct-key hard refusal (#710)
-    // is removed by operator direction (one shared key). The
-    // residual risk is disclosed in docs/auto-review.md. Neither
+    // resolver copies into the worker slot at resolve time.
+    // Equal values load (one shared key); the residual risk
+    // is disclosed in docs/auto-review.md. Neither
     // value is ever printed; empty counts as unset, matching the
     // resolver. Configs without the worker key in `pass_env`
     // are unaffected.

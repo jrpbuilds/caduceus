@@ -102,8 +102,8 @@ pub async fn poll_pr_merge_status_with_accept(
 
 /// Fork posture of a PR head, for the check-lane gate. Fail-closed
 /// for creation: only a proven same-repo head permits check
-/// creation on the base repo (fork-head SHA create stays gated on
-/// the P3 readout); sticky publication is unaffected either way.
+/// creation on the base repo (fork-head SHA create stays
+/// gated); sticky publication is unaffected either way.
 /// A failed poll reads [`Unknown`](Self::Unknown), never `Fork`:
 /// the caller defers with retry debt instead of settling the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

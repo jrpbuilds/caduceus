@@ -1,10 +1,8 @@
-//! Tick phase: watched-repo discovery (step 4), then
-//! auto-review discovery, the rerun listener, and the
-//! publication-finalize poll (steps 5.5-5.6). Extracted
-//! mechanically from `tick_inner`; the original early returns in
+//! Tick phase: watched-repo discovery, then auto-review
+//! discovery, the rerun listener, and the publication-finalize
+//! poll. The original early returns in
 //! [`discover_and_poll`] are encoded as [`DiscoverOutcome::Done`]
-//! (non-fatal) or a propagated `Err` (fatal), exactly as before.
-//! (Issue polling was step 5; deleted in P6-2, #956.)
+//! (non-fatal) or a propagated `Err` (fatal).
 
 use std::future::Future;
 use std::path::Path;
@@ -77,8 +75,6 @@ pub(super) async fn discover_and_poll(
         return Ok(DiscoverOutcome::Done(TickOutcome::IdleEmpty));
     }
 
-    // 5. (Issue polling deleted in P6-2, #956: no trigger label
-    //    is polled and nothing is enqueued on the issue path.)
     Ok(DiscoverOutcome::Ready { client, repos })
 }
 
@@ -152,7 +148,7 @@ pub(super) async fn review_discovery_and_finalize(
                 };
                 // Shared PR-list outcome cache: discovery and the
                 // rerun listener each see the same per-repo result so
-                // a slug is listed at most once per tick (#455).
+                // a slug is listed at most once per tick.
                 let mut pr_list_cache = PrListCache::new();
                 match review_discovery::poll_review_step(
                     repos,

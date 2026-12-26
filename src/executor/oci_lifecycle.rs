@@ -35,7 +35,7 @@ pub const OCI_DIAGNOSTIC_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Bounded tail (bytes) of the drained engine log retained in
 /// memory purely to name the failure cause in the abnormal-exit
-/// warning (CAD-161). The full bounded capture still lands in
+/// warning. The full bounded capture still lands in
 /// `engine.log` on disk; this tail is the log-line-sized excerpt.
 pub const OCI_DIAGNOSTIC_TAIL_BYTES: usize = 4096;
 
@@ -326,7 +326,7 @@ async fn run_lifecycle_core(
 
     let (outcome, exited) = match race {
         Race::Exit(code) => {
-            // CAD-161: a state-write failure must not skip both
+            // A state-write failure must not skip both
             // diagnostic capture and teardown below (the container
             // would be left for reconciliation with no diagnosis).
             // Best-effort: warn and fall through; the row stays
@@ -380,7 +380,7 @@ async fn run_lifecycle_core(
             false,
         ),
         Race::Failed(err) => {
-            // CAD-161: name the cause before teardown removes the
+            // Name the cause before teardown removes the
             // container — the wait error plus the bounded engine-log
             // tail, with the retained log path for full detail.
             let run_dir = adapter.state_dir.join("oci-runs").join(&input.run_id);
@@ -415,7 +415,7 @@ async fn run_lifecycle_core(
     // teardown steps) so the post-race path — and therefore the
     // `LeaseGuard` lifetime the lease GC's teardown allowance
     // assumes — stays bounded even if the engine `logs` call
-    // hangs (#587).
+    // hangs.
     let run_dir = adapter.state_dir.join("oci-runs").join(&input.run_id);
     let diagnostic_tail = capture_engine_logs(
         adapter,
@@ -427,7 +427,7 @@ async fn run_lifecycle_core(
     .await;
     let tail_for_log = diagnostic_tail.as_deref().map(diagnostic_tail_for_log);
 
-    // CAD-161: an abnormal container exit previously vanished — the
+    // An abnormal container exit previously vanished — the
     // exit status was dropped here and the failure surfaced later
     // as a bare missing-result error with no cause. Name it now:
     // status/flags + bounded engine-log tail, with the retained
@@ -455,7 +455,7 @@ async fn run_lifecycle_core(
 
 /// Drain `<engine> logs <container>` into the bounded per-run
 /// `engine.log` and return the bounded tail of what was drained
-/// (CAD-161) so an abnormal exit can name its cause in the log
+/// so an abnormal exit can name its cause in the log
 /// line. The tail is returned even when the disk capture
 /// truncates at the cap or the drain times out (partial tail):
 /// those are exactly the verbose-crash cases where the last
@@ -555,7 +555,7 @@ async fn capture_engine_logs(
     if timed_out {
         // Dropping `child` (`kill_on_drop`) stops the drain; bytes
         // already flushed stay as the partial diagnostic log, and
-        // the in-memory tail still names what was read (CAD-161).
+        // the in-memory tail still names what was read.
         drop(child);
         let _ =
             crate::executor::run_artifacts::truncate_transcript(&path, OCI_DIAGNOSTIC_MAX_BYTES);
@@ -599,7 +599,7 @@ async fn capture_engine_logs(
 
 /// Scrub a diagnostic tail before it crosses from the 0o600
 /// per-run `engine.log` into wider-retention daemon logs
-/// (CAD-161): the same boundary provider error excerpts pass
+/// The same boundary provider error excerpts pass
 /// (`scrub` + registered secret values), plus control-character
 /// neutralization so the field stays single-line even under a
 /// non-JSON formatter. The on-disk capture is unchanged.

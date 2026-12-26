@@ -1,7 +1,7 @@
 //! Worker run artefacts: run-scoped paths and the bounded
 //! transcript writer.
 //!
-//! Extracted from the deleted worker supervisor in P6-4: the OCI
+//! Extracted from the deleted worker supervisor: the OCI
 //! lifecycle is the surviving consumer. Error context strings
 //! keep their historical `supervisor:*` spellings so operator log
 //! parsing and test pins do not churn.

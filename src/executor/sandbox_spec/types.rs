@@ -8,9 +8,7 @@ use crate::infra::config::{SandboxConfig, SandboxNetwork};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::worker::worker_contract::{CONTAINER_OUTPUT_PATH, CONTAINER_WORKSPACE_PATH};
 
-// ---------------------------------------------------------------------------
 // Public types
-// ---------------------------------------------------------------------------
 
 /// Which OCI CLI engine the argv is being built for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,8 +262,6 @@ impl std::fmt::Debug for SandboxSpec {
     }
 }
 
-// --- SandboxSpec accessors ------------------------------------------------
-
 impl SandboxSpec {
     /// Container name (= run_id).
     pub fn name(&self) -> &str {
@@ -311,7 +307,7 @@ impl SandboxSpec {
     /// paths), the two compat values (`HOME`/`TMPDIR`), the
     /// resolved `sandbox.pass_env` entries, and — only when the
     /// matching `sandbox:` field is declared — the conditional
-    /// declarative model keys (slice 1, #710); nothing else.
+    /// declarative model keys; nothing else.
     pub fn environment(&self) -> &[(String, String)] {
         &self.environment
     }
@@ -332,8 +328,6 @@ impl SandboxSpec {
         &self.labels
     }
 }
-
-// --- Module-tree-private constructor ---------------------------------------
 
 impl SandboxSpec {
     /// Module-tree-private constructor. Only callable from within
@@ -393,9 +387,9 @@ pub fn select_git_shadow(kind: GitShadowKind, shadow_host: &Path) -> Option<Moun
     }
 }
 
-// --- Mount/identity assembly for `resolve` ---------------------------
+// Mount/identity assembly for `resolve`
 
-/// Step 4 of `resolve_with_env`: assemble the workspace, output,
+/// Assemble the workspace, output,
 /// and optional `.git` shadow mounts from the admitted normalized
 /// host paths. Returns `(workspace_mount, output_mount, git_shadow)`.
 pub(super) fn assemble_mounts(
@@ -442,7 +436,7 @@ pub(super) fn assemble_mounts(
     (workspace_mount, output_mount, git_shadow)
 }
 
-/// Step 5 of `resolve_with_env`: resolve the container identity
+/// Resolve the container identity
 /// from the closed `(engine, engine_mode)` matrix over the probed
 /// worktree-owner uid/gid facts.
 pub(super) fn resolve_identity(

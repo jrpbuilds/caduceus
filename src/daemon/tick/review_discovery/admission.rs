@@ -8,8 +8,6 @@ use crate::review::{RepositoryId, ReviewTarget};
 use crate::state::review::{ReviewEnqueueOutcome, ReviewStore};
 use crate::worktree::git_runner::GitRunner;
 
-// Admission (Task 5)
-
 /// Prepare a full [`ReviewTarget`] for one PR revision: SHA-anchored
 /// fetch of head + base into the mirror, then merge-base computation
 ///. Git errors propagate as per-target (caller logs +
@@ -143,7 +141,7 @@ pub(crate) async fn admit_fork_target(
     )
     .await?;
 
-    // Credential scope for the fork fetch (CAD-152): the fork's
+    // Credential scope for the fork fetch: the fork's
     // own owner/repo, never the base repository's identity.
     let fork_identity = fork_credential_identity(head_repo);
     if let Err(err) = quarantine

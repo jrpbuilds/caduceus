@@ -25,7 +25,7 @@ use crate::worktree::GitRunner;
 /// engine tools or evidence resolution.
 pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
-/// Hard stdout caps for the bulk readers (B2): applied DURING the
+/// Hard stdout caps for the bulk readers: applied DURING the
 /// read by the capped runner, so adversarial trees/PRs cannot
 /// force unbounded allocations before any consumer-side cap runs.
 pub const MAX_TREE_LIST_BYTES: usize = 32 * 1024 * 1024;
@@ -46,7 +46,7 @@ pub struct TreeEntry {
 
 /// One changed-file name from `git diff --name-status -z` (no diff
 /// body loaded). Prep enumerates names first and loads diffs only
-/// for files its budgets still admit (B14).
+/// for files its budgets still admit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffName {
     /// New-side path (original path for deletions).
@@ -800,7 +800,7 @@ impl BareMirror {
     }
 }
 
-/// Why a diff-names listing degraded (#829 C11): the byte cap
+/// Why a diff-names listing degraded: the byte cap
 /// cut it, or an unknown name-status letter stopped the parse.
 /// Prep records a distinct skip-manifest placeholder per cause
 /// so the manifest never misstates which bound was hit.
@@ -812,7 +812,7 @@ pub enum DiffListingDegradation {
 }
 
 /// Parse `git diff --name-status -z` output into names plus a
-/// degradation cause (#829 C11): truncated when the byte cap cut
+/// degradation cause: truncated when the byte cap cut
 /// the listing (`listing_truncated`), unknown-status when an
 /// unknown status letter appears — parsing stops at the unknown
 /// entry and the prefix names parsed so far are returned, so

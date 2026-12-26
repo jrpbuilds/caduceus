@@ -4,8 +4,8 @@
 //! container engine. Dispatch sites hold an [`Arc<dyn Executor>`],
 //! then call [`Executor::run`] with an [`ExecutorSpec`].
 //!
-//! The module owns one implementation (the trusted-host subprocess
-//! executor was deleted in P6-4; OCI is the sole dispatch path):
+//! The module owns one implementation (OCI is the sole
+//! dispatch path; the trusted-host subprocess executor is gone):
 //!
 //! * [`oci::OciExecutor`] — dispatches workers via Docker or Podman
 //!   CLI. The `create` argv is produced by the pure
@@ -138,17 +138,17 @@ pub struct ExecutorOutcome {
     pub result_path: PathBuf,
     /// Acquired OCI image identity (runtime-inspection image
     /// id) threaded from acquisition to the host capture
-    /// persist seam (PR-H5a minimal); `None` when no image
+    /// persist seam (minimal provenance); `None` when no image
     /// was acquired — never the configured pin guessed
     /// host-side.
     pub image_digest: Option<String>,
     /// Repository digest the configured pin verified
-    /// against, selected at acquisition (PR-H5a full);
+    /// against, selected at acquisition (full provenance);
     /// `None` in regimes with no image.
     pub image_repo_digest: Option<String>,
     /// Digest half of the configured image ref
     /// (`sha256:<manifest>`), threaded from acquisition
-    /// (PR-H5a full); `None` in regimes with no image.
+    /// (full provenance); `None` in regimes with no image.
     pub image_pin_digest: Option<String>,
 }
 

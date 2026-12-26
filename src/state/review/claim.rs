@@ -2,10 +2,9 @@
 //! `ClaimToken`/`ClaimFileBody` mirrored for review entries, with two
 //! deliberate differences:
 //!
-//! - claim files live under `<state_dir>/review-claims/` — the issue
-//!   reaper parses every `claims/*.claim` as an issue-shaped
-//!   `ClaimFileBody` and would quarantine review claims, so the
-//!   directories never mix;
+//! - claim files live under `<state_dir>/review-claims/`, kept
+//!   separate from any legacy issue `claims/` files, so the two
+//!   claim domains never mix;
 //! - the body's identity is a [`ReviewTarget`], not an `IssueKey`.
 //!
 //! The reaping of stale review claims lives in

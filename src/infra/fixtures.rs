@@ -48,10 +48,10 @@ pub const CANONICAL_CONFIG_KEYS: &[&str] = &[
     "watched_repos",
 ];
 
-/// `CADUCEUS_LLM_*` env vars read by the daemon itself (Phase 0.4).
-/// Env-only by design (R04): never YAML keys, never worker env.
-/// `CADUCEUS_LLM_MODEL` has no silent default for the future engine;
-/// Phase 0 loading stays permissive when it is unset.
+/// `CADUCEUS_LLM_*` env vars read by the daemon itself.
+/// Env-only by design: never YAML keys, never worker env.
+/// `CADUCEUS_LLM_MODEL` has no silent default for the engine;
+/// config loading stays permissive when it is unset.
 pub const CANONICAL_LLM_ENV_VARS: &[&str] = &[
     "CADUCEUS_LLM_API_KEY",
     "CADUCEUS_LLM_BASE_URL",

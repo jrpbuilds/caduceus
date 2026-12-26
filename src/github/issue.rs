@@ -186,7 +186,7 @@ pub async fn fetch_issue_detail(
         key.owner, key.repo, key.number
     );
 
-    // Fallback identity for comment/event pagination (CAD-152):
+    // Fallback identity for comment/event pagination:
     // numeric `/repositories/{id}/…` Link URLs name no owner/repo.
     let identity = crate::review::RepositoryId::pagination_hint(&key.owner, &key.repo);
     let issue_fut = fetch_issue_object(client, &issue_path);

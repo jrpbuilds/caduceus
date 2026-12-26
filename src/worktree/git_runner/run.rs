@@ -24,7 +24,7 @@ pub const GIT_OUTPUT_BYTE_CAP: usize = 32 * 1024;
 /// Timeout fallback for a zero config (contract requires `> 0`).
 const DEFAULT_GIT_TIMEOUT_SECONDS: u64 = 300;
 
-/// Production staleness gate for the cred-tmp reaper (#834):
+/// Production staleness gate for the cred-tmp reaper:
 /// twice the effective git timeout plus 60s. Takes the
 /// already-resolved timeout (zero-config fallback applied by
 /// the caller / test seam) so the gate can never diverge from
@@ -172,7 +172,7 @@ impl GitRunner {
         let app_provider = app_provider_from_config(cfg);
         let app_configured = cfg.github_app.is_some();
         // Reap credential temp dirs orphaned by a killed
-        // predecessor (#834): Drop cannot run under SIGKILL, so
+        // predecessor: Drop cannot run under SIGKILL, so
         // a mid-invocation kill leaves a live token file at rest.
         // Age-gated (2× this runner's git timeout + 60s): a live
         // invocation's broker dir is at most one git timeout old,

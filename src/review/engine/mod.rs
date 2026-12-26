@@ -1,6 +1,5 @@
-//! In-daemon review engine over a daemon-built prep bundle
-//! (`docs/spec/caduceus-3.md`): prep + static lane feed
-//! one LLM finder over mirror tools, findings dedupe, then the
+//! In-daemon review engine over a daemon-built prep bundle:
+//! prep + static lane feed one LLM finder over mirror tools, findings dedupe, then the
 //! blinded verifier and banded gate run at the deadline
 //! stage-entry check. Verdicts derive from persisted rows only.
 
@@ -46,14 +45,14 @@ pub struct EngineInputs<'a> {
     pub cancel: Option<CancellationToken>,
     pub use_tools: bool,
     pub budgets: r#loop::LoopBudgets,
-    /// L2 coverage-nudge prototype switch (B3 lab soak,
-    /// CAD-111): when true, the finder loop fires a one-shot
+    /// Coverage-nudge prototype switch (lab-soak posture):
+    /// when true, the finder loop fires a one-shot
     /// changed-coverage inventory nudge once at least 75% of
     /// the round budget has run, with under half of changed
     /// files examined. Lab prototype only — production
     /// construction always passes `false`, and firing is not
-    /// capture-recorded until the S2 landing rides its
-    /// schema bump (soak plan sections 6/8-B7).
+    /// capture-recorded until the landing rides its
+    /// schema bump.
     pub coverage_nudge_prototype: bool,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,

@@ -151,7 +151,7 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         // not count against the retry budget.
         CaduceusError::Http(_) => FailureClass::Infrastructure,
         CaduceusError::GitHubApi { .. } => FailureClass::Infrastructure,
-        // LLM provider faults (M3 table): deterministic
+        // LLM provider faults: deterministic
         // request-shape/auth/endpoint faults retry cannot fix —
         // terminal. Includes 0 (not-configured/transport-synthesised
         // terminal), 200 (only reachable via deterministic

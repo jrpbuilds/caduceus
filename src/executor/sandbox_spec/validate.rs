@@ -6,7 +6,7 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 /// Enforce the writable-surface invariant on a resolved spec:
 ///
 /// - harness shape: exactly two RW host-backed mounts:
-///   `/workspace` and `/output`; binary shape (#712): the
+///   `/workspace` and `/output`; binary shape: the
 ///   read-only mirror at the mirror path plus RW `/output`;
 /// - the only extra host-backed mount is the `.git` shadow, and it
 ///   is read-only at `/workspace/.git` (harness shape only);
@@ -19,7 +19,7 @@ pub(super) fn validate_mount_policy(spec: &SandboxSpec) -> CaduceusResult<()> {
     // The workspace surface has exactly two legal shapes: the
     // harness read-write worktree at `/workspace`, or the
     // binary-worker read-only bare mirror at the mirror path
-    // (#712). `/output` is always the single read-write
+    // (binary mode). `/output` is always the single read-write
     // host-backed surface in binary mode, and one of two in
     // harness mode.
     let workspace_shape_ok = matches!(

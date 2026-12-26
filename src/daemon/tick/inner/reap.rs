@@ -1,9 +1,6 @@
-//! Tick phase: stale-claim reaping and retention/GC sweeps
-//! (steps 3.2b-3.5i), then circuit-store open (step 3.6).
-//! Extracted mechanically from `tick_inner`; every sweep
-//! remains best-effort log-and-continue exactly as before.
-//! Issue-claim reaping stopped in P6-3a (#957): the tick no
-//! longer touches `claims/` or the issue queue store.
+//! Tick phase: stale review-claim reaping, retention/GC sweeps,
+//! and circuit-store open. Every sweep is best-effort
+//! log-and-continue: a failure logs and never aborts the tick.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -18,15 +15,8 @@ use crate::state::DaemonLock;
 use crate::worktree::GitRunner;
 
 pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, use_sqlite: bool) {
-    // P6-3a (#957) stop-use: the issue stale-claim reaper no
-    // longer runs — the tick leaves `claims/` files and the
-    // issue queue store untouched (tables ignored until the
-    // P6-3b drop). The review reaper below still runs.
-
-    // 3.2b. Reap orphan REVIEW claims: sibling pass over
-    // `review-claims/` with the same liveness rule as the issue
-    // reaper. The issue pass above never touches the review dir and
-    // this pass never touches `claims/` (sibling-queue invariant).
+    // Reap orphan review claims in `review-claims/` (separate from
+    // any legacy issue `claims/` files).
     match crate::state::review::reap_stale_review_claims(
         state_dir,
         services.clock.now(),
@@ -61,15 +51,13 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         }
     }
 
-    // 3.4. Recover orphaned atomic-write temporaries in the
-    //      state root (`<target>.tmp.<16hex>` left behind by
-    //      interrupted writes). Runs under the DaemonLock so a
-    //      concurrent tick that loses the lock (and returns
-    //      SkippedConcurrent) can never unlink a temp file the
-    //      lock holder is mid-rename on. Contention is a silent
-    //      skip — the holder recovers on its own tick.
-    //      Best-effort like the 3.5 sweeps: a failure logs and
-    //      never aborts the tick.
+    // Recover orphaned atomic-write temporaries in the
+    // state root (`<target>.tmp.<16hex>` left behind by
+    // interrupted writes). Runs under the DaemonLock so a
+    // concurrent tick that loses the lock (and returns
+    // SkippedConcurrent) can never unlink a temp file the
+    // lock holder is mid-rename on. Contention is a silent
+    // skip — the holder recovers on its own tick.
     match DaemonLock::try_acquire(state_dir) {
         Ok(Some(_recover_lock)) => match crate::infra::install::recover_temp_artifacts(state_dir) {
             Ok(0) => {}
@@ -90,7 +78,7 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         }
     }
 
-    // 3.5. Reclaim stale, unclaimed worktrees (best-effort).
+    // Reclaim stale, unclaimed worktrees.
     if !cfg.worktree_gc_disabled {
         match DaemonLock::try_acquire(state_dir) {
             Ok(Some(_gc_lock)) => {
@@ -101,7 +89,7 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
                     }
                 }
                 // Review worktree sweep: same lock, same
-                // best-effort log-and-continue contract.
+                // log-and-continue contract.
                 let review_runner = GitRunner::new(cfg);
                 match crate::repo::review_worktree::gc_review_worktrees(
                     cfg,
@@ -124,12 +112,10 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         }
     }
 
-    // 3.5b. Prune state-dir backup/corruption archives older than
-    //      `run_retention_days`. Best-effort like its
-    //      siblings: a failure logs and never aborts the tick. The
-    //      sweep only ever matches the daemon's own timestamped
-    //      archive classes; untimed corrupt markers and active state
-    //      files are never eligible.
+    // Prune state-dir backup/corruption archives older than
+    // `run_retention_days`. The sweep only ever matches the
+    // daemon's own timestamped archive classes; untimed corrupt
+    // markers and active state files are never eligible.
     match crate::state::retention::prune_backups(state_dir, cfg.run_retention_days) {
         Ok(outcome) if outcome.is_blank() => {}
         Ok(outcome) => info!(
@@ -142,14 +128,12 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         }
     }
 
-    // 3.5c. Prune finished-run artifacts in `<state_dir>/runs/`
-    //      older than `run_retention_days`: worker
-    //      transcripts, archived results, dry-run previews, and
-    //      stale heartbeats. Best-effort like its siblings: a
-    //      failure logs and never aborts the tick. The
-    //      heartbeat-freshness guard inside the sweep mirrors the
-    //      worktree-GC liveness rule, so an in-flight run's files
-    //      are never touched.
+    // Prune finished-run artifacts in `<state_dir>/runs/`
+    // older than `run_retention_days`: worker
+    // transcripts, archived results, dry-run previews, and
+    // stale heartbeats. The heartbeat-freshness guard inside
+    // the sweep mirrors the worktree-GC liveness rule, so an
+    // in-flight run's files are never touched.
     match crate::state::retention::prune_run_artifacts_with_ceilings(
         state_dir,
         cfg.run_retention_days,
@@ -175,12 +159,10 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         }
     }
 
-    // 3.5d. Prune terminal OCI run dirs in `<state_dir>/oci-runs/`
-    //      older than `run_retention_days`. Best-effort like its
-    //      siblings: a failure (including a store-open failure)
-    //      logs and never aborts the tick. The freshness floor
-    //      and non-terminal-row guard inside the sweep keep
-    //      in-flight runs untouched.
+    // Prune terminal OCI run dirs in `<state_dir>/oci-runs/`
+    // older than `run_retention_days`. The freshness floor
+    // and non-terminal-row guard inside the sweep keep
+    // in-flight runs untouched.
     match crate::state::store::open_in(state_dir) {
         Ok(conn) => {
             let oci_runs = crate::state::oci_run::OciRunDao::new(conn);
@@ -216,18 +198,16 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         ),
     }
 
-    // 3.5e. Garbage-collect lease rows past the retention
-    //      grace bound `now - (max(worker_lease_ttl_seconds,
-    //      run_timeout_seconds) + teardown_allowance)`:
-    //      per-target lease keys otherwise mint one permanent
-    //      row per review revision (#580). Best-effort like
-    //      its siblings: a failure logs and never aborts the
-    //      tick. The grace must cover the worker timeout plus
-    //      supervisor teardown (stop grace + capture/kill/rm/absent
-    //      bounds + slack), not TTL alone, so no live
-    //      `LeaseGuard` from a superseded incarnation can drop
-    //      after fencing-token recycling (see
-    //      `LeaseStore::gc_expired`).
+    // Garbage-collect lease rows past the retention grace
+    // bound `now - (max(worker_lease_ttl_seconds,
+    // run_timeout_seconds) + teardown_allowance)`:
+    // per-target lease keys otherwise mint one permanent
+    // row per review revision. The grace must cover the
+    // worker timeout plus supervisor teardown (stop grace +
+    // capture/kill/rm/absent bounds + slack), not TTL
+    // alone, so no live `LeaseGuard` from a superseded
+    // incarnation can drop after fencing-token recycling
+    // (see `LeaseStore::gc_expired`).
     match crate::state::store::open_in(state_dir) {
         Ok(conn) => {
             let mut leases = crate::scheduler::LeaseStore::new(conn);
@@ -265,21 +245,20 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         ),
     }
 
-    // 3.5f. Checkpoint the WAL (TRUNCATE): fold frames into the
-    //      main database file and reset the -wal so it cannot
-    //      grow without bound between process starts. Readers
-    //      holding the WAL make the checkpoint a no-op; the
-    //      next tick retries. Best-effort like its siblings.
+    // Checkpoint the WAL (TRUNCATE): fold frames into the
+    // main database file and reset the -wal so it cannot
+    // grow without bound between process starts. Readers
+    // holding the WAL make the checkpoint a no-op; the
+    // next tick retries.
     if let Err(err) = crate::state::store::checkpoint_wal(state_dir) {
         tracing::warn!(error = %err, "wal checkpoint failed; continuing tick");
     }
 
-    // 3.5g. Prune fork-quarantine forensic removal markers
-    //      older than `run_retention_days`. Best-effort like
-    //      its siblings. Markers are write-once breadcrumbs
-    //      left by quarantine teardown; the clones they record
-    //      are already gone, so ageing markers out loses no
-    //      live state.
+    // Prune fork-quarantine forensic removal markers older
+    // than `run_retention_days`. Markers are write-once
+    // breadcrumbs left by quarantine teardown; the clones
+    // they record are already gone, so ageing markers out
+    // loses no live state.
     match crate::state::retention::prune_quarantine_markers(state_dir, cfg.run_retention_days) {
         Ok(outcome) if outcome.is_blank() => {}
         Ok(outcome) => info!(
@@ -293,12 +272,12 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         ),
     }
 
-    // 3.5h. Prune expired review-history rows older than
-    //      `review_history_retention_days` (the newest row per
-    //      (repo, pr, head) is always kept — publication
-    //      finalize depends on it). Best-effort like its
-    //      siblings; the log line carries rows + result_json
-    //      bytes so operators see exactly what aged out.
+    // Prune expired review-history rows older than
+    // `review_history_retention_days` (the newest row per
+    // (repo, pr, head) is always kept — publication
+    // finalize depends on it). The log line carries rows +
+    // result_json bytes so operators see exactly what aged
+    // out.
     match crate::state::review::prune_expired_review_history(
         state_dir,
         cfg.review_history_retention_days,
@@ -315,14 +294,14 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         ),
     }
 
-    // 3.5i. Return freed pages to the OS on INCREMENTAL stores
-    //      (retention deletions above and in earlier ticks leave
-    //      them on the freelist) and refresh planner statistics.
-    //      Runs under a freshly acquired DaemonLock like 3.4/3.5:
-    //      vacuuming while another process holds the lock is
-    //      skipped, never contended. On stores without
-    //      auto_vacuum=INCREMENTAL the pragma is a no-op.
-    //      Best-effort like its siblings.
+    // Return freed pages to the OS on INCREMENTAL stores
+    // (retention deletions above and in earlier ticks leave
+    // them on the freelist) and refresh planner statistics.
+    // Runs under a freshly acquired DaemonLock like the
+    // recovery and GC sweeps above: vacuuming while another
+    // process holds the lock is skipped, never contended. On
+    // stores without auto_vacuum=INCREMENTAL the pragma is a
+    // no-op.
     if use_sqlite {
         match DaemonLock::try_acquire(state_dir) {
             Ok(Some(_vacuum_lock)) => match crate::state::store::incremental_vacuum(state_dir) {
@@ -346,20 +325,17 @@ pub(super) async fn open_circuit_store(
     cfg: &Config,
     state_dir: &Path,
 ) -> CaduceusResult<Arc<Mutex<CircuitStore>>> {
-    // 3.6. Open the SQLite state store for circuit breaker access.
+    // Open the SQLite state store for circuit breaker access.
     // Wrapped in a Mutex so the PR-surface helpers (Send-bound across
     // `.await`) and the later dispatch probes share one connection
-    // without holding the lock across HTTP (#455). The `Arc` shares
+    // without holding the lock across HTTP. The `Arc` shares
     // the store with spawned review claim tasks (LLM circuit
-    // recording binding, #615 slice 1).
+    // recording binding).
     let sqlite_conn = crate::state::store::open_in(state_dir)?;
     let circuit_store = Arc::new(Mutex::new(CircuitStore::new(
         sqlite_conn,
         CircuitConfig::from_config(cfg),
     )));
 
-    // (Step 3.7, the P6-2 issue-entry disposition sweep, was
-    // removed in P6-3a stop-use: the tick no longer reads or
-    // writes the issue queue store.)
     Ok(circuit_store)
 }

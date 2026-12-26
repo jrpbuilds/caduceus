@@ -37,7 +37,7 @@ pub(super) enum CiGateOutcome {
 /// `ci_recheck` marks a head already carrying a durable CI
 /// rejection: a non-Failure rollup clears the record before
 /// admitting (check runs mutate on rerun — a SHA-keyed rejection
-/// must not outlive the red that caused it, #874), while a
+/// must not outlive the red that caused it), while a
 /// still-Failure rollup skips without re-recording.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_ci_gate(

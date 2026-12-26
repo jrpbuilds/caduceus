@@ -78,8 +78,8 @@ pub fn build_report(
     report.state_corrupt = meta_corrupt;
 
     // 6. Readiness diagnostics: provider status. The worker
-    //    script probe died with the host worker setting in
-    //    P6-4; the key stays `not-applicable` so the schema is
+    //    script probe is gone with the host worker setting; the
+    //    key stays `not-applicable` so the schema is
     //    unchanged.
     let mut readiness = BTreeMap::new();
     readiness.insert("worker".to_string(), "not-applicable".to_string());
@@ -136,7 +136,7 @@ fn empty_report(state_dir: &Path) -> StatusReport {
 /// fields (live workers, review phases, readiness,
 /// `state_corrupt`), while the integration tests call it
 /// directly with synthetic snapshots they already have in
-/// scope (#623 item 1, option (a)). Fields the core cannot
+/// scope. Fields the core cannot
 /// derive from the snapshot keep synthetic defaults here.
 pub fn build_report_from_state(state_dir: &Path, meta: &StateMeta) -> StatusReport {
     let recent_errors = collect_recent_errors(meta);

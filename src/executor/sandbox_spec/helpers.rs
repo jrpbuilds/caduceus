@@ -4,10 +4,6 @@ use super::facts::RuntimeFacts;
 use crate::executor::ExecutorSpec;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 /// Lexically normalize an absolute path: resolve `.` and `..`
 /// components without touching the filesystem. Returns `None` for
 /// relative paths or paths that attempt to escape above the root.

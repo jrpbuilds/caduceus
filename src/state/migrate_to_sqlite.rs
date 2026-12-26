@@ -210,8 +210,8 @@ pub fn migrate_to_sqlite(
         _review_lock = None;
     }
 
-    // Issue-queue JSON import removed in P6-3b (#958): legacy
-    // `state.json` queue entries are dropped with the store.
+    // Issue-queue JSON import is gone with the issue queue
+    // store: legacy `state.json` queue entries are dropped.
 
     // Read JSON metadata.
     let meta_path = state_dir.join("state_meta.json");

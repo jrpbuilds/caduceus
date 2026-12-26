@@ -1,4 +1,4 @@
-//! USD judging (CAD-119, fairness basis): canonical legs priced
+//! USD judging (fairness basis): canonical legs priced
 //! at operator-configured standard undiscounted nano-USD rates;
 //! gateway-reported upstream-undiscounted cost preferred where
 //! exposed (rung 1); charged/discounted amounts are telemetry
@@ -371,7 +371,7 @@ pub fn resolve_leg_weights(
 /// applicable prompt-size tier substituted per-leg.
 ///
 /// Tier mechanisms by card source, never both on one card:
-/// fetched `context_tiers` (#822) apply when total prompt
+/// fetched `context_tiers` apply when total prompt
 /// tokens are STRICTLY greater than the tier threshold —
 /// only the highest applicable tier applies and its unset
 /// legs inherit the base card (the publisher's override
@@ -545,7 +545,7 @@ pub fn format_micro_usd(micro: u64) -> String {
 }
 
 /// Render integer micro-USD as a cents-level dollar string
-/// (#811 compact judged line): always two fraction digits,
+/// (compact judged line): always two fraction digits,
 /// thousands-grouped (`171_537` -> `0.17`, `500_000` ->
 /// `0.50`, `0` -> `0.00`). Rounds half-up at the
 /// half-cent; display only — accounting stays in micro.

@@ -20,8 +20,7 @@ mod review;
 
 pub use parser::{Cli, Command, ThinkingArg};
 /// Resolve config for queue-shaped CLI paths (the review
-/// matchers). Moved here from the deleted `queue` submodule
-/// (P6-3b, #958).
+/// matchers). Moved here from the deleted `queue` submodule.
 pub(crate) fn resolve_queue_config() -> CaduceusResult<Config> {
     Config::load_for_cli()
 }
@@ -60,7 +59,7 @@ pub fn run() -> CaduceusResult<()> {
             dry_run,
         }) => gc::run_worktree_gc(older_than_days, dry_run),
         Some(Command::WorkerRun) => {
-            // Container-side engine entry (OCI slice 2/5):
+            // Container-side engine entry (OCI worker mode):
             // deliberately no Config load — the stanza env
             // vars and envelopes ARE the configuration, and
             // a config/env-file read here would pull daemon
@@ -123,7 +122,7 @@ pub fn run() -> CaduceusResult<()> {
                 print!("{output}");
             }
             // Map the diagnostic to the documented exit code
-            // per RUN-005:
+            // per the contract:
             //   - No diagnostic → exit 0 (valid rendered state)
             //   - NoState → exit 2 (missing state)
             //   - CorruptState → exit 1

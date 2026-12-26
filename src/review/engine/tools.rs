@@ -1,7 +1,7 @@
-//! RepoTools (Phase 1 §1.3): the finder's read/search surface
+//! RepoTools: the finder's read/search surface
 //! over the bare mirror at the pinned head SHA.
 //!
-//! Security invariants (spec §1.3 + diff-security review):
+//! Security invariants:
 //! - Paths are validated by the shared `path_rejection_reason`
 //!   authority before any git call, and resolved through the
 //!   daemon-side tree listing to a blob OID — model text never
@@ -45,7 +45,7 @@ pub const MAX_LIST_FILES: usize = 500;
 pub const MAX_FILE_DIFF_BYTES: usize = 256 * 1024;
 const MAX_SEARCH_PATTERN_BYTES: usize = 512;
 const MAX_HIT_TEXT_CHARS: usize = 300;
-/// Total byte bound for the shared blob cache (#748): on
+/// Total byte bound for the shared blob cache: on
 /// overflow the cache flushes whole (waste-only — correctness
 /// never depends on retention). Sized at 4x the largest blob
 /// the mirror serves (16 MiB).
@@ -124,9 +124,9 @@ pub struct RepoTools {
     head_sha: String,
     merge_base: String,
     tree: Vec<TreeEntry>,
-    /// New-side paths renamed FROM a secret path (M8): their
+    /// New-side paths renamed FROM a secret path: their
     /// diffs can carry secret bytes, so every content tool
-    /// denies them (security B2).
+    /// denies them.
     renamed_from_secret: std::collections::HashSet<String>,
     /// Paths deleted between merge base and head (status 'D'):
     /// prep strips their diffs entirely, so file_diff must not
@@ -136,10 +136,10 @@ pub struct RepoTools {
     /// Path -> tree index for O(1) lookup (security B3: the
     /// tree listing may hold 100k+ entries per span otherwise).
     tree_index: std::collections::HashMap<String, usize>,
-    /// Tree listing hit its byte cap (M9 residual): listings
+    /// Tree listing hit its byte cap: listings
     /// served by `list_files` are a prefix of the real tree.
     tree_listing_truncated: bool,
-    /// Multi-entry blob-bytes cache (#748): every lane and
+    /// Multi-entry blob-bytes cache: every lane and
     /// the verifier share this per-run instance, so repeated
     /// spans/reads on one path — interleaved with others —
     /// cost one subprocess pair per distinct path per run.
@@ -196,7 +196,7 @@ impl RepoTools {
         // Fail closed (security B2): if the rename deny-set
         // cannot be built, construction fails rather than
         // silently disarming the deny. Degraded listings also fail
-        // closed (N2): a prefix-only deny-set would leave
+        // closed: a prefix-only deny-set would leave
         // renamed secrets beyond the cap readable.
         let (diff_name_list, degradation) = mirror
             .diff_names_with_truncation_capped(&runner, merge_base, head_sha, diff_names_cap_bytes)
@@ -401,7 +401,7 @@ impl RepoTools {
         if let Some(cached) = self.cache_get(&key) {
             return Ok(cached);
         }
-        // Through the shared blob cache (#748): a path already
+        // Through the shared blob cache: a path already
         // fetched for evidence or another lane's reads serves
         // here without a fresh subprocess. Served bytes are
         // identical either way (same pinned blob).

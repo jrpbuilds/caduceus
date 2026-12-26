@@ -196,7 +196,7 @@ fn platform_boot_epoch() -> Option<u64> {
     None
 }
 
-/// Return the current process start ticks through P1's platform provider.
+/// Return the current process start ticks through the platform provider.
 /// Unsupported platforms and unobservable processes degrade to zero, which
 /// preserves the old helper's best-effort behavior.
 pub(crate) fn identity_start_ticks(pid: u32) -> u64 {
@@ -218,7 +218,7 @@ pub fn process_start_identity(state_dir: &Path, pid: u32) -> String {
 }
 
 // Platform process identity (relocated from the deleted worker
-// supervisor in P6-4; the reaper and claim formatting are the
+// supervisor; the reaper and claim formatting are the
 // surviving consumers).
 
 /// Process identity operations used to distinguish a live process from a

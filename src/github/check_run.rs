@@ -1,4 +1,4 @@
-//! GitHub Check Runs client (Phase 4 PR-A1b): free functions over
+//! GitHub Check Runs client: free functions over
 //! the shared transport [`Client`], mirroring `pr.rs`. This module
 //! owns wire shape only — no retry, sleep, or persistence lives
 //! here; the transport's internal 401-refresh replay is the only
@@ -342,7 +342,7 @@ pub async fn list_check_runs_for_head(
             )))
         },
     )?);
-    // Fallback identity for pagination (CAD-152): numeric
+    // Fallback identity for pagination: numeric
     // `/repositories/{id}/…` Link URLs name no owner/repo.
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let mut collected: Vec<CheckRunDetail> = Vec::new();

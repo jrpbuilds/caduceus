@@ -171,11 +171,11 @@ impl Executor for OciExecutor {
             Ok(ExecutorOutcome {
                 outcome,
                 result_path: runtime.output_dir.join(WORKER_RESULT_FILE),
-                // PR-H5a minimal: thread the acquired
+                // Minimal provenance: thread the acquired
                 // inspection id to the host capture persist
                 // seam (the run this dispatch acquired).
                 image_digest: Some(image_acquisition.image.id.clone()),
-                // PR-H5a full: thread the verified repo
+                // Full provenance: thread the verified repo
                 // entry and the pin half from the same
                 // acquisition facts (never re-inspect).
                 image_repo_digest: oci_image::matching_repo_digest(
@@ -229,7 +229,8 @@ fn prepare_pre_container(
     Ok((resolved, dao, env_file))
 }
 
-/// Sentinel `worker_command_sha256` written since P6-4 (#959).
+/// Sentinel `worker_command_sha256` written since the host
+/// worker setting was deleted.
 ///
 /// The `worker_command` config field was deleted (no host worker
 /// argv exists any more), but the `oci_runs.worker_command_sha256`

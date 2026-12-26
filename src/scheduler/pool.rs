@@ -317,7 +317,7 @@ impl Pool {
     /// loop completes only once every admission has finished.
     /// If the deadline expires first, the outstanding-permit
     /// count is logged here: the pool tracks permits, not run
-    /// ids, and the caller manages lease cancellation (#878).
+    /// ids, and the caller manages lease cancellation.
     /// Returns true when the deadline expired with permits still
     /// outstanding.
     pub async fn drain(&self) -> bool {

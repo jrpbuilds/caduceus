@@ -114,9 +114,7 @@ pub fn emit_oversized_pr_skip(
     );
 }
 
-// ---------------------------------------------------------------------------
 // Input / outcome
-// ---------------------------------------------------------------------------
 
 /// Inputs to [`build_review_prompt`]. All untrusted fields are raw
 /// caller-assembled strings; the builder owns escaping, budgets, and
@@ -220,9 +218,7 @@ fn validate_target(target: &ReviewTarget) -> CaduceusResult<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Trusted sections (1-2) — rendered before any untrusted content
-// ---------------------------------------------------------------------------
 
 fn push_header(out: &mut String, target: &ReviewTarget) {
     let _ = writeln!(out, "# caduceus review worker prompt\n");
@@ -334,7 +330,6 @@ fn push_instruction(out: &mut String, instruction: &str) {
     let _ = writeln!(out);
 }
 
-// ---------------------------------------------------------------------------
 // Untrusted sections (3-6) — escape → measure → truncate → fence
 
 /// Head-truncate escaped text at a UTF-8 char boundary to `budget`

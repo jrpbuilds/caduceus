@@ -1,7 +1,7 @@
-//! Phase 1 LLM access: buffered chat-completions types and the
-//! reqwest client with bounded retry + structured-output ladder
-//! (spec §1.2). The engine depends on the [`ChatClient`] trait;
-//! production constructs [`ReqwestChatClient`] from the Phase 0
+//! LLM access: buffered chat-completions types and the
+//! reqwest client with bounded retry + structured-output ladder.
+//! The engine depends on the [`ChatClient`] trait;
+//! production constructs [`ReqwestChatClient`] from the
 //! `LlmConfig` env seam.
 
 pub mod capabilities;

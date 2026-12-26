@@ -122,7 +122,7 @@ pub enum Command {
         dry_run: bool,
     },
     /// Run one review engine pass in-process from the
-    /// container contract env (OCI worker mode, slice 2/5):
+    /// container contract env (OCI worker mode):
     /// reads the input envelope at `CADUCEUS_INPUT_PATH`,
     /// runs the engine over the mirror at `CADUCEUS_REPO_PATH`,
     /// and writes the output envelope to
@@ -164,7 +164,7 @@ configuration untouched."
         dry_run: bool,
     },
     /// Print recent daemon log lines from the configured log file
-    /// (P6-1/L9 port of the former chat-only `logs` surface).
+    /// (port of the former chat-only `logs` surface).
     Logs {
         /// Number of trailing lines to print.
         #[arg(long, default_value_t = 100)]

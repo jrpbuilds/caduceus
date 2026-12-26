@@ -63,11 +63,10 @@ pub(crate) fn finish_tick_outcome(
     let _ = _meta;
     // The rate-limit observation is the input to the next tick's
     // `CadenceGate::precheck` and must be persisted *before* the tick
-    // returns (D14). The PR step folds its step-level rate
-    // limit into exactly this `last_error` slot, so extract the
-    // observation here exactly as `finish_tick_failure` does — the
-    // behavior change is strictly "observation now persisted instead
-    // of dropped".
+    // returns. The PR step folds its step-level rate limit into
+    // exactly this `last_error` slot, so extract the observation here
+    // exactly as `finish_tick_failure` does — the behavior change is
+    // strictly "observation now persisted instead of dropped".
     let rate_limit_info: Option<RateLimitInfo> = match last_error.map(CaduceusError::source_error) {
         Some(CaduceusError::RateLimited {
             reset_at,
@@ -91,7 +90,7 @@ pub(crate) fn finish_tick_outcome(
     )
 }
 
-/// Test seam (D14): mirrors `finish_tick_outcome` exactly so
+/// Test seam: mirrors `finish_tick_outcome` exactly so
 /// integration tests can assert the rate-limit observation is
 /// persisted from `last_error`.
 #[cfg(feature = "test-seams")]
@@ -190,7 +189,7 @@ pub fn exit_code_for(outcome: &TickOutcome) -> u8 {
 
 /// Test seam: re-export the exit-code mapping so integration
 /// tests can assert the cron-tick contract without owning a
-/// runtime. Identical to the private [`exit_code_for`].
+/// runtime. Identical to [`exit_code_for`].
 #[cfg(feature = "test-seams")]
 pub fn exit_code_for_tests(outcome: &TickOutcome) -> u8 {
     exit_code_for(outcome)

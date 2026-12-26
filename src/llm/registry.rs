@@ -1,5 +1,5 @@
 //! models.dev registry fallback for gateways with no pricing
-//! API (#823): LiteLLM-proxy and direct OpenAI-compatible
+//! API: LiteLLM-proxy and direct OpenAI-compatible
 //! installs whose `/models` carries no pricing fields resolve
 //! stage-model rates from the public models.dev catalog
 //! (`GET https://models.dev/api.json`, keyless) instead of
@@ -46,7 +46,7 @@
 //! judged USD). Prompt-size tiers map onto the fetched-card
 //! `context_tiers` mechanism: `tiers[]` context entries at
 //! their declared sizes, else `context_over_200k` as one tier
-//! at 200_000. Boundary (integration ruling with #822): ONE
+//! at 200_000. Boundary ruling: ONE
 //! tier mechanism, ONE rule — fetched tiers apply strictly
 //! greater (`billable_input > threshold_tokens`, highest
 //! applicable wins); the inclusive hand-written
@@ -72,7 +72,7 @@ pub const REGISTRY_URL: &str = "https://models.dev/api.json";
 pub const REGISTRY_CACHE_FILE: &str = "registry-pricing-cache.json";
 
 /// On-disk schema version of the registry cache. Born
-/// versioned (#832 pattern): a future incompatible shape
+/// versioned: a future incompatible shape
 /// bumps this and old files read as absent, never as
 /// silently-wrong cards.
 pub const REGISTRY_CACHE_VERSION: u32 = 1;
@@ -85,7 +85,7 @@ pub const REGISTRY_CACHE_VERSION: u32 = 1;
 /// ~7 MB.
 pub const REGISTRY_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
-/// Explicit deployment-alias table (#823 bare-id sub-rule):
+/// Explicit deployment-alias table (bare-id sub-rule):
 /// configured bare id → registry canonical bare id, consulted
 /// after exact/vendor steps and before the bare step. Only
 /// aliases whose equivalence is evidenced by operator naming
@@ -158,7 +158,7 @@ pub fn registry_cache_path(state_dir: &Path) -> PathBuf {
 }
 
 /// Load the registry cache if present. Decoding is tolerant
-/// per-entry salvage (#832 pattern): a wrong/absent schema
+/// per-entry salvage: a wrong/absent schema
 /// version or unparseable envelope reads as absent (warn),
 /// while individual bad entries are skipped and their
 /// siblings survive — one corrupt entry never discards the
@@ -257,7 +257,7 @@ pub fn registry_url() -> String {
         .unwrap_or_else(|| REGISTRY_URL.to_string())
 }
 
-// ---------- payload parsing (typed, entry-tolerant) ----------
+// payload parsing (typed, entry-tolerant)
 
 #[derive(Deserialize)]
 struct RegistryPayload {
@@ -380,7 +380,7 @@ fn tier_of(legs: &RegistryLegs, threshold_tokens: u64) -> Option<UsdContextTier>
 
 /// Fetched prompt-size tiers for a registry entry.
 ///
-/// Boundary (integration ruling with #822): registry cards
+/// Boundary ruling: registry cards
 /// are fetched cards, so they use the fetched mechanism —
 /// `context_tiers` apply STRICTLY greater
 /// (`billable_input > threshold_tokens`, highest applicable
@@ -520,7 +520,7 @@ pub fn parse_registry_payload(body: &[u8]) -> CaduceusResult<Vec<RegistryEntry>>
     Ok(entries)
 }
 
-// ---------- index + alias resolution ----------
+// index + alias resolution
 
 /// Outcome of one registry lookup for a configured id.
 #[derive(Clone, Debug, PartialEq)]
@@ -689,7 +689,7 @@ impl RegistryIndex {
     }
 }
 
-// ---------- resolution apply ----------
+// resolution apply
 
 /// Apply registry hits for `wanted` models into the auto-
 /// review resolved map under the precedence rule: Override
@@ -744,7 +744,7 @@ pub fn maybe_apply_registry_cache(
     }
 }
 
-// ---------- fetch ----------
+// fetch
 
 async fn read_capped(mut response: reqwest::Response, cap: u64) -> CaduceusResult<Vec<u8>> {
     let mut body = Vec::new();

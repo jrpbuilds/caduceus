@@ -145,7 +145,7 @@ impl CircuitConfig {
         }
     }
 
-    /// SCHED-002 defaults for testing.
+    /// Test defaults.
     pub fn test_defaults() -> Self {
         Self {
             failure_threshold: 3,
@@ -232,7 +232,7 @@ impl CircuitStore {
 
     /// Stamp `last_probe_at` on an existing row without changing
     /// its state. Backs the LLM circuit's single-flight
-    /// forced-probe marking (#615 slice 1): at max-degraded age
+    /// forced-probe marking: at max-degraded age
     /// `try_admit` returns `MaxDegradedAgeExceeded` with no state
     /// write, so the first admitted forced probe persists this
     /// mark and later admissions observe it and block until an

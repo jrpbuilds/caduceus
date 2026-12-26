@@ -1,6 +1,6 @@
 //! `caduceus logs` — print the configured daemon log tail.
 //!
-//! P6-1/L9 port of the former chat-only `logs` surface (rulings
+//! Port of the former chat-only `logs` surface (rulings
 //! Q4=A): operators keep a daily log-watching command in the
 //! standalone binary. The log path comes from the resolved config
 //! (`log_path`, default `<state_dir>/processor.log`); rotation

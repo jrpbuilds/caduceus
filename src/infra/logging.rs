@@ -78,9 +78,9 @@ const ROTATION_RETRY_WRITES: u64 = 1024;
 /// `log_path` on purpose.
 ///
 /// A failed rotation degrades the writer instead of appending
-/// without bound (L7). The writer notes the error once on stderr
+/// without bound. The writer notes the error once on stderr
 /// per failure episode and queues a structured `WARN` line for
-/// the log itself (#470), keeps appending while the live file is
+/// the log itself, keeps appending while the live file is
 /// under twice `max_bytes`, and retries rotation after a bounded
 /// number of further writes. Past that bound records are dropped
 /// (counted, with a backed-off stderr warning) until a retry
@@ -93,7 +93,7 @@ const ROTATION_RETRY_WRITES: u64 = 1024;
 /// `write` is in flight (the non-blocking worker's `write_all` loop
 /// has not yet consumed the record), the rotation check is
 /// suppressed so a record can never split across the
-/// live/archive boundary (#474).
+/// live/archive boundary.
 
 #[derive(Debug)]
 pub struct SizeRotatingWriter {
@@ -113,11 +113,11 @@ pub struct SizeRotatingWriter {
     /// True while a `write_all` caller is mid-record: the last
     /// `write` returned fewer bytes than it was given, so the
     /// remainder is still coming. Rotation (and rotation retry)
-    /// is suppressed in this state (#474).
+    /// is suppressed in this state.
     partial_in_flight: bool,
     /// Rotation-failure WARN queued by `disable_rotation` (the
     /// error text); flushed into the log by `write` once the
-    /// in-flight record completes (#470). Emitting a tracing
+    /// in-flight record completes. Emitting a tracing
     /// event from inside `write` would re-enter this writer.
     pending_rotation_warn: Option<String>,
     /// Records dropped while degraded past the bound, this
@@ -176,7 +176,7 @@ impl SizeRotatingWriter {
                 self.path.display()
             );
             self.rotation_announced = true;
-            // Queue the in-log structured WARN (#470 AC1). It is
+            // Queue the in-log structured WARN. It is
             // flushed by `write` after the in-flight record
             // completes — never mid-record, and never via a
             // tracing event emitted from inside this writer.
@@ -387,7 +387,7 @@ impl Write for SizeRotatingWriter {
         // partial write is in flight: if another process rotated
         // the live file mid-record, resyncing here would reopen
         // the fresh live path and land this record's tail there
-        // while its head sits in the archive (#474). The
+        // while its head sits in the archive. The
         // remainder finishes in the current handle; resync defers
         // to the next record boundary.
         if !self.partial_in_flight && self.rotation_enabled() {

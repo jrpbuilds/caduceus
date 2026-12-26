@@ -17,9 +17,7 @@ use crate::github::link_header::{
 use crate::github::{Client, Response, ACCEPT_VALUE};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
-// ---------------------------------------------------------------------------
 // Constants
-// ---------------------------------------------------------------------------
 
 /// The one-per-PR auto-review marker. Hidden HTML comment,
 /// no run id — exactly one sticky comment per PR, not per run, so
@@ -78,7 +76,6 @@ pub(super) const REVIEW_MARKER_PREFIX: &str = "<!-- caduceus-auto-review";
 const NOTIFY_MARKER_PREFIX: &str = "<!-- caduceus-auto-review-notify";
 
 // Marker search (capped pagination)
-// ---------------------------------------------------------------------------
 
 /// One comment row from `/issues/{n}/comments` — only the fields the
 /// marker scan needs.
@@ -288,7 +285,7 @@ pub async fn find_sticky_comment_by_marker_for_identity(
     target: MarkerTarget,
     identity: &AdoptionIdentity,
 ) -> CaduceusResult<Option<u64>> {
-    // Fallback identity for pagination (CAD-152): numeric
+    // Fallback identity for pagination: numeric
     // `/repositories/{id}/…` Link URLs name no owner/repo.
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let path =

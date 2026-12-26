@@ -20,24 +20,24 @@
 //!    (transcripts, results, previews, stale heartbeats),
 //!    terminal OCI run directories past `run_retention_days`,
 //!    and lease rows past the lease-retention grace bound
-//!    (#580). Orphaned atomic-write temporaries in the state
+//!    (one permanent row per review revision otherwise).
+//!    Orphaned atomic-write temporaries in the state
 //!    root are recovered under the DaemonLock just before the
-//!    worktree GC (step 3.4).
+//!    worktree GC.
 //! 5. Build the typed GitHub [`Client`] and discover watched
-//!    repos. Step 5.5: when a `review:` block and not in
+//!    repos. Then, when a `review:` block and not in
 //!    dry run, poll watched repos' pull requests and admit
 //!    genuinely new head revisions into the review queue:
 //!    eligibility filtering, SHA-anchored mirror fetch +
 //!    merge-base capture at admission, bounded by
 //!    `max_reviews_per_tick`. Per-repo failures
 //!    log-and-continue; the step never aborts the tick.
-//!    Step 5.55 (between discovery and the
-//!    publication poll): scan open PRs' comments for the
-//!    configured `rerun_command` and enqueue an explicit
-//!    same-SHA re-review when an allowlisted author asked.
-//!    In-flight issue entries left by the deleted ticket path
-//!    are ignored entirely (P6-3a stop-use, #957): the tick
-//!    never opens the issue queue store.
+//!    Between discovery and the publication poll, scan open
+//!    PRs' comments for the configured `rerun_command` and
+//!    enqueue an explicit same-SHA re-review when an
+//!    allowlisted author asked. The tick never opens the
+//!    issue queue store; any legacy issue entries in state
+//!    are ignored entirely.
 //! 6. Claim eligible review entries via `acquire_next_review`
 //!    through the worker pool and JoinSet, bounded by
 //!    `max_reviews_per_tick`; fold finished tasks. Spawn the
@@ -46,8 +46,7 @@
 //! 7. Persist `last_tick_finished` and the final outcome
 //!    ([`TickOutcome::IdleEmpty`] when nothing was processed).
 
-// Submodule declarations and re-exports. These preserve the historical
-// `crate::daemon::tick` public surface.
+// Submodule declarations and re-exports.
 
 pub mod awaiting_review;
 pub mod inner;

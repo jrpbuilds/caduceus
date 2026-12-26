@@ -35,7 +35,7 @@
 //!    Terminal classification below).
 //!
 //! Schema refusals (unknown `schema_version` peek or unparseable
-//! blob, #515) ride the retryable path: claim → `FailedRetryable`
+//! blob) ride the retryable path: claim → `FailedRetryable`
 //! with backoff, no GitHub call; a binary that later knows the
 //! version publishes the row normally (self-heal).
 //!
@@ -220,9 +220,7 @@ fn emit_skipped_pr_merged(repo: &str, pr: u64, head_sha: &str, merge_commit_sha:
     );
 }
 
-// ---------------------------------------------------------------------------
 // Terminal sentinels (Option 2 classification — see module docs)
-// ---------------------------------------------------------------------------
 
 /// `last_publish_error` sentinel: PR lookup 404 (row B).
 pub const PUBLISH_ERROR_PR_NOT_FOUND: &str = "pr_not_found";
@@ -244,9 +242,7 @@ pub const PUBLISH_ERROR_INTERRUPTED: &str = "interrupted_by_restart";
 /// longest legitimate wait instead of on every retry cycle.
 pub const STALE_PENDING_THRESHOLD_SECS: i64 = 3600;
 
-// ---------------------------------------------------------------------------
 // Due-scan types
-// ---------------------------------------------------------------------------
 
 /// One `(repo, pr)` finalization the poll should run: the completing
 /// run's identity and the generation to guard against.
@@ -376,9 +372,7 @@ pub(crate) fn truncate_error(msg: &str) -> String {
     msg[..end].to_string()
 }
 
-// ---------------------------------------------------------------------------
 // Claim (Pending|FailedRetryable|Publishing → Publishing, CAS-guarded)
-// ---------------------------------------------------------------------------
 
 /// Persist the `Publishing` claim for `state`:
 /// `publication_state := Publishing`, `publication_attempt_count += 1`,
@@ -467,9 +461,7 @@ pub fn reconcile_interrupted_publications(
     Ok(stats)
 }
 
-// ---------------------------------------------------------------------------
 // The FSM step
-// ---------------------------------------------------------------------------
 
 /// Read `schema_version` from a persisted result document
 /// without full validation (branch peek only; the typed parsers
@@ -535,8 +527,7 @@ pub async fn finalize_review(
     // no v1->v2 downgrade writer. Rows whose peeked version is
     // outside {1,2,3} (or absent) take the recorded-refusal else
     // arm below — the canonical path is `publish_v3` via
-    // `parse_review_result_any`, and the v1 publish entrypoints
-    // were deleted in P6-1b.
+    // `parse_review_result_any`.
     let publication_mode = cfg
         .review()
         .map(|ar| ar.publication_mode)
@@ -548,7 +539,7 @@ pub async fn finalize_review(
             | Some(REVIEW_SCHEMA_VERSION_V3)
     ) {
         // Known-version malformed blobs ride the same recorded
-        // refusal as the else arm (#515, Barkley gen-1 on #551):
+        // refusal as the else arm:
         // claim + local mirror + `save_retryable`, never a
         // pre-claim `?` that spins identically every poll.
         let result_v3 = match parse_review_result_any(&row.result_json) {
@@ -666,8 +657,8 @@ pub async fn finalize_review(
         };
         (verdict, sticky, arm_merge_sha, lane_seed)
     } else {
-        // Unknown-version / corrupt rows (#515 option A; P6-1b
-        // reroute): the peek is outside {1,2,3} (or absent), so
+        // Unknown-version / corrupt rows: the peek is outside
+        // {1,2,3} (or absent), so
         // the version-aware parser refuses the row. Record the
         // refusal on the retryable path instead of propagating
         // pre-claim: claim first (attempt advances, backoff
@@ -677,11 +668,8 @@ pub async fn finalize_review(
         // then `save_retryable`. No GitHub call is made; the
         // entry guard skips later polls until the backoff
         // instant, and a binary that later knows the version
-        // publishes the row normally (self-heal). This arm
-        // formerly published through the v1 publish entrypoint
-        // when the v1 parse succeeded; that entrypoint is
-        // deleted in P6-1b, so a v1-shaped unknown-version row
-        // now takes the same recorded refusal.
+        // publishes the row normally (self-heal). A v1-shaped
+        // unknown-version row takes the same recorded refusal.
         let err = parse_review_result(&row.result_json)
             .err()
             .unwrap_or_else(|| {

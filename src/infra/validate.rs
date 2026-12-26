@@ -9,10 +9,10 @@
 //! 2. The state-dir and workdir-base parents are writable (the
 //!    daemon creates them itself if missing).
 //!
-//! The worker-command checks (former checks 1–3) died with the
-//! host executor in P6-4 — there is no host worker command
-//! to resolve any more — and the process-group check (former
-//! check 6) died with the worker supervisor.
+//! The worker-command checks died with the host executor —
+//! there is no host worker command to resolve any more —
+//! and the process-group check died with the worker
+//! supervisor.
 //!
 //! Each check returns a [`CheckOutcome`] tagged with the path
 //! that failed (when relevant) and a stable error message. Tests

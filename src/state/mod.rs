@@ -2,8 +2,8 @@
 //!
 //! Owns the JSON metadata file, the JSON → SQLite migrator, the
 //! SQLite state store, and backup retention that bridges both
-//! file formats. (The issue queue store was removed in Phase 6
-//! P6-3b; `state.json`/`claims/` fossils are ignored.)
+//! file formats. (The issue queue store is gone;
+//! `state.json`/`claims/` fossils are ignored.)
 //!
 //! Module shape:
 //!

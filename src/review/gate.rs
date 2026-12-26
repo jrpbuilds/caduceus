@@ -1,7 +1,7 @@
-//! Pure banded verifier gate (slice 0, Step D): fabricated or
+//! Pure banded verifier gate: fabricated or
 //! produced inputs in, an exact [`GateDecision`] out. No I/O, no
 //! client, no config, no clock, no run meta — run stamps attach
-//! at wiring time in a later slice and never appear here.
+//! at wiring time and never appear here.
 //!
 //! The gate consumes the post-conversion effective severity and
 //! must not branch on category: category ceilings are

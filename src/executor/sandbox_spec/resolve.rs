@@ -13,9 +13,7 @@ use crate::executor::ExecutorSpec;
 use crate::infra::config::SandboxConfig;
 use crate::infra::error::CaduceusResult;
 
-// ---------------------------------------------------------------------------
 // Resolution step
-// ---------------------------------------------------------------------------
 
 /// Resolve a [`SandboxConfig`] plus runtime facts into a closed
 /// [`SandboxSpec`].
@@ -93,11 +91,12 @@ pub fn resolve_with_env(
     );
 
     // 13. Command — worker argv. Binary-worker mode runs the
-    // image's own exec-form entrypoint (`caduceus worker-run`,
-    // slice 4), so the resolved command is empty and the
+    // image's own exec-form entrypoint (`caduceus worker-run`),
+    // so the resolved command is empty and the
     // renderer emits no `--entrypoint`/args. Binary-worker is
-    // the sole production path since P6-4 deleted the
-    // config-file worker argv with the host executor; the
+    // the sole production path since the
+    // config-file worker argv was deleted with the host
+    // executor; the
     // harness argv survives only as an internal fact so the
     // live-test fixtures can still drive probe commands
     // through resolve/render.
