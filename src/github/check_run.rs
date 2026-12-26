@@ -175,8 +175,8 @@ pub enum CheckClientError {
 impl CheckClientError {
     /// Map this error into the A1a check-lane class. Total table:
     /// 401→Unauthorized, 403→Forbidden, 404→NotFound, 422→Validation,
-    /// 429/408/5xx and typed rate limits→Retryable, other 4xx→
-    /// Validation, token resolution→Unauthorized, public-voice
+    /// 409/423/429/408/5xx and typed rate limits→Retryable, other
+    /// 4xx→Validation, token resolution→Unauthorized, public-voice
     /// rejections→Validation, everything else→Transport.
     pub fn class(&self) -> CheckLaneErrorClass {
         match self {
@@ -208,7 +208,7 @@ fn transport_class(err: &CaduceusError) -> CheckLaneErrorClass {
             // Unreachable through the current transport (429 is
             // typed RateLimited there); kept so the table stays
             // total if a future transport change surfaces it.
-            429 | 408 | 500..=599 => CheckLaneErrorClass::Retryable,
+            409 | 423 | 429 | 408 | 500..=599 => CheckLaneErrorClass::Retryable,
             400..=499 => CheckLaneErrorClass::Validation,
             _ => CheckLaneErrorClass::Transport,
         },

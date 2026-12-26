@@ -67,7 +67,9 @@ impl Client {
             let status = response.status().as_u16();
             if status == 401 && !refresh_attempted {
                 if let Some(rejected) = sent_bearer.clone() {
-                    if let Some(fresh) = self.refreshed_bearer_after_401(url, None, &rejected).await
+                    if let Some(fresh) = self
+                        .refreshed_bearer_after_401(url, None, &rejected)
+                        .await?
                     {
                         headers.insert(AUTHORIZATION, header_value(&format!("Bearer {fresh}")));
                         sent_bearer = Some(fresh);
@@ -155,7 +157,9 @@ impl Client {
             let status = response.status().as_u16();
             if status == 401 && !refresh_attempted {
                 if let Some(rejected) = sent_bearer.clone() {
-                    if let Some(fresh) = self.refreshed_bearer_after_401(url, None, &rejected).await
+                    if let Some(fresh) = self
+                        .refreshed_bearer_after_401(url, None, &rejected)
+                        .await?
                     {
                         headers.insert(AUTHORIZATION, header_value(&format!("Bearer {fresh}")));
                         sent_bearer = Some(fresh);
@@ -229,7 +233,9 @@ impl Client {
             let status = response.status().as_u16();
             if status == 401 && !refresh_attempted {
                 if let Some(rejected) = sent_bearer.clone() {
-                    if let Some(fresh) = self.refreshed_bearer_after_401(url, None, &rejected).await
+                    if let Some(fresh) = self
+                        .refreshed_bearer_after_401(url, None, &rejected)
+                        .await?
                     {
                         headers.insert(AUTHORIZATION, header_value(&format!("Bearer {fresh}")));
                         sent_bearer = Some(fresh);

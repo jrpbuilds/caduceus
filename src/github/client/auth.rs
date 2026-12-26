@@ -40,20 +40,23 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
     /// Bearer credential for `repo`, resolving (and if necessary
     /// minting/exchanging) the credential asynchronously. The
     /// default wraps the synchronous [`AuthProvider::bearer`].
-    /// Implementations return `None` when no credential is
+    /// Implementations return `Ok(None)` when no credential is
     /// available for the repo — never another repo's credential.
+    /// Typed failures such as [`crate::infra::error::CaduceusError::RateLimited`]
+    /// surface as `Err` so callers can back off instead of treating
+    /// the miss as an auth refusal.
     fn bearer_for_repo<'a>(
         &'a self,
         repo: &'a RepositoryId,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
-        Box::pin(async move { self.bearer(repo).map(str::to_owned) })
+    ) -> Pin<Box<dyn Future<Output = CaduceusResult<Option<String>>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.bearer(repo).map(str::to_owned)) })
     }
 
     /// Credential for `repo` after the server refused
     /// `rejected` with 401: invalidate the cached credential
     /// that produced `rejected` and resolve a fresh one
     /// (refresh-retry-once, R29/S3.1a). The default returns
-    /// `None` — a static credential has nothing to rotate, so
+    /// `Ok(None)` — a static credential has nothing to rotate, so
     /// PAT requests surface the 401 unchanged. Implementations
     /// must never return `rejected` itself; the transport
     /// treats an equal return as "no refresh".
@@ -61,8 +64,8 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
         &'a self,
         _repo: &'a RepositoryId,
         _rejected: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
-        Box::pin(async move { None })
+    ) -> Pin<Box<dyn Future<Output = CaduceusResult<Option<String>>> + Send + 'a>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Repositories visible to this credential, for API-based

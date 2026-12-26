@@ -838,7 +838,10 @@ fn retryable_second_honours_retry_after() {
         ),
         &map(),
     );
-    assert_eq!(fields.check_attempt_count, 2);
+    assert_eq!(
+        fields.check_attempt_count, 1,
+        "typed rate-limit waits do not consume MAX_ATTEMPTS"
+    );
     assert_eq!(
         fields.check_next_attempt_at,
         Some(now() + Duration::seconds(30)),
@@ -853,9 +856,9 @@ fn retryable_second_honours_retry_after() {
 }
 
 #[test]
-fn retry_after_capped_60s() {
-    // Arrangement note: starts at attempt 1 (this failure is the
-    // 2nd); the 3rd failure abandons instead (budget pin L34).
+fn retry_after_honours_reset_below_hour_cap() {
+    // Arrangement note: starts at attempt 1; a typed rate-limit
+    // wait does not consume the attempt budget.
     let mut input = running(SHA_A, 1, 42);
     input.check_attempt_count = 1;
     let (fields, effect) = transition(
@@ -867,16 +870,48 @@ fn retry_after_capped_60s() {
         ),
         &map(),
     );
-    assert_eq!(fields.check_attempt_count, 2);
+    assert_eq!(fields.check_attempt_count, 1);
     assert_eq!(
         fields.check_next_attempt_at,
-        Some(now() + Duration::seconds(60)),
-        "Retry-After capped at 60s"
+        Some(now() + Duration::seconds(120)),
+        "Retry-After of 120s is honoured (cap is 3600s)"
     );
     assert_eq!(
         effect,
         CheckEffect::RetryScheduled {
-            next_attempt_at: now() + Duration::seconds(60),
+            next_attempt_at: now() + Duration::seconds(120),
+        }
+    );
+}
+
+#[test]
+fn retry_after_capped_3600s() {
+    let mut input = running(SHA_A, 1, 42);
+    input.check_attempt_count = 2;
+    let (fields, effect) = transition(
+        &input,
+        &lane_failure(
+            CheckLaneErrorClass::Retryable,
+            Some(Duration::seconds(7200)),
+            1,
+        ),
+        &map(),
+    );
+    assert_eq!(
+        fields.check_state,
+        CheckState::Running,
+        "rate-limit window must not abandon the lane"
+    );
+    assert_eq!(fields.check_attempt_count, 2);
+    assert_eq!(
+        fields.check_next_attempt_at,
+        Some(now() + Duration::seconds(3600)),
+        "Retry-After capped at 3600s"
+    );
+    assert_eq!(
+        effect,
+        CheckEffect::RetryScheduled {
+            next_attempt_at: now() + Duration::seconds(3600),
         }
     );
 }

@@ -4,14 +4,17 @@
 //! key, exchanges it for per-installation access tokens
 //! (`POST /app/installations/{id}/access_tokens`), and resolves
 //! which installation owns a repository
-//! (`GET /repos/{owner}/{repo}/installation`, cached per owner).
-//! An operator-pinned `installation_id` in the `github_app` block
-//! short-circuits owner resolution for every repo.
+//! (`GET /repos/{owner}/{repo}/installation`, cached per owner
+//! with a bounded TTL). An operator-pinned `installation_id` in
+//! the `github_app` block short-circuits owner resolution for
+//! every repo.
 //!
 //! Fail-closed rules: an empty repo identity yields a credential
-//! only when an installation is pinned; any mint/exchange/resolve
+//! only when an installation is pinned; mint/exchange/resolve
 //! failure yields `None` (no Authorization header) rather than
-//! another repo's or installation's token. Tokens are cached per
+//! another repo's or installation's token. Rate-limit responses
+//! on provider-internal endpoints surface as
+//! [`CaduceusError::RateLimited`]. Tokens are cached per
 //! installation until five minutes before their GitHub-issued
 //! expiry and registered as secret values on every mint. The PEM
 //! is parsed into an `EncodingKey` at construction and never
@@ -24,6 +27,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::DateTime;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::Serialize;
 use url::Url;
@@ -34,12 +38,19 @@ use crate::review::RepositoryId;
 
 use super::auth::{AccessibleReposFuture, AuthProvider, BotLoginFuture};
 use super::http_helpers::{
-    read_bounded_body, same_origin, BODY_TOO_LARGE_SENTINEL, CONNECT_TIMEOUT_SECONDS,
-    GITHUB_API_VERSION_VALUE, MAX_BODY_BYTES, USER_AGENT_PREFIX,
+    map_status_with_headers, read_bounded_body, same_origin, BODY_TOO_LARGE_SENTINEL,
+    CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE, MAX_BODY_BYTES, USER_AGENT_PREFIX,
 };
 
 /// Re-mint when the cached token expires within this window.
 const EXPIRY_MARGIN_SECONDS: i64 = 300;
+/// Cache TTL when GitHub omits or garbles `expires_at`. Must
+/// exceed [`EXPIRY_MARGIN_SECONDS`] so the fallback entry is
+/// actually served instead of re-minting on every call.
+const FALLBACK_TOKEN_TTL_SECONDS: i64 = 3000;
+/// Owner→installation cache lifetime. Reinstalls recover after
+/// this bound even if no exchange rejection evicted the entry.
+const INSTALLATION_CACHE_TTL_SECONDS: i64 = 3600;
 /// JWT backdating for clock skew between this host and GitHub.
 const JWT_IAT_BACKDATE_SECONDS: i64 = 60;
 /// JWT lifetime (GitHub caps `exp - iat` at 10 minutes).
@@ -67,6 +78,11 @@ struct CachedToken {
     expires_at_unix: i64,
 }
 
+struct CachedInstallation {
+    id: u64,
+    cached_at_unix: i64,
+}
+
 /// GitHub App installation-token provider. See the module docs.
 pub struct GitHubAppProvider {
     app_id: u64,
@@ -75,7 +91,7 @@ pub struct GitHubAppProvider {
     api_base: String,
     http: reqwest::Client,
     tokens: Mutex<HashMap<u64, CachedToken>>,
-    installations: Mutex<HashMap<String, u64>>,
+    installations: Mutex<HashMap<String, CachedInstallation>>,
     discriminant: String,
     bot_login_cache: Mutex<Option<String>>,
 }
@@ -115,9 +131,23 @@ impl GitHubAppProvider {
     /// [`AuthProvider::bearer_for_repo`] and by the git credential
     /// pipe (slice 3). Never returns another repo's credential.
     pub async fn token_for_repo(&self, repo: &RepositoryId) -> Option<String> {
-        let installation_id = match self.installation_for(repo).await {
-            Some(id) => id,
-            None => return None,
+        match self.token_for_repo_result(repo).await {
+            Ok(token) => token,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_token_resolution_failed",
+                    app_id = self.app_id,
+                    error = %err,
+                    "github app token resolution failed"
+                );
+                None
+            }
+        }
+    }
+
+    async fn token_for_repo_result(&self, repo: &RepositoryId) -> CaduceusResult<Option<String>> {
+        let Some(installation_id) = self.installation_for(repo).await? else {
+            return Ok(None);
         };
         self.installation_token(installation_id).await
     }
@@ -128,13 +158,41 @@ impl GitHubAppProvider {
     /// different, still-valid cached value means a concurrent
     /// caller already rotated it, and that value is returned
     /// as-is without a second exchange. Never returns
-    /// `rejected`.
+    /// `rejected`. Also drops the owner→installation cache so a
+    /// reinstall is visible without waiting out the TTL.
     pub async fn token_for_repo_after_rejection(
         &self,
         repo: &RepositoryId,
         rejected: &str,
     ) -> Option<String> {
-        let installation_id = self.installation_for(repo).await?;
+        match self
+            .token_for_repo_after_rejection_result(repo, rejected)
+            .await
+        {
+            Ok(token) => token,
+            Err(err) => {
+                tracing::warn!(
+                    event = "github_app_token_refresh_failed",
+                    app_id = self.app_id,
+                    error = %err,
+                    "github app token refresh failed"
+                );
+                None
+            }
+        }
+    }
+
+    async fn token_for_repo_after_rejection_result(
+        &self,
+        repo: &RepositoryId,
+        rejected: &str,
+    ) -> CaduceusResult<Option<String>> {
+        if self.pinned_installation.is_none() && !repo.owner.is_empty() {
+            self.evict_owner_installation(&repo.owner);
+        }
+        let Some(installation_id) = self.installation_for(repo).await? else {
+            return Ok(None);
+        };
         {
             let mut tokens = lock(&self.tokens);
             match tokens.get(&installation_id) {
@@ -142,16 +200,18 @@ impl GitHubAppProvider {
                     let _evicted = tokens.remove(&installation_id);
                 }
                 Some(cached) if cached.expires_at_unix - unix_now() > EXPIRY_MARGIN_SECONDS => {
-                    return Some(cached.token.clone());
+                    return Ok(Some(cached.token.clone()));
                 }
                 _ => {}
             }
         }
-        let fresh = self.installation_token(installation_id).await?;
+        let Some(fresh) = self.installation_token(installation_id).await? else {
+            return Ok(None);
+        };
         if fresh == rejected {
-            return None;
+            return Ok(None);
         }
-        Some(fresh)
+        Ok(Some(fresh))
     }
 
     /// Bot login (`<slug>[bot]`) derived from the active App
@@ -179,9 +239,13 @@ impl GitHubAppProvider {
             .map_err(|err| CaduceusError::Other(format!("github app slug lookup failed: {err}")))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            return Err(CaduceusError::Other(format!(
-                "github app slug lookup rejected with status {status}"
-            )));
+            return Err(provider_rejection(
+                response,
+                CaduceusError::Other(format!(
+                    "github app slug lookup rejected with status {status}"
+                )),
+            )
+            .await);
         }
         let value = read_bounded_json_value(response).await?;
         let slug = value
@@ -199,30 +263,54 @@ impl GitHubAppProvider {
     /// The pinned installation, or the installation resolved for
     /// the repo's owner (cached per owner). Empty-owner repos
     /// resolve only through the pin.
-    async fn installation_for(&self, repo: &RepositoryId) -> Option<u64> {
+    async fn installation_for(&self, repo: &RepositoryId) -> CaduceusResult<Option<u64>> {
         if let Some(pinned) = self.pinned_installation {
-            return Some(pinned);
+            return Ok(Some(pinned));
         }
         if repo.owner.is_empty() || repo.repo.is_empty() {
-            return None;
+            return Ok(None);
         }
         let cache_key = repo.owner.to_lowercase();
         {
-            let installations = lock(&self.installations);
-            if let Some(id) = installations.get(&cache_key) {
-                return Some(*id);
+            let mut installations = lock(&self.installations);
+            if let Some(cached) = installations.get(&cache_key) {
+                if unix_now() - cached.cached_at_unix < INSTALLATION_CACHE_TTL_SECONDS {
+                    return Ok(Some(cached.id));
+                }
+                installations.remove(&cache_key);
             }
         }
-        let id = self.fetch_installation_id(&repo.owner, &repo.repo).await?;
-        lock(&self.installations).insert(cache_key, id);
-        Some(id)
+        let Some(id) = self.fetch_installation_id(&repo.owner, &repo.repo).await? else {
+            return Ok(None);
+        };
+        lock(&self.installations).insert(
+            cache_key,
+            CachedInstallation {
+                id,
+                cached_at_unix: unix_now(),
+            },
+        );
+        Ok(Some(id))
+    }
+
+    fn evict_owner_installation(&self, owner: &str) {
+        let cache_key = owner.to_lowercase();
+        let removed = lock(&self.installations).remove(&cache_key);
+        if let Some(cached) = removed {
+            lock(&self.tokens).remove(&cached.id);
+        }
+    }
+
+    fn evict_installation_id(&self, installation_id: u64) {
+        lock(&self.installations).retain(|_, cached| cached.id != installation_id);
+        lock(&self.tokens).remove(&installation_id);
     }
 
     /// Cached token for `installation_id` while comfortably
     /// valid; otherwise mint a fresh JWT and exchange it.
-    async fn installation_token(&self, installation_id: u64) -> Option<String> {
+    async fn installation_token(&self, installation_id: u64) -> CaduceusResult<Option<String>> {
         if let Some(token) = self.cached_token(installation_id) {
-            return Some(token);
+            return Ok(Some(token));
         }
         let jwt = match self.mint_jwt() {
             Ok(jwt) => jwt,
@@ -233,7 +321,7 @@ impl GitHubAppProvider {
                     error = %err,
                     "github app JWT mint failed"
                 );
-                return None;
+                return Ok(None);
             }
         };
         let url = format!(
@@ -258,7 +346,7 @@ impl GitHubAppProvider {
                     error = %err,
                     "github app installation token exchange failed"
                 );
-                return None;
+                return Ok(None);
             }
         };
         let status = response.status().as_u16();
@@ -270,7 +358,20 @@ impl GitHubAppProvider {
                 status = status,
                 "github app installation token exchange rejected"
             );
-            return None;
+            let err = provider_rejection(
+                response,
+                CaduceusError::Other(format!(
+                    "github app installation token exchange rejected with status {status}"
+                )),
+            )
+            .await;
+            if matches!(err, CaduceusError::RateLimited { .. }) {
+                return Err(err);
+            }
+            if matches!(status, 401 | 403 | 404) {
+                self.evict_installation_id(installation_id);
+            }
+            return Ok(None);
         }
         let body: serde_json::Value = match read_bounded_json_value(response).await {
             Ok(body) => body,
@@ -283,7 +384,7 @@ impl GitHubAppProvider {
                     error = %err,
                     "github app installation token exchange response unreadable"
                 );
-                return None;
+                return Ok(None);
             }
         };
         let token = match body.get("token").and_then(|v| v.as_str()) {
@@ -295,14 +396,10 @@ impl GitHubAppProvider {
                     installation_id = installation_id,
                     "github app installation token exchange response carried no token"
                 );
-                return None;
+                return Ok(None);
             }
         };
-        let expires_at = body
-            .get("expires_at")
-            .and_then(|v| v.as_str())
-            .and_then(parse_rfc3339_unix)
-            .unwrap_or(0);
+        let expires_at = cache_expiry_unix(body.get("expires_at").and_then(|v| v.as_str()));
         register_secret_value(&token);
         lock(&self.tokens).insert(
             installation_id,
@@ -311,12 +408,12 @@ impl GitHubAppProvider {
                 expires_at_unix: expires_at,
             },
         );
-        Some(token)
+        Ok(Some(token))
     }
 
     /// `GET /repos/{owner}/{repo}/installation` under a fresh JWT;
     /// returns the installation id from the response body.
-    async fn fetch_installation_id(&self, owner: &str, repo: &str) -> Option<u64> {
+    async fn fetch_installation_id(&self, owner: &str, repo: &str) -> CaduceusResult<Option<u64>> {
         if !is_path_segment_safe(owner) || !is_path_segment_safe(repo) {
             tracing::warn!(
                 event = "github_app_installation_resolve_rejected",
@@ -325,7 +422,7 @@ impl GitHubAppProvider {
                 repo = repo,
                 "github app installation resolution rejected: unsafe owner/repo segment"
             );
-            return None;
+            return Ok(None);
         }
         let jwt = match self.mint_jwt() {
             Ok(jwt) => jwt,
@@ -338,7 +435,7 @@ impl GitHubAppProvider {
                     error = %err,
                     "github app installation resolution failed: JWT mint failed"
                 );
-                return None;
+                return Ok(None);
             }
         };
         let mut url = match Url::parse(&self.api_base) {
@@ -350,7 +447,7 @@ impl GitHubAppProvider {
                     error = %err,
                     "github app installation resolution failed: unparseable api_base"
                 );
-                return None;
+                return Ok(None);
             }
         };
         match url.path_segments_mut() {
@@ -367,7 +464,7 @@ impl GitHubAppProvider {
                     app_id = self.app_id,
                     "github app installation resolution failed: api_base has no path"
                 );
-                return None;
+                return Ok(None);
             }
         }
         let response = match self
@@ -389,7 +486,7 @@ impl GitHubAppProvider {
                     error = %err,
                     "github app installation resolution failed"
                 );
-                return None;
+                return Ok(None);
             }
         };
         let status = response.status().as_u16();
@@ -402,7 +499,17 @@ impl GitHubAppProvider {
                 status = status,
                 "github app installation resolution rejected"
             );
-            return None;
+            let err = provider_rejection(
+                response,
+                CaduceusError::Other(format!(
+                    "github app installation resolution rejected with status {status}"
+                )),
+            )
+            .await;
+            if matches!(err, CaduceusError::RateLimited { .. }) {
+                return Err(err);
+            }
+            return Ok(None);
         }
         let body: serde_json::Value = match read_bounded_json_value(response).await {
             Ok(body) => body,
@@ -416,11 +523,11 @@ impl GitHubAppProvider {
                     error = %err,
                     "github app installation resolution response unreadable"
                 );
-                return None;
+                return Ok(None);
             }
         };
         match body.get("id").and_then(serde_json::Value::as_u64) {
-            Some(id) => Some(id),
+            Some(id) => Ok(Some(id)),
             None => {
                 tracing::warn!(
                     event = "github_app_installation_resolve_rejected",
@@ -429,7 +536,7 @@ impl GitHubAppProvider {
                     repo = repo,
                     "github app installation resolution response carried no installation id"
                 );
-                None
+                Ok(None)
             }
         }
     }
@@ -602,10 +709,14 @@ impl GitHubAppProvider {
             .and_then(crate::github::link_header::next_url_from_link_header)
             .and_then(|raw| Url::parse(&raw).ok());
         if !(200..300).contains(&status) {
-            return Err(CaduceusError::Other(format!(
-                "github app discovery request to {} rejected with status {status}",
-                url.path()
-            )));
+            return Err(provider_rejection(
+                response,
+                CaduceusError::Other(format!(
+                    "github app discovery request to {} rejected with status {status}",
+                    url.path()
+                )),
+            )
+            .await);
         }
         // The next-page URL is server-supplied: never carry the
         // App JWT off-origin (same credential-scoping rule the
@@ -671,16 +782,19 @@ impl AuthProvider for GitHubAppProvider {
     fn bearer_for_repo<'a>(
         &'a self,
         repo: &'a RepositoryId,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
-        Box::pin(async move { self.token_for_repo(repo).await })
+    ) -> Pin<Box<dyn Future<Output = CaduceusResult<Option<String>>> + Send + 'a>> {
+        Box::pin(async move { self.token_for_repo_result(repo).await })
     }
 
     fn bearer_after_rejection<'a>(
         &'a self,
         repo: &'a RepositoryId,
         rejected: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
-        Box::pin(async move { self.token_for_repo_after_rejection(repo, rejected).await })
+    ) -> Pin<Box<dyn Future<Output = CaduceusResult<Option<String>>> + Send + 'a>> {
+        Box::pin(async move {
+            self.token_for_repo_after_rejection_result(repo, rejected)
+                .await
+        })
     }
 
     fn accessible_repos<'a>(&'a self, max_pages: usize) -> AccessibleReposFuture<'a> {
@@ -742,42 +856,43 @@ fn unix_now() -> i64 {
 /// optional fractional seconds and/or a numeric offset) to unix
 /// seconds. Returns `None` on malformed input.
 fn parse_rfc3339_unix(text: &str) -> Option<i64> {
-    let (date, time) = text.split_once('T')?;
-    let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next()?.parse().ok()?;
-    let month: u32 = date_parts.next()?.parse().ok()?;
-    let day: u32 = date_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let (hms, offset_seconds) = match time.strip_suffix('Z') {
-        Some(hms) => (hms, 0i64),
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+/// Unix expiry to cache for an installation token. Missing or
+/// unparseable `expires_at` falls back to a short TTL so a bad
+/// timestamp cannot force a JWT mint + exchange on every call.
+fn cache_expiry_unix(expires_at: Option<&str>) -> i64 {
+    match expires_at.and_then(parse_rfc3339_unix) {
+        Some(ts) => ts,
         None => {
-            let (hms, offset_part) = time.split_once(['+', '-'])?;
-            let sign: i64 = if time.contains('+') { 1 } else { -1 };
-            let (oh, om) = offset_part.split_once(':')?;
-            let offset_hours: i64 = oh.parse().ok()?;
-            let offset_minutes: i64 = om.parse().ok()?;
-            (hms, sign * (offset_hours * 3600 + offset_minutes * 60))
+            tracing::warn!(
+                event = "github_app_expires_at_unparseable",
+                expires_at = expires_at.unwrap_or(""),
+                fallback_ttl_seconds = FALLBACK_TOKEN_TTL_SECONDS,
+                "github app token expires_at missing or unparseable; using fallback cache TTL"
+            );
+            unix_now() + FALLBACK_TOKEN_TTL_SECONDS
         }
-    };
-    let hms = hms.split('.').next()?;
-    let mut hms_parts = hms.split(':');
-    let hours: i64 = hms_parts.next()?.parse().ok()?;
-    let minutes: i64 = hms_parts.next()?.parse().ok()?;
-    let seconds: i64 = hms_parts.next()?.parse().ok()?;
-    if hms_parts.next().is_some() || hours > 23 || minutes > 59 || seconds > 60 {
-        return None;
     }
-    // Days-from-civil (Howard Hinnant's algorithm).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + hours * 3600 + minutes * 60 + seconds - offset_seconds)
+}
+
+/// Prefer a typed rate-limit error when the provider response
+/// carries 429 / `Retry-After` / exhausted `x-ratelimit-*`;
+/// otherwise return `fallback`.
+async fn provider_rejection(response: reqwest::Response, fallback: CaduceusError) -> CaduceusError {
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let message = match read_bounded_body(response).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    };
+    match map_status_with_headers(status, message, &headers) {
+        err @ CaduceusError::RateLimited { .. } => err,
+        _ => fallback,
+    }
 }
 
 #[cfg(test)]

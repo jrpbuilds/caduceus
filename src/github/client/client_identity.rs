@@ -149,7 +149,7 @@ impl Client {
             return Ok(None);
         };
         let repo = repo_identity_for_url(url, hint);
-        let token = auth.bearer_for_repo(&repo).await;
+        let token = auth.bearer_for_repo(&repo).await?;
         if token.is_none() && (!repo.owner.is_empty() || !repo.repo.is_empty()) {
             tracing::warn!(
                 event = "github_app_token_resolution_none",
@@ -240,21 +240,25 @@ impl Client {
         url: &Url,
         hint: Option<&crate::review::RepositoryId>,
         rejected: &str,
-    ) -> Option<String> {
+    ) -> CaduceusResult<Option<String>> {
         if !self.is_github_app_auth() {
-            return None;
+            return Ok(None);
         }
-        let auth = self.auth.as_ref()?;
+        let Some(auth) = self.auth.as_ref() else {
+            return Ok(None);
+        };
         let repo = repo_identity_for_url(url, hint);
-        let fresh = auth.bearer_after_rejection(&repo, rejected).await?;
+        let Some(fresh) = auth.bearer_after_rejection(&repo, rejected).await? else {
+            return Ok(None);
+        };
         if fresh == rejected {
-            return None;
+            return Ok(None);
         }
         tracing::warn!(
             event = "github_app_401_refresh",
             path = url.path(),
             "401 on App-authenticated request; refreshed installation credential for one retry"
         );
-        Some(fresh)
+        Ok(Some(fresh))
     }
 }

@@ -114,7 +114,7 @@ impl Client {
                 if let Some(rejected) = sent_bearer.clone() {
                     if let Some(fresh) = self
                         .refreshed_bearer_after_401(&current, hint, &rejected)
-                        .await
+                        .await?
                     {
                         self.cache.invalidate(&key);
                         cached = None;
