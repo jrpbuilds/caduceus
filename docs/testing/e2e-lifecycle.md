@@ -1,8 +1,9 @@
-# E2E PR lifecycle test
+# PR lifecycle test harness
 
-`tests/review/lifecycle_test.rs` is the end-to-end PR review lifecycle
-test: ONE full lifecycle running on BOTH state backends (GitHub
-API wiremocked; worker faked in-process — see "Harness design").
+`tests/review/lifecycle_test.rs` is the in-process PR review lifecycle
+test harness: ONE full lifecycle running on BOTH state backends, with
+wiremock faking GitHub HTTP and an in-process `FakeExecutor` faking
+worker transport (see "Harness design").
 
 ## What the test proves
 
@@ -24,7 +25,8 @@ The full pipeline, driven through the real production code paths:
 
 Asserted:
 
-- Lifecycle green end-to-end with no stubs on JSON **and** SQLite.
+- Lifecycle green end-to-end over the fake transports on JSON **and**
+  SQLite.
 - Exactly one sticky comment across both revisions (`sticky_comment_id`
   unchanged); `review_history` holds two rows with distinct run ids.
 - Same-SHA re-poll produces zero new admissions
@@ -41,10 +43,11 @@ Also covered:
   publication leaves the row at `FailedRetryable` with persisted
   backoff; the resume publishes without a model re-run.
 
-## Harness design (no stubs)
+## Harness design
 
-The only controlled fake is the GitHub API (wiremock `MockGitHub`).
-Everything else runs for real:
+Two external boundaries are faked in-process: GitHub HTTP (wiremock
+`MockGitHub`) and worker execution (`FakeExecutor`). Everything else
+runs the real daemon code:
 
 | Component | Implementation |
 |---|---|

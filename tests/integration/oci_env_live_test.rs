@@ -1,27 +1,20 @@
-//! Live-engine container-environment tests (task 2.7).
+//! Live-engine container-environment certification test.
 //!
-//! Every test is gated behind `CADUCEUS_RUN_ISOLATION_TESTS` and is
-//! skipped at RUNTIME without it — never failed. The gate is checked
-//! in the test body (not `cfg_attr(not(env = …), ignore)`) so the
-//! run actually happens when the variable is set:
+//! Ignored by default so plain CI reports an honest skip rather than a
+//! vacuous pass. The CI `oci-live-certification` and `oci-certify` jobs
+//! run this binary via `--run-ignored all` with
+//! `CADUCEUS_RUN_ISOLATION_TESTS=1` and `CADUCEUS_LIVE_TEST_IMAGE`; when
+//! executed, missing preconditions fail closed.
 //!
-//! ```text
-//! if std::env::var("CADUCEUS_RUN_ISOLATION_TESTS").is_err() {
-//!     eprintln!("skipping: …");
-//!     return;
-//! ```
-//!
-//! The test drives a real Docker/Podman engine through the typed
-//! pipeline (config → config snapshot → `OciEnvFile` → renderer with
-//! the single `--env-file`) and asserts in-container facts:
+//! Drives a real Docker/Podman engine through the typed pipeline
+//! (config → config snapshot → `OciEnvFile` → renderer with the single
+//! `--env-file`) and asserts in-container facts:
 //!
 //! - in-container env == canonical 11 + compat + resolved `pass_env`
 //!   (the file is authoritative; no `-e` token exists in the argv);
 //! - image `ENV` declarations still apply (image layer, not the
 //!   file, is the source of image ENV declarations);
 //! - unapproved host environment noise is not inherited.
-//!
-//! Gating env var unset ⇒ test skipped (not failed).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -142,14 +135,13 @@ struct Fx {
 /// Build the fixture: a real worktree, facts with the real owner, a
 /// config with the `pass_env` canary, the daemon-private env file,
 /// and the rendered argv with exactly one `--env-file`.
-fn live_fixture(
-    detected: Option<(SandboxEngine, EngineMode)>,
-    container_script: &str,
-) -> Option<Fx> {
-    let (engine, engine_mode) = detected?;
-    // Digest-pinned image override for gated runs; without it a live
-    // `create` cannot resolve a digest, so the run skips.
-    let image = std::env::var("CADUCEUS_LIVE_TEST_IMAGE").ok()?;
+fn live_fixture((engine, engine_mode): (SandboxEngine, EngineMode), container_script: &str) -> Fx {
+    let image = std::env::var("CADUCEUS_LIVE_TEST_IMAGE")
+        .expect("CADUCEUS_LIVE_TEST_IMAGE must be set to a digest-pinned image");
+    assert!(
+        image.contains("@sha256:"),
+        "CADUCEUS_LIVE_TEST_IMAGE must be digest-pinned, got: {image}"
+    );
     let tmp = TempDir::new_in(".").expect("tempdir under crate root");
     let mut cfg = Config::test_defaults(tmp.path());
     {
@@ -244,13 +236,13 @@ fn live_fixture(
         "argv must not carry -e tokens (file-only transport), got: {argv:?}"
     );
 
-    Some(Fx {
+    Fx {
         _tmp: tmp,
         file,
         argv,
         engine,
         run_id: run_id.to_string(),
-    })
+    }
 }
 
 /// Parse the `KEY=VALUE` dump printed by the container.
@@ -268,25 +260,15 @@ fn parse_env_dump(dump: &str) -> BTreeMap<String, String> {
 }
 
 #[test]
+#[cfg_attr(
+    not(env = "CADUCEUS_RUN_ISOLATION_TESTS"),
+    ignore = "live OCI env test: run via oci-live-certification with CADUCEUS_RUN_ISOLATION_TESTS=1 and CADUCEUS_LIVE_TEST_IMAGE=<digest-ref>"
+)]
 fn oci_container_env_is_exact_canonical_plus_pass_env() {
-    // Runtime gate (see module docs): without the gating env var the
-    // test skips — it must not try to reach a live engine.
-    if std::env::var("CADUCEUS_RUN_ISOLATION_TESTS").is_err() {
-        eprintln!("skipping: set CADUCEUS_RUN_ISOLATION_TESTS to drive a live engine env run");
-        return;
-    }
-    let detected = detect_engine();
-    if detected.is_none() {
-        eprintln!("skipping: no usable Docker/Podman engine for gated live tests");
-        return;
-    }
+    std::env::var("CADUCEUS_RUN_ISOLATION_TESTS")
+        .expect("CADUCEUS_RUN_ISOLATION_TESTS must be set for live OCI env tests");
+    let detected = detect_engine().expect("no usable Docker/Podman engine for gated live tests");
     let fx = live_fixture(detected, "env");
-    let Some(fx) = fx else {
-        eprintln!(
-            "skipping: CADUCEUS_LIVE_TEST_IMAGE not set (a live create needs a resolvable digest)"
-        );
-        return;
-    };
 
     // The env file must exist before create and is consumed by create
     // (the lifecycle drops it right after; here we drop it manually

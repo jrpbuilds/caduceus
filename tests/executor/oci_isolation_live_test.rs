@@ -379,10 +379,8 @@ fn wait_for(predicate: impl Fn() -> bool, budget: Duration, what: &str) -> bool 
 #[tokio::test]
 #[cfg_attr(not(env = "CADUCEUS_RUN_ISOLATION_TESTS"), ignore)]
 async fn oci_readiness_gate_accepts_live_engine_and_image() {
-    if std::env::var("CADUCEUS_LIVE_TEST_IMAGE").is_err() {
-        println!("skipped: set CADUCEUS_LIVE_TEST_IMAGE to a digest-pinned image");
-        return;
-    }
+    std::env::var("CADUCEUS_LIVE_TEST_IMAGE")
+        .expect("CADUCEUS_LIVE_TEST_IMAGE must be set to a digest-pinned image");
     let fx = live_fixture(GitShadowKind::Absent, "true");
     for path in [
         &fx.cfg.state_dir,

@@ -1174,14 +1174,6 @@ async fn repeated_reads_serve_byte_identical_results() {
     assert_eq!(first, second);
 }
 
-/// Stable-prefix pin: tool schemas are constructed literals,
-/// identical on every construction (the request prefix never
-/// drifts between rounds).
-#[test]
-fn tool_defs_are_identical_across_constructions() {
-    assert_eq!(RepoTools::tool_defs(), RepoTools::tool_defs());
-}
-
 /// Waste-ledger byte pin (#756 AC1, token-cost synthesis lever 6):
 /// serialized tool schemas are byte-stable; a deliberate slimming
 /// updates these constants in the same commit and records the

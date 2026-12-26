@@ -1,11 +1,9 @@
 //! Rewritten argv-contract tests for the OCI executor.
 //!
-//! The legacy `build_argv` / `find_image_position` surface is deleted;
-//! the pure renderer (`sandbox_renderer::render`) is the sole argv
-//! producer. This file asserts the renderer contract: golden output,
-//! label stability across runs, secret-value hygiene, and the
-//! `SandboxEngine` detection surface (moved from the deleted
-//! `oci_args.rs`).
+//! The pure renderer (`sandbox_renderer::render`) is the sole argv
+//! producer. This file asserts golden output, label stability across
+//! runs, and secret-value hygiene (`SandboxEngine` detection lives in
+//! `tests/executor/sandbox_renderer_test.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -148,39 +146,6 @@ fn argv_label_set_stable() {
         .filter(|l| l.starts_with("caduceus.run_id"))
         .collect();
     assert_ne!(run_a, run_b, "run_id labels must differ");
-}
-
-// SandboxEngine detection
-
-#[test]
-fn sandbox_engine_detects_docker_or_podman() {
-    assert_eq!(
-        SandboxEngine::from_binary_name("docker"),
-        SandboxEngine::Docker
-    );
-    assert_eq!(
-        SandboxEngine::from_binary_name("/usr/bin/docker"),
-        SandboxEngine::Docker
-    );
-    assert_eq!(
-        SandboxEngine::from_binary_name("podman"),
-        SandboxEngine::Podman
-    );
-    assert_eq!(
-        SandboxEngine::from_binary_name("/usr/local/bin/podman"),
-        SandboxEngine::Podman
-    );
-    assert_eq!(
-        SandboxEngine::from_binary_name("nerdctl"),
-        SandboxEngine::Docker,
-        "unknown binary defaults to Docker"
-    );
-}
-
-#[test]
-fn sandbox_engine_binary_names() {
-    assert_eq!(SandboxEngine::Docker.binary_name(), "docker");
-    assert_eq!(SandboxEngine::Podman.binary_name(), "podman");
 }
 
 // The renderer formats the resolved identity and mounts from the

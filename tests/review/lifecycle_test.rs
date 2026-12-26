@@ -1,24 +1,15 @@
-//! E2E PR lifecycle integration test (
-//! "End-to-end" row).
+//! In-process PR review lifecycle harness over fake GitHub and fake
+//! executor transports.
 //!
-//! ONE full-lifecycle test, NO STUBS: discovery → queue → review
-//! worker → FAIL published to the sticky comment → head moves → new
-//! revision → PASS replaces the SAME sticky comment — including
-//! out-of-order completion and the two negative paths. Runs on BOTH
-//! state backends (JSON + SQLite).
-//!
-//! Harness (see `lifecycle_harness.rs` and `docs/testing/e2e-lifecycle.md`):
-//! wiremock fake GitHub + real local bare git remote + the REAL daemon
-//! dispatch/finalizer/store code + an in-process fake executor
-//! replicating the former `review_harness.py` worker contract
-//! (the hidden supervisor transport was deleted in P6-4).
-//!
-//! Acceptance criteria:
-//! 1. Lifecycle green end-to-end with no stubs, both backends.
-//! 2. Exactly one sticky comment across both revisions; two history
-//!    rows.
-//! 3. Same-SHA re-poll produces zero new admissions; publish-failure
-//!    resume does not re-run the worker.
+//! Drives the real daemon discovery, queue, dispatch, finalizer, store
+//! (JSON and SQLite), and local bare git mirror/worktree code through a
+//! two-revision FAIL → PASS lifecycle (plus out-of-order completion and
+//! negative paths). Both external transports are faked in-process:
+//! wiremock serves the GitHub API and `FakeExecutor` (`lifecycle_harness.rs`)
+//! validates the rendered prompt and writes scripted result documents
+//! without launching an OCI container or subprocess worker. Real container
+//! isolation is proven in `tests/executor/oci_isolation_live_test.rs`.
+//! See `docs/testing/e2e-lifecycle.md` for harness layout.
 
 use std::fs;
 
@@ -187,14 +178,42 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
 #[serial_test::serial]
 async fn lifecycle_json() {
     let h = run_lifecycle(Backend::Json).await;
-    drop(h);
+    let s = state(&h);
+    assert_eq!(s.publication_state, PublicationState::Published);
+    assert_eq!(s.sticky_comment_id, Some(STICKY_COMMENT_ID));
+    assert_eq!(s.last_verdict, Some(Verdict::Pass));
+    assert_eq!(
+        s.last_reviewed_head_sha.as_deref(),
+        Some(h.tip_sha.as_str())
+    );
+    assert_eq!(history_len(&h), 2);
+    assert_eq!(h.gh.counts().post, 1);
+    assert_eq!(h.gh.counts().patch, 1);
+    assert!(
+        h.store.due_finalizations().expect("due scan").is_empty(),
+        "no pending finalizations after PASS publication"
+    );
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn lifecycle_sqlite() {
     let h = run_lifecycle(Backend::Sqlite).await;
-    drop(h);
+    let s = state(&h);
+    assert_eq!(s.publication_state, PublicationState::Published);
+    assert_eq!(s.sticky_comment_id, Some(STICKY_COMMENT_ID));
+    assert_eq!(s.last_verdict, Some(Verdict::Pass));
+    assert_eq!(
+        s.last_reviewed_head_sha.as_deref(),
+        Some(h.tip_sha.as_str())
+    );
+    assert_eq!(history_len(&h), 2);
+    assert_eq!(h.gh.counts().post, 1);
+    assert_eq!(h.gh.counts().patch, 1);
+    assert!(
+        h.store.due_finalizations().expect("due scan").is_empty(),
+        "no pending finalizations after PASS publication"
+    );
 }
 
 // Out-of-order completion: B completes before A

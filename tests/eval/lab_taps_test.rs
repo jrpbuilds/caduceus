@@ -764,11 +764,11 @@ async fn lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall() {
     let prep = prep_for(&h).await;
 
     let mut fake = DelayedExecutor::new();
-    fake.script("read_file", "a.txt", "alpha", 30);
-    fake.script("read_file", "b.txt", "bravo", 50);
-    fake.script("read_file", "c.txt", "charlie", 70);
-    fake.script("read_file", "d.txt", "delta", 40);
-    fake.script("read_file", "e.txt", "echo", 60);
+    fake.script("read_file", "a.txt", "alpha", 60);
+    fake.script("read_file", "b.txt", "bravo", 100);
+    fake.script("read_file", "c.txt", "charlie", 140);
+    fake.script("read_file", "d.txt", "delta", 80);
+    fake.script("read_file", "e.txt", "echo", 120);
 
     let client = FakeClient::laned(
         vec![
@@ -829,9 +829,9 @@ async fn lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall() {
     );
 
     // Serial reconstruction from taps alone: scripted serial
-    // sum is 250 ms; the batched wall must beat it, and the
+    // sum is 500 ms; the batched wall must beat it, and the
     // tap-derived per-round saving must equal the echo.
-    let scripted_serial_ms = 250u64;
+    let scripted_serial_ms = 500u64;
     let reconstructed = serial_wall_ms(&taps);
     assert!(
         reconstructed >= scripted_serial_ms.saturating_sub(5)

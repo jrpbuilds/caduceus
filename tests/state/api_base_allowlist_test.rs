@@ -12,14 +12,9 @@
 //! 8. `https://my-proxy.example.com/github/api/v3` rejected.
 //! 9. Malformed URL rejected.
 //! 10. Empty string rejected.
-//! 11. Independence test: `validate_api_base("https://api.github.com")` returns
-//!     `Ok(())` regardless of `comment_forbidden_strings`.
-//! 12. Independence test: `validate_api_base("https://ghes.example.com/api/v3")`
-//!     returns `Ok(())` regardless of `comment_forbidden_strings`.
-//! 13. Independence test (negative): `validate_api_base("https://api.github.com")`
-//!     does NOT return an error containing `"bitbucket"` or any forbidden-string
-//!     text.
-//! 14. Error messages do NOT contain the raw `value` parameter (credential leak
+//! 11. Independence test: positive `/api/v3` structural allowlist (not a
+//!     hostname denylist), so a GHES host containing `"bitbucket"` is accepted.
+//! 12. Error messages do NOT contain the raw `value` parameter (credential leak
 //!     prevention — test with `https://user:ghp_token@host/api/v3`).
 
 use caduceus::config::validate_api_base;
@@ -83,27 +78,12 @@ fn rejects_empty_string() {
     assert!(err.contains("must not be empty"), "got: {err}");
 }
 
-// Forbidden-string independence tests
-
 #[test]
-fn forbidden_strings_do_not_affect_github_com_validation() {
-    // The validator is a pure function and does NOT read
-    // `comment_forbidden_strings`. Verify this directly.
-    assert!(validate_api_base("https://api.github.com").is_ok());
-}
-
-#[test]
-fn forbidden_strings_do_not_affect_ghes_validation() {
-    assert!(validate_api_base("https://ghes.example.com/api/v3").is_ok());
-}
-
-#[test]
-fn forbidden_string_text_does_not_appear_in_github_com_error() {
-    // The validator must never match against forbidden-string
-    // patterns. "bitbucket" is a known forbidden string; it must
-    // not appear in the error message for a valid GitHub.com URL.
-    let result = validate_api_base("https://api.github.com");
-    assert!(result.is_ok(), "expected Ok, got Err: {:?}", result);
+fn positive_allowlist_accepts_ghes_host_regardless_of_host_substring() {
+    // Structural `/api/v3` allowlist, not a hostname denylist or
+    // `comment_forbidden_strings` check: a GHES host whose name contains
+    // a non-GitHub brand string is accepted when its path matches.
+    assert!(validate_api_base("https://bitbucket.example.com/api/v3").is_ok());
 }
 
 // Credential leak prevention
