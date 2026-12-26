@@ -9,6 +9,7 @@
 
 use caduceus::scheduler::circuit::{
     AdmissionResult, CircuitConfig, CircuitScope, CircuitState, CircuitStore,
+    HALF_OPEN_PROBE_SECONDS,
 };
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -315,4 +316,134 @@ fn open_less_than_24h_does_not_escalate() {
     // AND exhausted_to_needs_attention returns empty
     let exhausted = store.exhausted_to_needs_attention(&clock).unwrap();
     assert!(exhausted.is_empty());
+}
+
+#[test]
+fn half_open_admits_only_one_probe_until_window_expires() {
+    let (store, clock) = circuit_store();
+    for _ in 0..3 {
+        store
+            .record_failure("repository", "owner/repo", &clock)
+            .unwrap();
+    }
+    clock.advance(1800);
+    assert_eq!(
+        store.try_admit("repository", "owner/repo", &clock).unwrap(),
+        AdmissionResult::Admitted
+    );
+
+    clock.advance(6);
+    match store.try_admit("repository", "owner/repo", &clock).unwrap() {
+        AdmissionResult::CircuitOpen {
+            probe_in_flight, ..
+        } => assert!(
+            probe_in_flight,
+            "second half-open admit must see the live probe"
+        ),
+        other => panic!("expected in-flight CircuitOpen, got {other:?}"),
+    }
+
+    clock.advance(HALF_OPEN_PROBE_SECONDS);
+    assert_eq!(
+        store.try_admit("repository", "owner/repo", &clock).unwrap(),
+        AdmissionResult::Admitted,
+        "abandoned probe re-arms after the in-flight window"
+    );
+}
+
+#[test]
+fn corrupt_circuit_row_fails_closed() {
+    let (store, clock) = circuit_store();
+    store
+        .conn()
+        .execute(
+            "INSERT INTO circuit_state (scope, scope_id, state, consecutive_failures)
+             VALUES ('repository', 'owner/repo', 'not-a-state', 1)",
+            [],
+        )
+        .unwrap();
+
+    let admit = store.try_admit("repository", "owner/repo", &clock);
+    assert!(
+        admit.is_err(),
+        "unparseable state must fail closed, got {admit:?}"
+    );
+    let record = store.get_record("repository", "owner/repo");
+    assert!(
+        record.is_err(),
+        "get_record must not collapse corrupt rows to None, got {record:?}"
+    );
+}
+
+#[test]
+fn missing_circuit_table_fails_closed() {
+    let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+    let store = CircuitStore::new(conn, CircuitConfig::test_defaults());
+    let clock = FakeClock::new();
+
+    let admit = store.try_admit("repository", "owner/repo", &clock);
+    assert!(
+        admit.is_err(),
+        "missing circuit_state table must fail closed, got {admit:?}"
+    );
+    let record = store.get_record("repository", "owner/repo");
+    assert!(
+        record.is_err(),
+        "get_record must not treat a missing table as NoCircuit, got {record:?}"
+    );
+}
+
+#[test]
+fn concurrent_open_to_half_open_has_one_winner() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("circuit.db");
+    let schema = "CREATE TABLE IF NOT EXISTS circuit_state (
+            scope TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'closed',
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            last_failure_at INTEGER,
+            opened_at INTEGER,
+            last_probe_at INTEGER,
+            PRIMARY KEY (scope, scope_id)
+        );";
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch("PRAGMA busy_timeout=5000;").unwrap();
+        conn.execute_batch(schema).unwrap();
+        let store = CircuitStore::new(conn, CircuitConfig::test_defaults());
+        let clock = FakeClock::new();
+        for _ in 0..3 {
+            store
+                .record_failure("repository", "owner/repo", &clock)
+                .unwrap();
+        }
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let barrier = Arc::clone(&barrier);
+        let db_path = db_path.clone();
+        handles.push(std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path).expect("open contender");
+            conn.execute_batch("PRAGMA busy_timeout=5000;").unwrap();
+            let store = CircuitStore::new(conn, CircuitConfig::test_defaults());
+            let clock = FakeClock::at(1800);
+            barrier.wait();
+            store.try_admit("repository", "owner/repo", &clock)
+        }));
+    }
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join"))
+        .collect();
+    let winners = results
+        .iter()
+        .filter(|r| matches!(r, Ok(AdmissionResult::Admitted)))
+        .count();
+    assert_eq!(winners, 1, "exactly one Open→HalfOpen winner: {results:?}");
 }

@@ -80,6 +80,36 @@ pub fn admit(
     clock: &dyn Clock,
     origin: &str,
 ) -> CaduceusResult<LlmAdmission> {
+    admit_inner(store, clock, origin, true)
+}
+
+/// Same decision as [`admit`], but leaves the forced-probe mark
+/// unstamped so the caller can claim it only after every other
+/// gate (repo/provider circuits, pool) has passed.
+pub fn admit_deferring_forced_probe_mark(
+    store: &CircuitStore,
+    clock: &dyn Clock,
+    origin: &str,
+) -> CaduceusResult<LlmAdmission> {
+    admit_inner(store, clock, origin, false)
+}
+
+/// Stamp the forced-probe mark after dispatch gates pass. Returns
+/// `false` when another claim already holds a fresh mark.
+pub fn claim_forced_probe(
+    store: &CircuitStore,
+    clock: &dyn Clock,
+    origin: &str,
+) -> CaduceusResult<bool> {
+    store.try_claim_forced_probe(LLM_PROVIDER_SCOPE, origin, clock, PROBE_PENDING_SECONDS)
+}
+
+fn admit_inner(
+    store: &CircuitStore,
+    clock: &dyn Clock,
+    origin: &str,
+    mark_forced: bool,
+) -> CaduceusResult<LlmAdmission> {
     let prior = store.get_record(LLM_PROVIDER_SCOPE, origin)?;
     if let Some(record) = &prior {
         if record.state == CircuitState::Open {
@@ -132,7 +162,19 @@ pub fn admit(
         }),
         AdmissionResult::NoCircuit => Ok(LlmAdmission::Go { probing: false }),
         AdmissionResult::MaxDegradedAgeExceeded => {
-            store.mark_forced_probe(LLM_PROVIDER_SCOPE, origin, clock)?;
+            if mark_forced
+                && !store.try_claim_forced_probe(
+                    LLM_PROVIDER_SCOPE,
+                    origin,
+                    clock,
+                    PROBE_PENDING_SECONDS,
+                )?
+            {
+                return Ok(LlmAdmission::Skip {
+                    retry_after: PROBE_PENDING_SECONDS,
+                    probe_in_flight: true,
+                });
+            }
             Ok(LlmAdmission::Go { probing: true })
         }
         AdmissionResult::Admitted => {

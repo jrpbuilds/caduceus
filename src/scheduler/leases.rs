@@ -222,23 +222,31 @@ impl LeaseStore {
         owner_id: &str,
         token: u64,
     ) -> CaduceusResult<()> {
-        let row: Option<(String, i64, String)> = self
-            .conn
-            .query_row(
-                "SELECT owner_id, fencing_token, state FROM leases WHERE issue_key = ?1",
-                params![issue_key],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .ok();
+        let now = Utc::now().timestamp();
+        let row: Option<(String, i64, String, i64)> = match self.conn.query_row(
+            "SELECT owner_id, fencing_token, state, expires_at FROM leases WHERE issue_key = ?1",
+            params![issue_key],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                return Err(CaduceusError::LeaseStale {
+                    context: "verify_fencing_token",
+                    stderr: format!("{e}"),
+                });
+            }
+        };
 
         match row {
-            Some((stored_owner, stored_token, state)) => {
+            Some((stored_owner, stored_token, state, expires_at)) => {
                 if stored_owner != owner_id {
                     return Err(CaduceusError::LeaseStale {
                         context: "verify_fencing_token",
@@ -252,6 +260,12 @@ impl LeaseStore {
                     return Err(CaduceusError::LeaseStale {
                         context: "verify_fencing_token",
                         stderr: format!("lease is in state {state}"),
+                    });
+                }
+                if expires_at <= now {
+                    return Err(CaduceusError::LeaseStale {
+                        context: "verify_fencing_token",
+                        stderr: format!("lease for {issue_key} expired at {expires_at}"),
                     });
                 }
                 let stored = stored_token as u64;
@@ -279,8 +293,9 @@ impl LeaseStore {
         let updated = self
             .conn
             .execute(
-                "UPDATE leases SET expires_at = ?1 WHERE issue_key = ?2 AND owner_id = ?3 AND state = 'held'",
-                params![expires_at, issue_key, owner_id],
+                "UPDATE leases SET expires_at = ?1
+                 WHERE issue_key = ?2 AND owner_id = ?3 AND state = 'held' AND expires_at > ?4",
+                params![expires_at, issue_key, owner_id, now],
             )
             .map_err(|e| CaduceusError::LeaseStale {
                 context: "renew",

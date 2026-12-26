@@ -197,3 +197,33 @@ async fn pool_state_transitions() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(pool.state(), PoolState::Idle);
 }
+
+#[tokio::test]
+async fn lease_store_open_failure_returns_error_instead_of_panicking() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("state.db"), b"not a sqlite database").unwrap();
+    let pool = Pool::new(1, drain_config())
+        .with_lease_store_dir(dir.path().to_path_buf(), Duration::from_secs(60));
+
+    let result = pool.admit("repo:owner/repo#1@sha", "owner/repo").await;
+    assert!(
+        result.is_err(),
+        "corrupt state.db must fail admit without panicking, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn exclusion_map_prunes_unreferenced_revision_keys() {
+    let pool = Pool::new(2, drain_config());
+    for i in 0..80 {
+        let key = format!("repo:owner/repo#{i}@sha{i}");
+        let repo = format!("owner/repo-{i}");
+        let admit = pool.admit(&key, &repo).await.expect("admit");
+        drop(admit);
+    }
+    assert!(
+        pool.exclusion_len() <= caduceus::scheduler::exclusion::EXCLUSION_PRUNE_THRESHOLD + 1,
+        "exclusion map must not grow with every historical revision, len={}",
+        pool.exclusion_len()
+    );
+}
