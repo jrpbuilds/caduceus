@@ -1,10 +1,13 @@
-# Base+head failure attribution for pull requests.
+# Head-first failure attribution for pull requests.
 #
-# Runs the test suite at the merge-base and at the PR head in the same
-# pinned container and compares failure signatures (exit code plus a
-# hash of normalized failure lines). The verdict is written to the
-# step summary for humans only: head-leg output is PR-author
-# controlled, so the verdict must never gate merges or feed automation.
+# Runs the full test suite at PR head in a pinned container first. If
+# head passes, the merge-base leg is skipped completely. If head has
+# test failures, the merge-base leg compiles and runs only the binaries
+# and exact tests that failed at head, using base's own checkout and
+# Cargo.lock, then classifies each failure as PRE-EXISTING, NEW, FLAKY,
+# ERROR-CHANGED, or UNKNOWN. The verdict is written to the step summary
+# for humans only: head-leg output is PR-author controlled, so the
+# verdict must never gate merges or feed automation.
 #
 # Hardened pull_request_target form: this workflow file is read from
 # the base branch, permissions are contents:read and nothing more,
@@ -14,12 +17,13 @@
 #
 # There is no enforceable offline test phase in Actions (container
 # options cannot restrict networking), so setup and test steps share
-# egress. Separation here is step-order discipline only. The test
-# phase runs as the unprivileged `ci` user while setup stays root:
-# permission-denied coverage is meaningless as root (DAC checks pass
-# regardless), and root-owned /root paths in failure lines escape
-# signature normalization, which would force spurious INCONCLUSIVE
-# verdicts.
+# egress. Separation here is step-order and filesystem-ownership
+# discipline: setup runs as root and keeps $GITHUB_WORKSPACE (including
+# .git and .github/workflows/), /usr/local/cargo, and helper scripts
+# under /usr/local/libexec/repro-attribution root-owned and read-only
+# to the unprivileged `ci` user. The test phase runs as `ci` with
+# writable CARGO_HOME, CARGO_TARGET_DIR, TMPDIR, and work dir under
+# /home/ci, and every Python helper runs in isolated mode (`python3 -I`).
 name: repro-attribution
 
 on:
@@ -38,10 +42,19 @@ concurrency:
   group: repro-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  NEXTEST_VERSION: '0.9.154'
+  NEXTEST_SHA256: '4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31'
+  NEXTEST_RETRIES: '2'
+
 jobs:
   resolve:
     name: resolve merge-base
-    # Draft guard: skip the two uncached container test builds on drafts.
+    # Draft guard: skip uncached container test builds on draft PRs.
     # ready_for_review still reports draft=true in the event payload.
     if: github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
     runs-on: ubuntu-24.04
@@ -70,126 +83,1071 @@ jobs:
           echo "base branch advanced, it may move - verdicts across"
           echo "reruns are comparable only at equal merge-base)"
 
-  test:
-    name: test (${{ matrix.label }})
+  test-head:
+    name: test (head)
     needs: resolve
     if: github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        label: [base, head]
+    outputs:
+      has_failures: ${{ steps.run.outputs.has_failures }}
+      head_exit: ${{ steps.run.outputs.head_exit }}
+      head_build_failed: ${{ steps.run.outputs.head_build_failed }}
     container:
       # Manifest-list digest of the official Rust image, resolved via
       # `skopeo inspect docker://docker.io/library/rust:1.97-bookworm`
       # (never a config digest). Tag kept for readability.
       image: docker.io/library/rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     steps:
-      # Checkout runs its git operations inside this container, and
-      # stock images are not guaranteed to ship git. Installing it is
-      # harmless when present and required when absent. Apt contents
-      # float within the Debian release; the digest pins the image,
-      # not packages (checkout/setup drift only, never test bits).
-      - name: Install git + CA certificates (checkout needs git in-container)
+      - name: Install git, curl, CA certificates, python3 (setup phase)
         run: |
+          set -euo pipefail
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates curl python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ matrix.label == 'base' && needs.resolve.outputs.merge_base || github.event.pull_request.head.sha }}
-      - name: Install nextest, git identity, unprivileged test user (setup phase)
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Install pinned cargo-nextest, helpers, and unprivileged ci user (setup phase)
         run: |
-          set -eu
-          cargo install cargo-nextest --locked
-          git config --global user.email "ci@caduceus.local"
-          git config --global user.name "caduceus-ci"
+          set -euo pipefail
+          install -d -m 0755 -o root -g root /usr/local/libexec/repro-attribution
+          install -d -m 0700 -o root -g root /run/repro-attribution
+
+          tarball="cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${tarball}"
+          curl -sSfL "$url" -o "/run/repro-attribution/${tarball}"
+          echo "${NEXTEST_SHA256}  /run/repro-attribution/${tarball}" | sha256sum -c -
+          tar -xzf "/run/repro-attribution/${tarball}" -C /usr/local/bin cargo-nextest
+          chown root:root /usr/local/bin/cargo-nextest
+          chmod 0755 /usr/local/bin/cargo-nextest
+          rm -f "/run/repro-attribution/${tarball}"
+
           id ci >/dev/null 2>&1 || useradd --create-home --uid 1000 ci
-          chown -R ci:ci "$GITHUB_WORKSPACE" "${CARGO_HOME:-/usr/local/cargo}"
+          # Keep $GITHUB_WORKSPACE (including .git and .github/workflows/),
+          # /usr/local/cargo, and /usr/local/libexec/repro-attribution root-owned
+          # and read-only to ci; grant write access only to ci's isolated dirs.
+          mkdir -p /home/ci/.cargo /home/ci/target /home/ci/tmp /home/ci/work
+          chown -R ci:ci /home/ci
           runuser -u ci -- git config --global user.email "ci@caduceus.local"
           runuser -u ci -- git config --global user.name "caduceus-ci"
+          # $GITHUB_WORKSPACE and .git remain root-owned (read-only to ci), so
+          # ci needs safe.directory for read-only git calls inside the checkout.
           runuser -u ci -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - name: Run tests, capture signature (test phase)
+
+          cat <<'EOF' > /usr/local/libexec/repro-attribution/repro-nextest.toml
+          [profile.default]
+          slow-timeout = "120s"
+
+          [profile.ci]
+          inherits = "default"
+
+          [profile.ci.junit]
+          path = "junit.xml"
+          store-failure-output = true
+          store-success-output = false
+          EOF
+          chown root:root /usr/local/libexec/repro-attribution/repro-nextest.toml
+          chmod 0644 /usr/local/libexec/repro-attribution/repro-nextest.toml
+
+          # Signature normalization between the markers below is fixture-tested
+          # by tests/repro_signature_test.rs - keep the markers intact.
+          cat <<'NORM_EOF' > /usr/local/libexec/repro-attribution/normalize.sh
+          # >>> signature-normalization
+          esc=$(printf '\033')
+          sed -E "s/$esc\[[0-9;]*m//g; s/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.-]+/<ts>/g; s#(/home/runner|/home/ci|/github/workspace|/tmp|/var/tmp|/usr/local|/workspaces)/[^[:space:]\(]+#<path>#g; s#:[0-9]+:[0-9]+#:<line>:<col>#g; s|:[0-9]+$|:<line>|; s#:[0-9]+([), ])#:<line>\1#g; s/\([[:space:]]*[0-9]+\/[0-9]+\)/(<count>)/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)([^A-Za-z0-9_])/\3/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)$//g; s/thread '([^']+)' \([0-9]+\) panicked/thread '\1' (<tid>) panicked/; s/0x[0-9a-fA-F]+/<hex>/g" fail.raw | sort -u > fail.norm || true
+          # <<< signature-normalization
+          NORM_EOF
+          chown root:root /usr/local/libexec/repro-attribution/normalize.sh
+          chmod 0755 /usr/local/libexec/repro-attribution/normalize.sh
+
+          cat <<'PY_EOF' > /usr/local/libexec/repro-attribution/junit-extract.py
+          # >>> junit-extract
+          import argparse
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import xml.etree.ElementTree as ET
+
+          EXTRACT_RE = re.compile(r"FAIL|panicked|assertion|error\[")
+          LIBTEST_SUMMARY_RE = re.compile(r"^test result: FAILED\.")
+          UNSTABLE_PATH_RE = re.compile(r"/(home|github|tmp|var|usr)/")
+
+
+          def normalize_failure(raw_lines, normalize_script):
+              raw_text = "\n".join(raw_lines) + ("\n" if raw_lines else "")
+              with tempfile.TemporaryDirectory() as td:
+                  with open(os.path.join(td, "fail.raw"), "w", encoding="utf-8") as fh:
+                      fh.write(raw_text)
+                  res = subprocess.run(["sh", normalize_script], cwd=td, check=False)
+                  norm_path = os.path.join(td, "fail.norm")
+                  norm_text = (
+                      open(norm_path, encoding="utf-8").read()
+                      if os.path.exists(norm_path)
+                      else ""
+                  )
+              unstable = (
+                  (res.returncode != 0)
+                  or (not norm_text.strip())
+                  or bool(UNSTABLE_PATH_RE.search(norm_text))
+              )
+              sig = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
+              return sig, unstable
+
+
+          def extract_failure_lines(tc):
+              lines = []
+              for tag in ("failure", "error"):
+                  for child in tc.findall(tag):
+                      msg = child.attrib.get("message", "").strip()
+                      if msg:
+                          lines.append(msg)
+                      if child.text:
+                          for line in child.text.splitlines():
+                              if line.strip():
+                                  lines.append(line)
+              for tag in ("system-out", "system-err"):
+                  for child in tc.findall(tag):
+                      if child.text:
+                          for line in child.text.splitlines():
+                              if LIBTEST_SUMMARY_RE.match(line.strip()):
+                                  continue
+                              if EXTRACT_RE.search(line):
+                                  lines.append(line)
+              if not lines:
+                  for tag in ("failure", "error"):
+                      for child in tc.findall(tag):
+                          typ = child.attrib.get("type", "").strip()
+                          if typ:
+                              lines.append(typ)
+              return lines
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--leg", choices=("head", "base"), required=True)
+              parser.add_argument("--junit", required=True)
+              parser.add_argument("--exit-code", type=int, required=True)
+              parser.add_argument("--retries", type=int, required=True)
+              parser.add_argument("--normalize-script", required=True)
+              parser.add_argument("--subset-plan", default="")
+              parser.add_argument("--output", required=True)
+              args = parser.parse_args()
+
+              junit_present = os.path.isfile(args.junit)
+              results = []
+              parse_error = False
+              if junit_present:
+                  try:
+                      root = ET.parse(args.junit).getroot()
+                      suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
+                      for suite in suites:
+                          suite_bin = suite.attrib.get("name", "")
+                          for tc in suite.findall("testcase"):
+                              if tc.find("skipped") is not None:
+                                  continue
+                              binary_id = tc.attrib.get("classname") or suite_bin
+                              test_name = tc.attrib.get("name", "")
+                              has_flaky = bool(
+                                  tc.findall("flakyFailure") or tc.findall("flakyError")
+                              )
+                              has_fail = bool(
+                                  tc.findall("failure") or tc.findall("error")
+                              )
+                              if has_flaky:
+                                  results.append(
+                                      {
+                                          "binary_id": binary_id,
+                                          "test_name": test_name,
+                                          "outcome": "flaky",
+                                          "sig": None,
+                                          "unstable": False,
+                                      }
+                                  )
+                              elif has_fail:
+                                  sig, unstable = normalize_failure(
+                                      extract_failure_lines(tc), args.normalize_script
+                                  )
+                                  results.append(
+                                      {
+                                          "binary_id": binary_id,
+                                          "test_name": test_name,
+                                          "outcome": "fail",
+                                          "sig": sig,
+                                          "unstable": unstable,
+                                      }
+                                  )
+                              else:
+                                  results.append(
+                                      {
+                                          "binary_id": binary_id,
+                                          "test_name": test_name,
+                                          "outcome": "pass",
+                                          "sig": None,
+                                          "unstable": False,
+                                      }
+                                  )
+                  except ET.ParseError:
+                      parse_error = True
+
+              total_tests = len(results)
+              build_failed = (args.exit_code != 0) and (
+                  (not junit_present) or parse_error or (total_tests == 0)
+              )
+
+              if args.leg == "head":
+                  failed = [r for r in results if r["outcome"] == "fail"]
+                  flaky = [r for r in results if r["outcome"] == "flaky"]
+                  passed_count = sum(1 for r in results if r["outcome"] == "pass")
+                  report = {
+                      "leg": "head",
+                      "exit_code": args.exit_code,
+                      "build_failed": build_failed,
+                      "junit_present": junit_present and not parse_error,
+                      "retries": args.retries,
+                      "total_tests": total_tests,
+                      "passed_count": passed_count,
+                      "failed": failed,
+                      "flaky": flaky,
+                  }
+              else:
+                  plan = {}
+                  if args.subset_plan and os.path.isfile(args.subset_plan):
+                      with open(args.subset_plan, encoding="utf-8") as fh:
+                          plan = json.load(fh)
+                  report = {
+                      "leg": "base",
+                      "exit_code": args.exit_code,
+                      "build_failed": build_failed,
+                      "junit_present": junit_present and not parse_error,
+                      "retries": args.retries,
+                      "total_tests": total_tests,
+                      "matched_count": total_tests,
+                      "subset_filterset": plan.get("filterset", ""),
+                      "target_args": plan.get("target_args", []),
+                      "absent_binaries": plan.get("absent_binaries", []),
+                      "results": results,
+                  }
+
+              with open(args.output, "w", encoding="utf-8") as fh:
+                  json.dump(report, fh, indent=2, sort_keys=True)
+
+
+          if __name__ == "__main__":
+              main()
+          # <<< junit-extract
+          PY_EOF
+          chown root:root /usr/local/libexec/repro-attribution/junit-extract.py
+          chmod 0755 /usr/local/libexec/repro-attribution/junit-extract.py
+      - name: Run head tests and capture per-test signatures (test phase)
         id: run
         continue-on-error: true
         run: |
           set +e
-          # --no-fail-fast is load-bearing: the signature must cover the
-          # full failure surface; a fail-fast abort point depends on
-          # parallel scheduling and differs between legs at two SHAs.
-          # Runs as ci (unprivileged, created in the setup phase),
-          # never root.
-          runuser -u ci -- cargo nextest run --locked --all-targets --no-fail-fast > test.log 2>&1
+          # --no-fail-fast is load-bearing: attribution must observe the full
+          # head failure surface before selecting a merge-base subset. Runs as
+          # unprivileged `ci`, never root.
+          runuser -u ci -- env \
+            HOME=/home/ci \
+            CARGO_HOME=/home/ci/.cargo \
+            CARGO_TARGET_DIR=/home/ci/target \
+            TMPDIR=/home/ci/tmp \
+            bash -c 'exec "$@" > /home/ci/work/test.log 2>&1' _ \
+            cargo nextest run --locked \
+              --config-file /usr/local/libexec/repro-attribution/repro-nextest.toml \
+              --profile ci \
+              --all-targets \
+              --no-fail-fast \
+              --retries "${NEXTEST_RETRIES}"
           code=$?
-          # Signature: exit code + hash of NORMALIZED failure lines
-          # only, never the raw log. Volatile tokens (ANSI, absolute
-          # paths, source locations, durations, hex addresses,
-          # timestamps, panic thread ids) are stripped so the same
-          # failure at two SHAs yields the same signature. Extraction
-          # patterns match the nextest failure surface; the normalization block between
-          # the markers below is fixture-tested by
-          # tests/repro_signature_test.rs - keep the markers intact.
-          grep -E "FAIL|panicked|assertion|error\[" test.log > fail.raw || true
-          # >>> signature-normalization
-          esc=$(printf '\033')
-          sed -E "s/$esc\[[0-9;]*m//g; s/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.-]+/<ts>/g; s#(/home/runner|/github/workspace|/tmp|/var/tmp|/usr/local|/workspaces)/[^[:space:]\(]+#<path>#g; s#:[0-9]+:[0-9]+#:<line>:<col>#g; s|:[0-9]+$|:<line>|; s#:[0-9]+([), ])#:<line>\1#g; s/\([[:space:]]*[0-9]+\/[0-9]+\)/(<count>)/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)([^A-Za-z0-9_])/\3/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)$//g; s/thread '([^']+)' \([0-9]+\) panicked/thread '\1' (<tid>) panicked/; s/0x[0-9a-fA-F]+/<hex>/g" fail.raw | sort -u > fail.norm || true
-          # <<< signature-normalization
-          unstable=0
-          if [ "$code" != 0 ] && [ ! -s fail.norm ]; then unstable=1; fi
-          if grep -Eq '/(home|github|tmp|var|usr)/' fail.norm; then unstable=1; fi
-          { echo "exit=$code"
-            echo "unstable=$unstable"
-            sha256sum fail.norm | cut -d' ' -f1 | sed 's/^/sig=/'; } > signature.txt
-          cat signature.txt
+
+          rm -f head-report.json
+          TMPDIR=/run/repro-attribution \
+            python3 -I /usr/local/libexec/repro-attribution/junit-extract.py \
+            --leg head \
+            --junit /home/ci/target/nextest/ci/junit.xml \
+            --exit-code "$code" \
+            --retries "${NEXTEST_RETRIES}" \
+            --normalize-script /usr/local/libexec/repro-attribution/normalize.sh \
+            --output head-report.json
+
+          read -r has_failures build_failed < <(
+            python3 -I -c '
+          import json
+          r = json.load(open("head-report.json", encoding="utf-8"))
+          hf = "true" if (not r["build_failed"] and len(r["failed"]) > 0) else "false"
+          bf = "true" if r["build_failed"] else "false"
+          print(hf, bf)
+          '
+          )
+          echo "has_failures=${has_failures}" >> "$GITHUB_OUTPUT"
+          echo "head_exit=${code}" >> "$GITHUB_OUTPUT"
+          echo "head_build_failed=${build_failed}" >> "$GITHUB_OUTPUT"
+          echo "head: exit=${code} build_failed=${build_failed} has_failures=${has_failures}"
+          cat head-report.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: signature-${{ matrix.label }}
-          path: signature.txt
+          name: repro-head
+          path: head-report.json
+          retention-days: 90
+
+  test-base:
+    name: test (base subset)
+    needs: [resolve, test-head]
+    if: ${{ needs.test-head.outputs.has_failures == 'true' && (github.event.pull_request.draft == false || github.event.action == 'ready_for_review') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      # Manifest-list digest of the official Rust image, resolved via
+      # `skopeo inspect docker://docker.io/library/rust:1.97-bookworm`
+      # (never a config digest). Tag kept for readability.
+      image: docker.io/library/rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+    steps:
+      - name: Install git, curl, CA certificates, python3 (setup phase)
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates curl python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.merge_base }}
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: repro-head
+          path: ${{ runner.temp }}/repro-head
+      - name: Install pinned cargo-nextest, helpers, and unprivileged ci user (setup phase)
+        run: |
+          set -euo pipefail
+          install -d -m 0755 -o root -g root /usr/local/libexec/repro-attribution
+          install -d -m 0700 -o root -g root /run/repro-attribution
+
+          tarball="cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${tarball}"
+          curl -sSfL "$url" -o "/run/repro-attribution/${tarball}"
+          echo "${NEXTEST_SHA256}  /run/repro-attribution/${tarball}" | sha256sum -c -
+          tar -xzf "/run/repro-attribution/${tarball}" -C /usr/local/bin cargo-nextest
+          chown root:root /usr/local/bin/cargo-nextest
+          chmod 0755 /usr/local/bin/cargo-nextest
+          rm -f "/run/repro-attribution/${tarball}"
+
+          id ci >/dev/null 2>&1 || useradd --create-home --uid 1000 ci
+          # Keep $GITHUB_WORKSPACE (including .git and .github/workflows/),
+          # /usr/local/cargo, and /usr/local/libexec/repro-attribution root-owned
+          # and read-only to ci; grant write access only to ci's isolated dirs.
+          mkdir -p /home/ci/.cargo /home/ci/target /home/ci/tmp /home/ci/work
+          chown -R ci:ci /home/ci
+          runuser -u ci -- git config --global user.email "ci@caduceus.local"
+          runuser -u ci -- git config --global user.name "caduceus-ci"
+          # $GITHUB_WORKSPACE and .git remain root-owned (read-only to ci), so
+          # ci needs safe.directory for read-only git calls inside the checkout.
+          runuser -u ci -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+          cat <<'EOF' > /usr/local/libexec/repro-attribution/repro-nextest.toml
+          [profile.default]
+          slow-timeout = "120s"
+
+          [profile.ci]
+          inherits = "default"
+
+          [profile.ci.junit]
+          path = "junit.xml"
+          store-failure-output = true
+          store-success-output = false
+          EOF
+          chown root:root /usr/local/libexec/repro-attribution/repro-nextest.toml
+          chmod 0644 /usr/local/libexec/repro-attribution/repro-nextest.toml
+
+          cat <<'NORM_EOF' > /usr/local/libexec/repro-attribution/normalize.sh
+          # >>> signature-normalization-base
+          esc=$(printf '\033')
+          sed -E "s/$esc\[[0-9;]*m//g; s/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.-]+/<ts>/g; s#(/home/runner|/home/ci|/github/workspace|/tmp|/var/tmp|/usr/local|/workspaces)/[^[:space:]\(]+#<path>#g; s#:[0-9]+:[0-9]+#:<line>:<col>#g; s|:[0-9]+$|:<line>|; s#:[0-9]+([), ])#:<line>\1#g; s/\([[:space:]]*[0-9]+\/[0-9]+\)/(<count>)/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)([^A-Za-z0-9_])/\3/g; s/[0-9]+(\.[0-9]+)? ?(s|ms|min)$//g; s/thread '([^']+)' \([0-9]+\) panicked/thread '\1' (<tid>) panicked/; s/0x[0-9a-fA-F]+/<hex>/g" fail.raw | sort -u > fail.norm || true
+          # <<< signature-normalization-base
+          NORM_EOF
+          chown root:root /usr/local/libexec/repro-attribution/normalize.sh
+          chmod 0755 /usr/local/libexec/repro-attribution/normalize.sh
+
+          cat <<'PY_EOF' > /usr/local/libexec/repro-attribution/subset-selector.py
+          # >>> subset-selector
+          import argparse
+          import json
+
+
+          def escape_nextest_eq(value):
+              out = []
+              for ch in value:
+                  if ch == "\\":
+                      out.append("\\\\")
+                  elif ch == "/":
+                      out.append("\\/")
+                  elif ch == ")":
+                      out.append("\\)")
+                  elif ch == ",":
+                      out.append("\\,")
+                  elif ch == "\n":
+                      out.append("\\n")
+                  elif ch == "\r":
+                      out.append("\\r")
+                  elif ch == "\t":
+                      out.append("\\t")
+                  elif ch == "\b":
+                      out.append("\\b")
+                  elif ch == "\f":
+                      out.append("\\f")
+                  elif ord(ch) < 0x20:
+                      out.append(f"\\u{{{ord(ch):x}}}")
+                  else:
+                      out.append(ch)
+              return "".join(out)
+
+
+          def build_target_map(metadata):
+              packages = metadata.get("packages", [])
+              multi_pkg = len(packages) > 1
+              target_map = {}
+              for pkg in packages:
+                  pkg_name = pkg["name"]
+                  for target in pkg.get("targets", []):
+                      target_name = target["name"]
+                      testable = target.get("test", True)
+                      for kind in target.get("kind", []):
+                          if kind in ("lib", "proc-macro", "rlib", "dylib", "cdylib", "staticlib"):
+                              if testable:
+                                  target_map[pkg_name] = (pkg_name, ("--lib",))
+                          elif kind == "test":
+                              target_map[f"{pkg_name}::{target_name}"] = (
+                                  pkg_name,
+                                  ("--test", target_name),
+                              )
+                          elif kind == "bin":
+                              if testable:
+                                  target_map[f"{pkg_name}::bin/{target_name}"] = (
+                                      pkg_name,
+                                      ("--bin", target_name),
+                                  )
+                          elif kind == "bench":
+                              if testable:
+                                  target_map[f"{pkg_name}::bench/{target_name}"] = (
+                                      pkg_name,
+                                      ("--bench", target_name),
+                                  )
+                          elif kind == "example":
+                              if testable:
+                                  target_map[f"{pkg_name}::example/{target_name}"] = (
+                                      pkg_name,
+                                      ("--example", target_name),
+                                  )
+              return target_map, multi_pkg
+
+
+          def select_subset(head_report, metadata):
+              target_map, multi_pkg = build_target_map(metadata)
+              selected_set = set()
+              absent_set = set()
+              pkg_set = set()
+              flag_set = set()
+
+              for item in head_report.get("failed", []):
+                  binary_id = item["binary_id"]
+                  test_name = item["test_name"]
+                  if binary_id in target_map:
+                      pkg_name, flag = target_map[binary_id]
+                      selected_set.add((binary_id, test_name))
+                      pkg_set.add(pkg_name)
+                      flag_set.add(flag)
+                  else:
+                      absent_set.add((binary_id, test_name))
+
+              selected = [
+                  {"binary_id": b, "test_name": t} for b, t in sorted(selected_set)
+              ]
+              absent_binaries = [
+                  {"binary_id": b, "test_name": t} for b, t in sorted(absent_set)
+              ]
+
+              target_args = []
+              if multi_pkg:
+                  for pkg_name in sorted(pkg_set):
+                      target_args.extend(["-p", pkg_name])
+              for flag in sorted(flag_set):
+                  target_args.extend(flag)
+
+              clauses = [
+                  f"(binary_id(={escape_nextest_eq(b)}) & test(={escape_nextest_eq(t)}))"
+                  for b, t in sorted(selected_set)
+              ]
+              filterset = " | ".join(clauses)
+
+              return {
+                  "selected": selected,
+                  "absent_binaries": absent_binaries,
+                  "target_args": target_args,
+                  "filterset": filterset,
+              }
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--head", required=True)
+              parser.add_argument("--metadata", required=True)
+              parser.add_argument("--plan", required=True)
+              parser.add_argument("--target-args-nul", required=True)
+              parser.add_argument("--filterset", required=True)
+              args = parser.parse_args()
+
+              with open(args.head, encoding="utf-8") as fh:
+                  head_report = json.load(fh)
+              with open(args.metadata, encoding="utf-8") as fh:
+                  metadata = json.load(fh)
+
+              plan = select_subset(head_report, metadata)
+              with open(args.plan, "w", encoding="utf-8") as fh:
+                  json.dump(plan, fh, indent=2, sort_keys=True)
+              with open(args.target_args_nul, "wb") as fh:
+                  for arg in plan["target_args"]:
+                      fh.write(arg.encode("utf-8") + b"\0")
+              with open(args.filterset, "w", encoding="utf-8") as fh:
+                  fh.write(plan["filterset"])
+
+
+          if __name__ == "__main__":
+              main()
+          # <<< subset-selector
+          PY_EOF
+          chown root:root /usr/local/libexec/repro-attribution/subset-selector.py
+          chmod 0755 /usr/local/libexec/repro-attribution/subset-selector.py
+
+          cat <<'PY_EOF' > /usr/local/libexec/repro-attribution/junit-extract.py
+          # >>> junit-extract-base
+          import argparse
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import xml.etree.ElementTree as ET
+
+          EXTRACT_RE = re.compile(r"FAIL|panicked|assertion|error\[")
+          LIBTEST_SUMMARY_RE = re.compile(r"^test result: FAILED\.")
+          UNSTABLE_PATH_RE = re.compile(r"/(home|github|tmp|var|usr)/")
+
+
+          def normalize_failure(raw_lines, normalize_script):
+              raw_text = "\n".join(raw_lines) + ("\n" if raw_lines else "")
+              with tempfile.TemporaryDirectory() as td:
+                  with open(os.path.join(td, "fail.raw"), "w", encoding="utf-8") as fh:
+                      fh.write(raw_text)
+                  res = subprocess.run(["sh", normalize_script], cwd=td, check=False)
+                  norm_path = os.path.join(td, "fail.norm")
+                  norm_text = (
+                      open(norm_path, encoding="utf-8").read()
+                      if os.path.exists(norm_path)
+                      else ""
+                  )
+              unstable = (
+                  (res.returncode != 0)
+                  or (not norm_text.strip())
+                  or bool(UNSTABLE_PATH_RE.search(norm_text))
+              )
+              sig = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
+              return sig, unstable
+
+
+          def extract_failure_lines(tc):
+              lines = []
+              for tag in ("failure", "error"):
+                  for child in tc.findall(tag):
+                      msg = child.attrib.get("message", "").strip()
+                      if msg:
+                          lines.append(msg)
+                      if child.text:
+                          for line in child.text.splitlines():
+                              if line.strip():
+                                  lines.append(line)
+              for tag in ("system-out", "system-err"):
+                  for child in tc.findall(tag):
+                      if child.text:
+                          for line in child.text.splitlines():
+                              if LIBTEST_SUMMARY_RE.match(line.strip()):
+                                  continue
+                              if EXTRACT_RE.search(line):
+                                  lines.append(line)
+              if not lines:
+                  for tag in ("failure", "error"):
+                      for child in tc.findall(tag):
+                          typ = child.attrib.get("type", "").strip()
+                          if typ:
+                              lines.append(typ)
+              return lines
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--leg", choices=("head", "base"), required=True)
+              parser.add_argument("--junit", required=True)
+              parser.add_argument("--exit-code", type=int, required=True)
+              parser.add_argument("--retries", type=int, required=True)
+              parser.add_argument("--normalize-script", required=True)
+              parser.add_argument("--subset-plan", default="")
+              parser.add_argument("--output", required=True)
+              args = parser.parse_args()
+
+              junit_present = os.path.isfile(args.junit)
+              results = []
+              parse_error = False
+              if junit_present:
+                  try:
+                      root = ET.parse(args.junit).getroot()
+                      suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
+                      for suite in suites:
+                          suite_bin = suite.attrib.get("name", "")
+                          for tc in suite.findall("testcase"):
+                              if tc.find("skipped") is not None:
+                                  continue
+                              binary_id = tc.attrib.get("classname") or suite_bin
+                              test_name = tc.attrib.get("name", "")
+                              has_flaky = bool(
+                                  tc.findall("flakyFailure") or tc.findall("flakyError")
+                              )
+                              has_fail = bool(
+                                  tc.findall("failure") or tc.findall("error")
+                              )
+                              if has_flaky:
+                                  results.append(
+                                      {
+                                          "binary_id": binary_id,
+                                          "test_name": test_name,
+                                          "outcome": "flaky",
+                                          "sig": None,
+                                          "unstable": False,
+                                      }
+                                  )
+                              elif has_fail:
+                                  sig, unstable = normalize_failure(
+                                      extract_failure_lines(tc), args.normalize_script
+                                  )
+                                  results.append(
+                                      {
+                                          "binary_id": binary_id,
+                                          "test_name": test_name,
+                                          "outcome": "fail",
+                                          "sig": sig,
+                                          "unstable": unstable,
+                                      }
+                                  )
+                              else:
+                                  results.append(
+                                      {
+                                          "binary_id": binary_id,
+                                          "test_name": test_name,
+                                          "outcome": "pass",
+                                          "sig": None,
+                                          "unstable": False,
+                                      }
+                                  )
+                  except ET.ParseError:
+                      parse_error = True
+
+              total_tests = len(results)
+              build_failed = (args.exit_code != 0) and (
+                  (not junit_present) or parse_error or (total_tests == 0)
+              )
+
+              if args.leg == "head":
+                  failed = [r for r in results if r["outcome"] == "fail"]
+                  flaky = [r for r in results if r["outcome"] == "flaky"]
+                  passed_count = sum(1 for r in results if r["outcome"] == "pass")
+                  report = {
+                      "leg": "head",
+                      "exit_code": args.exit_code,
+                      "build_failed": build_failed,
+                      "junit_present": junit_present and not parse_error,
+                      "retries": args.retries,
+                      "total_tests": total_tests,
+                      "passed_count": passed_count,
+                      "failed": failed,
+                      "flaky": flaky,
+                  }
+              else:
+                  plan = {}
+                  if args.subset_plan and os.path.isfile(args.subset_plan):
+                      with open(args.subset_plan, encoding="utf-8") as fh:
+                          plan = json.load(fh)
+                  report = {
+                      "leg": "base",
+                      "exit_code": args.exit_code,
+                      "build_failed": build_failed,
+                      "junit_present": junit_present and not parse_error,
+                      "retries": args.retries,
+                      "total_tests": total_tests,
+                      "matched_count": total_tests,
+                      "subset_filterset": plan.get("filterset", ""),
+                      "target_args": plan.get("target_args", []),
+                      "absent_binaries": plan.get("absent_binaries", []),
+                      "results": results,
+                  }
+
+              with open(args.output, "w", encoding="utf-8") as fh:
+                  json.dump(report, fh, indent=2, sort_keys=True)
+
+
+          if __name__ == "__main__":
+              main()
+          # <<< junit-extract-base
+          PY_EOF
+          chown root:root /usr/local/libexec/repro-attribution/junit-extract.py
+          chmod 0755 /usr/local/libexec/repro-attribution/junit-extract.py
+      - name: Select binary-scoped subset and run base tests (test phase)
+        id: run
+        continue-on-error: true
+        run: |
+          set +e
+          runuser -u ci -- env \
+            HOME=/home/ci \
+            CARGO_HOME=/home/ci/.cargo \
+            CARGO_TARGET_DIR=/home/ci/target \
+            TMPDIR=/home/ci/tmp \
+            cargo metadata --no-deps --format-version 1 --locked \
+            > /run/repro-attribution/base-metadata.json \
+            2> /run/repro-attribution/base-metadata.err
+          meta_code=$?
+
+          if [ "$meta_code" != 0 ]; then
+            rm -f base-report.json
+            python3 -I - "$meta_code" "${NEXTEST_RETRIES}" <<'PY_META'
+          import json, sys
+          report = {
+              "leg": "base",
+              "exit_code": int(sys.argv[1]),
+              "build_failed": True,
+              "junit_present": False,
+              "retries": int(sys.argv[2]),
+              "total_tests": 0,
+              "matched_count": 0,
+              "subset_filterset": "",
+              "target_args": [],
+              "absent_binaries": [],
+              "results": [],
+          }
+          with open("base-report.json", "w", encoding="utf-8") as fh:
+              json.dump(report, fh, indent=2, sort_keys=True)
+          PY_META
+          else
+            python3 -I /usr/local/libexec/repro-attribution/subset-selector.py \
+              --head "${RUNNER_TEMP}/repro-head/head-report.json" \
+              --metadata /run/repro-attribution/base-metadata.json \
+              --plan /run/repro-attribution/subset-plan.json \
+              --target-args-nul /run/repro-attribution/subset-target-args.nul \
+              --filterset /run/repro-attribution/subset-filterset.txt
+
+            if [ -s /run/repro-attribution/subset-filterset.txt ]; then
+              mapfile -d '' -t TARGET_ARGS < /run/repro-attribution/subset-target-args.nul
+              FILTERSET=$(cat /run/repro-attribution/subset-filterset.txt)
+              # Compiles only the target binaries containing head failures from
+              # the merge-base checkout and its own Cargo.lock; never passes
+              # the full target matrix and never reuses head-built binaries.
+              runuser -u ci -- env \
+                HOME=/home/ci \
+                CARGO_HOME=/home/ci/.cargo \
+                CARGO_TARGET_DIR=/home/ci/target \
+                TMPDIR=/home/ci/tmp \
+                bash -c 'exec "$@" > /home/ci/work/test.log 2>&1' _ \
+                cargo nextest run --locked \
+                  --config-file /usr/local/libexec/repro-attribution/repro-nextest.toml \
+                  --profile ci \
+                  --no-fail-fast \
+                  --retries "${NEXTEST_RETRIES}" \
+                  --no-tests=warn \
+                  "${TARGET_ARGS[@]}" \
+                  -E "$FILTERSET"
+              code=$?
+              junit_path="/home/ci/target/nextest/ci/junit.xml"
+            else
+              code=0
+              junit_path="/run/repro-attribution/no-junit.xml"
+            fi
+
+            rm -f base-report.json
+            TMPDIR=/run/repro-attribution \
+              python3 -I /usr/local/libexec/repro-attribution/junit-extract.py \
+              --leg base \
+              --junit "$junit_path" \
+              --exit-code "$code" \
+              --retries "${NEXTEST_RETRIES}" \
+              --normalize-script /usr/local/libexec/repro-attribution/normalize.sh \
+              --subset-plan /run/repro-attribution/subset-plan.json \
+              --output base-report.json
+          fi
+
+          cat base-report.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: repro-base
+          path: base-report.json
           retention-days: 90
 
   compare:
     name: attribution
-    needs: [resolve, test]
-    if: ${{ always() && needs.test.result != 'cancelled' && (github.event.pull_request.draft == false || github.event.action == 'ready_for_review') }}
+    needs: [resolve, test-head, test-base]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.test-head.result != 'cancelled' && needs.test-base.result != 'cancelled' && (github.event.pull_request.draft == false || github.event.action == 'ready_for_review') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        continue-on-error: true
         with:
-          pattern: signature-*
+          pattern: repro-*
           merge-multiple: false
-      - name: Diff signatures
+      - name: Classify failures and write attribution summary
+        env:
+          MERGE_BASE: ${{ needs.resolve.outputs.merge_base }}
         run: |
-          B=""
-          H=""
-          if [ -f signature-base/signature.txt ]; then B=$(cat signature-base/signature.txt); fi
-          if [ -f signature-head/signature.txt ]; then H=$(cat signature-head/signature.txt); fi
-          if [ -z "$B" ] || [ -z "$H" ]; then
-            verdict="INCONCLUSIVE (missing signature artifact - a leg failed before upload; never forced)"
-            be=missing; he=missing; bs=missing; hs=missing
-          else
-            be=$(grep -o 'exit=[0-9]*' <<<"$B" | cut -d= -f2 || true)
-            he=$(grep -o 'exit=[0-9]*' <<<"$H" | cut -d= -f2 || true)
-            bs=$(grep -o 'sig=[0-9a-f]*' <<<"$B" | cut -d= -f2 || true)
-            hs=$(grep -o 'sig=[0-9a-f]*' <<<"$H" | cut -d= -f2 || true)
-            bu=$(grep -o 'unstable=[0-9]' <<<"$B" | cut -d= -f2 || true)
-            hu=$(grep -o 'unstable=[0-9]' <<<"$H" | cut -d= -f2 || true)
-            if [ -z "$be" ] || [ -z "$he" ] || [ -z "$bs" ] || [ -z "$hs" ]; then
-              verdict="INCONCLUSIVE (malformed signature artifact; never forced)"
-            elif [ "$bu" = 1 ] || [ "$hu" = 1 ]; then
-              verdict="INCONCLUSIVE (signature unstable - normalization/extraction failure, never forced)"
-            elif [ "$he" = 0 ]; then
-              verdict="PASS at head - nothing to attribute"
-            elif [ "$be" = 0 ]; then
-              verdict="INTRODUCED by this PR (merge-base passes, head fails)"
-            elif [ "$bs" = "$hs" ] && [ "$be" = "$he" ]; then
-              verdict="PRE-EXISTING (identical failure signature at merge-base)"
-            else
-              verdict="INCONCLUSIVE (both fail, different signatures)"
-            fi
-          fi
-          echo "Repro attribution: **$verdict**" >> "$GITHUB_STEP_SUMMARY"
-          echo "_Informational only - never a merge gate. Fork-PR legs are PR-author-controlled (workflow bytes are base-branch; head test code and its output are the PR author's)._" >> "$GITHUB_STEP_SUMMARY"
-          echo "merge-base: ${{ needs.resolve.outputs.merge_base }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "base: exit=$be sig=$bs - head: exit=$he sig=$hs" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          sudo install -d -m 0755 -o root -g root /usr/local/libexec/repro-attribution
+          sudo tee /usr/local/libexec/repro-attribution/attribution-compare.py >/dev/null <<'PY_EOF'
+          # >>> attribution-compare
+          import argparse
+          import json
+          import os
+
+          VERDICT_CLASSES = ("NEW", "PRE-EXISTING", "FLAKY", "ERROR-CHANGED", "UNKNOWN")
+
+
+          def load_json(path):
+              if not path or not os.path.isfile(path):
+                  return None
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      data = json.load(fh)
+                  return data if isinstance(data, dict) else None
+              except (OSError, ValueError):
+                  return None
+
+
+          def classify(head, base):
+              if head is None or "exit_code" not in head or "failed" not in head:
+                  return {
+                      "headline": "UNKNOWN (missing or malformed head report artifact; never forced)",
+                      "base_skipped": True,
+                      "counts": {c: 0 for c in VERDICT_CLASSES},
+                      "items": [],
+                  }
+
+              if head.get("build_failed"):
+                  return {
+                      "headline": "UNKNOWN (head build failed before tests ran; base leg skipped)",
+                      "base_skipped": True,
+                      "counts": {c: 0 for c in VERDICT_CLASSES},
+                      "items": [],
+                  }
+
+              if head.get("junit_present") is False:
+                  return {
+                      "headline": "UNKNOWN (head JUnit report missing or unreadable; never forced)",
+                      "base_skipped": True,
+                      "counts": {c: 0 for c in VERDICT_CLASSES},
+                      "items": [],
+                  }
+
+              failed = head.get("failed", [])
+              head_flaky = head.get("flaky", [])
+
+              if head.get("exit_code") == 0 and not failed:
+                  items = [
+                      {
+                          "binary_id": entry["binary_id"],
+                          "test_name": entry["test_name"],
+                          "classification": "FLAKY",
+                          "detail": "mixed pass/fail attempts at head (passed on retry)",
+                      }
+                      for entry in head_flaky
+                  ]
+                  counts = {c: 0 for c in VERDICT_CLASSES}
+                  counts["FLAKY"] = len(items)
+                  if items:
+                      headline = (
+                          "PASS at head with retries (FLAKY) - "
+                          "no base attribution needed (merge-base leg skipped)"
+                      )
+                  else:
+                      headline = "PASS at head - no base attribution needed (merge-base leg skipped)"
+                  return {
+                      "headline": headline,
+                      "base_skipped": True,
+                      "counts": counts,
+                      "items": items,
+                  }
+
+              if not failed:
+                  return {
+                      "headline": "UNKNOWN (head exited non-zero with no recorded test failures; never forced)",
+                      "base_skipped": True,
+                      "counts": {c: 0 for c in VERDICT_CLASSES},
+                      "items": [],
+                  }
+
+              base_results = {}
+              absent_binaries = set()
+              if base is not None:
+                  for entry in base.get("results", []):
+                      base_results[(entry["binary_id"], entry["test_name"])] = entry
+                  for entry in base.get("absent_binaries", []):
+                      absent_binaries.add((entry["binary_id"], entry["test_name"]))
+
+              items = []
+              for entry in head_flaky:
+                  items.append(
+                      {
+                          "binary_id": entry["binary_id"],
+                          "test_name": entry["test_name"],
+                          "classification": "FLAKY",
+                          "detail": "mixed pass/fail attempts at head",
+                      }
+                  )
+
+              for entry in failed:
+                  key = (entry["binary_id"], entry["test_name"])
+                  if entry.get("outcome") == "flaky":
+                      cls = "FLAKY"
+                      detail = "mixed pass/fail attempts at head"
+                  elif base is None:
+                      cls = "UNKNOWN"
+                      detail = "base report missing (base leg did not produce an artifact)"
+                  elif base.get("build_failed"):
+                      cls = "UNKNOWN"
+                      detail = "base build failed - cannot attribute"
+                  elif key in absent_binaries:
+                      cls = "UNKNOWN"
+                      detail = "test binary absent at merge-base (added or renamed)"
+                  elif key not in base_results:
+                      cls = "UNKNOWN"
+                      detail = "test absent at merge-base or subset matched 0 tests"
+                  else:
+                      base_entry = base_results[key]
+                      outcome = base_entry.get("outcome")
+                      if outcome == "pass":
+                          cls = "NEW"
+                          detail = "passes at merge-base on every attempt"
+                      elif outcome == "flaky":
+                          cls = "FLAKY"
+                          detail = "mixed pass/fail attempts at merge-base"
+                      elif outcome == "fail":
+                          if (
+                              entry.get("unstable")
+                              or base_entry.get("unstable")
+                              or not entry.get("sig")
+                              or not base_entry.get("sig")
+                          ):
+                              cls = "UNKNOWN"
+                              detail = "failure signature unstable (normalization or extraction incomplete)"
+                          elif entry["sig"] == base_entry["sig"]:
+                              cls = "PRE-EXISTING"
+                              detail = "fails at merge-base with identical normalized signature"
+                          else:
+                              cls = "ERROR-CHANGED"
+                              detail = "fails at merge-base with a different normalized signature"
+                      else:
+                          cls = "UNKNOWN"
+                          detail = "unrecognized base outcome"
+                  items.append(
+                      {
+                          "binary_id": entry["binary_id"],
+                          "test_name": entry["test_name"],
+                          "classification": cls,
+                          "detail": detail,
+                      }
+                  )
+
+              counts = {c: 0 for c in VERDICT_CLASSES}
+              for item in items:
+                  counts[item["classification"]] += 1
+
+              summary_parts = [f"{c}: {counts[c]}" for c in VERDICT_CLASSES if counts[c] > 0]
+              headline = "ATTRIBUTED (" + ", ".join(summary_parts) + ")"
+              return {
+                  "headline": headline,
+                  "base_skipped": False,
+                  "counts": counts,
+                  "items": items,
+              }
+
+
+          def md_escape(text):
+              return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+          def render_markdown(verdict, merge_base, head, base):
+              lines = [
+                  f"Repro attribution: **{verdict['headline']}**",
+                  "",
+                  "_Informational only - never a merge gate. Fork-PR legs are PR-author-controlled "
+                  "(workflow bytes are base-branch; head test code and its output are the PR author's)._",
+                  "",
+                  f"- merge-base: `{merge_base}`",
+              ]
+              if head is not None:
+                  lines.append(
+                      f"- head: exit={head.get('exit_code')} total={head.get('total_tests')} "
+                      f"failed={len(head.get('failed', []))} flaky={len(head.get('flaky', []))}"
+                  )
+              if base is not None:
+                  lines.append(
+                      f"- base subset: exit={base.get('exit_code')} matched={base.get('matched_count')} "
+                      f"build_failed={base.get('build_failed')}"
+                  )
+              if verdict["items"]:
+                  lines.extend(
+                      [
+                          "",
+                          "| Binary ID | Test | Class | Detail |",
+                          "| --- | --- | --- | --- |",
+                      ]
+                  )
+                  for item in verdict["items"]:
+                      lines.append(
+                          f"| `{md_escape(item['binary_id'])}` | `{md_escape(item['test_name'])}` "
+                          f"| **{item['classification']}** | {md_escape(item['detail'])} |"
+                      )
+              return "\n".join(lines) + "\n"
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--head", required=True)
+              parser.add_argument("--base", default="")
+              parser.add_argument("--merge-base", required=True)
+              parser.add_argument("--summary", required=True)
+              parser.add_argument("--json-out", default="")
+              args = parser.parse_args()
+
+              head = load_json(args.head)
+              base = load_json(args.base)
+              verdict = classify(head, base)
+              md = render_markdown(verdict, args.merge_base, head, base)
+
+              with open(args.summary, "a", encoding="utf-8") as fh:
+                  fh.write(md)
+              if args.json_out:
+                  with open(args.json_out, "w", encoding="utf-8") as fh:
+                      json.dump(verdict, fh, indent=2, sort_keys=True)
+              print(md)
+
+
+          if __name__ == "__main__":
+              main()
+          # <<< attribution-compare
+          PY_EOF
+          sudo chown root:root /usr/local/libexec/repro-attribution/attribution-compare.py
+          sudo chmod 0755 /usr/local/libexec/repro-attribution/attribution-compare.py
+
+          python3 -I /usr/local/libexec/repro-attribution/attribution-compare.py \
+            --head repro-head/head-report.json \
+            --base repro-base/base-report.json \
+            --merge-base "$MERGE_BASE" \
+            --summary "$GITHUB_STEP_SUMMARY"
