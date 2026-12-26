@@ -1,5 +1,5 @@
-//! Worker contract — the worker-result contract, context builders,
-//! and prompt templates.
+//! Worker contract — the worker-result contract, the prompt-file
+//! writer, and the heartbeat envelope.
 //!
 //! The trusted-host supervisor subsystem was deleted in P6-4; the
 //! OCI executor is the sole dispatch path. This module keeps the
@@ -7,7 +7,6 @@
 //! authority, heartbeat envelope) that the daemon and the OCI
 //! executor share.
 
-pub mod context;
 pub mod heartbeat;
 pub mod prompt;
 pub mod review_prompt;
@@ -22,7 +21,3 @@ pub use crate::worker::worker_contract::{
     MAX_PULL_REQUEST_TITLE_CHARS, MAX_RESULT_FILE_BYTES, MAX_REVIEW_RESULT_FILE_BYTES,
     MAX_SUMMARY_BYTES,
 };
-
-// Test seam: re-export the body-truncation helper so integration
-// tests can assert the truncation contract without owning a runtime.
-pub use self::context::truncate_body_for_tests;

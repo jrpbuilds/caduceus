@@ -677,16 +677,6 @@ pub fn is_initialised() -> bool {
     GLOBAL_INITIALISED.load(Ordering::SeqCst)
 }
 
-/// Test-only: no-op kept for source-compatibility with existing
-/// tests. The global flag is sticky for the life of the process;
-/// once tracing has a global default installed, even dropping the
-/// daemon's guard cannot unset it. Tests that want a clean slate
-/// must run in a fresh process.
-pub fn reset_for_test() {
-    // Intentionally a no-op. Documenting here so callers do not
-    // expect this to undo a successful ``init``.
-}
-
 impl LogGuard {
     /// Absolute path of the log file this guard owns. Tests use
     /// this to locate the file when asserting content.

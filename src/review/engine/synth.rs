@@ -34,12 +34,6 @@ pub struct UsageCounts {
     pub total_n: u32,
 }
 
-/// Per-field sums over calls that reported the field; `None` iff
-/// no call reported any field (never fabricate zeroes).
-pub fn aggregate_usage(responses: &[Option<TokenUsage>]) -> Option<TokenUsage> {
-    aggregate_usage_and_counts(responses).0
-}
-
 /// Per-field sums and denominator counts in one pass, never
 /// re-derived from aggregates. `usage == None` implies every
 /// `*_n` is 0, even when blind calls raise `calls_total`.

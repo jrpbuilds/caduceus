@@ -255,11 +255,6 @@ impl RepoTools {
         &self.head_sha
     }
 
-    /// Whether `path` exists in the pinned tree listing.
-    pub fn contains_path(&self, path: &str) -> bool {
-        self.lookup(path).is_some()
-    }
-
     /// Tool schemas offered to the finder. Each takes exactly one
     /// string argument (`path` or `pattern`); `list_files` takes
     /// an optional `prefix`.

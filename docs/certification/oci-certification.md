@@ -80,7 +80,7 @@ by an enumerated corpus of prompt-injection vectors:
 
 The corpus is the exhaustive superset of the scattered escaping tests
 in `tests/worker/review_prompt_test.rs` /
-`tests/worker/prompt_inline_test.rs`, which remain (they pin narrower
+`tests/worker/sanitise_fences_test.rs`, which remain (they pin narrower
 invariants). The catalogue of security-relevant test names across all
 suites (corpus, live sandbox, mutation/integrity, fork gate) is
 CI-enforced by `tests/security/posture_catalogue_test.rs`.

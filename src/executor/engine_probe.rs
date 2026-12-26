@@ -52,29 +52,15 @@ const ENGINE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Collect all pre-flight runtime facts and create the daemon-owned
 /// host artifacts for the run. Called by `OciExecutor::run` **before**
-/// `resolve` — nothing downstream may perform I/O.
+/// `resolve` — nothing downstream may perform I/O. The daemon's
+/// persisted installation UUID is an explicit input so labels are never
+/// rendered before the UUID has been durably established.
 ///
 /// Fail-closed: worktree unreadable, `.git` unprobeable, engine-mode
 /// probe failure, unsupported namespace configuration, or
 /// output-dir/shadow creation failure all return
 /// [`CaduceusError::OciIdentityUnsupported`] before any container is
 /// created.
-pub async fn probe_runtime_facts(
-    cfg: &Config,
-    spec: &ExecutorSpec,
-) -> CaduceusResult<RuntimeFacts> {
-    let meta = if cfg.state_backend == "sqlite" {
-        crate::state::meta::MetaStore::open_sqlite(&cfg.state_dir)?
-    } else {
-        crate::state::meta::MetaStore::open(&cfg.state_dir)?
-    };
-    let daemon_id = meta.get_or_create_installation_uuid()?;
-    probe_runtime_facts_with_daemon_id(cfg, spec, &daemon_id).await
-}
-
-/// Variant used by the daemon after it has loaded its persisted installation
-/// UUID. Keeping the identity an explicit input ensures labels are never
-/// rendered before the UUID has been durably established.
 pub async fn probe_runtime_facts_with_daemon_id(
     cfg: &Config,
     spec: &ExecutorSpec,

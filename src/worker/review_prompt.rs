@@ -1,10 +1,9 @@
 //! Sectioned review worker prompt builder.
 //!
-//! The review prompt is the PR-review counterpart of the issue-path
-//! worker prompt (`src/worker/prompt.rs`): the daemon renders
-//! `<worktree>/worker-prompt.md` and the bridge reads it generically,
-//! but the section layout, trust labels, and budget semantics are
-//! review-specific:
+//! The daemon renders the prompt to `<worktree>/worker-prompt.md`
+//! (via `write_prompt` in `src/worker/prompt.rs`) and the worker
+//! bridge reads it generically; the section layout, trust labels, and
+//! budget semantics are review-specific:
 //!
 //! 1. Daemon instructions & review policy (trusted)
 //! 2. Output schema — rendered from [`REVIEW_SCHEMA_VERSION`] and the
@@ -15,11 +14,10 @@
 //! 6. PR discussion (UNTRUSTED, tail-sampled)
 //!
 //! Sections 1-2 render BEFORE any untrusted content; every untrusted
-//! field is fence-escaped (via `sanitise_fences`, shared with the
-//! issue prompt) so repository files, PR text, diffs, and comments can
-//! never close a structural fence or instruct the worker out of the
-//! schema, the mutation policy, GitHub access, sandbox rules, or
-//! verdict semantics.
+//! field is fence-escaped (via `sanitise_fences`) so repository files,
+//! PR text, diffs, and comments can never close a structural fence or
+//! instruct the worker out of the schema, the mutation policy, GitHub
+//! access, sandbox rules, or verdict semantics.
 //!
 //! Diff semantics: the review scope is always
 //! `git diff <merge_base> <head_sha>` — merge-base (three-dot)
@@ -45,11 +43,10 @@
 //! repo context, tail-first (keep the most recent) for discussion, and
 //! notices render after the closing fence as daemon-authored lines.
 //!
-//! Zero production callers ship with this issue: the claim-side
-//! review dispatch that calls [`build_review_prompt`]. The
-//! adversarial corpus drives strings into the untrusted fields
-//! of [`ReviewPromptInput`] and asserts the invariants tested in
-//! `tests/worker/review_prompt_test.rs`.
+//! The claim-side review dispatch (`src/daemon/tick/per_review.rs`)
+//! is the production caller. The adversarial corpus drives strings
+//! into the untrusted fields of [`ReviewPromptInput`] and asserts the
+//! invariants tested in `tests/worker/review_prompt_test.rs`.
 
 use std::fmt::Write as _;
 
@@ -141,8 +138,8 @@ pub struct ReviewPromptInput<'a> {
     /// Over budget, the MOST RECENT bytes are kept (tail-sampled).
     pub discussion: &'a str,
     /// Operator-supplied instruction (config `review.instruction`),
-    /// trusted, fence-escaped, rendered between sections 2 and 3 like
-    /// the issue prompt. Empty = no section.
+    /// trusted, fence-escaped, rendered between sections 2 and 3.
+    /// Empty = no section.
     pub instruction: &'a str,
 }
 
@@ -207,8 +204,6 @@ pub fn build_review_prompt(input: &ReviewPromptInput<'_>) -> CaduceusResult<Revi
     Ok(ReviewPromptOutcome::Bounded { prompt: out })
 }
 
-/// Reject invalid identity fields (mirror `build_prompt`'s
-/// `prompt:branch` style).
 fn validate_target(target: &ReviewTarget) -> CaduceusResult<()> {
     if target.head_sha.is_empty() || target.merge_base.is_empty() {
         return Err(CaduceusError::Worker {
@@ -327,9 +322,6 @@ fn push_output_schema(out: &mut String) {
     );
 }
 
-/// Optional operator instruction — same shape and discipline as the
-/// issue prompt's `push_instruction` (trusted, fence-escaped,
-/// between the schema section and section 3).
 fn push_instruction(out: &mut String, instruction: &str) {
     if instruction.is_empty() {
         return;

@@ -31,15 +31,6 @@ impl Response {
         })
     }
 
-    /// Parsed GitHub rate-limit observation from this response's
-    /// headers, if any. Returns `None` when the response does not
-    /// carry the documented headers or when a header value is
-    /// malformed. The caller persists the result via the
-    /// [`meta::RateLimitObserver`].
-    pub fn rate_limit_observation(&self) -> Option<RateLimitInfo> {
-        rate_limit_from_headers(&self.headers, self.status)
-    }
-
     /// Server-suggested `X-Poll-Interval` value, in seconds, if
     /// present. GitHub returns this on user-search and a few
     /// other endpoints; missing/malformed values are ignored.

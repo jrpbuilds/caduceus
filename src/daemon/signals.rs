@@ -102,14 +102,6 @@ impl SignalKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignalOutcome {
-    /// Cancellation token cancelled; cooperative shutdown in progress.
-    First(SignalKind),
-    /// Self-`SIGKILL` already delivered on the second signal.
-    Second(SignalKind),
-}
-
 /// Await one signal on fresh streams (acceptance-test seam;
 /// production passes pre-registered streams to [`wait_for_signal_on`]).
 pub async fn wait_for_signal() -> std::io::Result<SignalKind> {
@@ -213,9 +205,4 @@ pub async fn listen_on(
     info!("cancelling tick after drain");
     cancellation.cancel();
     Ok(())
-}
-
-/// `First` wrapper for acceptance tests; production uses the token.
-pub fn outcome_from_signal(kind: SignalKind) -> SignalOutcome {
-    SignalOutcome::First(kind)
 }

@@ -721,10 +721,6 @@ name = "worker_run_test"
 path = "tests/worker/worker_run_test.rs"
 
 [[test]]
-name = "prompt_inline_test"
-path = "tests/worker/prompt_inline_test.rs"
-
-[[test]]
 name = "review_prompt_test"
 path = "tests/worker/review_prompt_test.rs"
 
@@ -743,14 +739,6 @@ path = "tests/worker/oci_envelope_tail_test.rs"
 [[test]]
 name = "sandbox_binary_worker_test"
 path = "tests/executor/sandbox_binary_worker_test.rs"
-
-[[test]]
-name = "context_inline_test"
-path = "tests/worker/context_inline_test.rs"
-
-[[test]]
-name = "context_test"
-path = "tests/github/context_test.rs"
 
 [[test]]
 name = "discovery_pagination_test"

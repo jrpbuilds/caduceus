@@ -96,12 +96,6 @@ pub struct ReviewClaimFileBody {
     pub worktree_path: Option<PathBuf>,
 }
 
-impl ReviewClaimFileBody {
-    pub fn version_value(&self) -> u32 {
-        crate::state::review::REVIEW_CLAIM_FILE_VERSION
-    }
-}
-
 pub(crate) fn atomic_write(target: &Path, body: &[u8]) -> CaduceusResult<()> {
     // The install primitive mints a unique `create_new` + `O_NOFOLLOW`
     // temp beside the target and renames it over the target, so a
