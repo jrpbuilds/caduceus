@@ -266,6 +266,7 @@ pub async fn run_engine<C: ChatClient>(
     // conversion uses the conservative max-rate fallback; later
     // launch points convert at the accumulated mix.
     let usd_ceiling_micro = crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg);
+    let review_usd_pricing_lookup = crate::infra::config::usd_pricing_lookup(inputs.voice_cfg);
     let usd_rates = crate::infra::config::review_usd_rates(inputs.voice_cfg);
     let finder_rates = usd_rates.and_then(|rates| rates.get(inputs.model.as_str()));
     let verifier_rates = usd_rates.and_then(|rates| rates.get(inputs.verifier_model.as_str()));
@@ -997,13 +998,32 @@ pub async fn run_engine<C: ChatClient>(
         "USD ceiling: some responses reported no usable usage (judged $0, missing coverage)"
             .to_string()
     });
+    // Rates-cause count across stages is always persisted; the
+    // degraded note stamps only under a ceiling or lookup, so
+    // default ceiling-less runs stay clean PASS.
+    let usd_unavailable_n: u32 = finder_usd
+        .unavailable_n
+        .saturating_add(verifier_usd.unavailable_n)
+        .saturating_add(synth_usd.unavailable_n);
+    let usd_rates_note = ((usd_ceiling_micro.is_some() || review_usd_pricing_lookup)
+        && usd_unavailable_n > 0)
+        .then(|| {
+            "USD pricing unavailable: some responses had usage but no resolvable \
+         rate card (judged $0)"
+                .to_string()
+        });
+    let usd_note = [usd_coverage_note, usd_rates_note]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let usd_note = (!usd_note.is_empty()).then(|| usd_note.join("; "));
     let degraded_reason = outcome
         .degraded
         .as_deref()
         .or(gate_stage_note)
         .map(|note| synth::scrub_blob_field(note, inputs.secret.as_deref()))
         .filter(|note| !note.is_empty());
-    let degraded_reason = match (degraded_reason, &usd_coverage_note) {
+    let degraded_reason = match (degraded_reason, &usd_note) {
         (Some(base), Some(note)) => {
             let note = synth::scrub_blob_field(note, inputs.secret.as_deref());
             if note.is_empty() {
@@ -1147,6 +1167,7 @@ pub async fn run_engine<C: ChatClient>(
             .estimated_micro
             .saturating_add(verifier_usd.estimated_micro)
             .saturating_add(synth_usd.estimated_micro),
+        usd_unavailable_n,
         billed_equiv_tokens,
         billed_equiv_incomplete_n,
         counted_face_arg,
@@ -1262,6 +1283,7 @@ pub async fn run_engine<C: ChatClient>(
             .micro_usd
             .saturating_add(verifier_usd.micro_usd)
             .saturating_add(synth_usd.micro_usd),
+        usd_unavailable_n,
         prep_facts: capture::CapturePrepFacts {
             changed_files: (prep.changed_files.len() + prep.skipped_files.len()) as u32,
             reviewable_files: prep.changed_files.len() as u32,

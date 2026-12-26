@@ -1019,6 +1019,13 @@ pub struct RunMetaV3 {
     pub usd_computed_micro: u64,
     #[serde(default)]
     pub usd_estimated_micro: u64,
+    /// Responses judged Unavailable for lack of a rate card
+    /// (usage with a token basis, no upstream witness, no
+    /// resolvable card), counted so a rateless $0 is marked,
+    /// never silent. Absent-usage rows and operator-$0
+    /// `Computed` responses never count.
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub usd_unavailable_n: u32,
     /// Reporting-only billed-equivalent pooled tokens: legs
     /// weighted at catalogue rate ratios, expressed in
     /// input-rate tokens. `None` when no response could be
@@ -1388,6 +1395,7 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
             usd_upstream_micro: 0,
             usd_computed_micro: 0,
             usd_estimated_micro: 0,
+            usd_unavailable_n: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
             counted_face_tokens: None,

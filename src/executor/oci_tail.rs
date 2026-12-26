@@ -198,6 +198,7 @@ impl WorkerBudgetsWire {
             // `per_review` OCI dispatch).
             usd_ceiling_micro: None,
             usd_rates: std::collections::BTreeMap::new(),
+            usd_pricing_lookup: false,
             // Host-resolved at dispatch like the USD posture
             // (see the per_review OCI dispatch stamp).
             tool_batching: budgets.tool_batching,

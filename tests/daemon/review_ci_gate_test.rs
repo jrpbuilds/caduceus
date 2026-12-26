@@ -48,6 +48,7 @@ fn ar_gated() -> ReviewConfig {
         budget_preset: caduceus::config::BudgetPreset::Recommended,
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     }
@@ -462,6 +463,7 @@ async fn require_ci_pass_false_skips_commits_api() {
         budget_preset: caduceus::config::BudgetPreset::Recommended,
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });
@@ -541,6 +543,7 @@ async fn allowed_fork_failed_ci_skips_before_quarantine() {
         budget_preset: caduceus::config::BudgetPreset::Recommended,
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });

@@ -777,3 +777,200 @@ async fn tick_fresh_gateway_overwrites_registry_stale_never_does() {
         Some(UsdRateSource::Fetched { .. })
     ));
 }
+
+// ---------- pricing-lookup gates ----------
+
+#[test]
+fn lookup_absent_without_ceiling_ignores_gateway_cache_at_load() {
+    let gateway = fresh_gateway(BTreeMap::from([
+        ("finder-model".to_string(), card(1, 1, 1)),
+        ("verifier-model".to_string(), card(4, 5, 6)),
+    ]));
+    let cfg = load_with_caches(
+        "  instruction: \"x\"\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&gateway),
+        None,
+    )
+    .expect("ceiling-less load succeeds");
+    assert!(!caduceus::infra::config::usd_pricing_lookup(&cfg));
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert!(
+        rates.is_empty(),
+        "absent key + no ceiling: fetched cache is not applied, got {rates:?}"
+    );
+}
+
+#[test]
+fn lookup_true_without_ceiling_applies_gateway_cache_at_load() {
+    let gateway = fresh_gateway(BTreeMap::from([(
+        "finder-model".to_string(),
+        card(1, 1, 1),
+    )]));
+    let cfg = load_with_caches(
+        "  usd_pricing_lookup: true\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&gateway),
+        None,
+    )
+    .expect("ceiling-less load succeeds");
+    assert!(caduceus::infra::config::usd_pricing_lookup(&cfg));
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(
+        rates.get("finder-model"),
+        Some(&card(1, 1, 1)),
+        "explicit lookup restores cached pricing without a refetch"
+    );
+    assert!(matches!(
+        cfg.review()
+            .expect("block")
+            .usd_rate_sources
+            .get("finder-model"),
+        Some(UsdRateSource::Fetched { .. })
+    ));
+}
+
+#[test]
+fn lookup_false_with_ceiling_keeps_overrides_and_ignores_caches() {
+    let gateway = fresh_gateway(BTreeMap::from([(
+        "finder-model".to_string(),
+        card(999, 1, 1),
+    )]));
+    let registry = fresh_registry(vec![reg_entry("finder-model", card(111, 2, 222))]);
+    let cfg = load_with_caches(
+        "  usd_ceiling: 1.50\n  usd_pricing_lookup: false\n  usd_rates:\n    \
+         finder-model: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n    \
+         verifier-model: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&gateway),
+        Some(&registry),
+    )
+    .expect("complete overrides load with lookup off");
+    assert!(!caduceus::infra::config::usd_pricing_lookup(&cfg));
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(rates.len(), 2, "only the hand-written overrides price");
+    assert_eq!(
+        rates["finder-model"].input_nano, 300_000_000,
+        "override wins; gateway/registry cache cards ignored"
+    );
+    assert!(matches!(
+        cfg.review()
+            .expect("block")
+            .usd_rate_sources
+            .get("finder-model"),
+        Some(UsdRateSource::Override)
+    ));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn lookup_false_with_ceiling_skips_startup_fetch_and_refuses_with_hint() {
+    reset_refresh_throttle_for_tests();
+    reset_registry_refresh_throttle_for_tests();
+    let server = failing_registry_url().await;
+    let gateway = fresh_gateway(BTreeMap::from([
+        ("finder-model".to_string(), card(1, 1, 1)),
+        ("verifier-model".to_string(), card(4, 5, 6)),
+    ]));
+    let err = load_with_caches(
+        "  usd_ceiling: 1.50\n  usd_pricing_lookup: false\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        Some(&gateway),
+        None,
+    )
+    .expect_err("cached cards must not rescue a lookup-off ceiling load");
+    std::env::remove_var("CADUCEUS_MODELS_DEV_URL");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("usd_pricing_lookup is off"),
+        "refusal carries the lookup hint, got: {msg}"
+    );
+    assert!(
+        msg.contains("'finder-model'"),
+        "refusal still names the model, got: {msg}"
+    );
+    let received = server.received_requests().await.expect("request log");
+    assert!(
+        received.is_empty(),
+        "no startup registry fetch runs with lookup off"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_refresh_skips_fetch_and_apply_when_lookup_off() {
+    reset_refresh_throttle_for_tests();
+    reset_registry_refresh_throttle_for_tests();
+    let mut cfg = load_with_caches(
+        "  usd_ceiling: 1.50\n  usd_pricing_lookup: false\n  usd_rates:\n    \
+         finder-model: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n    \
+         verifier-model: { input: \"0.30\", cache_read: \"0.006\", output: \"1.20\" }\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        None,
+        None,
+    )
+    .expect("complete overrides load with lookup off");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [ { "id": "finder-model", "pricing": {
+                "input_nano_usd_per_million_tokens": 400000000,
+                "cached_input_nano_usd_per_million_tokens": 7000000,
+                "output_nano_usd_per_million_tokens": 1300000000,
+                "cache_write_nano_usd_per_million_tokens": null } } ]
+        })))
+        .mount(&server)
+        .await;
+    cfg.llm.base_url = Some(server.uri());
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(
+        rates["finder-model"].input_nano, 300_000_000,
+        "lookup off: tick neither fetches nor applies"
+    );
+    let received = server.received_requests().await.expect("request log");
+    assert!(received.is_empty(), "lookup off: no gateway fetch at tick");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_refresh_fetches_when_lookup_on_without_ceiling() {
+    reset_refresh_throttle_for_tests();
+    reset_registry_refresh_throttle_for_tests();
+    let _registry_server = failing_registry_url().await;
+    let mut cfg = load_with_caches(
+        "  usd_pricing_lookup: true\n",
+        Some("finder-model"),
+        Some("verifier-model"),
+        None,
+        None,
+    )
+    .expect("lookup-on ceiling-less load succeeds");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [ { "id": "finder-model", "pricing": {
+                "input_nano_usd_per_million_tokens": 400000000,
+                "cached_input_nano_usd_per_million_tokens": 7000000,
+                "output_nano_usd_per_million_tokens": 1300000000,
+                "cache_write_nano_usd_per_million_tokens": null } } ]
+        })))
+        .mount(&server)
+        .await;
+    cfg.llm.base_url = Some(server.uri());
+    maybe_refresh_pricing_cache(&mut cfg).await;
+    std::env::remove_var("CADUCEUS_MODELS_DEV_URL");
+    let rates = review_usd_rates(&cfg).expect("rates");
+    assert_eq!(
+        rates.get("finder-model"),
+        Some(&card(400_000_000, 7_000_000, 1_300_000_000)),
+        "lookup on without a ceiling: tick fetches and applies pricing"
+    );
+}

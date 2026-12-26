@@ -43,6 +43,12 @@ pub struct UsdAccumulator {
     /// reads it and must not drift units mid-flight.
     pub weighted_tokens: u64,
     pub missing: usize,
+    /// Responses judged Unavailable solely for lack of a rate
+    /// card: usage present with a token basis, no upstream
+    /// witness, and no resolvable card. Absent-usage and
+    /// token-basis-less rows stay in `missing` only, and
+    /// operator-declared $0 cards judge Computed, never here.
+    pub unavailable_n: u32,
     pub upstream_micro: u64,
     pub computed_micro: u64,
     pub estimated_micro: u64,
@@ -57,6 +63,7 @@ impl Default for UsdAccumulator {
             tokens: 0,
             weighted_tokens: 0,
             missing: 0,
+            unavailable_n: 0,
             upstream_micro: 0,
             computed_micro: 0,
             estimated_micro: 0,
@@ -110,6 +117,21 @@ impl UsdAccumulator {
         }
         if source == CostSource::Unavailable {
             self.missing += 1;
+            // The narrower rates-cause count: only a usage row
+            // that could have priced (token basis present) but
+            // for the missing card — with no upstream figure
+            // (`judge_response` already preferred rung 1, so an
+            // Unavailable here never carries one) — names the
+            // absent card rather than absent/basis-less usage.
+            let rateless = usage.is_some_and(|usage| {
+                usage.upstream_micro_usd.is_none()
+                    && (usage.prompt_tokens.is_some()
+                        || usage.completion_tokens.is_some()
+                        || usage.total_tokens.is_some())
+            }) && rates.is_none();
+            if rateless {
+                self.unavailable_n = self.unavailable_n.saturating_add(1);
+            }
         }
     }
 

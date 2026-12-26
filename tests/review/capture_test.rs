@@ -11,7 +11,7 @@ use caduceus::llm::types::ReasoningEffort;
 use caduceus::review::engine::capture::{
     assemble_capture, examined_priority_count, persist_capture, CaptureAssembly,
     CaptureLaneLoopStats, CaptureLaneSkip, CaptureLaneUsage, CapturePersist, CapturePrepFacts,
-    CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
+    CaptureRecord, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_FILE_NAME, CAPTURE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::dedupe::{dedupe_findings, Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{CandidateCapture, CapturedDrop, FinderOutcome};
@@ -119,6 +119,7 @@ fn meta() -> RunMetaV3 {
         usd_upstream_micro: 0,
         usd_computed_micro: 0,
         usd_estimated_micro: 0,
+        usd_unavailable_n: 0,
         billed_equiv_tokens: None,
         billed_equiv_incomplete_n: 0,
         counted_face_tokens: None,
@@ -244,6 +245,7 @@ fn assembly<'a>(
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        usd_unavailable_n: 0,
         prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
@@ -2068,6 +2070,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        usd_unavailable_n: 0,
         prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
@@ -2366,6 +2369,7 @@ fn pooled_finder_attribution_from_lane_rows() {
         ceiling_pre_gate: true,
         review_usd_ceiling_micro: 750_000,
         pooled_judged_micro_usd: 301_200,
+        usd_unavailable_n: 0,
         prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: String::new(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),
@@ -2446,6 +2450,63 @@ fn pooled_finder_attribution_from_lane_rows() {
     ] {
         assert!(json.contains(key), "capture JSON carries {key}");
     }
+}
+
+#[test]
+fn capture_schema_version_is_17_and_unavailable_counter_round_trips() {
+    assert_eq!(
+        CAPTURE_SCHEMA_VERSION, 17,
+        "v17 stamps the unavailable counter"
+    );
+    let meta = meta();
+    let finder = finder_outcome(vec![], vec![]);
+    let truncated = no_truncation();
+    let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
+    input.usd_unavailable_n = 3;
+    let record = assemble_capture(input);
+    assert_eq!(record.capture_schema_version, 17);
+    assert_eq!(record.usd_unavailable_n, 3);
+    let json = serde_json::to_string(&record).expect("record serialises");
+    assert!(
+        json.contains("\"usd_unavailable_n\":3"),
+        "counter rides the wire: {json}"
+    );
+    // Pre-v17 payload (no key, version 16) reads as zero.
+    let mut value: serde_json::Value = serde_json::from_str(&json).expect("record json");
+    value
+        .as_object_mut()
+        .expect("object")
+        .remove("usd_unavailable_n");
+    value["capture_schema_version"] = serde_json::json!(16);
+    let old: CaptureRecord = serde_json::from_value(value).expect("pre-v17 payload parses");
+    assert_eq!(old.usd_unavailable_n, 0);
+    // Zero counts stay off the wire.
+    let zero = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &truncated));
+    let zero_json = serde_json::to_string(&zero).expect("record serialises");
+    assert!(
+        !zero_json.contains("usd_unavailable_n"),
+        "zero absent from wire: {zero_json}"
+    );
+}
+
+#[test]
+fn meta_unavailable_counter_defaults_zero_and_skips_at_zero() {
+    let mut m = meta();
+    let value = serde_json::to_value(&m).expect("meta serialises");
+    assert!(
+        value.get("usd_unavailable_n").is_none(),
+        "zero skipped: {value}"
+    );
+    m.usd_unavailable_n = 2;
+    let value = serde_json::to_value(&m).expect("meta serialises");
+    assert_eq!(value["usd_unavailable_n"], serde_json::json!(2));
+    let mut stripped = value;
+    stripped
+        .as_object_mut()
+        .expect("object")
+        .remove("usd_unavailable_n");
+    let back: RunMetaV3 = serde_json::from_value(stripped).expect("v3 blob without the key parses");
+    assert_eq!(back.usd_unavailable_n, 0);
 }
 
 /// L4-S1 visibility: one completed lane
@@ -3734,8 +3795,10 @@ fn e27_v15_rows_decode_new_fields_absent_v16_round_trips() {
     record.execution_regime = Some("oci_binary".to_string());
     let text = serde_json::to_string(&record).expect("serialise record");
     assert!(
-        text.contains("\"capture_schema_version\":16"),
-        "current stamp is v16: {text}"
+        text.contains(&format!(
+            "\"capture_schema_version\":{CAPTURE_SCHEMA_VERSION}"
+        )),
+        "current stamp is v17: {text}"
     );
     assert!(
         text.contains("\"image_repo_digest\""),

@@ -284,6 +284,88 @@ fn show_spend_absent_block_resolves_false() {
 }
 
 #[test]
+fn usd_pricing_lookup_absent_follows_ceiling_on() {
+    let cfg = load_usd(
+        &format!("  usd_ceiling: 1.50\n{FINDER_RATES}"),
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect("config loads");
+    assert!(caduceus::infra::config::usd_pricing_lookup(&cfg));
+    assert!(cfg.review().expect("block").usd_pricing_lookup);
+}
+
+#[test]
+fn usd_pricing_lookup_absent_without_ceiling_resolves_off() {
+    let cfg = load_usd(FINDER_RATES, Some("deepseek-flash-latest"), None).expect("config loads");
+    assert!(!caduceus::infra::config::usd_pricing_lookup(&cfg));
+}
+
+#[test]
+fn usd_pricing_lookup_true_without_ceiling_resolves_on() {
+    let cfg = load_usd(
+        &format!("  usd_pricing_lookup: true\n{FINDER_RATES}"),
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect("config loads");
+    assert!(caduceus::infra::config::usd_pricing_lookup(&cfg));
+}
+
+#[test]
+fn usd_pricing_lookup_false_with_ceiling_resolves_off_and_loads_on_overrides() {
+    let cfg = load_usd(
+        &format!("  usd_ceiling: 1.50\n  usd_pricing_lookup: false\n{FINDER_RATES}"),
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect("complete overrides load with lookup off");
+    assert!(!caduceus::infra::config::usd_pricing_lookup(&cfg));
+    assert_eq!(
+        caduceus::infra::config::review_usd_ceiling_micro(&cfg),
+        Some(1_500_000)
+    );
+}
+
+#[test]
+fn usd_pricing_lookup_absent_block_resolves_false() {
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
+    assert!(cfg.review.is_none());
+    assert!(!caduceus::infra::config::usd_pricing_lookup(&cfg));
+}
+
+#[test]
+fn usd_pricing_lookup_false_missing_rate_error_names_lookup() {
+    let err = load_usd(
+        "  usd_ceiling: 1.50\n  usd_pricing_lookup: false\n",
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect_err("incomplete overrides must fail load with lookup off");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("usd_pricing_lookup is off"),
+        "lookup hint in the error, got: {msg}"
+    );
+    assert!(
+        msg.contains("deepseek-flash-latest"),
+        "error still names the model, got: {msg}"
+    );
+}
+
+#[test]
+fn usd_pricing_lookup_true_does_not_rescue_invalid_ceiling() {
+    let err = load_usd(
+        &format!("  usd_ceiling: -1.50\n  usd_pricing_lookup: true\n{FINDER_RATES}"),
+        Some("deepseek-flash-latest"),
+        None,
+    )
+    .expect_err("invalid ceiling still refuses");
+    let msg = format!("{err}");
+    assert!(msg.contains("usd_ceiling"), "got: {msg}");
+}
+
+#[test]
 fn tool_batching_defaults_to_false_when_omitted() {
     let cfg = load(&format!("{}review: {{}}\n", sandbox_base())).expect("config loads");
     let ar = cfg.review().expect("block present");

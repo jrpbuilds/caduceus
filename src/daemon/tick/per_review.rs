@@ -1853,6 +1853,7 @@ async fn run_review_claim_oci_binary(
             wire.usd_rates = crate::infra::config::review_usd_rates(&cfg)
                 .cloned()
                 .unwrap_or_default();
+            wire.usd_pricing_lookup = crate::infra::config::usd_pricing_lookup(&cfg);
             // PR-H1 parity: stamp the host-resolved batching
             // switch so the worker engine runs the same
             // dispatch the host flag selects.

@@ -80,6 +80,7 @@ fn ar_config(allow_fork_prs: &[&str]) -> ReviewConfig {
         budget_preset: caduceus::config::BudgetPreset::Recommended,
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     }
@@ -111,6 +112,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
         budget_preset: caduceus::config::BudgetPreset::Recommended,
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });

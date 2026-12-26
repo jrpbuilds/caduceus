@@ -69,6 +69,8 @@ pub struct WorkerBudgetsWire {
     pub usd_ceiling_micro: Option<u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub usd_rates: std::collections::BTreeMap<String, crate::infra::config::UsdRates>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub usd_pricing_lookup: bool,
     /// Host-resolved batching switch: the worker runs the dispatch
     /// the host flag selects. Flag-off envelopes stay byte-identical
     /// to the pre-existing wire; flag-on requires the matching worker.
@@ -290,10 +292,14 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
     voice_cfg.comment_forbidden_strings = envelope.voice.forbidden_strings.clone();
     // Transplant USD posture only when the host dispatched one, so
     // an absent posture leaves the worker config unchanged.
-    if envelope.budgets.usd_ceiling_micro.is_some() || !envelope.budgets.usd_rates.is_empty() {
+    if envelope.budgets.usd_ceiling_micro.is_some()
+        || !envelope.budgets.usd_rates.is_empty()
+        || envelope.budgets.usd_pricing_lookup
+    {
         voice_cfg.apply_usd_posture(
             envelope.budgets.usd_ceiling_micro,
             envelope.budgets.usd_rates.clone(),
+            envelope.budgets.usd_pricing_lookup,
         );
     }
 

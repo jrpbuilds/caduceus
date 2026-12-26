@@ -1581,6 +1581,7 @@ fn run_row_folds_all_stage_usage() {
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: 0,
         pooled_judged_micro_usd: 0,
+        usd_unavailable_n: 0,
         changed_files: 0,
         reviewable_files: 0,
         total_churn: 0,

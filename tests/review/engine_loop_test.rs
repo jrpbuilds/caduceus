@@ -3163,6 +3163,7 @@ fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });

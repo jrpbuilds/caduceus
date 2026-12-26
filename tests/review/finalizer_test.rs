@@ -346,6 +346,7 @@ async fn merged_pr_publishes_when_cancel_disabled() {
             budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
             limits: caduceus::infra::config::ExpertLimits::default(),
             usd_ceiling_micro: None,
+            usd_pricing_lookup: false,
             usd_rates: Default::default(),
             usd_rate_sources: Default::default(),
         });
@@ -1750,6 +1751,7 @@ fn new_comment_cfg(mut cfg: Config) -> Config {
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });
@@ -1997,6 +1999,7 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
             usd_upstream_micro: 0,
             usd_computed_micro: 0,
             usd_estimated_micro: 0,
+            usd_unavailable_n: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
             counted_face_tokens: None,
@@ -2110,6 +2113,7 @@ fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Co
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });
@@ -2149,6 +2153,7 @@ fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
             usd_upstream_micro: 0,
             usd_computed_micro: 0,
             usd_estimated_micro: 0,
+            usd_unavailable_n: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
             counted_face_tokens: None,
@@ -2365,6 +2370,7 @@ fn spend_pin_meta() -> caduceus::review::RunMetaV3 {
         usd_upstream_micro: 5_000,
         usd_computed_micro: 4_500,
         usd_estimated_micro: 3_000,
+        usd_unavailable_n: 0,
         billed_equiv_tokens: Some(950),
         billed_equiv_incomplete_n: 1,
         counted_face_tokens: Some(1_000),
@@ -2417,6 +2423,7 @@ fn spend_pin_cfg(mut cfg: Config, show_spend: bool) -> Config {
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });
@@ -2454,6 +2461,7 @@ fn spend_pin_assembly<'a>(
         ceiling_pre_gate: false,
         review_usd_ceiling_micro: SPEND_PIN_USD_CEILING_MICRO,
         pooled_judged_micro_usd: SPEND_PIN_USD_POOLED_MICRO,
+        usd_unavailable_n: 0,
         prep_facts: CapturePrepFacts::default(),
         leg_weight_stage: "reporting".to_string(),
         leg_weight_stamp: caduceus::review::engine::capture::LegWeightStamp::default(),

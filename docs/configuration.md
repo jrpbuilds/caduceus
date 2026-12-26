@@ -55,9 +55,8 @@ loads only if a `sandbox:` section is present (see
 - `state_backend` selects the store; `caduceus migrate-state --to-sqlite`
   flips it — see [recovery.md](recovery.md).
 - `run_timeout_seconds` renames the 2.x `worker_timeout_seconds`.
-- `dry_run` (also `CADUCEUS_DRY_RUN`) skips PR discovery, rerun
-  listening, review dispatch, and publication entirely; the tick still
-  exercises config, auth, and repo discovery.
+- `dry_run` (also `CADUCEUS_DRY_RUN`) skips PR discovery, rerun listening, dispatch, and
+  publication; the tick still exercises config, auth, and repo discovery.
   `max_reviews_per_tick: 0` means unbounded.
 - `feedback_author_allowlist` — exact GitHub `user.login` strings (not
   numeric IDs) whose comment matching `review.rerun_command` triggers a
@@ -83,10 +82,9 @@ Reference keys (defaults): `log_path` `<state_dir>/processor.log`,
 1800, `circuit_max_degraded_seconds` 86400. A `0` byte-ceiling disables that
 ceiling; a `0` retention or GC age is rejected. `worker_lease_ttl_seconds`,
 `drain_timeout_seconds`, and `backpressure_budget_ms` must be > 0.
-Reserved (parsed, unused by the daemon): `transcript_max_bytes`,
-`attic_bytes_ceiling`, `scheduler_lease_ttl_seconds`,
-`scheduler_transaction_budget_ms`, `circuit_backoff_seconds`.
-`circuit_backoff_seconds` still rejects empty lists and zero entries.
+Reserved (parsed, unused): `transcript_max_bytes`, `attic_bytes_ceiling`,
+`scheduler_lease_ttl_seconds`, `scheduler_transaction_budget_ms`,
+`circuit_backoff_seconds` (still rejects empty lists and zero entries).
 
 ## GitHub authentication
 
@@ -145,6 +143,7 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `saturation_clean_exit_guard` | `false` | Refuse premature clean exits. |
 | `usd_ceiling` | unset | Per-review USD ceiling. |
 | `usd_rates` | auto | Per-model rate-card override. |
+| `usd_pricing_lookup` | follows ceiling | Automatic rates sourcing on/off. |
 
 - `budget_preset`: `frugal` scales the derived walls and halves the default
   ceiling (3000000); `expert` keeps recommended walls and honours `limits:`
@@ -157,13 +156,20 @@ Without a `github_app:` block the token chain resolves a PAT:
   and adds a fresh comment when the verdict changes.
 - `require_ci_pass` admits pending or absent CI immediately; `false` admits
   every head. `min_display_confidence` is display-only (no verdict effect).
-- `checks_enabled` gates the advisory check-run lane, which also needs
-  GitHub App auth and a non-fork PR: static PATs and fork PRs publish
-  sticky comments only.
-- `usd_rates` defaults to automatic sourcing (gateway fetch or the
-  models.dev registry); a hand-written card overrides per model id.
-  Hand-written entries must include `cache_read` when `usd_ceiling` is
-  set or `show_spend` is true.
+- `checks_enabled` gates the advisory check lane (also needs GitHub App
+  auth and a non-fork PR; static PATs and fork PRs publish sticky only).
+- `usd_rates`: automatic sourcing (gateway fetch/models.dev) runs only when `usd_pricing_lookup`
+  resolves on (absent follows `usd_ceiling`; explicit `true` works without one); hand-written
+  cards override per model id, must include `cache_read` under `usd_ceiling`/`show_spend`.
+  Every unpriced response with token usage counts in persisted `usd_unavailable_n`;
+  `degraded_reason` stamps only with a ceiling set or `usd_pricing_lookup: true`.
+
+| `usd_ceiling` | `usd_pricing_lookup` | Lookup |
+|---|---|---|
+| set | absent | on (unchanged) |
+| absent | absent | off; cache files ignored at load |
+| absent | `true` | on; fetched/cached pricing applies |
+| set | `false` | off; hand-written `usd_rates` only |
 
 ## `sandbox:` keys
 
