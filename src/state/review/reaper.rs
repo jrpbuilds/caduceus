@@ -5,6 +5,7 @@
 //! queue reaper in P6-3b (#958); this pass never touches the
 //! legacy issue `claims/` directory.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -138,6 +139,7 @@ pub async fn reap_stale_review_claims(
     state_dir: &Path,
     now: DateTime<Utc>,
     stale_run_hours: u64,
+    use_sqlite: bool,
 ) -> CaduceusResult<ReapReport> {
     let claims_dir = state_dir.join(REVIEW_CLAIMS_DIRNAME);
     let mut report = ReapReport::default();
@@ -317,30 +319,39 @@ pub async fn reap_stale_review_claims(
     }
 
     if !stale.is_empty() {
-        reap_stale_claims_batch(state_dir, stale, now, &mut report);
+        reap_stale_claims_batch(state_dir, use_sqlite, stale, now, &mut report);
     }
 
     Ok(report)
 }
 
 /// Reap every stale claim collected by one scan pass. The store is
-/// opened and the queue snapshot loaded once for the whole batch:
-/// `InProgress` entries are reverted in a single load/persist, and
-/// their claim files are unlinked only after that persist succeeds —
-/// a crash in between leaves stale claims whose entries are already
-/// `Queued`, which the next pass unlinks as residue without
-/// re-reverting. Orphaned claims (no entry) and claims for entries
-/// in any other phase are residue: unlinked with the phase left
-/// alone. No worktree teardown here: review worktrees are reclaimed
+/// opened on the backend the daemon runs and the queue snapshot
+/// loaded once for the whole batch: `InProgress` entries are
+/// re-submitted for revert in a single exclusive section, which
+/// revalidates phase and run id before reverting, and their claim
+/// files are unlinked only for keys that section actually
+/// reverted — a crash in between leaves stale claims whose
+/// entries are already `Queued`, which the next pass unlinks as
+/// residue without re-reverting. Orphaned claims (no entry) and
+/// claims for entries in any other phase are residue: unlinked
+/// with the phase left alone. No worktree teardown here: review
+/// worktrees are reclaimed
 /// by the step-3.5 `gc_review_worktrees` sweep, so the reaper stays
 /// `&Config`-free.
 fn reap_stale_claims_batch(
     state_dir: &Path,
+    use_sqlite: bool,
     stale: Vec<(PathBuf, ReviewClaimFileBody)>,
     now: DateTime<Utc>,
     report: &mut ReapReport,
 ) {
-    let store = match ReviewStore::open(state_dir) {
+    let opened = if use_sqlite {
+        ReviewStore::open_sqlite(state_dir)
+    } else {
+        ReviewStore::open(state_dir)
+    };
+    let store = match opened {
         Ok(store) => store,
         Err(err) => {
             for (path, _) in &stale {
@@ -364,47 +375,60 @@ fn reap_stale_claims_batch(
     };
 
     let mut reverts: Vec<(String, String)> = Vec::new();
-    let mut revert_paths: Vec<PathBuf> = Vec::new();
-    let mut residue_paths: Vec<PathBuf> = Vec::new();
+    let mut revert_paths: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut residue_paths: Vec<(String, String, PathBuf)> = Vec::new();
     for (path, body) in stale {
         let key = review_queue_key(&body.target);
         match snapshot.entries.get(&key) {
-            Some(entry) if entry.phase == ReviewPhase::InProgress => {
-                reverts.push((key, body.run_id));
-                revert_paths.push(path);
+            Some(entry)
+                if entry.phase == ReviewPhase::InProgress
+                    && entry.last_run_id.as_deref() == Some(body.run_id.as_str()) =>
+            {
+                reverts.push((key.clone(), body.run_id.clone()));
+                revert_paths.push((key, body.run_id, path));
             }
-            _ => residue_paths.push(path),
+            _ => residue_paths.push((key, body.run_id, path)),
         }
     }
 
-    if reverts.is_empty() {
-        for path in residue_paths {
-            let _ = fs::remove_file(path);
-            report.stale_reaped += 1;
-            report.count += 1;
+    // Unlink only when the file still holds the scanned run: a new
+    // run re-claiming the same key rewrites this path, and deleting
+    // its claim file would strand a live entry.
+    let unlink_unchanged = |path: &Path, run_id: &str| -> bool {
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        let Ok(current) = serde_json::from_slice::<ReviewClaimFileBody>(&bytes) else {
+            return false;
+        };
+        if current.run_id != run_id {
+            return false;
         }
-        return;
-    }
+        fs::remove_file(path).is_ok()
+    };
 
     match store.revert_stale_claims_for_reap(&reverts, now) {
-        Ok(()) => {
-            for path in revert_paths.into_iter().chain(residue_paths) {
-                let _ = fs::remove_file(path);
-                report.stale_reaped += 1;
-                report.count += 1;
+        Ok(reverted) => {
+            let reverted: HashSet<&str> = reverted.iter().map(String::as_str).collect();
+            for (key, run_id, path) in &revert_paths {
+                if reverted.contains(key.as_str()) && unlink_unchanged(path, run_id) {
+                    report.stale_reaped += 1;
+                    report.count += 1;
+                }
             }
         }
         Err(err) => {
-            for path in &revert_paths {
+            for (_, _, path) in &revert_paths {
                 report
                     .errors
                     .push(format!("stale reap failed for {}: {err}", path.display()));
             }
-            for path in residue_paths {
-                let _ = fs::remove_file(path);
-                report.stale_reaped += 1;
-                report.count += 1;
-            }
+        }
+    }
+    for (_, run_id, path) in &residue_paths {
+        if unlink_unchanged(path, run_id) {
+            report.stale_reaped += 1;
+            report.count += 1;
         }
     }
 }

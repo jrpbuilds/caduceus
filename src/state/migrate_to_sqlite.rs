@@ -5,9 +5,11 @@
 //! them into the SQLite store in one transaction.
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 use chrono::Utc;
+use fs2::FileExt;
 use rusqlite::params;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -97,6 +99,47 @@ fn load_review_sidecars(state_dir: &Path) -> CaduceusResult<LoadedReviewSidecars
     })
 }
 
+/// Non-blocking exclusive flock on `<state_dir>/review.lock`, the
+/// same lock JSON review mutations take inside `with_exclusive`.
+/// Migration holds it across the sidecar snapshot so a concurrent
+/// JSON writer cannot change a sidecar mid-read.
+struct ReviewLock {
+    file: File,
+}
+
+impl ReviewLock {
+    fn try_acquire(state_dir: &Path) -> CaduceusResult<Option<Self>> {
+        if !state_dir.exists() {
+            std::fs::create_dir_all(state_dir)?;
+        }
+        let lock_path = state_dir.join(crate::state::review::REVIEW_LOCK_FILENAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+impl Drop for ReviewLock {
+    fn drop(&mut self) {
+        if let Err(err) = self.file.unlock() {
+            tracing::debug!(error = %err, "review lock unlock failed; OS will reap");
+        }
+    }
+}
+
 fn table_row_count(
     conn: &rusqlite::Connection,
     state_dir: &Path,
@@ -113,12 +156,13 @@ fn table_row_count(
 
 /// Migrate the JSON state in `state_dir` to the SQLite store.
 ///
-/// 1. Acquires the daemon lock (unless `lock_policy` is `Skip`).
+/// 1. Acquires the scheduler, daemon, and review locks (unless
+///    `lock_policy` is `Skip`).
 /// 2. Reads the current JSON queue state, metadata, and review sidecars.
 /// 3. Opens the SQLite store (creates schema if needed).
 /// 4. Imports queue entries, metadata, and review tables in one transaction.
-///    Review tables that already contain rows are skipped (JSON sidecars
-///    remain on disk after a switch and must not overwrite newer SQLite).
+///    Tables that already contain rows are skipped (JSON state
+///    remains on disk after a switch and must not overwrite newer SQLite).
 ///
 /// On success, the SQLite store is the active backend and the
 /// JSON files are left untouched (they serve as a validated backup).
@@ -128,21 +172,43 @@ pub fn migrate_to_sqlite(
     lock_policy: LockPolicy,
     cfg_path: Option<&Path>,
 ) -> CaduceusResult<SqliteMigrationReport> {
-    // Acquire the daemon lock to prevent concurrent ticks. Bind the
-    // guard to function scope so it is dropped only after the migration
-    // report is built and all I/O has completed.
-    let _lock = if lock_policy == LockPolicy::Acquire && !dry_run {
-        Some(
+    // Quiesce every writer before snapshotting JSON state: the
+    // scheduler leadership lock, the daemon lock, and the review
+    // lock that serialises JSON sidecar mutations. Bind the
+    // guards to function scope so they drop only after the
+    // migration report is built and all I/O has completed.
+    let _leader;
+    let _lock;
+    let _review_lock;
+    if lock_policy == LockPolicy::Acquire && !dry_run {
+        _leader = Some(
+            crate::scheduler::LeaderToken::try_acquire(state_dir)?.ok_or_else(|| {
+                CaduceusError::Queue {
+                    context: "migrate-to-sqlite",
+                    stderr: "a tick holds scheduler.lock; refusing to migrate".to_string(),
+                }
+            })?,
+        );
+        _lock = Some(
             crate::state::DaemonLock::try_acquire(state_dir)?.ok_or_else(|| {
                 CaduceusError::Queue {
                     context: "migrate-to-sqlite",
                     stderr: "another tick holds daemon.lock; refusing to migrate".to_string(),
                 }
             })?,
-        )
+        );
+        _review_lock =
+            Some(
+                ReviewLock::try_acquire(state_dir)?.ok_or_else(|| CaduceusError::Queue {
+                    context: "migrate-to-sqlite",
+                    stderr: "another process holds review.lock; refusing to migrate".to_string(),
+                })?,
+            );
     } else {
-        None
-    };
+        _leader = None;
+        _lock = None;
+        _review_lock = None;
+    }
 
     // Issue-queue JSON import removed in P6-3b (#958): legacy
     // `state.json` queue entries are dropped with the store.
@@ -199,15 +265,31 @@ pub fn migrate_to_sqlite(
             message: format!("cannot start migration transaction: {e}"),
         })?;
 
-    for (k, v) in &json_meta {
-        tx.execute(
-            "INSERT OR REPLACE INTO state_meta (key, value) VALUES (?1, ?2)",
-            params![k, v],
+    // Import the envelope only into an empty meta table (the
+    // installation UUID row alone does not count): on a re-run the
+    // JSON file is frozen migration-day state and must not roll
+    // live SQLite meta back.
+    let meta_rows: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM state_meta WHERE key != 'installation_uuid'",
+            [],
+            |row| row.get(0),
         )
         .map_err(|e| CaduceusError::StateCorrupt {
             path: state_dir.join(store::DB_FILENAME),
-            message: format!("cannot insert meta key {k}: {e}"),
+            message: format!("cannot count state_meta rows: {e}"),
         })?;
+    if meta_rows == 0 {
+        for (k, v) in &json_meta {
+            tx.execute(
+                "INSERT OR REPLACE INTO state_meta (key, value) VALUES (?1, ?2)",
+                params![k, v],
+            )
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: state_dir.join(store::DB_FILENAME),
+                message: format!("cannot insert meta key {k}: {e}"),
+            })?;
+        }
     }
 
     // Review sidecars: import only into empty tables so a later
@@ -337,16 +419,9 @@ pub(crate) fn write_state_backend_config(
             cfg_path.display()
         ))
     })?;
-    let tmp = cfg_path.with_extension("yaml.tmp");
-    std::fs::write(&tmp, new_text).map_err(|e| {
+    crate::infra::install::atomic_write_0600(cfg_path, new_text.as_bytes()).map_err(|e| {
         CaduceusError::Config(format!(
-            "failed to write temp config {}: {e}",
-            tmp.display()
-        ))
-    })?;
-    std::fs::rename(&tmp, cfg_path).map_err(|e| {
-        CaduceusError::Config(format!(
-            "failed to replace config {}: {e}",
+            "failed to write config {}: {e}",
             cfg_path.display()
         ))
     })?;

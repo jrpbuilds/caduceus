@@ -451,31 +451,46 @@ impl ReviewStore {
     /// once per claim. A key listed more than once keeps the first
     /// `run_id`, matching a fresh snapshot that would no longer see
     /// the entry as `InProgress` after the first revert. Keys with
-    /// no entry are skipped; the persist still runs (the claim is
-    /// orphan residue; the caller unlinks it).
-    pub(crate) fn revert_stale_claims_for_reap(
+    /// no entry are skipped.
+    ///
+    /// Phase and run id are revalidated inside the exclusive
+    /// section, so a completion or re-claim that landed after the
+    /// caller's snapshot is never reverted. Returns only the keys
+    /// actually reverted; the caller may unlink claim files for
+    /// those keys alone.
+    pub fn revert_stale_claims_for_reap(
         &self,
         reverts: &[(String, String)],
         now: DateTime<Utc>,
-    ) -> CaduceusResult<()> {
+    ) -> CaduceusResult<Vec<String>> {
         self.with_exclusive(|store, conn| {
             let mut queue = store.load_queue(conn)?;
             let mut applied: Vec<&str> = Vec::new();
+            let mut reverted: Vec<String> = Vec::new();
             for (key, run_id) in reverts {
                 if applied.contains(&key.as_str()) {
                     continue;
                 }
                 applied.push(key);
-                if let Some(e) = queue.entries.get_mut(key) {
-                    e.phase = ReviewPhase::Queued;
-                    e.last_run_id = None;
-                    e.last_error = Some(format!("reaper: stale claim for run {run_id}"));
-                    e.next_attempt_at = Some(now);
-                    e.updated_at = now;
+                let Some(e) = queue.entries.get_mut(key) else {
+                    continue;
+                };
+                if e.phase != ReviewPhase::InProgress
+                    || e.last_run_id.as_deref() != Some(run_id.as_str())
+                {
+                    continue;
                 }
+                e.phase = ReviewPhase::Queued;
+                e.last_run_id = None;
+                e.last_error = Some(format!("reaper: stale claim for run {run_id}"));
+                e.next_attempt_at = Some(now);
+                e.updated_at = now;
+                reverted.push(key.clone());
             }
-            store.persist_queue(conn, &queue)?;
-            Ok(())
+            if !reverted.is_empty() {
+                store.persist_queue(conn, &queue)?;
+            }
+            Ok(reverted)
         })
     }
 
@@ -1828,8 +1843,18 @@ fn parse_pr_u64(value: i64) -> CaduceusResult<u64> {
     u64::try_from(value).map_err(|_| corrupt_store(format!("negative pull_request value {value}")))
 }
 
-fn parse_generation(value: i64) -> u64 {
-    value.max(0) as u64
+fn parse_generation(value: i64) -> CaduceusResult<u64> {
+    if value < 0 {
+        return Err(corrupt_store(format!("negative review_generation {value}")));
+    }
+    if value == 0 {
+        return Err(corrupt_store("review_generation 0 is invalid".to_string()));
+    }
+    Ok(value as u64)
+}
+
+fn parse_attempt_count(value: i64, field: &str) -> CaduceusResult<u32> {
+    u32::try_from(value).map_err(|_| corrupt_store(format!("negative {field} value {value}")))
 }
 
 fn repository_from_columns(owner: &str, repo: &str) -> RepositoryId {
@@ -1945,7 +1970,8 @@ fn load_queue_sqlite(
         let entry = ReviewQueueEntry {
             target,
             phase,
-            attempts: attempts.max(0) as u32,
+            attempts: parse_attempt_count(attempts, "attempts")
+                .map_err(|e| corrupt(&db_path, e.to_string()))?,
             last_error,
             last_run_id,
             next_attempt_at: parse_optional_timestamp(
@@ -1955,7 +1981,8 @@ fn load_queue_sqlite(
             )?,
             queued_at: parse_timestamp(queued_at, "queued_at", &db_path)?,
             updated_at: parse_timestamp(updated_at, "updated_at", &db_path)?,
-            review_generation: parse_generation(review_generation),
+            review_generation: parse_generation(review_generation)
+                .map_err(|e| corrupt(&db_path, e.to_string()))?,
             blocked_source,
             blocked_recovery_hint,
         };
@@ -2148,9 +2175,15 @@ fn load_state_map_sqlite(
         };
         let check_review_generation =
             match check_review_generation {
-                Some(v) => Some(u64::try_from(v).map_err(|_| {
+                Some(v) if v > 0 => Some(u64::try_from(v).map_err(|_| {
                     corrupt(&db_path, format!("negative check_review_generation {v}"))
                 })?),
+                Some(v) => {
+                    return Err(corrupt(
+                        &db_path,
+                        format!("check_review_generation {v} is invalid"),
+                    ));
+                }
                 None => None,
             };
         let state = ReviewState {
@@ -2166,9 +2199,14 @@ fn load_state_map_sqlite(
             )?,
             sticky_comment_id,
             last_run_id,
-            review_generation: parse_generation(review_generation),
+            review_generation: parse_generation(review_generation)
+                .map_err(|e| corrupt(&db_path, e.to_string()))?,
             publication_state,
-            publication_attempt_count: publication_attempt_count.max(0) as u32,
+            publication_attempt_count: parse_attempt_count(
+                publication_attempt_count,
+                "publication_attempt_count",
+            )
+            .map_err(|e| corrupt(&db_path, e.to_string()))?,
             next_publish_at: parse_optional_timestamp(
                 next_publish_at,
                 "next_publish_at",
@@ -2182,7 +2220,8 @@ fn load_state_map_sqlite(
             check_conclusion,
             check_last_error,
             check_last_error_class,
-            check_attempt_count: check_attempt_count.max(0) as u32,
+            check_attempt_count: parse_attempt_count(check_attempt_count, "check_attempt_count")
+                .map_err(|e| corrupt(&db_path, e.to_string()))?,
             check_next_attempt_at: parse_optional_timestamp(
                 check_next_attempt_at,
                 "check_next_attempt_at",
@@ -2321,7 +2360,8 @@ fn decode_history_row(row: &rusqlite::Row<'_>, db_path: &Path) -> CaduceusResult
         repository: repository_from_columns(&owner, &repo),
         pull_request: pr,
         head_sha,
-        review_generation: parse_generation(review_generation),
+        review_generation: parse_generation(review_generation)
+            .map_err(|e| corrupt(db_path, e.to_string()))?,
         completed_at: parse_timestamp(completed_at, "completed_at", db_path)?,
         result_json,
     };

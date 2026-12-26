@@ -35,13 +35,13 @@
 //! `reset_at` timestamp.
 
 use std::cell::RefCell;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Duration, Utc};
+use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -232,13 +232,11 @@ impl MetaStore {
     /// into the in-memory cache.
     pub fn open_sqlite(state_dir: &Path) -> CaduceusResult<Self> {
         fs::create_dir_all(state_dir)?;
-        // Open once to ensure the schema is present.
-        let _conn = crate::state::store::open_in(state_dir)?;
-        let meta = if let Ok(conn) = crate::state::store::open_in(state_dir) {
-            load_sqlite(&conn, state_dir).unwrap_or_else(|_| StateMeta::empty())
-        } else {
-            StateMeta::empty()
-        };
+        // Open once to ensure the schema is present. A decode
+        // failure propagates: falling back to an empty envelope
+        // would let the next update overwrite surviving rows.
+        let conn = crate::state::store::open_in(state_dir)?;
+        let meta = load_sqlite(&conn, state_dir)?;
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
             inner: Mutex::new(meta),
@@ -254,11 +252,21 @@ impl MetaStore {
         F: FnOnce(&mut StateMeta),
     {
         let mut guard = self.inner.lock().expect("meta mutex poisoned");
-        f(&mut guard);
         match &self.backend {
-            MetaStoreBackend::Json { meta_path, .. } => save_atomic(meta_path, &guard),
+            MetaStoreBackend::Json { meta_path, .. } => {
+                // Reload under the cross-process lock so a write
+                // from another process is never clobbered by this
+                // instance's stale cache, and a corrupt on-disk
+                // file refuses the write instead of being replaced.
+                let _lock = lock_meta(meta_path)?;
+                *guard = read_active(meta_path)?;
+                f(&mut guard);
+                write_meta_atomic(meta_path, &guard)
+            }
             MetaStoreBackend::Sqlite(state_dir) => {
                 if let Some(conn) = take_meta_tx_conn() {
+                    *guard = load_sqlite(&conn, state_dir)?;
+                    f(&mut guard);
                     save_sqlite(&conn, state_dir, &guard)
                 } else {
                     let conn = crate::state::store::open_in(state_dir)?;
@@ -268,7 +276,14 @@ impl MetaStore {
                             message: format!("cannot begin meta transaction: {e}"),
                         }
                     })?;
-                    let res = save_sqlite(&conn, state_dir, &guard);
+                    // Load before applying: corrupt rows abort the
+                    // transaction with the cache untouched, so no
+                    // update can overwrite surviving rows blind.
+                    let res = load_sqlite(&conn, state_dir).and_then(|loaded| {
+                        *guard = loaded;
+                        f(&mut guard);
+                        save_sqlite(&conn, state_dir, &guard)
+                    });
                     if res.is_ok() {
                         conn.execute("COMMIT", [])
                             .map_err(|e| CaduceusError::StateCorrupt {
@@ -301,8 +316,9 @@ impl MetaStore {
     }
 
     /// True when the corrupt marker is present. Always `false` for
-    /// the SQLite backend, whose corruption surfaces as open errors
-    /// instead of marker files.
+    /// the SQLite backend: a store that opened successfully held
+    /// valid rows, and later corruption surfaces as an `update`
+    /// error instead of a marker file.
     pub fn is_corrupt(&self) -> bool {
         match &self.backend {
             MetaStoreBackend::Json { corrupt_marker, .. } => corrupt_marker.exists(),
@@ -357,7 +373,7 @@ impl MetaStore {
                     return read_installation_uuid(&path);
                 }
                 let uuid = uuid::Uuid::new_v4().to_string();
-                crate::infra::install::atomic_write(&path, uuid.as_bytes())?;
+                crate::infra::install::atomic_write_0600(&path, uuid.as_bytes())?;
                 read_installation_uuid(&path)
             }
             MetaStoreBackend::Sqlite(state_dir) => {
@@ -718,27 +734,39 @@ pub fn save(state_dir: &Path, meta: &StateMeta) -> CaduceusResult<()> {
 }
 
 fn save_atomic(meta_path: &Path, meta: &StateMeta) -> CaduceusResult<()> {
+    let _lock = lock_meta(meta_path)?;
+    write_meta_atomic(meta_path, meta)
+}
+
+fn write_meta_atomic(meta_path: &Path, meta: &StateMeta) -> CaduceusResult<()> {
+    let body = serde_json::to_vec(meta).map_err(|err| CaduceusError::StateCorrupt {
+        path: meta_path.to_path_buf(),
+        message: format!("serialize state_meta: {err}"),
+    })?;
+    crate::infra::install::atomic_write_0600(meta_path, &body)
+}
+
+/// Exclusive cross-process lock for JSON meta writes, held from
+/// reload through rename so read-modify-write cycles cannot
+/// interleave across processes. The lock file sits beside the
+/// meta file and is never renamed or deleted.
+fn lock_meta(meta_path: &Path) -> CaduceusResult<File> {
     if let Some(parent) = meta_path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = meta_path.with_extension("json.tmp");
-    let body = serde_json::to_vec(meta).map_err(|err| CaduceusError::StateCorrupt {
-        path: meta_path.to_path_buf(),
-        message: format!("serialize state_meta: {err}"),
-    })?;
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(&body)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, meta_path)?;
-    Ok(())
+    let mut lock_os = meta_path.as_os_str().to_owned();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock_exclusive()?;
+    Ok(file)
 }
 
 /// Copy the corrupt file to a timestamped name and write the
@@ -801,7 +829,11 @@ fn load_sqlite(conn: &Connection, state_dir: &Path) -> CaduceusResult<StateMeta>
     }
     let mut obj = serde_json::Map::new();
     for (k, v) in rows {
-        let parsed: serde_json::Value = serde_json::from_str(&v).unwrap_or(serde_json::Value::Null);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&v).map_err(|e| CaduceusError::StateCorrupt {
+                path: db_path.clone(),
+                message: format!("state_meta key {k} is not valid JSON: {e}"),
+            })?;
         obj.insert(k, parsed);
     }
     let value = serde_json::Value::Object(obj);
