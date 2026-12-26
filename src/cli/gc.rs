@@ -13,8 +13,19 @@ use caduceus::DaemonLock;
 /// [`caduceus::worktree::gc`]; it owns config loading, the
 /// `DaemonLock` (so a tick is not concurrent with the sweep),
 /// and the report rendering.
-pub(super) fn run_worktree_gc(older_than_days: u64, dry_run: bool) -> CaduceusResult<()> {
+pub(super) fn run_worktree_gc(older_than_days: Option<u64>, dry_run: bool) -> CaduceusResult<()> {
     let config = Config::load_for_cli()?;
+    let older_than_days = older_than_days.unwrap_or(config.worktree_gc_older_than_days);
+    if older_than_days == 0 {
+        return Err(CaduceusError::Config(
+            "older_than_days must be > 0".to_string(),
+        ));
+    }
+    if !caduceus::config::worktree_gc_days_supported(older_than_days) {
+        return Err(CaduceusError::Config(
+            "older_than_days is outside the supported range".to_string(),
+        ));
+    }
     let state_dir = config.state_dir.clone();
     // The GC may legitimately take seconds when many
     // worktrees are present; the daemon lock is non-blocking

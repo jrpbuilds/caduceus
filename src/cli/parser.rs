@@ -113,9 +113,10 @@ pub enum Command {
     },
     /// Garbage-collect stale worktrees.
     WorktreeGc {
-        /// Older-than threshold in days.
-        #[arg(long, default_value_t = 30)]
-        older_than_days: u64,
+        /// Older-than threshold in days. Omit to use
+        /// `worktree_gc_older_than_days` from config.
+        #[arg(long)]
+        older_than_days: Option<u64>,
         /// Report eligible worktrees without removing them.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
