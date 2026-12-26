@@ -92,7 +92,8 @@ pub const MAX_FINDING_PATH_BYTES: usize = 4096;
 /// SHA fields (`head_sha`, `base_sha`, `merge_base`) — fits SHA-1 (40)
 /// and SHA-256 (64) hex forms.
 pub const MAX_SHA_BYTES: usize = 64;
-/// `base_ref` — storage bound; ref-syntax validation is separate.
+/// `base_ref` — storage bound; ref syntax is enforced by
+/// [`ref_rejection_reason`].
 pub const MAX_REF_BYTES: usize = 1024;
 /// `RepositoryId.owner` / `.repo` — coarse storage bound; GitHub
 /// naming rules are enforced by the validator.
@@ -2161,6 +2162,52 @@ pub(crate) fn path_rejection_reason(path: &str) -> Option<&'static str> {
     None
 }
 
+/// Why a branch or ref name is not safe to hand to git as a
+/// positional argument. `git fetch` keeps parsing options after the
+/// repository positional, so a leading `-` reaches the option
+/// parser (`--upload-pack=<cmd>` executes); the rest are the
+/// `git check-ref-format` rules. Valid branch names (`main`,
+/// `release/3.0`, `feature/a-b_c`) and full refs pass.
+pub fn ref_rejection_reason(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("ref must not be empty");
+    }
+    if name.starts_with('-') {
+        return Some("ref must not start with '-'");
+    }
+    if name.ends_with('/') || name.ends_with('.') {
+        return Some("ref must not end with '/' or '.'");
+    }
+    if name.contains("..") || name.contains("@{") || name == "@" {
+        return Some("ref must not contain '..', '@{', or be '@'");
+    }
+    if name.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '\\' | '~' | '^' | ':' | '?' | '*' | '[')
+    }) {
+        return Some("ref contains whitespace, control, or git-reserved characters");
+    }
+    if name
+        .split('/')
+        .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Some("ref components must not be empty, start with '.', or end with '.lock'");
+    }
+    None
+}
+
+/// Why an object id is not safe to hand to git positionally. Every
+/// producer (GitHub payloads, `rev-parse` output) carries a full
+/// hex object id, so abbreviated or non-hex names are rejected
+/// outright rather than left for git to resolve.
+pub fn sha_rejection_reason(sha: &str) -> Option<&'static str> {
+    let full_hex = matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if full_hex {
+        None
+    } else {
+        Some("sha must be 40 or 64 hex digits")
+    }
+}
+
 /// Cap validation for a [`ReviewTarget`] (the store calls this on
 /// load).
 pub fn validate_review_target(target: &ReviewTarget) -> CaduceusResult<()> {
@@ -2179,6 +2226,13 @@ pub fn validate_review_target(target: &ReviewTarget) -> CaduceusResult<()> {
     required_string("review target", "head_sha", &target.head_sha, MAX_SHA_BYTES)?;
     required_string("review target", "base_sha", &target.base_sha, MAX_SHA_BYTES)?;
     required_string("review target", "base_ref", &target.base_ref, MAX_REF_BYTES)?;
+    // `base_ref` becomes a `git fetch` refspec; the storage cap
+    // above does not constrain its syntax.
+    if let Some(reason) = ref_rejection_reason(&target.base_ref) {
+        return Err(CaduceusError::Config(format!(
+            "review target: base_ref rejected: {reason}"
+        )));
+    }
     required_string(
         "review target",
         "merge_base",

@@ -132,7 +132,8 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
                 continue;
             }
 
-            // Build a Worktree handle and call remove(). The
+            // Build a Worktree handle and call remove() with the
+            // per-repo worker home as the containment base. The
             // branch_name in the handle is advisory only;
             // remove() inspects ref state.
             let wt = Worktree {
@@ -149,7 +150,7 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
                 fresh: false,
                 created_at: mtime,
             };
-            match remove(&wt).await {
+            match remove(&wt, &repo_dir).await {
                 Ok(()) => {
                     total_removed += 1;
                     println!(

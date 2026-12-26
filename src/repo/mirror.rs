@@ -3,13 +3,20 @@
 //! A `BareMirror` is a `git clone --bare` of a remote repository,
 //! stored at `<repo_storage_root>/mirrors/<owner>/<repo>.git/`.
 //! Every git operation goes through the hardened `GitRunner`.
+//!
+//! Refs and object ids that reach git are validated first
+//! (`ref_rejection_reason` / `sha_rejection_reason`) and separated
+//! from the option parser with `--` (or `--end-of-options` where
+//! `--` would start a pathspec): `git fetch` keeps parsing options
+//! after the repository positional, so a `--upload-pack=<cmd>`
+//! branch name would otherwise execute.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::review::RepositoryId;
+use crate::review::{ref_rejection_reason, sha_rejection_reason, RepositoryId};
 use crate::worktree::GitRunner;
 
 /// Largest blob the mirror readers will load into memory. Blob
@@ -55,6 +62,30 @@ pub struct GrepHit {
     pub path: String,
     pub line: u32,
     pub text: String,
+}
+
+/// Refuse a ref that would otherwise reach git positionally under
+/// *operation*.
+fn check_ref(operation: &'static str, value: &str) -> CaduceusResult<()> {
+    match ref_rejection_reason(value) {
+        Some(reason) => Err(CaduceusError::Git {
+            operation,
+            stderr: format!("rejected ref {value:?}: {reason}"),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuse an object id that would otherwise reach git positionally
+/// under *operation*.
+fn check_sha(operation: &'static str, value: &str) -> CaduceusResult<()> {
+    match sha_rejection_reason(value) {
+        Some(reason) => Err(CaduceusError::Git {
+            operation,
+            stderr: format!("rejected sha {value:?}: {reason}"),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// A per-repository bare mirror under daemon-owned storage.
@@ -178,6 +209,7 @@ impl BareMirror {
 
         // Fetch the base branch
         if !base_branch.is_empty() {
+            check_ref("mirror-fetch", base_branch)?;
             let fetch_output = runner
                 .run_args_with_repo_credential(
                     "mirror-fetch",
@@ -187,6 +219,7 @@ impl BareMirror {
                         "fetch",
                         "--prune",
                         "origin",
+                        "--",
                         base_branch,
                     ],
                     &repository_id,
@@ -210,6 +243,7 @@ impl BareMirror {
     /// Fetch the latest state. Idempotent: no-ops when refs are
     /// already current (respects `--prune`).
     pub async fn fetch(&self, runner: &GitRunner, base_branch: &str) -> CaduceusResult<()> {
+        check_ref("mirror-fetch", base_branch)?;
         let output = runner
             .run_args_with_repo_credential(
                 "mirror-fetch",
@@ -219,6 +253,7 @@ impl BareMirror {
                     "fetch",
                     "--prune",
                     "origin",
+                    "--",
                     base_branch,
                 ],
                 &self.repository_id,
@@ -233,13 +268,28 @@ impl BareMirror {
         Ok(())
     }
 
-    /// Resolve an OID inside the mirror (via `git --git-dir`
-    /// rev-parse).
+    /// Resolve a ref (`origin/main`) or a full hex object id inside
+    /// the mirror. `--verify --end-of-options` makes git fail closed
+    /// instead of echoing an argument it cannot interpret; rev-parse
+    /// has no `--` separator of its own.
     pub async fn rev_parse(&self, runner: &GitRunner, ref_name: &str) -> CaduceusResult<String> {
+        if ref_rejection_reason(ref_name).is_some() && sha_rejection_reason(ref_name).is_some() {
+            return Err(CaduceusError::Git {
+                operation: "mirror-rev-parse",
+                stderr: format!("rejected rev {ref_name:?}: not a well-formed ref or full hex sha"),
+            });
+        }
         let output = runner
             .run_args(
                 "mirror-rev-parse",
-                ["-C", &self.path.to_string_lossy(), "rev-parse", ref_name],
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    ref_name,
+                ],
             )
             .await?;
         if output.status != Some(0) {
@@ -269,10 +319,18 @@ impl BareMirror {
     /// execution), returns `CaduceusError::HeadShaUnavailable`. This is
     /// the structured error the skip route matches on.
     pub async fn fetch_sha(&self, runner: &GitRunner, sha: &str) -> CaduceusResult<()> {
+        check_sha("mirror-fetch-sha", sha)?;
         let output = runner
             .run_args_with_repo_credential(
                 "mirror-fetch-sha",
-                ["-C", &self.path.to_string_lossy(), "fetch", "origin", sha],
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "fetch",
+                    "origin",
+                    "--",
+                    sha,
+                ],
                 &self.repository_id,
             )
             .await?;
@@ -309,6 +367,7 @@ impl BareMirror {
                     &self.path.to_string_lossy(),
                     "cat-file",
                     "-e",
+                    "--",
                     &format!("{sha}^{{commit}}"),
                 ],
             )
@@ -330,6 +389,8 @@ impl BareMirror {
         base_sha: &str,
         head_sha: &str,
     ) -> CaduceusResult<String> {
+        check_sha("mirror-merge-base", base_sha)?;
+        check_sha("mirror-merge-base", head_sha)?;
         let output = runner
             .run_args(
                 "mirror-merge-base",
@@ -337,6 +398,7 @@ impl BareMirror {
                     "-C",
                     &self.path.to_string_lossy(),
                     "merge-base",
+                    "--",
                     base_sha,
                     head_sha,
                 ],
@@ -370,6 +432,7 @@ impl BareMirror {
         runner: &GitRunner,
         sha: &str,
     ) -> CaduceusResult<(Vec<TreeEntry>, bool)> {
+        check_sha("mirror-ls-tree", sha)?;
         let output = runner
             .run_args_raw_capped(
                 "mirror-ls-tree",
@@ -379,6 +442,7 @@ impl BareMirror {
                     "ls-tree",
                     "-r",
                     "-z",
+                    "--",
                     sha,
                 ],
                 MAX_TREE_LIST_BYTES,
@@ -435,10 +499,18 @@ impl BareMirror {
     /// callers resolve model paths to OIDs first. Size-checked
     /// against [`MAX_BLOB_BYTES`] before the raw read.
     pub async fn read_blob(&self, runner: &GitRunner, oid: &str) -> CaduceusResult<Vec<u8>> {
+        check_sha("mirror-cat-file-size", oid)?;
         let size_output = runner
             .run_args(
                 "mirror-cat-file-size",
-                ["-C", &self.path.to_string_lossy(), "cat-file", "-s", oid],
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "cat-file",
+                    "-s",
+                    "--",
+                    oid,
+                ],
             )
             .await?;
         if size_output.cancelled {
@@ -467,7 +539,14 @@ impl BareMirror {
         let output = runner
             .run_args_raw_capped(
                 "mirror-cat-file",
-                ["-C", &self.path.to_string_lossy(), "cat-file", "blob", oid],
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "cat-file",
+                    "blob",
+                    "--",
+                    oid,
+                ],
                 MAX_BLOB_BYTES,
             )
             .await?;
@@ -522,9 +601,13 @@ impl BareMirror {
         max_hits: usize,
         cap_bytes: usize,
     ) -> CaduceusResult<(Vec<GrepHit>, bool)> {
+        check_sha("mirror-grep", sha)?;
         if pattern.is_empty() || max_hits == 0 {
             return Ok((Vec::new(), false));
         }
+        // No `--` before the tree-ish: git grep reads everything after
+        // `--` as a pathspec, which silently turns the commit into a
+        // path filter with no hits. The hex check above is the guard.
         let output = runner
             .run_args_raw_capped(
                 "mirror-grep",
@@ -661,6 +744,11 @@ impl BareMirror {
         head_sha: &str,
         cap_bytes: usize,
     ) -> CaduceusResult<(Vec<DiffName>, DiffListingDegradation)> {
+        check_sha("mirror-diff-names", base_sha)?;
+        check_sha("mirror-diff-names", head_sha)?;
+        // `--end-of-options`, not `--`: git diff reads `--` as the
+        // start of the pathspec, so the two commits would silently
+        // become paths and the diff would be empty.
         let output = runner
             .run_args_raw_capped(
                 "mirror-diff-names",
@@ -671,6 +759,7 @@ impl BareMirror {
                     "--find-renames",
                     "--name-status",
                     "-z",
+                    "--end-of-options",
                     base_sha,
                     head_sha,
                 ],
@@ -691,10 +780,11 @@ impl BareMirror {
     }
 
     /// Raw diff for one path between two endpoints (empty when the
-    /// path is unchanged). The path travels after `--` as its own
-    /// argv element. Daemon-trusted callers pass paths already
-    /// validated at their boundary (prep names come from git
-    /// itself; tool paths pass `path_rejection_reason` first).
+    /// path is unchanged). The commits follow `--end-of-options` and
+    /// the path travels after `--` as its own argv element.
+    /// Daemon-trusted callers pass paths already validated at their
+    /// boundary (prep names come from git itself; tool paths pass
+    /// `path_rejection_reason` first).
     pub async fn diff_file(
         &self,
         runner: &GitRunner,
@@ -702,6 +792,8 @@ impl BareMirror {
         head_sha: &str,
         path: &str,
     ) -> CaduceusResult<Vec<u8>> {
+        check_sha("mirror-diff-file", base_sha)?;
+        check_sha("mirror-diff-file", head_sha)?;
         let output = runner
             .run_args_raw_capped(
                 "mirror-diff-file",
@@ -709,6 +801,7 @@ impl BareMirror {
                     "-C",
                     &self.path.to_string_lossy(),
                     "diff",
+                    "--end-of-options",
                     base_sha,
                     head_sha,
                     "--",
