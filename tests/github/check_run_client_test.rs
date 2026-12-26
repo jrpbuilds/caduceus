@@ -373,6 +373,24 @@ async fn c04_create_status_table() {
     }
 }
 
+#[tokio::test]
+async fn create_conflict_and_locked_are_retryable() {
+    for status in [409_u16, 423] {
+        let server = MockServer::start().await;
+        let state_dir = tempdir("check-run-client");
+        let (client, _cfg) = client_for(&server, &state_dir);
+        mount_create_raw(&server, status, "err").await;
+        let err = create_in_progress(&client, OWNER, REPO, SHA)
+            .await
+            .expect_err("error status surfaces");
+        assert_eq!(
+            err.class(),
+            CheckLaneErrorClass::Retryable,
+            "status {status} must retry instead of abandoning as Validation"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // C05–C10 complete / voice / validation
 // ---------------------------------------------------------------------------

@@ -125,7 +125,7 @@ impl Client {
     /// `None` when unavailable — never another repo's credential.
     pub async fn token_for_repo_async(&self, repo: &crate::review::RepositoryId) -> Option<String> {
         match self.auth.as_ref() {
-            Some(auth) => auth.bearer_for_repo(repo).await,
+            Some(auth) => auth.bearer_for_repo(repo).await.ok().flatten(),
             None => None,
         }
     }

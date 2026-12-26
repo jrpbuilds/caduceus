@@ -324,11 +324,14 @@ fn conclusion_for(
 // ---------------------------------------------------------------------------
 
 /// Retry budget (spec): 3 attempts per publish sequence, backoff
-/// 1s/4s/15s honouring `Retry-After` capped at 60s. The third
-/// failure abandons the lane instead of scheduling.
+/// 1s/4s/15s honouring `Retry-After` capped at 3600s. The third
+/// non-rate-limit failure abandons the lane instead of
+/// scheduling. A typed rate-limit wait (`retry_after`) does not
+/// consume that budget, so an active window cannot abandon the
+/// lane after three clamped retries.
 const MAX_ATTEMPTS: u32 = 3;
 const BACKOFF_SECS: [i64; 3] = [1, 4, 15];
-const RETRY_AFTER_CAP_SECS: i64 = 60;
+const RETRY_AFTER_CAP_SECS: i64 = 3600;
 
 fn backoff_for(attempt: u32) -> Duration {
     // attempt is 1-based (the failure just counted).
@@ -379,23 +382,28 @@ fn lane_failure(
             }
         }
         CheckLaneErrorClass::Retryable | CheckLaneErrorClass::Transport => {
-            if attempt >= MAX_ATTEMPTS {
-                (abandon(&mut next), CheckEffect::AbandonLane)
+            // Typed rate limits carry `retry_after`; keep the
+            // attempt budget for genuine retryable failures.
+            let floor = if retry_after.is_some() {
+                next.check_attempt_count = fields.check_attempt_count;
+                backoff_for(fields.check_attempt_count.saturating_add(1))
+            } else if attempt >= MAX_ATTEMPTS {
+                return (abandon(&mut next), CheckEffect::AbandonLane);
             } else {
-                let floor = backoff_for(attempt);
-                let honour = retry_after.unwrap_or_default();
-                let wait = floor
-                    .max(honour)
-                    .min(Duration::seconds(RETRY_AFTER_CAP_SECS));
-                let next_at = now + wait;
-                next.check_next_attempt_at = Some(next_at);
-                (
-                    next,
-                    CheckEffect::RetryScheduled {
-                        next_attempt_at: next_at,
-                    },
-                )
-            }
+                backoff_for(attempt)
+            };
+            let honour = retry_after.unwrap_or_default();
+            let wait = floor
+                .max(honour)
+                .min(Duration::seconds(RETRY_AFTER_CAP_SECS));
+            let next_at = now + wait;
+            next.check_next_attempt_at = Some(next_at);
+            (
+                next,
+                CheckEffect::RetryScheduled {
+                    next_attempt_at: next_at,
+                },
+            )
         }
     }
 }

@@ -1598,7 +1598,10 @@ async fn w_a12_retry_budget_across_ticks_honours_retry_after() {
 
     run_due_check_lane_pass(&client, &cfg, &store, t0, &ctx).await;
     let fields = check_fields_of(&load_state(&store));
-    assert_eq!(fields.check_attempt_count, 1);
+    assert_eq!(
+        fields.check_attempt_count, 0,
+        "typed rate-limit waits do not consume MAX_ATTEMPTS"
+    );
     assert_eq!(
         fields.check_next_attempt_at,
         Some(t0 + Duration::seconds(30))
@@ -1607,11 +1610,11 @@ async fn w_a12_retry_budget_across_ticks_honours_retry_after() {
     // Before due: scan sends nothing.
     run_due_check_lane_pass(&client, &cfg, &store, t0 + Duration::seconds(29), &ctx).await;
     assert_eq!(posts.hits(), 1);
-    assert_eq!(check_fields_of(&load_state(&store)).check_attempt_count, 1);
+    assert_eq!(check_fields_of(&load_state(&store)).check_attempt_count, 0);
 
     run_due_check_lane_pass(&client, &cfg, &store, t0 + Duration::seconds(30), &ctx).await;
     let fields = check_fields_of(&load_state(&store));
-    assert_eq!(fields.check_attempt_count, 2);
+    assert_eq!(fields.check_attempt_count, 0);
     assert_eq!(
         fields.check_next_attempt_at,
         Some(t0 + Duration::seconds(60))
@@ -1619,9 +1622,12 @@ async fn w_a12_retry_budget_across_ticks_honours_retry_after() {
 
     run_due_check_lane_pass(&client, &cfg, &store, t0 + Duration::seconds(60), &ctx).await;
     let fields = check_fields_of(&load_state(&store));
-    assert_eq!(fields.check_state, CheckState::Abandoned);
-    assert_eq!(fields.check_attempt_count, 3);
-    assert_eq!(fields.check_next_attempt_at, None);
+    assert_eq!(fields.check_state, CheckState::Queued);
+    assert_eq!(fields.check_attempt_count, 0);
+    assert_eq!(
+        fields.check_next_attempt_at,
+        Some(t0 + Duration::seconds(90))
+    );
     assert_eq!(posts.hits(), 3);
 }
 

@@ -256,7 +256,7 @@ impl GitRunner {
             };
             return self.run_in_inner(operation, args, None, credential).await;
         };
-        let token = provider.bearer_for_repo(repo).await;
+        let token = provider.bearer_for_repo(repo).await?;
         let username = provider.git_username().unwrap_or("token");
         match token {
             None => {

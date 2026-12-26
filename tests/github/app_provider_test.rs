@@ -9,6 +9,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use caduceus::config::{Config, GitHubAppConfig};
+use caduceus::error::CaduceusError;
 use caduceus::github::{AuthProvider, Client, GitHubAppProvider, HttpCache, MAX_BODY_BYTES};
 use caduceus::review::RepositoryId;
 use caduceus::worktree::GitRunner;
@@ -755,4 +756,328 @@ async fn oversize_installation_resolve_response_fails_closed() {
         0,
         "no exchange is attempted without a resolved installation"
     );
+}
+
+fn app_client(api_base: &str, pinned: Option<u64>, dir_name: &str) -> Client {
+    let state_dir = tempdir(dir_name);
+    let mut cfg = Config::test_defaults(&state_dir);
+    cfg.api_base = api_base.to_string();
+    cfg.github_app = Some(app_config(pinned));
+    temp_env::with_var(
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        Some(test_private_key_pem()),
+        || {
+            let cache = HttpCache::open(&state_dir).expect("cache opens");
+            Client::with_cache(&cfg, cache).expect("client builds")
+        },
+    )
+}
+
+#[tokio::test]
+async fn fractional_expires_at_is_cached() {
+    let server = MockServer::start().await;
+    mock_exchange(
+        &server,
+        INSTALLATION_ID,
+        MOCK_TOKEN,
+        "2030-01-01T00:00:00.123456789+00:00",
+    )
+    .await;
+    let provider = provider(&server.uri(), Some(INSTALLATION_ID));
+    for _ in 0..2 {
+        assert_eq!(
+            provider
+                .token_for_repo(&repo("octocat", "hello-world"))
+                .await
+                .as_deref(),
+            Some(MOCK_TOKEN)
+        );
+    }
+    assert_eq!(
+        request_count(
+            &server,
+            &format!("/app/installations/{INSTALLATION_ID}/access_tokens")
+        )
+        .await,
+        1,
+        "fractional RFC 3339 expires_at must cache the token"
+    );
+}
+
+#[tokio::test]
+async fn missing_expires_at_uses_fallback_cache_ttl() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": MOCK_TOKEN,
+        })))
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), Some(INSTALLATION_ID));
+    for _ in 0..2 {
+        assert_eq!(
+            provider
+                .token_for_repo(&repo("octocat", "hello-world"))
+                .await
+                .as_deref(),
+            Some(MOCK_TOKEN)
+        );
+    }
+    assert_eq!(
+        request_count(
+            &server,
+            &format!("/app/installations/{INSTALLATION_ID}/access_tokens")
+        )
+        .await,
+        1,
+        "missing expires_at must not remint on every call"
+    );
+}
+
+#[tokio::test]
+async fn unparseable_expires_at_uses_fallback_cache_ttl() {
+    let server = MockServer::start().await;
+    mock_exchange(&server, INSTALLATION_ID, MOCK_TOKEN, "not-a-timestamp").await;
+    let provider = provider(&server.uri(), Some(INSTALLATION_ID));
+    for _ in 0..2 {
+        assert_eq!(
+            provider
+                .token_for_repo(&repo("octocat", "hello-world"))
+                .await
+                .as_deref(),
+            Some(MOCK_TOKEN)
+        );
+    }
+    assert_eq!(
+        request_count(
+            &server,
+            &format!("/app/installations/{INSTALLATION_ID}/access_tokens")
+        )
+        .await,
+        1,
+        "unparseable expires_at must not remint on every call"
+    );
+}
+
+#[tokio::test]
+async fn exchange_404_evicts_cached_installation_id() {
+    let server = MockServer::start().await;
+    mock_installation(&server, "octocat", "hello-world", INSTALLATION_ID).await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), None);
+    assert_eq!(
+        provider
+            .token_for_repo(&repo("octocat", "hello-world"))
+            .await,
+        None
+    );
+    assert_eq!(
+        request_count(&server, "/repos/octocat/hello-world/installation").await,
+        1
+    );
+
+    server.reset().await;
+    mock_installation(&server, "octocat", "hello-world", INSTALLATION_ID + 1).await;
+    mock_exchange(
+        &server,
+        INSTALLATION_ID + 1,
+        "ghs_reinstalled_token",
+        "2030-01-01T00:00:00Z",
+    )
+    .await;
+    assert_eq!(
+        provider
+            .token_for_repo(&repo("octocat", "hello-world"))
+            .await
+            .as_deref(),
+        Some("ghs_reinstalled_token"),
+        "404 exchange must drop the stale owner cache so reinstall recovers"
+    );
+    assert_eq!(
+        request_count(&server, "/repos/octocat/hello-world/installation").await,
+        1,
+        "installation is resolved again after eviction"
+    );
+}
+
+#[tokio::test]
+async fn rejection_refresh_reresolves_installation() {
+    let server = MockServer::start().await;
+    mock_installation(&server, "octocat", "hello-world", INSTALLATION_ID).await;
+    mock_exchange(&server, INSTALLATION_ID, MOCK_TOKEN, "2030-01-01T00:00:00Z").await;
+    let provider = provider(&server.uri(), None);
+    assert_eq!(
+        provider
+            .token_for_repo(&repo("octocat", "hello-world"))
+            .await
+            .as_deref(),
+        Some(MOCK_TOKEN)
+    );
+
+    server.reset().await;
+    mock_installation(&server, "octocat", "hello-world", INSTALLATION_ID + 7).await;
+    mock_exchange(
+        &server,
+        INSTALLATION_ID + 7,
+        "ghs_after_reinstall",
+        "2030-01-01T00:00:00Z",
+    )
+    .await;
+    assert_eq!(
+        provider
+            .token_for_repo_after_rejection(&repo("octocat", "hello-world"), MOCK_TOKEN)
+            .await
+            .as_deref(),
+        Some("ghs_after_reinstall")
+    );
+    assert_eq!(
+        request_count(&server, "/repos/octocat/hello-world/installation").await,
+        1,
+        "401 refresh drops the owner cache and resolves the installation again"
+    );
+}
+
+#[tokio::test]
+async fn app_token_exchange_429_surfaces_rate_limited() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/access_tokens"
+        )))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "42")
+                .set_body_json(serde_json::json!({ "message": "rate limited" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 1 })))
+        .mount(&server)
+        .await;
+    let client = app_client(&server.uri(), Some(INSTALLATION_ID), "app-exchange-429");
+    let err = client
+        .get("/repos/octocat/hello-world", "application/vnd.github+json")
+        .await
+        .expect_err("exchange 429 must surface");
+    match err {
+        CaduceusError::RateLimited { reset_at, .. } => {
+            assert_eq!(reset_at, 42, "Retry-After carried on App token exchange");
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn app_installation_lookup_429_surfaces_rate_limited() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/installation"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "17")
+                .set_body_json(serde_json::json!({ "message": "rate limited" })),
+        )
+        .mount(&server)
+        .await;
+    let client = app_client(&server.uri(), None, "app-install-429");
+    let err = client
+        .get("/repos/octocat/hello-world", "application/vnd.github+json")
+        .await
+        .expect_err("installation lookup 429 must surface");
+    match err {
+        CaduceusError::RateLimited { reset_at, .. } => {
+            assert_eq!(reset_at, 17);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn app_slug_lookup_429_surfaces_rate_limited() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "9")
+                .set_body_json(serde_json::json!({ "message": "rate limited" })),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), Some(INSTALLATION_ID));
+    let err = provider
+        .bot_login()
+        .await
+        .expect_err("GET /app 429 must surface");
+    match err {
+        CaduceusError::RateLimited { reset_at, .. } => {
+            assert_eq!(reset_at, 9);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn app_discovery_429_surfaces_rate_limited() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("Retry-After", "25")
+                .insert_header("x-ratelimit-remaining", "0")
+                .set_body_json(serde_json::json!({ "message": "secondary rate limit" })),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), None);
+    let err = provider
+        .accessible_repos(3)
+        .await
+        .expect_err("discovery 429/secondary limit must surface");
+    match err {
+        CaduceusError::RateLimited { reset_at, .. } => {
+            assert_eq!(reset_at, 25);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn app_installation_repos_429_surfaces_rate_limited() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/app/installations/{INSTALLATION_ID}/repositories"
+        )))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("Retry-After", "33")
+                .set_body_json(serde_json::json!({ "message": "rate limited" })),
+        )
+        .mount(&server)
+        .await;
+    let provider = provider(&server.uri(), Some(INSTALLATION_ID));
+    let err = provider
+        .accessible_repos(3)
+        .await
+        .expect_err("installation repositories 429 must surface");
+    match err {
+        CaduceusError::RateLimited { reset_at, .. } => {
+            assert_eq!(reset_at, 33);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
 }
