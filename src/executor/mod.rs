@@ -1,9 +1,8 @@
 //! Executor abstraction for worker dispatch.
 //!
 //! The [`Executor`] trait decouples worker dispatch from the concrete
-//! container engine. Dispatch sites call [`executor_for_config`] to
-//! obtain an [`Arc<dyn Executor>`], then call [`Executor::run`] with
-//! an [`ExecutorSpec`].
+//! container engine. Dispatch sites hold an [`Arc<dyn Executor>`],
+//! then call [`Executor::run`] with an [`ExecutorSpec`].
 //!
 //! The module owns one implementation (the trusted-host subprocess
 //! executor was deleted in P6-4; OCI is the sole dispatch path):
@@ -25,17 +24,12 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::github::issue::IssueKey;
-use crate::infra::config::Config;
-use crate::infra::disk::DiskPressureGuard;
 use crate::infra::error::CaduceusResult;
 use crate::review::ReviewTarget;
-
-use self::oci::OciExecutor;
 
 pub mod engine_probe;
 pub mod oci;
@@ -173,17 +167,4 @@ pub trait Executor: Send + Sync {
         &'a self,
         spec: &'a ExecutorSpec,
     ) -> Pin<Box<dyn Future<Output = CaduceusResult<ExecutorOutcome>> + Send + 'a>>;
-}
-
-/// Construct the production executor.
-///
-/// OCI is the sole dispatch path since P6-4 (the host
-/// executor and the executor-mode setting were deleted). The
-/// factory is the single entry point used by `Services::production`;
-/// tests inject their own `Arc<dyn Executor>` via
-/// `Services::for_tests`. The shared [`DiskPressureGuard`] is wired
-/// into the OCI executor (dispatch refusal + in-flight termination
-/// on breach).
-pub fn executor_for_config(cfg: &Config, disk: Arc<DiskPressureGuard>) -> Arc<dyn Executor> {
-    Arc::new(OciExecutor::new(cfg.clone(), disk))
 }

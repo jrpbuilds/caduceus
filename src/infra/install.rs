@@ -134,6 +134,7 @@ pub fn atomic_write_0600(path: &Path, data: &[u8]) -> CaduceusResult<()> {
 /// exercised without depending on ULID collisions. Suffixes are
 /// consumed in order; exhausting them falls back to fresh ULID
 /// suffixes (pass enough hostile candidates to exhaust instead).
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn atomic_write_0600_with_suffixes_for_tests(
     path: &Path,
@@ -165,6 +166,7 @@ fn ulid_temp_suffix() -> String {
 /// tick; production code never reads it).
 static ATOMIC_WRITE_0600_CALLS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn atomic_write_0600_calls_for_tests() -> u64 {
     ATOMIC_WRITE_0600_CALLS.load(Ordering::SeqCst)

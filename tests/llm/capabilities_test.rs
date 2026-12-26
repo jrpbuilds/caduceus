@@ -30,9 +30,7 @@ use caduceus::llm::capabilities::{
     ToolsVerdicts, CAPABILITIES_FILE_NAME, MAX_CAPABILITIES_FILE_BYTES, SNAPSHOT_COPY_FILE_NAMES,
 };
 use caduceus::meta::TickOutcome;
-use caduceus::orchestration::{
-    GitRunnerAdapter, GithubClientAdapter, ReviewRunGuard, Services, SystemClock,
-};
+use caduceus::orchestration::{ReviewRunGuard, Services, SystemClock};
 use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::scheduler::{DrainConfig, Pool};
 use caduceus::state::review::ReviewStore;
@@ -751,8 +749,8 @@ async fn run_once_with_token(
     );
     let services = Services::for_tests(
         Arc::new(SystemClock),
-        Arc::new(GithubClientAdapter::new(Arc::clone(&fixture.client))),
-        Arc::new(GitRunnerAdapter::new(fixture.runner.clone())),
+        Arc::clone(&fixture.client),
+        fixture.runner.clone(),
         Arc::new(MockExecutor {
             f: |_spec: &ExecutorSpec| panic!("executor must not run on the in-process path"),
         }),

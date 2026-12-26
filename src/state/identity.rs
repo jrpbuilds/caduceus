@@ -386,7 +386,7 @@ pub(crate) fn parse_starttime_from_stat(stat: &str) -> Option<u64> {
 /// Test seam: re-export the synthetic-stat parser so integration
 /// tests can assert the field-22 contract without owning a runtime.
 /// Identical to the private [`parse_starttime_from_stat`].
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
 #[doc(hidden)]
 pub fn parse_starttime_from_stat_for_tests(stat: &str) -> Option<u64> {
     parse_starttime_from_stat(stat)

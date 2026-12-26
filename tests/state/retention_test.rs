@@ -8,7 +8,7 @@ use caduceus::retention::{
     disk_class_usage, prune_backups, prune_oci_run_dirs, prune_oci_run_dirs_with_ceiling,
     prune_quarantine_markers, prune_run_artifacts, prune_run_artifacts_with_ceilings,
 };
-use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao};
+use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao, OciRunState};
 
 fn set_mtime(path: &Path, when: SystemTime) {
     File::open(path)

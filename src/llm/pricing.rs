@@ -21,9 +21,10 @@ pub use self::cache::{
     PRICING_CACHE_SCHEMA_VERSION, PRICING_CACHE_TTL_SECS,
 };
 pub use self::catalog::{models_url, parse_pricing_cards};
+#[cfg(feature = "test-seams")]
+pub use self::fetch::reset_refresh_throttle_for_tests;
 pub use self::fetch::{
     fetch_pricing_cards, fetch_pricing_cards_sync, fetch_pricing_cards_sync_with_timeout,
-    reset_refresh_throttle_for_tests,
 };
 pub(crate) use self::fetch::{note_failed_attempt, refresh_throttled};
 pub use self::refresh::{apply_pricing_cache, maybe_refresh_pricing_cache};

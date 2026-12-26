@@ -320,12 +320,14 @@ pub(crate) fn redact_and_cap(bytes: &[u8]) -> String {
 }
 
 /// Test seam for [`cap_text`].
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn cap_text_for_tests(bytes: &[u8]) -> String {
     cap_text(bytes)
 }
 
 /// Test seam for [`redact_and_cap`].
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn redact_and_cap_for_tests(bytes: &[u8]) -> String {
     redact_and_cap(bytes)

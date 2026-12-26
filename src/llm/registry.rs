@@ -233,6 +233,7 @@ pub(crate) fn note_registry_failed_attempt() {
 
 /// Test seam (house `*_for_tests` pattern): clear the
 /// registry failed-refresh throttle.
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn reset_registry_refresh_throttle_for_tests() {
     let mut guard = REGISTRY_LAST_FAILED_ATTEMPT

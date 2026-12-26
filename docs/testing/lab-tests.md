@@ -29,7 +29,7 @@ The seam lives in `src/review/engine/loop.rs`:
 | `new_lab_tap_sink()` | Fresh empty sink for one lab run |
 | `lab_path_arg(tool, args)` | Principal argument: `path` for `read_file`/`file_diff`, `pattern` for `search`, `prefix` for `list_files`; `None` when absent or non-string |
 | `record_lab_tap(...)` | Poison-tolerant push: a poisoned sink recovers the vec and keeps recording; observation must never fail a lane |
-| `run_finder_loop_with_taps(..., lab_taps: Option<&LabTapSink>)` | Tap-recording loop entry point (lab harnesses). `run_finder_loop_with` keeps its pre-tap signature as a `None`-sink wrapper — production (`src/review/engine/mod.rs`) calls the wrapper, so no production caller threads a lab argument |
+| `run_finder_loop_with(..., lab_taps: Option<&LabTapSink>)` | Single loop entry point taking an optional tap sink. Production (`src/review/engine/mod.rs`) passes `None`; lab harnesses pass `Some(sink)` |
 
 `round` is the loop's 0-based round index; taps record at the executed
 call's serve point — the timed executor await when serial, the
@@ -46,8 +46,8 @@ The harness is self-contained: a slim git fixture (bare mirror + production
 prep/tool schemas) behind a scripted `FakeClient`, a `DelayedExecutor` on
 the `ToolExecutor` delay seam, and a completion-order log the fixtures
 assert against. The shared loop harness `tests/review/engine_loop_test.rs`
-drives the identical loop body through the production `None`-sink wrapper;
-the lab harness threads the tap sink through `run_finder_loop_with_taps`.
+drives the identical loop body with a `None` tap sink; the lab harness
+threads the tap sink through the final `lab_taps` argument.
 
 | Pin | What it proves |
 |---|---|

@@ -76,6 +76,7 @@ impl OciEnvFile {
     /// sequence, so the `create_new` collision-retry path can be
     /// exercised without depending on ULID collisions. Names are
     /// consumed in order; exhausting them fails with a typed error.
+    #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn create_with_names_for_tests(
         run_dir: &Path,

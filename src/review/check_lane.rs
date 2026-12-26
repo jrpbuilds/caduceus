@@ -163,17 +163,20 @@ impl LaneContext {
 
     /// Test context: gates on, fork posture unknown (polled
     /// per row), fresh never-cancelled token.
+    #[cfg(feature = "test-seams")]
     pub fn enabled_for_tests() -> Self {
         Self::enabled(CancellationToken::new())
     }
 
     /// Test context: gates on with a caller-held token (cancel
     /// feeder pins pre-cancel or cancel mid-pass).
+    #[cfg(feature = "test-seams")]
     pub fn enabled_for_tests_with_token(cancellation: CancellationToken) -> Self {
         Self::enabled(cancellation)
     }
 
     /// Test context: lane disabled (sticky-only behaviour).
+    #[cfg(feature = "test-seams")]
     pub fn disabled_for_tests() -> Self {
         Self::disabled(LaneGateReason::FlagOff, CancellationToken::new())
     }

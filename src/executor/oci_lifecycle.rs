@@ -1005,21 +1005,25 @@ fn parse_exit_code(output: &str) -> i32 {
     output.trim().parse().unwrap_or(-1)
 }
 
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn parse_exit_code_for_tests(output: &str) -> i32 {
     parse_exit_code(output)
 }
 
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn discovery_template_for_tests() -> &'static str {
     OCI_RUN_ID_DISCOVERY_TEMPLATE
 }
 
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn ps_run_template_for_tests() -> &'static str {
     OCI_RUN_ID_PS_TEMPLATE
 }
 
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn daemon_discovery_template_for_tests() -> &'static str {
     OCI_DAEMON_ID_DISCOVERY_TEMPLATE

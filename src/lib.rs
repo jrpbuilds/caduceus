@@ -64,9 +64,7 @@ pub use crate::daemon::tick;
 
 // Bounded symbol re-exports.
 
-pub use crate::daemon::orchestration::{
-    Clock, FailureClass, Git, GithubClient, Services, SystemClock,
-};
+pub use crate::daemon::orchestration::{Clock, FailureClass, Services, SystemClock};
 pub use crate::github::issue::{IssueDetail, IssueKey};
 pub use crate::infra::error::{CaduceusError, CaduceusResult};
 pub use crate::repo::review_worktree::ReviewWorktree as RepoReviewWorktree;

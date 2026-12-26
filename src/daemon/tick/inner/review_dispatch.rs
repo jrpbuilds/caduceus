@@ -52,7 +52,7 @@ pub(super) async fn dispatch_reviews(
     if let Some(review_store) = review_store.as_ref() {
         let review_store: Arc<crate::state::review::ReviewStore> = Arc::clone(review_store);
         let max_reviews_per_tick = cfg.max_reviews_per_tick;
-        let review_runner = services.git.runner().clone();
+        let review_runner = services.git.clone();
         // The review claim derives the git remote exactly like the
         // discovery step: from `cfg.api_base` (mirror of
         // the 5.5 resolver). Tests drive the seam directly with a
@@ -411,7 +411,7 @@ pub(super) async fn dispatch_reviews(
         //      at terminal status; this sweep catches clones whose
         //      daemon crashed before the guard ran. Best-effort:
         //      log-and-continue, never aborts the tick.
-        let sweep_runner = services.git.runner().clone();
+        let sweep_runner = services.git.clone();
         let _ = sweep_orphan_quarantines(
             state_dir,
             &sweep_runner,
@@ -468,6 +468,7 @@ pub(super) async fn sweep_orphan_quarantines(
 
 /// Test seam for [`sweep_orphan_quarantines`]: drives the sweep
 /// decision with an injected snapshot result.
+#[cfg(feature = "test-seams")]
 pub async fn sweep_orphan_quarantines_for_tests(
     state_dir: &Path,
     runner: &crate::worktree::GitRunner,

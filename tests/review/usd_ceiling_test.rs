@@ -1365,6 +1365,7 @@ async fn finder_loop_stops_on_in_loop_usd_ceiling_before_token_wall() {
         Some(&pool),
         &executor,
         None,
+        None,
     )
     .await
     .expect("finder loop completes via forced-final");

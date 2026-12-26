@@ -135,59 +135,6 @@ pub trait OciRunState: Send + Sync {
 
 impl OciRunState for OciRunDao {
     fn insert(&self, row: &ContainerRunRow) -> CaduceusResult<()> {
-        OciRunDao::insert(self, row)
-    }
-
-    fn update_state(&self, run_id: &str, state: &OciLifecycleState) -> CaduceusResult<()> {
-        OciRunDao::update_state(self, run_id, state)
-    }
-
-    fn update_container_id(&self, run_id: &str, container_id: &str) -> CaduceusResult<()> {
-        OciRunDao::update_container_id(self, run_id, container_id)
-    }
-
-    fn get_by_container_id(&self, container_id: &str) -> CaduceusResult<Option<ContainerRunRow>> {
-        OciRunDao::get_by_container_id(self, container_id)
-    }
-
-    fn list_by_daemon_id(&self, daemon_id: &str) -> CaduceusResult<Vec<ContainerRunRow>> {
-        OciRunDao::list_by_daemon_id(self, daemon_id)
-    }
-
-    fn list_pending_reconciliation(&self) -> CaduceusResult<Vec<ContainerRunRow>> {
-        OciRunDao::list_pending_reconciliation(self)
-    }
-
-    fn get(&self, run_id: &str) -> CaduceusResult<Option<ContainerRunRow>> {
-        OciRunDao::get(self, run_id)
-    }
-
-    fn delete(&self, run_id: &str) -> CaduceusResult<()> {
-        OciRunDao::delete(self, run_id)
-    }
-}
-
-/// Data-access object for the `oci_runs` table.
-pub struct OciRunDao {
-    conn: Mutex<Connection>,
-}
-
-impl std::fmt::Debug for OciRunDao {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OciRunDao").finish()
-    }
-}
-
-impl OciRunDao {
-    /// Wrap an open SQLite connection.
-    pub fn new(conn: Connection) -> Self {
-        Self {
-            conn: Mutex::new(conn),
-        }
-    }
-
-    /// Insert a new container run row.
-    pub fn insert(&self, row: &ContainerRunRow) -> CaduceusResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO oci_runs (run_id, container_id, state, engine, \
@@ -213,8 +160,7 @@ impl OciRunDao {
         Ok(())
     }
 
-    /// Update the state of an existing container run.
-    pub fn update_state(&self, run_id: &str, state: &OciLifecycleState) -> CaduceusResult<()> {
+    fn update_state(&self, run_id: &str, state: &OciLifecycleState) -> CaduceusResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -228,8 +174,7 @@ impl OciRunDao {
         Ok(())
     }
 
-    /// Persist the container ID before the engine's `start` operation.
-    pub fn update_container_id(&self, run_id: &str, container_id: &str) -> CaduceusResult<()> {
+    fn update_container_id(&self, run_id: &str, container_id: &str) -> CaduceusResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -243,17 +188,11 @@ impl OciRunDao {
         Ok(())
     }
 
-    /// Get a row by the engine container ID. The schema keeps an index on
-    /// this column because reconciliation uses it as its primary join key.
-    pub fn get_by_container_id(
-        &self,
-        container_id: &str,
-    ) -> CaduceusResult<Option<ContainerRunRow>> {
+    fn get_by_container_id(&self, container_id: &str) -> CaduceusResult<Option<ContainerRunRow>> {
         self.get_where("container_id", container_id, "oci_run get_by_container_id")
     }
 
-    /// List all rows attributed to an installation UUID.
-    pub fn list_by_daemon_id(&self, daemon_id: &str) -> CaduceusResult<Vec<ContainerRunRow>> {
+    fn list_by_daemon_id(&self, daemon_id: &str) -> CaduceusResult<Vec<ContainerRunRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
@@ -277,6 +216,92 @@ impl OciRunDao {
             })
         })
         .collect()
+    }
+
+    fn list_pending_reconciliation(&self) -> CaduceusResult<Vec<ContainerRunRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, container_id, state, engine, created_at, \
+  updated_at, daemon_id, issue_id, worker_command_sha256 \
+  FROM oci_runs WHERE state = 'PendingReconciliation'",
+            )
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: ":memory:".into(),
+                message: format!("oci_run list_pending: {e}"),
+            })?;
+        let rows = stmt
+            .query_map([], row_from_sql)
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: ":memory:".into(),
+                message: format!("oci_run list_pending query: {e}"),
+            })?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row.map_err(|e| CaduceusError::StateCorrupt {
+                path: ":memory:".into(),
+                message: format!("oci_run list_pending row: {e}"),
+            })?);
+        }
+        Ok(result)
+    }
+
+    fn get(&self, run_id: &str) -> CaduceusResult<Option<ContainerRunRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, container_id, state, engine, created_at, \
+  updated_at, daemon_id, issue_id, worker_command_sha256 \
+  FROM oci_runs WHERE run_id = ?1",
+            )
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: ":memory:".into(),
+                message: format!("oci_run get prepare: {e}"),
+            })?;
+        let mut rows = stmt.query_map(params![run_id], row_from_sql).map_err(|e| {
+            CaduceusError::StateCorrupt {
+                path: ":memory:".into(),
+                message: format!("oci_run get query: {e}"),
+            }
+        })?;
+        match rows.next() {
+            Some(Ok(row)) => Ok(Some(row)),
+            Some(Err(e)) => Err(CaduceusError::StateCorrupt {
+                path: ":memory:".into(),
+                message: format!("oci_run get row: {e}"),
+            }),
+            None => Ok(None),
+        }
+    }
+
+    fn delete(&self, run_id: &str) -> CaduceusResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM oci_runs WHERE run_id = ?1", params![run_id])
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: ":memory:".into(),
+                message: format!("oci_run delete: {e}"),
+            })?;
+        Ok(())
+    }
+}
+
+/// Data-access object for the `oci_runs` table.
+pub struct OciRunDao {
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for OciRunDao {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OciRunDao").finish()
+    }
+}
+
+impl OciRunDao {
+    /// Wrap an open SQLite connection.
+    pub fn new(conn: Connection) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+        }
     }
 
     fn get_where(
@@ -311,75 +336,6 @@ impl OciRunDao {
             }),
             None => Ok(None),
         }
-    }
-
-    /// List all rows whose state is `PendingReconciliation`.
-    pub fn list_pending_reconciliation(&self) -> CaduceusResult<Vec<ContainerRunRow>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT run_id, container_id, state, engine, created_at, \
-  updated_at, daemon_id, issue_id, worker_command_sha256 \
-  FROM oci_runs WHERE state = 'PendingReconciliation'",
-            )
-            .map_err(|e| CaduceusError::StateCorrupt {
-                path: ":memory:".into(),
-                message: format!("oci_run list_pending: {e}"),
-            })?;
-        let rows = stmt
-            .query_map([], row_from_sql)
-            .map_err(|e| CaduceusError::StateCorrupt {
-                path: ":memory:".into(),
-                message: format!("oci_run list_pending query: {e}"),
-            })?;
-        let mut result = Vec::new();
-        for row in rows {
-            result.push(row.map_err(|e| CaduceusError::StateCorrupt {
-                path: ":memory:".into(),
-                message: format!("oci_run list_pending row: {e}"),
-            })?);
-        }
-        Ok(result)
-    }
-
-    /// Get a single container run by its run_id.
-    pub fn get(&self, run_id: &str) -> CaduceusResult<Option<ContainerRunRow>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT run_id, container_id, state, engine, created_at, \
-  updated_at, daemon_id, issue_id, worker_command_sha256 \
-  FROM oci_runs WHERE run_id = ?1",
-            )
-            .map_err(|e| CaduceusError::StateCorrupt {
-                path: ":memory:".into(),
-                message: format!("oci_run get prepare: {e}"),
-            })?;
-        let mut rows = stmt.query_map(params![run_id], row_from_sql).map_err(|e| {
-            CaduceusError::StateCorrupt {
-                path: ":memory:".into(),
-                message: format!("oci_run get query: {e}"),
-            }
-        })?;
-        match rows.next() {
-            Some(Ok(row)) => Ok(Some(row)),
-            Some(Err(e)) => Err(CaduceusError::StateCorrupt {
-                path: ":memory:".into(),
-                message: format!("oci_run get row: {e}"),
-            }),
-            None => Ok(None),
-        }
-    }
-
-    /// Delete a container run by run_id.
-    pub fn delete(&self, run_id: &str) -> CaduceusResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM oci_runs WHERE run_id = ?1", params![run_id])
-            .map_err(|e| CaduceusError::StateCorrupt {
-                path: ":memory:".into(),
-                message: format!("oci_run delete: {e}"),
-            })?;
-        Ok(())
     }
 }
 

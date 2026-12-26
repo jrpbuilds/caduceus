@@ -386,6 +386,7 @@ impl ReqwestChatClient {
 
     /// Test seam: the backoff delay this client would sleep after
     /// retry `retry_index`, given an optional `Retry-After`.
+    #[cfg(feature = "test-seams")]
     pub fn retry_delay_for_tests(
         &self,
         retry_index: usize,

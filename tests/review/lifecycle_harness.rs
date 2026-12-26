@@ -28,9 +28,7 @@ use caduceus::config::{Config, PublicationMode, ReviewConfig};
 use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec, SupervisorOutcome};
 use caduceus::github::{Client, HttpCache};
 use caduceus::meta::TickOutcome;
-use caduceus::orchestration::{
-    GitRunnerAdapter, GithubClientAdapter, ReviewRunGuard, Services, SystemClock,
-};
+use caduceus::orchestration::{ReviewRunGuard, Services, SystemClock};
 use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::scheduler::{DrainConfig, Pool};
 use caduceus::state::review::ReviewStore;
@@ -435,8 +433,8 @@ impl LifecycleHarness {
         });
         let services = Services::for_tests(
             Arc::new(SystemClock),
-            Arc::new(GithubClientAdapter::new(Arc::clone(&client))),
-            Arc::new(GitRunnerAdapter::new(runner.clone())),
+            Arc::clone(&client),
+            runner.clone(),
             executor,
             Arc::clone(&pool),
         );

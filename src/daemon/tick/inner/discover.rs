@@ -46,7 +46,7 @@ pub(super) async fn discover_and_poll(
     now: DateTime<Utc>,
 ) -> CaduceusResult<DiscoverOutcome> {
     // 4. Build the GitHub client and discover watched repos.
-    let client: Arc<Client> = Arc::clone(services.github.inner());
+    let client: Arc<Client> = Arc::clone(&services.github);
     let repos = match discover_watched_repos(client.as_ref(), cfg).await {
         Ok(repos) => repos,
         Err(err) => {
