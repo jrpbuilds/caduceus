@@ -80,20 +80,6 @@ impl ReviewPhase {
         }
     }
 
-    /// Parse the stable label. Unknown labels are a corruption error
-    /// at the store layer, never a best-effort guess.
-    pub fn from_label(label: &str) -> Option<Self> {
-        Some(match label {
-            "queued" => Self::Queued,
-            "in_progress" => Self::InProgress,
-            "done" => Self::Done,
-            "failed" => Self::Failed,
-            "skipped" => Self::Skipped,
-            "needs_attention" => Self::NeedsAttention,
-            _ => return None,
-        })
-    }
-
     /// Active (non-terminal) phases: an entry in one of these is
     /// "in flight" for same-SHA dedup.
     pub fn is_active(&self) -> bool {

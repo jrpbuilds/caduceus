@@ -386,14 +386,6 @@ impl TableCell {
         }
     }
 
-    /// A cell whose text is coloured in interactive mode.
-    pub fn colored(color: &'static str, text: impl Into<String>) -> TableCell {
-        TableCell {
-            text: text.into(),
-            color: Some(color),
-        }
-    }
-
     /// A cell coloured by a status label (uncoloured when the label has
     /// no colour of its own).
     pub fn status(color: Option<&'static str>, text: impl Into<String>) -> TableCell {

@@ -147,21 +147,6 @@ pub fn validate_comment(text: &str, cfg: &Config) -> Result<(), VoiceError> {
     validate_public_text(text, cfg, DEFAULT_COMMENT_MAX_BYTES)
 }
 
-/// Helper for the structured logger: emit a single line that names
-/// the configured forbidden term that was matched, but only when
-/// the term itself is not sensitive. The current contract denies
-/// *all* configured terms from logging — operators who need a less
-/// strict log should configure the allowlist directly. The
-/// returned string is the empty string for the "do not log" case.
-pub fn log_safe_term_match(found: &str) -> &str {
-    // The contract currently treats every configured term as safe
-    // to log (the term itself is operator-supplied; nothing secret
-    // leaks). This function exists so a future tightening of the
-    // policy has a single point to update.
-    let _ = found;
-    found
-}
-
 /// Map a [`VoiceError`] to a [`CaduceusError::Cancelled`]-style
 /// terminal error. The queue's retry-or-fail logic treats this as
 /// a hard failure (no retry). Used by the finalization helpers

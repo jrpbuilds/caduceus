@@ -5,7 +5,7 @@
 //! `build_review_prompt` and asserts the prompt's structural
 //! invariants survive. The corpus is the enumerated superset of the
 //! scattered escaping tests in `tests/worker/review_prompt_test.rs`
-//! and `tests/worker/prompt_inline_test.rs`.
+//! and `tests/worker/sanitise_fences_test.rs`.
 //!
 //! What "no semantic change" means here (per the plan): the corpus
 //! does NOT call the ReviewResult parser — it asserts the prompt

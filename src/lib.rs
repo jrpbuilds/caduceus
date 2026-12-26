@@ -45,7 +45,6 @@ pub use crate::github::issue;
 pub use crate::github::poll;
 
 // Worker re-exports --------------------------------------------------------
-pub use crate::worker::context;
 pub use crate::worker::prompt;
 
 // Runtime re-exports ---------------------------------------------------------

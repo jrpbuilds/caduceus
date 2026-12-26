@@ -1,44 +1,14 @@
-//! Regression pins for `sanitise_fences` via the public prompt
-//! builders: a converted fence must keep its info string on the
-//! fence line, so a language tag never reads as the first line of
-//! the fenced body.
+//! Regression pins for `sanitise_fences` via the public review
+//! prompt builder: a converted fence must keep its info string on the
+//! fence line, so a language tag never reads as the first line of the
+//! fenced body. The diff is the builder's verbatim untrusted field, so
+//! the escaped bytes land in the prompt unchanged.
 
-use caduceus::github::issue::{IssueComment, IssueEvent, IssueKey};
 use caduceus::github::pr::PullRequestDetail;
-use caduceus::prompt::build_prompt;
 use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::worker::review_prompt::{
     build_review_prompt, ReviewPromptInput, ReviewPromptOutcome,
 };
-use caduceus::{IssueDetail, TicketType};
-use chrono::{TimeZone, Utc};
-
-fn prompt_with_body(body: &str) -> String {
-    let issue = IssueDetail {
-        key: IssueKey {
-            owner: "owner".to_string(),
-            repo: "repo".to_string(),
-            number: 1,
-        },
-        title: "Test issue".to_string(),
-        body: body.to_string(),
-        labels: Vec::new(),
-        comments: vec![IssueComment {
-            author: "alice".to_string(),
-            body: "first".to_string(),
-            created_at: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
-        }],
-        trusted_comments: Vec::new(),
-        events: vec![IssueEvent {
-            kind: "labeled".to_string(),
-            actor: "alice".to_string(),
-            created_at: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
-            label_name: Some("bug".to_string()),
-        }],
-        fetched_at: Utc.with_ymd_and_hms(2024, 1, 4, 0, 0, 0).unwrap(),
-    };
-    build_prompt(&issue, TicketType::Code, "{}", "branch", "").expect("build")
-}
 
 fn review_prompt_with_diff(diff: &str) -> String {
     let target = ReviewTarget {
@@ -80,7 +50,7 @@ fn review_prompt_with_diff(diff: &str) -> String {
 
 #[test]
 fn sanitise_fences_preserves_bash_info_string_on_fence_line() {
-    let prompt = prompt_with_body("```bash\necho hi\n```\n");
+    let prompt = review_prompt_with_diff("```bash\necho hi\n```\n");
     assert!(
         prompt.contains("~~~~~~bash\necho hi\n~~~~~~\n"),
         "bash tag must stay on the fence line: {prompt}"
@@ -94,7 +64,7 @@ fn sanitise_fences_preserves_bash_info_string_on_fence_line() {
 
 #[test]
 fn sanitise_fences_preserves_yaml_info_string_on_fence_line() {
-    let prompt = prompt_with_body("```yaml\nkey: value\n```\n");
+    let prompt = review_prompt_with_diff("```yaml\nkey: value\n```\n");
     assert!(
         prompt.contains("~~~~~~yaml\nkey: value\n~~~~~~\n"),
         "yaml tag must stay on the fence line: {prompt}"
@@ -108,7 +78,7 @@ fn sanitise_fences_preserves_yaml_info_string_on_fence_line() {
 
 #[test]
 fn sanitise_fences_bare_fence_adds_no_blank_line() {
-    let prompt = prompt_with_body("before\n```\ncode\n```\nafter\n");
+    let prompt = review_prompt_with_diff("before\n```\ncode\n```\nafter\n");
     assert!(
         prompt.contains("before\n~~~~~~\ncode\n~~~~~~\nafter\n"),
         "bare fence must keep exactly its own newline: {prompt}"
@@ -123,7 +93,7 @@ fn sanitise_fences_bare_fence_adds_no_blank_line() {
 fn sanitise_fences_preserves_nested_longer_fences() {
     // The +3 lengthening keeps the outer fence longer than the
     // inner one, so the inner converted fence cannot close it.
-    let prompt = prompt_with_body("````markdown\n```bash\necho nested\n```\n````\n");
+    let prompt = review_prompt_with_diff("````markdown\n```bash\necho nested\n```\n````\n");
     assert!(
         prompt.contains("~~~~~~~markdown\n~~~~~~bash\necho nested\n~~~~~~\n~~~~~~~\n"),
         "nested fences must keep info strings and relative lengths: {prompt}"
@@ -133,7 +103,7 @@ fn sanitise_fences_preserves_nested_longer_fences() {
 
 #[test]
 fn sanitise_fences_inline_run_stays_on_same_line() {
-    let prompt = prompt_with_body("check ``` fences and `code` plus ``snippet`` here\n");
+    let prompt = review_prompt_with_diff("check ``` fences and `code` plus ``snippet`` here\n");
     assert!(
         prompt.contains("check ~~~~~~ fences and `code` plus ``snippet`` here\n"),
         "inline run must not split the line, short runs survive: {prompt}"
@@ -146,7 +116,7 @@ fn sanitise_fences_inline_run_stays_on_same_line() {
 
 #[test]
 fn sanitise_fences_closing_fence_trailing_text_stays_on_fence_line() {
-    let prompt = prompt_with_body("```\ncode\n``` done\n");
+    let prompt = review_prompt_with_diff("```\ncode\n``` done\n");
     assert!(
         prompt.contains("~~~~~~\ncode\n~~~~~~ done\n"),
         "trailing text must stay on the converted fence line: {prompt}"
@@ -155,7 +125,7 @@ fn sanitise_fences_closing_fence_trailing_text_stays_on_fence_line() {
 
 #[test]
 fn sanitise_fences_run_at_eof_without_newline() {
-    let prompt = prompt_with_body("```bash\necho hi\n```");
+    let prompt = review_prompt_with_diff("```bash\necho hi\n```");
     assert!(
         prompt.contains("~~~~~~bash\necho hi\n~~~~~~\n```"),
         "EOF run must not gain a trailing blank line: {prompt}"
@@ -164,7 +134,7 @@ fn sanitise_fences_run_at_eof_without_newline() {
 
 #[test]
 fn sanitise_fences_preserves_info_string_with_crlf() {
-    let prompt = prompt_with_body("```bash\r\ncode\r\n```\r\n");
+    let prompt = review_prompt_with_diff("```bash\r\ncode\r\n```\r\n");
     assert!(
         prompt.contains("~~~~~~bash\r\ncode\r\n~~~~~~\r\n"),
         "CRLF info string must stay on the fence line: {prompt}"

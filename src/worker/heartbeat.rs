@@ -78,32 +78,6 @@ pub fn write_heartbeat_record(record: &Heartbeat, path: &Path) -> CaduceusResult
     Ok(())
 }
 
-/// Backwards-compatible wrapper that writes the
-/// versioned envelope using the supervisor's current
-/// time as both `started_at` and `updated_at`. Tests that
-/// only need a fresh `updated_at` (e.g. supervisor unit
-/// tests) keep using this entry point; production paths
-/// construct a [`Heartbeat`] explicitly so the daemon
-/// can distinguish "first write" from "subsequent write".
-pub fn write_heartbeat(path: &Path) -> CaduceusResult<()> {
-    let run_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("UNKNOWN")
-        .to_string();
-    let now = Utc::now();
-    let record = Heartbeat {
-        version: HEARTBEAT_FILE_VERSION,
-        run_id,
-        pid: std::process::id(),
-        started_at: now,
-        updated_at: now,
-        target: String::new(),
-        transcript_path: path.with_extension("log"),
-    };
-    write_heartbeat_record(&record, path)
-}
-
 /// Remove the heartbeat file once the supervisor returns.
 pub fn clear_heartbeat(path: &Path) -> CaduceusResult<()> {
     match fs::remove_file(path) {
@@ -114,15 +88,6 @@ pub fn clear_heartbeat(path: &Path) -> CaduceusResult<()> {
             stderr: format!("remove {}: {err}", path.display()),
         }),
     }
-}
-
-/// Read the heartbeat file's `updated_at` timestamp. The
-/// helper accepts both the versioned JSON envelope and the
-/// legacy unversioned RFC 3339 timestamp so older files
-/// stay readable during the rollout. Returns `None` for a
-/// missing or malformed file.
-pub fn read_heartbeat(path: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
-    read_heartbeat_record(path).map(|r| r.updated_at)
 }
 
 /// Read the heartbeat file as the full [`Heartbeat`]

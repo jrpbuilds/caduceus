@@ -39,12 +39,6 @@ pub enum CheckOutcome {
 }
 
 impl CheckOutcome {
-    /// True when the outcome represents a hard failure that must
-    /// block the daemon's tick.
-    pub fn is_failure(&self) -> bool {
-        !matches!(self, CheckOutcome::Ok)
-    }
-
     /// One-line human-readable description.
     pub fn describe(&self) -> String {
         match self {

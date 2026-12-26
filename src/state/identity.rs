@@ -226,7 +226,6 @@ pub fn process_start_identity(state_dir: &Path, pid: u32) -> String {
 pub trait ProcessIdentity: Sync {
     fn start_ticks(&self, pid: i32) -> Option<u64>;
     fn is_alive(&self, pid: i32) -> bool;
-    fn verify(&self, pid: i32, expected_start_ticks: u64) -> bool;
 }
 
 #[cfg(target_os = "macos")]
@@ -329,10 +328,6 @@ impl ProcessIdentity for MacOsProcessIdentity {
         self.read_proc_bsdinfo(pid)
             .map(|info| info.pbi_start_tv_sec * 1_000_000_000 + info.pbi_start_tv_usec * 1_000)
     }
-
-    fn verify(&self, pid: i32, expected_start_ticks: u64) -> bool {
-        self.is_alive(pid) && self.start_ticks(pid) == Some(expected_start_ticks)
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -348,10 +343,6 @@ impl ProcessIdentity for LinuxProcessIdentity {
     fn is_alive(&self, pid: i32) -> bool {
         pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
     }
-
-    fn verify(&self, pid: i32, expected_start_ticks: u64) -> bool {
-        read_proc_starttime_impl(pid) == Some(expected_start_ticks)
-    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -365,10 +356,6 @@ impl ProcessIdentity for StubProcessIdentity {
     }
 
     fn is_alive(&self, _pid: i32) -> bool {
-        false
-    }
-
-    fn verify(&self, _pid: i32, _expected_start_ticks: u64) -> bool {
         false
     }
 }
@@ -417,15 +404,6 @@ fn read_proc_starttime_impl(pid: i32) -> Option<u64> {
 #[cfg(target_os = "linux")]
 pub fn read_proc_starttime(pid: i32) -> Option<u64> {
     IDENTITY.start_ticks(pid)
-}
-
-/// Return `true` only when *pid* still refers to the same process
-/// incarnation whose starttime was *expected_starttime*. Returns
-/// `false` if the process has exited (PID recycled) or the starttime
-/// differs (PID reuse).
-#[cfg(target_os = "linux")]
-pub fn verify_identity(pid: i32, expected_starttime: u64) -> bool {
-    IDENTITY.verify(pid, expected_starttime)
 }
 
 #[cfg(not(target_os = "linux"))]

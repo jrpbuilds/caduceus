@@ -482,9 +482,6 @@ pub enum CadenceDecision {
 }
 
 impl CadenceDecision {
-    pub fn is_proceed(&self) -> bool {
-        matches!(self, CadenceDecision::Proceed)
-    }
     pub fn tick_outcome(&self) -> Option<TickOutcome> {
         match self {
             CadenceDecision::Proceed => None,
