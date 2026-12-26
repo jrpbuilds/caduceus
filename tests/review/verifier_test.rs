@@ -201,6 +201,9 @@ fn inputs<'a>(cfg: &'a Config, secret: Option<&str>) -> VerifierInputs<'a> {
         token_cap: 0,
         stage_before: 0,
         leg_weights: caduceus::review::engine::r#loop::LegWeights::FACE,
+        usd_ceiling_micro: None,
+        usd_spent_before_micro: 0,
+        verifier_rates: None,
     }
 }
 
@@ -2744,5 +2747,95 @@ async fn effort_records_from_production_constructors() {
     assert!(
         client.captured().is_empty(),
         "effort None never suppresses or forces a send"
+    );
+}
+
+#[tokio::test]
+async fn usd_ceiling_stops_batch_mid_way_and_suppresses_repair() {
+    let root = tempdir("verifier-usd-cap");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let card = caduceus::infra::config::UsdRates {
+        input_nano: 1_000_000_000, // $1.00 / Mtok
+        cache_read_nano: 100_000_000,
+        cache_write_nano: None,
+        output_nano: 2_000_000_000, // $2.00 / Mtok
+        reasoning_nano: None,
+        long_context: None,
+        context_tiers: Vec::new(),
+    };
+    let reply_with_cost = |body: &str, prompt: u64| -> CaduceusResult<ChatResponse> {
+        let mut r = json_response(body).expect("scripted reply");
+        r.usage = Some(TokenUsage {
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(0),
+            total_tokens: Some(prompt),
+            input_uncached: Some(prompt),
+            cache_read: Some(0),
+            cache_write: Some(0),
+            output_visible: Some(0),
+            reasoning: Some(0),
+            legs_complete: true,
+            ..Default::default()
+        });
+        Ok(r)
+    };
+    // Ceiling $0.50 (500_000 µUSD), seeded prior spend $0.20 (200_000 µUSD):
+    // Cluster 1 spends $0.20 (total $0.40 < $0.50 -> accepted).
+    // Cluster 2 spends $0.20 on malformed first send (total $0.60 >= $0.50 ->
+    // repair send is suppressed, row is BudgetExhausted with attempts=1, sends=1).
+    // Cluster 3 hits the USD ceiling at the loop top -> budget_row() unsent.
+    let mut verifier_inputs = inputs(&h.cfg, None);
+    verifier_inputs.usd_ceiling_micro = Some(500_000);
+    verifier_inputs.usd_spent_before_micro = 200_000;
+    verifier_inputs.verifier_rates = Some(card);
+    let client = FakeClient::new(vec![
+        reply_with_cost(
+            r#"{"verdict":"confirmed","confidence":88,"rationale":"ok","category_agrees":true}"#,
+            200_000,
+        ),
+        reply_with_cost(
+            r#"{"verdict":"confirmed","confidence":90,"rationale":"missing agrees"}"#,
+            200_000,
+        ),
+        reply_with_cost(
+            r#"{"verdict":"confirmed","confidence":88,"rationale":"never sent","category_agrees":true}"#,
+            200_000,
+        ),
+    ]);
+    let reps = vec![rep(), rep(), rep()];
+    let rows = verify_clusters(
+        &client,
+        "fake-model",
+        &reps,
+        &prep,
+        &h.tools,
+        &verifier_inputs,
+    )
+    .await
+    .expect("batch rows, not errors");
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows[0].outcome.is_some(),
+        "cluster 1 verifies under USD cap"
+    );
+    assert_eq!(
+        rows[1].half,
+        VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+        "cluster 2 suppresses repair after crossing USD ceiling"
+    );
+    assert_eq!(rows[1].attempts, 1);
+    assert_eq!(rows[1].sends, 1);
+    assert_eq!(
+        rows[2].half,
+        VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+        "cluster 3 budget-rowed unsent at USD ceiling"
+    );
+    assert_eq!(rows[2].attempts, 0);
+    assert_eq!(rows[2].sends, 0);
+    assert_eq!(
+        client.captured().len(),
+        2,
+        "no repair send and no cluster-3 send after USD breach"
     );
 }

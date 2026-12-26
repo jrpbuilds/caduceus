@@ -452,10 +452,20 @@ fn context_tiers_of(cost: &RegistryCost) -> Vec<UsdContextTier> {
 /// one bad entry never poisons the fetch. `cache_write` is
 /// the optional exception (unset, priced as `input`
 /// downstream).
-fn parse_registry_entry(key: &str, model: &RegistryModel) -> Option<RegistryEntry> {
+fn parse_registry_entry(
+    provider_id: &str,
+    key: &str,
+    model: &RegistryModel,
+) -> Option<RegistryEntry> {
+    let key = key.trim();
     if key.is_empty() {
         return None;
     }
+    let qualified_key = if key.contains('/') || provider_id.is_empty() {
+        key.to_string()
+    } else {
+        format!("{provider_id}/{key}")
+    };
     let cost = model.cost.as_ref()?;
     // Required legs: absent OR malformed both skip the entry
     // (unknown is never free). `cache_write` is the optional
@@ -466,7 +476,7 @@ fn parse_registry_entry(key: &str, model: &RegistryModel) -> Option<RegistryEntr
     let cache_read_nano = leg_value(&cost.legs.cache_read)??;
     let cache_write_nano = leg_value(&cost.legs.cache_write).flatten();
     Some(RegistryEntry {
-        key: key.to_string(),
+        key: qualified_key,
         canonical_model_id: model
             .canonical_model_id
             .as_deref()
@@ -498,9 +508,10 @@ pub fn parse_registry_payload(body: &[u8]) -> CaduceusResult<Vec<RegistryEntry>>
     let payload: RegistryPayload = serde_json::from_slice(body)
         .map_err(|err| CaduceusError::Other(format!("registry fetch parse: {err}")))?;
     let mut entries = Vec::new();
-    for provider in payload.providers.values() {
+    for (provider_id, provider) in &payload.providers {
+        let provider_id = provider_id.trim();
         for (key, model) in &provider.models {
-            if let Some(entry) = parse_registry_entry(key, model) {
+            if let Some(entry) = parse_registry_entry(provider_id, key, model) {
                 entries.push(entry);
             }
         }

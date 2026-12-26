@@ -719,11 +719,11 @@ async fn schema_shaped_400_downgrades_strict_to_non_strict() {
 }
 
 #[tokio::test]
-async fn plain_400_walks_ladder_then_fails() {
+async fn schema_400_walks_full_ladder_then_rolls_back_and_fails() {
     let server = MockServer::start().await;
     mount_completion(
         &server,
-        ResponseTemplate::new(400).set_body_string("unknown model test-model"),
+        ResponseTemplate::new(400).set_body_string("response_format json_schema not supported"),
     )
     .await;
 
@@ -742,9 +742,6 @@ async fn plain_400_walks_ladder_then_fails() {
         other => panic!("expected LlmApi 400, got {other:?}"),
     }
     let received = server.received_requests().await.expect("requests recorded");
-    // Keyword-independent fallback (M3): strict -> nonstrict ->
-    // json_object -> text, then the 400 surfaces. Bounded by the
-    // per-model ladder cache.
     assert_eq!(received.len(), 4, "one send per ladder rung");
     let body =
         |i: usize| -> Value { serde_json::from_slice(&received[i].body).expect("request body") };
@@ -758,6 +755,121 @@ async fn plain_400_walks_ladder_then_fails() {
     );
     assert_eq!(body(2)["response_format"]["type"], json!("json_object"));
     assert_eq!(body(3)["response_format"]["type"], json!("text"));
+    assert_eq!(
+        client.model_ladder_level("test-model"),
+        0,
+        "failed walk all the way through text rolls back instead of locking rung 3"
+    );
+}
+
+#[tokio::test]
+async fn non_format_400_does_not_walk_or_poison_ladder() {
+    for error_body in [
+        "unknown model test-model".to_string(),
+        json!({
+            "error": {
+                "code": "context_length_exceeded",
+                "message": "This model's maximum context length is 128000 tokens"
+            }
+        })
+        .to_string(),
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "param": "tools",
+                "message": "Invalid tool_calls argument"
+            }
+        })
+        .to_string(),
+    ] {
+        let server = MockServer::start().await;
+        mount_completion(
+            &server,
+            ResponseTemplate::new(400).set_body_string(error_body.clone()),
+        )
+        .await;
+
+        let client = client_for(&server);
+        let mut request = ChatRequest::new("test-model", vec![ChatMessage::user("hi")]);
+        request.response_format = Some(ResponseFormat::JsonSchemaStrict {
+            name: "findings".to_string(),
+            schema: json!({"type": "object"}),
+        });
+        let err = client
+            .complete(request, None)
+            .await
+            .expect_err("non-format 400 must fail immediately");
+        assert!(matches!(err, CaduceusError::LlmApi { status: 400, .. }));
+        let received = server.received_requests().await.expect("requests recorded");
+        assert_eq!(
+            received.len(),
+            1,
+            "non-format 400 ({error_body}) must not walk the ladder"
+        );
+        assert_eq!(
+            client.model_ladder_level("test-model"),
+            0,
+            "non-format 400 ({error_body}) must not bump ladder state"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ladder_is_scoped_by_schema_name_and_recovers_after_ttl() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(StrictShape)
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_string("response_format json_schema strict not supported"),
+        )
+        .mount(&server)
+        .await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(success_body("{}")),
+    )
+    .await;
+
+    let client = client_for(&server).with_ladder_ttl(Duration::from_millis(80));
+    let mut req_a = ChatRequest::new("test-model", vec![ChatMessage::user("hi")]);
+    req_a.response_format = Some(ResponseFormat::JsonSchemaStrict {
+        name: "schema_a".to_string(),
+        schema: json!({"type": "object"}),
+    });
+    client
+        .complete(req_a, None)
+        .await
+        .expect("schema_a downgrades to non-strict and succeeds");
+    assert_eq!(client.model_ladder_level("test-model"), 1);
+
+    // Different schema on the same model still attempts strict first.
+    let mut req_b = ChatRequest::new("test-model", vec![ChatMessage::user("hi")]);
+    req_b.response_format = Some(ResponseFormat::JsonSchemaStrict {
+        name: "schema_b".to_string(),
+        schema: json!({"type": "object"}),
+    });
+    let before = server.received_requests().await.expect("recorded").len();
+    client
+        .complete(req_b, None)
+        .await
+        .expect("schema_b attempts strict first then downgrades");
+    let received = server.received_requests().await.expect("recorded");
+    let first_b: Value = serde_json::from_slice(&received[before].body).expect("body");
+    assert_eq!(
+        first_b["response_format"]["json_schema"]["strict"],
+        json!(true),
+        "schema_b must not be poisoned by schema_a's live downgrade"
+    );
+
+    // After TTL expires, live bumps clear so the ladder recovers.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        client.model_ladder_level("test-model"),
+        0,
+        "expired live ladder bumps recover back to strict"
+    );
 }
 
 #[tokio::test]
@@ -1356,20 +1468,22 @@ async fn pre_cancelled_token_sends_zero_requests() {
 }
 
 #[tokio::test]
-async fn retry_after_http_date_is_ignored() {
-    // Current behaviour: only delta-seconds Retry-After parses;
-    // an HTTP-date value yields no floor (backoff alone governs).
+async fn retry_after_http_date_floors_and_caps_wait() {
+    // Near-future HTTP-date (RFC 9110 IMF-fixdate) floors the retry wait.
     let server = MockServer::start().await;
+    let target = (chrono::Utc::now() + chrono::Duration::seconds(3))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
     mount_first(
         &server,
         ResponseTemplate::new(429)
-            .insert_header("Retry-After", "Wed, 01 Jan 2031 00:00:00 GMT")
+            .insert_header("Retry-After", target.as_str())
             .set_body_string("slow down"),
     )
     .await;
     mount_completion(
         &server,
-        ResponseTemplate::new(200).set_body_json(success_body("after retry")),
+        ResponseTemplate::new(200).set_body_json(success_body("after date retry")),
     )
     .await;
     let client = client_for(&server);
@@ -1380,14 +1494,61 @@ async fn retry_after_http_date_is_ignored() {
             None,
         )
         .await
-        .expect("complete succeeds after retry");
-    assert_eq!(response.content.as_deref(), Some("after retry"));
+        .expect("complete succeeds after HTTP-date retry");
+    assert_eq!(response.content.as_deref(), Some("after date retry"));
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "HTTP-date Retry-After must not floor the wait (elapsed {:?})",
+        started.elapsed() >= Duration::from_millis(1200),
+        "near-future HTTP-date Retry-After must floor the wait (elapsed {:?})",
         started.elapsed()
     );
     assert_eq!(client.send_count(), 2);
+
+    // Far-future HTTP-date parses and caps at MAX_RETRY_DELAY (60s),
+    // tripping a tight cumulative sleep budget immediately.
+    let far_server = MockServer::start().await;
+    mount_completion(
+        &far_server,
+        ResponseTemplate::new(429)
+            .insert_header("Retry-After", "Wed, 01 Jan 2031 00:00:00 GMT")
+            .set_body_string("slow down"),
+    )
+    .await;
+    let tight_client = client_for(&far_server).with_retry_sleep_budget(Duration::from_secs(1));
+    let err = tight_client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect_err("far-future HTTP-date capped at 60s exceeds 1s budget");
+    assert!(matches!(err, CaduceusError::LlmApi { status: 429, .. }));
+    assert_eq!(tight_client.send_count(), 1);
+
+    // Past HTTP-date clamps to zero wait (does not stall).
+    let past_server = MockServer::start().await;
+    mount_first(
+        &past_server,
+        ResponseTemplate::new(429)
+            .insert_header("Retry-After", "Wed, 01 Jan 2020 00:00:00 GMT")
+            .set_body_string("slow down"),
+    )
+    .await;
+    mount_completion(
+        &past_server,
+        ResponseTemplate::new(200).set_body_json(success_body("after past date")),
+    )
+    .await;
+    let past_client = client_for(&past_server);
+    let started = std::time::Instant::now();
+    let response = past_client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("hi")]),
+            None,
+        )
+        .await
+        .expect("past HTTP-date retries immediately");
+    assert_eq!(response.content.as_deref(), Some("after past date"));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]

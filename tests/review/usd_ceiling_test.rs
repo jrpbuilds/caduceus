@@ -1067,3 +1067,141 @@ async fn usd_pre_synth_line_names_usd_when_finder_plus_verifier_cross() {
         "pre-synth line names the USD binder (concise, no figures): {summary}"
     );
 }
+
+#[test]
+fn affordable_tokens_factors_leg_and_tier_rates() {
+    // Base max(input, output) is $1.20/Mtok, but higher leg or
+    // tier rates tighten the conservative pre-history conversion.
+    let mut with_reasoning = standard_card();
+    with_reasoning.reasoning_nano = Some(3_000_000_000); // $3.00/Mtok
+    assert_eq!(
+        affordable_tokens(1_500_000, &with_reasoning, 0, 0),
+        500_000,
+        "reasoning_nano governs when higher than base input/output"
+    );
+
+    let mut with_cache_write = standard_card();
+    with_cache_write.cache_write_nano = Some(2_000_000_000); // $2.00/Mtok
+    assert_eq!(
+        affordable_tokens(1_000_000, &with_cache_write, 0, 0),
+        500_000,
+        "cache_write_nano governs when higher than base input/output"
+    );
+
+    let mut with_long_ctx = standard_card();
+    with_long_ctx.long_context = Some(UsdLongContextRates {
+        threshold_tokens: 200_000,
+        input_nano: Some(600_000_000),
+        cache_read_nano: None,
+        cache_write_nano: None,
+        output_nano: Some(2_400_000_000), // $2.40/Mtok
+        reasoning_nano: None,
+    });
+    assert_eq!(
+        affordable_tokens(1_200_000, &with_long_ctx, 0, 0),
+        500_000,
+        "long_context tier output rate governs when highest"
+    );
+
+    let mut with_tiers = standard_card();
+    with_tiers.context_tiers = vec![caduceus::infra::config::UsdContextTier {
+        threshold_tokens: 128_000,
+        input_nano: Some(1_000_000_000),
+        cache_read_nano: None,
+        cache_write_nano: None,
+        output_nano: Some(5_000_000_000), // $5.00/Mtok
+        reasoning_nano: None,
+    }];
+    assert_eq!(
+        affordable_tokens(1_500_000, &with_tiers, 0, 0),
+        300_000,
+        "context_tiers max rate governs when highest"
+    );
+}
+
+#[tokio::test]
+async fn finder_loop_stops_on_in_loop_usd_ceiling_before_token_wall() {
+    let root = tempdir("usd-in-loop-finder");
+    let mut h = harness(&root).await;
+    // Ceiling $0.25 (250_000 µUSD); standard card prices
+    // worked_example_usage() at $0.3012 (301_200 µUSD).
+    set_usd(&mut h, Some(250_000), both_models(standard_card()));
+    let prep = prep_for(&h).await;
+
+    let tool_round = ChatResponse {
+        content: None,
+        tool_calls: vec![caduceus::llm::types::ToolCall {
+            id: "c1".to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":"src/main.rs"}"#.to_string(),
+        }],
+        raw_message: None,
+        usage: Some(worked_example_usage()),
+        model: "fake-model".to_string(),
+        finish_reason: Some("tool_calls".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
+    };
+    let tool_round_2 = tool_round.clone();
+    // Round 1 spends $0.3012 (> $0.25 ceiling) with only 1.05M tokens
+    // against a 100M token wall; round 2 must NOT run and the loop
+    // breaks straight to the forced-final pass.
+    let client = StageClient::new(
+        vec![
+            tool_round,
+            text_response(FINDING_JSON, "fake-model"),
+            tool_round_2,
+        ],
+        vec![],
+        vec![],
+    );
+    let finder_inputs = caduceus::review::engine::finder::FinderInputs {
+        voice_cfg: &h.cfg,
+        secret: None,
+        cancel: None,
+        instruction: None,
+        deadline: None,
+        leg_weights: caduceus::review::engine::r#loop::LegWeights::FACE,
+    };
+    let budgets = caduceus::review::engine::r#loop::LoopBudgets {
+        max_rounds: 5,
+        max_tokens: 100_000_000,
+        ..caduceus::review::engine::r#loop::LoopBudgets::default()
+    };
+    let executor = caduceus::review::engine::tool_exec::RepoToolExecutor {
+        tools: h.tools.clone(),
+    };
+    let pool =
+        caduceus::review::engine::r#loop::FinderPool::new(0, 0, 3).with_usd_ceiling(Some(250_000));
+    let outcome = caduceus::review::engine::r#loop::run_finder_loop_with(
+        &client,
+        "fake-model",
+        &prep,
+        &h.tools,
+        &finder_inputs,
+        budgets,
+        false,
+        &caduceus::review::engine::lanes::LANES[0],
+        0,
+        Some(&pool),
+        &executor,
+        None,
+    )
+    .await
+    .expect("finder loop completes via forced-final");
+    let stats = outcome.loop_stats.expect("loop stats present");
+    assert_eq!(stats.rounds_run, 1, "stopped after round 1 on USD breach");
+    assert!(
+        outcome
+            .degraded
+            .as_deref()
+            .unwrap_or("")
+            .contains("USD budget exhausted"),
+        "degraded note names USD exhaustion: {:?}",
+        outcome.degraded
+    );
+    assert!(
+        pool.usd_ceiling_exhausted(),
+        "shared pool reflects the USD spend"
+    );
+}

@@ -75,6 +75,31 @@ impl std::fmt::Debug for EngineInputs<'_> {
     }
 }
 
+/// Join a deduped cluster representative back to its originating
+/// `CandidateCapture`. Matches exact representative fields first
+/// (so same-fingerprint collisions across lanes or within one lane
+/// never substitute another capture's confidence or severity),
+/// then falls back to `(id, source_finder)` only.
+pub(crate) fn join_representative_capture<'a>(
+    captures: &'a [finder::CandidateCapture],
+    rep: &FindingV3,
+) -> Option<&'a finder::CandidateCapture> {
+    captures
+        .iter()
+        .find(|c| {
+            c.finding.id == rep.id
+                && c.finding.source_finder == rep.source_finder
+                && c.finding.confidence == rep.confidence
+                && c.finding.severity == rep.severity
+                && c.finding.title == rep.title
+        })
+        .or_else(|| {
+            captures
+                .iter()
+                .find(|c| c.finding.id == rep.id && c.finding.source_finder == rep.source_finder)
+        })
+}
+
 /// Placeholder verifier row for clusters the verifier never ran
 /// on: capture reads no verifier half and no error, attempts/sends 0.
 fn no_verifier_row() -> verifier::VerifiedCluster {
@@ -287,13 +312,13 @@ pub async fn run_engine<C: ChatClient>(
         lanes::LANES.len(),
         verifier_minimum_weighted,
     );
-    let pool: Option<std::sync::Arc<r#loop::FinderPool>> = (pool_cap > 0).then(|| {
-        std::sync::Arc::new(r#loop::FinderPool::new(
-            pool_cap,
-            effective_wall,
-            lanes::LANES.len(),
-        ))
-    });
+    let pool: Option<std::sync::Arc<r#loop::FinderPool>> =
+        (pool_cap > 0 || usd_ceiling_micro.is_some()).then(|| {
+            std::sync::Arc::new(
+                r#loop::FinderPool::new(pool_cap, effective_wall, lanes::LANES.len())
+                    .with_usd_ceiling(usd_ceiling_micro),
+            )
+        });
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(lanes::LANES.len()));
     // One run-owned tool executor + execution semaphore per run,
     // from a single tools clone; lanes draw execution permits per
@@ -736,6 +761,9 @@ pub async fn run_engine<C: ChatClient>(
                 },
                 stage_before: finder_only_tokens,
                 leg_weights,
+                usd_ceiling_micro,
+                usd_spent_before_micro: finder_usd.micro_usd,
+                verifier_rates: verifier_rates.cloned(),
             },
         )
         .await?;
@@ -758,12 +786,12 @@ pub async fn run_engine<C: ChatClient>(
     }
 
     // Gate + apply per cluster; drops omit the row. Gate inputs join
-    // the finder capture by representative id.
+    // the finder capture by representative identity.
     let mut decisions: Vec<GateDecision> = Vec::with_capacity(clusters.len());
     let mut findings: Vec<FindingV3> = Vec::new();
     for (cluster, (pre, verified)) in clusters.iter().zip(pres.iter().zip(verified_all.iter())) {
         let rep = &cluster.representative;
-        let joined = outcome.captures.iter().find(|c| c.finding.id == rep.id);
+        let joined = join_representative_capture(&outcome.captures, rep);
         let finder_confidence = joined.map_or_else(
             || rep.finder_confidence.unwrap_or(rep.confidence),
             |c| c.finder_confidence,

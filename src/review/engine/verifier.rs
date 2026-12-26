@@ -59,6 +59,18 @@ pub struct VerifierInputs<'a> {
     pub stage_before: u64,
     /// Leg weights for verifier-stage counting ratios.
     pub leg_weights: super::r#loop::LegWeights,
+    /// Run-wide USD ceiling in micro-USD (`None` falls back to
+    /// `voice_cfg`'s configured ceiling, if any). Once judged
+    /// spend reaches it, remaining clusters publish unsent
+    /// `BudgetExhausted` rows and repairs are suppressed.
+    pub usd_ceiling_micro: Option<u64>,
+    /// Judged micro-USD already spent before this stage/cluster
+    /// (seeded from finder spend by `run_engine`, updated per
+    /// cluster by `verify_clusters`).
+    pub usd_spent_before_micro: u64,
+    /// Pricing card for the verifier model (`None` falls back to
+    /// `voice_cfg`'s resolved card for the verifier model).
+    pub verifier_rates: Option<crate::infra::config::UsdRates>,
 }
 
 impl std::fmt::Debug for VerifierInputs<'_> {
@@ -69,6 +81,8 @@ impl std::fmt::Debug for VerifierInputs<'_> {
             .field("deadline", &self.deadline)
             .field("token_cap", &self.token_cap)
             .field("stage_before", &self.stage_before)
+            .field("usd_ceiling_micro", &self.usd_ceiling_micro)
+            .field("usd_spent_before_micro", &self.usd_spent_before_micro)
             .finish_non_exhaustive()
     }
 }
@@ -455,6 +469,32 @@ pub async fn verify_cluster<C: ChatClient>(
                     span_read,
                 ));
             }
+            let effective_usd_ceiling = inputs
+                .usd_ceiling_micro
+                .or_else(|| crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg));
+            let effective_rates = inputs.verifier_rates.as_ref().or_else(|| {
+                crate::infra::config::review_usd_rates(inputs.voice_cfg)
+                    .and_then(|rates| rates.get(model))
+            });
+            let cluster_usd_micro: u64 = usage
+                .iter()
+                .map(|u| super::usd::judge_response(u.as_ref(), effective_rates).0)
+                .fold(0u64, u64::saturating_add);
+            let total_usd_micro = inputs
+                .usd_spent_before_micro
+                .saturating_add(cluster_usd_micro);
+            if effective_usd_ceiling
+                .is_some_and(|ceiling| total_usd_micro > 0 && total_usd_micro >= ceiling)
+            {
+                return Ok(error_row(
+                    GateErrorClass::BudgetExhausted,
+                    1,
+                    sends,
+                    usage,
+                    model_reported,
+                    span_read,
+                ));
+            }
             if deadline_expired(inputs) {
                 return Ok(error_row(
                     GateErrorClass::BudgetExhausted,
@@ -551,9 +591,10 @@ pub async fn verify_cluster<C: ChatClient>(
     })
 }
 
-/// Verify clusters sequentially, re-checking the deadline at the
-/// loop top. At the stage cap, remaining clusters publish
-/// `budget_row()` unsent; a terminal error discards partials.
+/// Verify clusters sequentially, re-checking the deadline,
+/// token cap, and USD ceiling at the loop top. At any cap,
+/// remaining clusters publish `budget_row()` unsent; a
+/// terminal error discards partials.
 pub async fn verify_clusters<C: ChatClient>(
     client: &C,
     model: &str,
@@ -564,8 +605,21 @@ pub async fn verify_clusters<C: ChatClient>(
 ) -> CaduceusResult<Vec<VerifiedCluster>> {
     let mut out = Vec::with_capacity(reps.len());
     let mut verifier_tokens: u64 = inputs.stage_before;
+    let mut verifier_usd_micro: u64 = inputs.usd_spent_before_micro;
+    let effective_usd_ceiling = inputs
+        .usd_ceiling_micro
+        .or_else(|| crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg));
+    let effective_rates = inputs.verifier_rates.as_ref().or_else(|| {
+        crate::infra::config::review_usd_rates(inputs.voice_cfg).and_then(|rates| rates.get(model))
+    });
     for rep in reps {
         if inputs.token_cap > 0 && verifier_tokens >= inputs.token_cap && verifier_tokens > 0 {
+            out.push(budget_row());
+            continue;
+        }
+        if effective_usd_ceiling
+            .is_some_and(|ceiling| verifier_usd_micro > 0 && verifier_usd_micro >= ceiling)
+        {
             out.push(budget_row());
             continue;
         }
@@ -575,6 +629,7 @@ pub async fn verify_clusters<C: ChatClient>(
         }
         let mut per_cluster = inputs.clone();
         per_cluster.stage_before = verifier_tokens;
+        per_cluster.usd_spent_before_micro = verifier_usd_micro;
         let row = verify_cluster(client, model, rep, prep, tools, &per_cluster).await?;
         verifier_tokens = row
             .usage
@@ -588,6 +643,10 @@ pub async fn verify_clusters<C: ChatClient>(
                 )
             })
             .fold(verifier_tokens, u64::saturating_add);
+        for u in &row.usage {
+            let (micro, _, _) = super::usd::judge_response(u.as_ref(), effective_rates);
+            verifier_usd_micro = verifier_usd_micro.saturating_add(micro);
+        }
         out.push(row);
     }
     Ok(out)

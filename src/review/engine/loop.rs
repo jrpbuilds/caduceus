@@ -541,6 +541,8 @@ pub struct FinderPool {
     spent: AtomicU64,
     floor_per_lane: u64,
     floor_held: Vec<AtomicBool>,
+    usd_ceiling_micro: Option<u64>,
+    usd_spent_micro: AtomicU64,
 }
 
 impl FinderPool {
@@ -561,7 +563,14 @@ impl FinderPool {
             spent: AtomicU64::new(0),
             floor_per_lane: (wall / 4).min(cap_share),
             floor_held: (0..lanes).map(|_| AtomicBool::new(false)).collect(),
+            usd_ceiling_micro: None,
+            usd_spent_micro: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_usd_ceiling(mut self, ceiling_micro: Option<u64>) -> Self {
+        self.usd_ceiling_micro = ceiling_micro;
+        self
     }
 
     pub fn cap(&self) -> u64 {
@@ -570,6 +579,36 @@ impl FinderPool {
 
     pub fn spent(&self) -> u64 {
         self.spent.load(Ordering::Relaxed)
+    }
+
+    pub fn spent_usd(&self) -> u64 {
+        self.usd_spent_micro.load(Ordering::Relaxed)
+    }
+
+    pub fn add_spent_usd(&self, micro_usd: u64) {
+        if micro_usd == 0 {
+            return;
+        }
+        let mut current = self.usd_spent_micro.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(micro_usd);
+            match self.usd_spent_micro.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub fn usd_ceiling_exhausted(&self) -> bool {
+        self.usd_ceiling_micro.is_some_and(|ceiling| {
+            let spent = self.spent_usd();
+            spent > 0 && spent >= ceiling
+        })
     }
 
     /// Feed one response's countable tokens into the shared
@@ -653,7 +692,7 @@ impl FinderPool {
     /// round 0 (overshoot past the line is bounded by one
     /// in-flight plus one forced-final response per lane).
     pub fn drained_for(&self, lane: usize) -> bool {
-        self.borrowable_for(lane) == 0
+        self.cap > 0 && self.borrowable_for(lane) == 0
     }
 }
 
@@ -1590,6 +1629,11 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
     let mut usage_responses: Vec<Option<TokenUsage>> = Vec::new();
     let mut model_used = model.to_string();
     let mut executed_calls: u32 = 0;
+    // Call-budget count shared across batched and serial dispatch:
+    // counts every served call (leaders, single-flight duplicates,
+    // inline errors, deadline-unfinished) so `tool_batching` cannot
+    // bypass `budgets.max_calls`.
+    let mut budgeted_calls: usize = 0;
     let mut tool_bytes: usize = 0;
     let mut exhausted_reason: Option<String> = None;
     let mut repair_used = false;
@@ -1621,11 +1665,16 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
     let mut stagnation_streak: u32 = 0;
     let mut prev_snapshot: usize = 0;
     let mut finder_tokens: u64 = 0;
+    let usd_ceiling_micro = crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg);
+    let finder_rates =
+        crate::infra::config::review_usd_rates(inputs.voice_cfg).and_then(|rates| rates.get(model));
+    let mut finder_usd_micro: u64 = 0;
     // L4 S4 (CAD-118) salvage accumulator: candidates a
     // tool round already emitted (harvested below), ridden
-    // out on the LaneFailure if this lane later dies, so
-    // emitted evidence does not die with the lane. Empty
-    // on every Ok return — the live captures supersede.
+    // out on LaneFailure and on degraded forced-final Ok
+    // returns so emitted evidence is not discarded. Live
+    // captures supersede on clean or decoded forced-final
+    // returns.
     let mut salvage_captures: Vec<CandidateCapture> = Vec::new();
     let mut salvage_drops: Vec<CapturedDrop> = Vec::new();
     let mut salvage_suspects: u32 = 0;
@@ -1697,6 +1746,18 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                 break_reason = LoopBreakReason::Pool;
                 break;
             }
+        }
+        if usd_ceiling_micro
+            .is_some_and(|ceiling| finder_usd_micro > 0 && finder_usd_micro >= ceiling)
+        {
+            exhausted_reason = Some("USD budget exhausted".to_string());
+            break_reason = LoopBreakReason::Tokens;
+            break;
+        }
+        if pool.is_some_and(FinderPool::usd_ceiling_exhausted) {
+            exhausted_reason = Some("shared review USD ceiling reached".to_string());
+            break_reason = LoopBreakReason::Pool;
+            break;
         }
         if budgets.max_tokens > 0 {
             if !token_nudged_80 && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 80 {
@@ -1911,6 +1972,11 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
             finder_tokens = finder_tokens.saturating_add(counted);
             if let Some(pool) = pool {
                 pool.add_spent(counted);
+            }
+            let (judged_micro, _, _) = super::usd::judge_response(Some(usage), finder_rates);
+            finder_usd_micro = finder_usd_micro.saturating_add(judged_micro);
+            if let Some(pool) = pool {
+                pool.add_spent_usd(judged_micro);
             }
         }
         // A model refusal is deterministic for this prompt: it
@@ -2147,17 +2213,17 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                         .filter(Value::is_object)
                 })
                 .collect();
-            let executed_at_reply = executed_calls as usize;
+            let budgeted_at_reply = budgeted_calls;
             // Counts every gate Proceed this reply: launched
-            // leaders and inline resolutions alike (duplicates
-            // share their leader's counted launch).
+            // leaders, single-flight duplicates, and inline
+            // resolutions alike, matching serial `max_calls`.
             let mut counted_calls: usize = 0;
             let mut freeze_reason: Option<FreezeKind> = None;
             let mut gate = |_idx: usize| -> LaunchGate {
                 if cancelled(inputs) {
                     return LaunchGate::Abort;
                 }
-                if executed_at_reply + counted_calls >= budgets.max_calls {
+                if budgeted_at_reply + counted_calls >= budgets.max_calls {
                     freeze_reason = Some(FreezeKind::Calls);
                     return LaunchGate::Freeze(FreezeKind::Calls);
                 }
@@ -2284,6 +2350,7 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                         );
                     }
                 }
+                budgeted_calls = budgeted_calls.saturating_add(1);
                 let tool_bytes_hit = {
                     let mut state = ServeState {
                         evidence: &mut evidence,
@@ -2327,7 +2394,7 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                         salvage_suspects,
                     ));
                 }
-                if executed_calls as usize >= budgets.max_calls {
+                if budgeted_calls >= budgets.max_calls {
                     exhausted_reason = Some("tool-call budget exhausted".to_string());
                     break_reason = LoopBreakReason::Calls;
                     taps.stubbed_calls +=
@@ -2371,6 +2438,7 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                     }
                     None => Err(invalid_args(call, "arguments are not a JSON object")),
                 };
+                budgeted_calls = budgeted_calls.saturating_add(1);
                 let tool_bytes_hit = {
                     let mut state = ServeState {
                         evidence: &mut evidence,
@@ -2595,13 +2663,13 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
     }
     if past_deadline(&budgets) {
         return Ok(FinderOutcome {
-            captures: Vec::new(),
-            drops: Vec::new(),
+            captures: salvage_captures,
+            drops: salvage_drops,
             usage_responses,
             model_used,
             tool_calls: executed_calls,
             degraded: Some(reason.clone()),
-            suspect_decode_failures: 0,
+            suspect_decode_failures: salvage_suspects,
             loop_stats: Some(taps.finish(
                 &evidence,
                 &pair_seen,
@@ -2699,15 +2767,15 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
             None => String::new(),
         };
         return Ok(FinderOutcome {
-            captures: Vec::new(),
-            drops: Vec::new(),
+            captures: salvage_captures,
+            drops: salvage_drops,
             usage_responses,
             model_used,
             tool_calls: executed_calls,
             degraded: Some(format!(
                 "{reason}; final synthesis call failed{cause_suffix}"
             )),
-            suspect_decode_failures: 0,
+            suspect_decode_failures: salvage_suspects,
             loop_stats: Some(taps.finish(
                 &evidence,
                 &pair_seen,
@@ -2750,6 +2818,8 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
                 inputs.leg_weights.finder_read_milli,
                 inputs.leg_weights.finder_write_milli,
             ));
+            let (judged_micro, _, _) = super::usd::judge_response(Some(usage), finder_rates);
+            pool.add_spent_usd(judged_micro);
         }
     }
     if let Some(error) = final_response.refusal_error(inputs.secret.as_deref()) {
@@ -2757,13 +2827,13 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
         // (spec M3): the review publishes incomplete with the
         // refusal reason named, never a silent empty result.
         return Ok(FinderOutcome {
-            captures: Vec::new(),
-            drops: Vec::new(),
+            captures: salvage_captures,
+            drops: salvage_drops,
             usage_responses,
             model_used,
             tool_calls: executed_calls,
             degraded: Some(format!("{reason}; final synthesis refused: {error}")),
-            suspect_decode_failures: 0,
+            suspect_decode_failures: salvage_suspects,
             loop_stats: Some(taps.finish(
                 &evidence,
                 &pair_seen,
@@ -2834,13 +2904,13 @@ pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>
             })
         }
         Err(_) => Ok(FinderOutcome {
-            captures: Vec::new(),
-            drops: Vec::new(),
+            captures: salvage_captures,
+            drops: salvage_drops,
             usage_responses,
             model_used,
             tool_calls: executed_calls,
             degraded: Some(format!("{reason}; final synthesis could not be decoded")),
-            suspect_decode_failures: 0,
+            suspect_decode_failures: salvage_suspects,
             loop_stats: Some(taps.finish(
                 &evidence,
                 &pair_seen,
