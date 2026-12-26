@@ -1217,6 +1217,46 @@ where
     deserializer.deserialize_option(PresenceVisitor)
 }
 
+/// Presence-preserving deserializer for `github_app:`: an omitted key
+/// stays `None`, while an explicitly present key — including a bare
+/// `github_app:` whose YAML value is null — maps to `Some` of the
+/// default block so `from_raw` can reject it instead of falling
+/// through to the PAT chain.
+fn de_presence_github_app<'de, D>(deserializer: D) -> Result<Option<RawGitHubAppConfig>, D::Error>
+where
+    D: serde::de::Deserializer<'de>,
+{
+    struct PresenceVisitor;
+    impl<'de> serde::de::Visitor<'de> for PresenceVisitor {
+        type Value = Option<RawGitHubAppConfig>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional github_app block that records key presence")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(RawGitHubAppConfig::default()))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Some(RawGitHubAppConfig::default()))
+        }
+        fn visit_some<D2: serde::de::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            RawGitHubAppConfig::deserialize(deserializer).map(Some)
+        }
+    }
+    deserializer.deserialize_option(PresenceVisitor)
+}
+
+/// Whether `days` can be subtracted from a `chrono` instant without
+/// wrapping or overflowing. Used at the config/CLI GC boundary.
+pub fn worktree_gc_days_supported(days: u64) -> bool {
+    i64::try_from(days)
+        .ok()
+        .and_then(chrono::Duration::try_days)
+        .is_some()
+}
+
 /// Loose deserialisation layer used to read the YAML before the source
 /// path is known. All fields are optional here so the daemon can fill
 /// in defaults after the load context is available. Conversion to
@@ -1285,12 +1325,16 @@ pub struct RawConfig {
     #[serde(default, deserialize_with = "de_presence_option")]
     pub worker_env_allowlist: Option<Option<Vec<String>>>,
     /// Deleted YAML token rung (S3.2b): retained only so a
-    /// config still carrying a token value fails load in `from_raw`
+    /// config still carrying the key fails load in `from_raw`
     /// with the migration message — `deny_unknown_fields`
-    /// would otherwise surface a generic serde error. The
-    /// value is never read as a credential.
-    pub github_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// would otherwise surface a generic serde error. Presence
+    /// includes null and empty values; the value is never read
+    /// as a credential.
+    #[serde(default, deserialize_with = "de_presence_option")]
+    pub github_token: Option<Option<String>>,
+    /// Presence-preserving: a bare `github_app:` (YAML null) is
+    /// present and fails validation instead of disabling App auth.
+    #[serde(default, deserialize_with = "de_presence_github_app")]
     pub github_app: Option<RawGitHubAppConfig>,
     /// P6-2 intercept carriers (never resolved); see `archive_on_retry`.
     #[serde(default, deserialize_with = "de_presence_option")]
@@ -1535,11 +1579,7 @@ impl Config {
     pub fn from_raw(raw: RawConfig, ctx: &LoadContext) -> CaduceusResult<Self> {
         let mut errors: Vec<String> = Vec::new();
 
-        if raw
-            .github_token
-            .as_deref()
-            .is_some_and(|token| !token.trim().is_empty())
-        {
+        if raw.github_token.is_some() {
             errors.push(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE.to_string());
         }
 
@@ -1742,6 +1782,8 @@ impl Config {
             .unwrap_or(DEFAULT_WORKTREE_GC_OLDER_THAN_DAYS);
         if worktree_gc_older_than_days == 0 {
             errors.push("worktree_gc_older_than_days must be > 0".to_string());
+        } else if !worktree_gc_days_supported(worktree_gc_older_than_days) {
+            errors.push("worktree_gc_older_than_days is outside the supported range".to_string());
         }
         let worktree_gc_disabled = raw
             .worktree_gc_disabled
@@ -1760,6 +1802,7 @@ impl Config {
         }
 
         let feedback_author_allowlist = raw.feedback_author_allowlist.unwrap_or_default();
+        validate_feedback_author_allowlist(&feedback_author_allowlist, &mut errors);
 
         let comment_forbidden_strings = raw.comment_forbidden_strings.unwrap_or_default();
 
@@ -1978,6 +2021,7 @@ impl Config {
             // manufacturer-list decimal $/Mtok strings parsed
             // exactly to integer nano-USD/Mtok.
             let usd_ceiling_set = raw_ar.usd_ceiling.is_some();
+            let show_spend = raw_ar.show_spend.unwrap_or(false);
             let usd_ceiling_micro = match raw_ar.usd_ceiling {
                 None => None,
                 Some(value) if !value.is_finite() || value <= 0.0 => {
@@ -1995,7 +2039,8 @@ impl Config {
                     }
                 }
             };
-            let usd_rates = resolve_usd_rates(raw_ar.usd_rates, usd_ceiling_set, &mut errors);
+            let usd_rates =
+                resolve_usd_rates(raw_ar.usd_rates, usd_ceiling_set || show_spend, &mut errors);
             ReviewConfig {
                 instruction: raw_ar.instruction.unwrap_or_default(),
                 draft_pull_requests: raw_ar.draft_pull_requests.unwrap_or(false),
@@ -2011,7 +2056,7 @@ impl Config {
                 cancel_if_merged: raw_ar.cancel_if_merged.unwrap_or(DEFAULT_CANCEL_IF_MERGED),
                 // Default OFF — keep spend figures out of public
                 // comment text (logs/capture retain them).
-                show_spend: raw_ar.show_spend.unwrap_or(false),
+                show_spend,
                 tool_batching: raw_ar.tool_batching.unwrap_or(false),
                 // Default OFF — #755 coverage posture soaks
                 // behind the #825 gate before any rollout.
@@ -2119,12 +2164,12 @@ impl Config {
         let dry_run = raw.dry_run.unwrap_or(false);
 
         // Scheduler dispatch bounds. `worker_parallelism` caps
-        // in-flight workers; `max_issues_per_tick` defaults to a
-        // bounded multiple so a single cron tick never drains an
-        // unbounded queue. Explicit `0` opts back into
-        // the unbounded drain-the-queue behavior — never the
-        // default.
+        // in-flight workers; `0` would build an empty semaphore
+        // and stall every admission, so it is rejected at load.
         let worker_parallelism = raw.worker_parallelism.unwrap_or(DEFAULT_WORKER_PARALLELISM);
+        if worker_parallelism == 0 {
+            errors.push("worker_parallelism must be > 0".to_string());
+        }
         // Per-repo concurrency cap (#578). Default 1 = today's
         // one-worker-per-repo behaviour. Unlike the tick-budget
         // zeros below, `0` has no unbounded meaning here (a repo
@@ -2154,6 +2199,8 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_CIRCUIT_BACKOFF_SECONDS.to_vec());
         if circuit_backoff_seconds.is_empty() {
             errors.push("circuit_backoff_seconds must not be empty".to_string());
+        } else if circuit_backoff_seconds.contains(&0) {
+            errors.push("circuit_backoff_seconds entries must be > 0".to_string());
         }
         let circuit_open_interval_seconds = raw
             .circuit_open_interval_seconds
@@ -2364,6 +2411,37 @@ impl Config {
             }
         }
 
+        let scheduler_lease_ttl_seconds = raw
+            .scheduler_lease_ttl_seconds
+            .unwrap_or(DEFAULT_SCHEDULER_LEASE_TTL_SECONDS);
+        if scheduler_lease_ttl_seconds == 0 {
+            errors.push("scheduler_lease_ttl_seconds must be > 0".to_string());
+        }
+        let worker_lease_ttl_seconds = raw
+            .worker_lease_ttl_seconds
+            .unwrap_or(DEFAULT_WORKER_LEASE_TTL_SECONDS);
+        if worker_lease_ttl_seconds == 0 {
+            errors.push("worker_lease_ttl_seconds must be > 0".to_string());
+        }
+        let scheduler_transaction_budget_ms = raw
+            .scheduler_transaction_budget_ms
+            .unwrap_or(DEFAULT_SCHEDULER_TRANSACTION_BUDGET_MS);
+        if scheduler_transaction_budget_ms == 0 {
+            errors.push("scheduler_transaction_budget_ms must be > 0".to_string());
+        }
+        let drain_timeout_seconds = raw
+            .drain_timeout_seconds
+            .unwrap_or(DEFAULT_DRAIN_TIMEOUT_SECONDS);
+        if drain_timeout_seconds == 0 {
+            errors.push("drain_timeout_seconds must be > 0".to_string());
+        }
+        let backpressure_budget_ms = raw
+            .backpressure_budget_ms
+            .unwrap_or(DEFAULT_BACKPRESSURE_BUDGET_MS);
+        if backpressure_budget_ms == 0 {
+            errors.push("backpressure_budget_ms must be > 0".to_string());
+        }
+
         if !errors.is_empty() {
             return Err(CaduceusError::Config(errors.join("; ")));
         }
@@ -2430,21 +2508,11 @@ impl Config {
             per_repo_parallelism,
             max_reviews_per_tick,
             discovery_max_pages,
-            scheduler_lease_ttl_seconds: raw
-                .scheduler_lease_ttl_seconds
-                .unwrap_or(DEFAULT_SCHEDULER_LEASE_TTL_SECONDS),
-            worker_lease_ttl_seconds: raw
-                .worker_lease_ttl_seconds
-                .unwrap_or(DEFAULT_WORKER_LEASE_TTL_SECONDS),
-            scheduler_transaction_budget_ms: raw
-                .scheduler_transaction_budget_ms
-                .unwrap_or(DEFAULT_SCHEDULER_TRANSACTION_BUDGET_MS),
-            drain_timeout_seconds: raw
-                .drain_timeout_seconds
-                .unwrap_or(DEFAULT_DRAIN_TIMEOUT_SECONDS),
-            backpressure_budget_ms: raw
-                .backpressure_budget_ms
-                .unwrap_or(DEFAULT_BACKPRESSURE_BUDGET_MS),
+            scheduler_lease_ttl_seconds,
+            worker_lease_ttl_seconds,
+            scheduler_transaction_budget_ms,
+            drain_timeout_seconds,
+            backpressure_budget_ms,
 
             circuit_failure_threshold,
             circuit_backoff_seconds,
@@ -3005,7 +3073,7 @@ fn parse_usd_rate_nano(raw: &str) -> Option<u64> {
 
 /// Resolve one raw rate field at `path`: malformed decimals are
 /// always a load error; absence is an error only when
-/// `required` (the caller applies the ceiling-set rule for
+/// `required` (the caller applies the spend/ceiling rule for
 /// `cache_read`).
 fn usd_rate_required(
     path: &str,
@@ -3033,12 +3101,12 @@ fn usd_rate_required(
 
 /// Resolve the raw `usd_rates` map into standard-rate cards.
 /// `input`/`output` are always required per entry; `cache_read`
-/// is required while a ceiling is set (the discount is too
-/// large to guess silently in either direction); `cache_write`
+/// is required while a ceiling is set or spend is displayed
+/// (cached input must never silently price at $0); `cache_write`
 /// and `reasoning` stay optional with pricing-time defaults.
 fn resolve_usd_rates(
     raw: Option<std::collections::BTreeMap<String, RawUsdRates>>,
-    ceiling_set: bool,
+    cache_read_required: bool,
     errors: &mut Vec<String>,
 ) -> std::collections::BTreeMap<String, UsdRates> {
     let mut resolved = std::collections::BTreeMap::new();
@@ -3059,7 +3127,7 @@ fn resolve_usd_rates(
         let cache_read_nano = usd_rate_required(
             &format!("{base}.cache_read"),
             entry.cache_read.as_ref(),
-            ceiling_set,
+            cache_read_required,
             errors,
         )
         .unwrap_or(0);
@@ -3327,20 +3395,22 @@ fn resolve_sandbox_resources(
     errors: &mut Vec<String>,
 ) -> SandboxResources {
     let cpus = raw.cpus.unwrap_or(2.0);
-    if !cpus.is_finite() || cpus < 0.25 {
+    if !cpus.is_finite() || !(0.25..=256.0).contains(&cpus) {
         errors.push(format!(
-            "sandbox.resources.cpus must be >= 0.25, got {cpus}"
+            "sandbox.resources.cpus must be >= 0.25 and <= 256, got {cpus}"
         ));
     }
     let memory_mb = raw.memory_mb.unwrap_or(2048);
-    if memory_mb < 64 {
+    if !(64..=1_048_576).contains(&memory_mb) {
         errors.push(format!(
-            "sandbox.resources.memory_mb must be >= 64, got {memory_mb}"
+            "sandbox.resources.memory_mb must be >= 64 and <= 1048576, got {memory_mb}"
         ));
     }
     let pids = raw.pids.unwrap_or(256);
-    if pids < 16 {
-        errors.push(format!("sandbox.resources.pids must be >= 16, got {pids}"));
+    if !(16..=1_048_576).contains(&pids) {
+        errors.push(format!(
+            "sandbox.resources.pids must be >= 16 and <= 1048576, got {pids}"
+        ));
     }
     // tmpfs_mb / shm_mb floors: zero would let the engine apply its
     // DEFAULT tmpfs size (`--tmpfs /tmp:size=0m` — Docker treats a
@@ -3348,15 +3418,15 @@ fn resolve_sandbox_resources(
     // bounded-tmpfs baseline. Negatives are impossible
     // (serde type error at parse time).
     let tmpfs_mb = raw.tmpfs_mb.unwrap_or(256);
-    if tmpfs_mb < 1 {
+    if !(1..=1_048_576).contains(&tmpfs_mb) {
         errors.push(format!(
-            "sandbox.resources.tmpfs_mb must be >= 1, got {tmpfs_mb}"
+            "sandbox.resources.tmpfs_mb must be >= 1 and <= 1048576, got {tmpfs_mb}"
         ));
     }
     let shm_mb = raw.shm_mb.unwrap_or(64);
-    if shm_mb < 1 {
+    if !(1..=1_048_576).contains(&shm_mb) {
         errors.push(format!(
-            "sandbox.resources.shm_mb must be >= 1, got {shm_mb}"
+            "sandbox.resources.shm_mb must be >= 1 and <= 1048576, got {shm_mb}"
         ));
     }
     SandboxResources {

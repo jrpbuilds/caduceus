@@ -59,10 +59,9 @@ fn write(path: &std::path::Path, body: &str) {
     std::fs::write(path, body).expect("write config");
 }
 
-fn minimal_null_yaml() -> String {
+fn minimal_yaml() -> String {
     String::from(
         r#"
-github_token: null
 sandbox:
   image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 "#,
@@ -74,7 +73,7 @@ sandbox:
 fn config_load_resolves_env_token() {
     let root = tempdir("env-token");
     let path = root.join("config.yaml");
-    write(&path, &minimal_null_yaml());
+    write(&path, &minimal_yaml());
 
     let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "env-token-value")]);
     let runner = StubGh { output: Err(()) };
@@ -127,10 +126,9 @@ sandbox:
 
 #[test]
 #[serial]
-fn config_load_ignores_empty_yaml_github_token() {
-    // Parity with the deleted rung: an empty YAML value
-    // carried no credential and fell through pre-deletion,
-    // so it still loads (resolving from the environment).
+fn config_load_rejects_empty_yaml_github_token() {
+    // Presence of the removed key hard-fails, including empty
+    // and null values, matching `doctor --config-check`.
     let root = tempdir("yaml-empty");
     let path = root.join("config.yaml");
     write(
@@ -144,9 +142,38 @@ sandbox:
 
     let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "env-token-value")]);
     let runner = StubGh { output: Err(()) };
-    let cfg = Config::load_from_with_env(&path, &env, &runner)
-        .expect("empty YAML token value must not fail load");
-    assert_eq!(cfg.github_token.as_deref(), Some("env-token-value"));
+    let err = Config::load_from_with_env(&path, &env, &runner)
+        .expect_err("empty YAML token key must fail load");
+    let display = format!("{err}");
+    assert!(
+        display.contains(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE),
+        "expected the migration message, got: {display}"
+    );
+}
+
+#[test]
+#[serial]
+fn config_load_rejects_null_yaml_github_token() {
+    let root = tempdir("yaml-null");
+    let path = root.join("config.yaml");
+    write(
+        &path,
+        r#"
+github_token: null
+sandbox:
+  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+"#,
+    );
+
+    let env = MapEnv::with(&[("CADUCEUS_GITHUB_TOKEN", "env-token-value")]);
+    let runner = StubGh { output: Err(()) };
+    let err = Config::load_from_with_env(&path, &env, &runner)
+        .expect_err("null YAML token key must fail load");
+    let display = format!("{err}");
+    assert!(
+        display.contains(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE),
+        "expected the migration message, got: {display}"
+    );
 }
 
 #[test]
@@ -154,7 +181,7 @@ sandbox:
 fn config_load_resolves_gh_cli_fallback() {
     let root = tempdir("gh-fallback");
     let path = root.join("config.yaml");
-    write(&path, &minimal_null_yaml());
+    write(&path, &minimal_yaml());
 
     let env = MapEnv::default();
     let runner = StubGh {
@@ -173,7 +200,7 @@ fn config_load_resolves_gh_cli_fallback() {
 fn config_load_strict_error_when_all_sources_empty() {
     let root = tempdir("strict-error");
     let path = root.join("config.yaml");
-    write(&path, &minimal_null_yaml());
+    write(&path, &minimal_yaml());
 
     let env = MapEnv::default();
     let runner = StubGh { output: Err(()) };

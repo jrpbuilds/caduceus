@@ -22,13 +22,15 @@ something about — is:
   input/output envelope (`CADUCEUS_INPUT_PATH`,
   `CADUCEUS_RESULT_PATH`, `CADUCEUS_REPO_PATH`,
   `CADUCEUS_SANDBOX_*`) and the exit-code semantics.
-- **The state format.** `state.json` / `state_meta.json`
-  and the SQLite schema. The daemon validates both at open
-  and refuses to run against an unknown schema.
-- **The default `comment_forbidden_strings`.** The
-  public-voice rule's default list is part of the surface;
-  changing what the daemon refuses to say by default is a
-  breaking change.
+- **The state format.** JSON review store files
+  (`review_queue.json`, `review_state.json`,
+  `review_history.json`, `review_ci_rejections.json`,
+  `state_meta.json`) and the SQLite schema. The daemon
+  validates both at open and refuses to run against an
+  unknown schema.
+- **`comment_forbidden_strings`.** The public-voice reject
+  list is part of the surface; the shipped default is empty
+  (`[]`). Changing the key's meaning is a breaking change.
 
 A breaking change is any change to the surface above that
 could make an existing installation behave differently

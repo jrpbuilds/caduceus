@@ -104,7 +104,7 @@ Bare `caduceus` prints help and exits `0`. Full flags and exit codes: [docs/cli.
 | `caduceus review [list\|show\|reset\|reprocess\|remove]` | Inspect or recover review entries |
 | `caduceus logs [--lines N] [--follow]` | Tail the daemon log file |
 | `caduceus migrate-state --to-sqlite` | Move JSON state (default) to SQLite |
-| `caduceus worktree-gc [--dry-run]` | Sweep stale worktrees (default `--older-than-days 30`) |
+| `caduceus worktree-gc [--dry-run]` | Sweep stale worktrees (config GC age) |
 
 Never hand-edit daemon state, claim files, or transcripts; use the CLI and
 [docs/recovery.md](docs/recovery.md). Outgoing PR comments and Check Runs pass through the
