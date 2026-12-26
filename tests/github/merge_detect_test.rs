@@ -147,6 +147,42 @@ async fn conditional_304_replay_preserves_closed_unmerged_state() {
 }
 
 #[tokio::test]
+async fn unknown_merge_state_fails_closed() {
+    let gh = MockGitHub::start().await;
+    gh.mount(
+        "GET",
+        PR_PATH,
+        serde_json::json!({"merged": false, "state": "mystery"}),
+    )
+    .await;
+    let client = mock_client(&gh);
+    let err = poll_pr_merge_status(&client, OWNER, REPO, PR_NUMBER)
+        .await
+        .expect_err("unrecognised state must not default to StillOpen");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("unrecognised PR merge payload"),
+        "expected fail-closed merge error: {text}"
+    );
+}
+
+#[tokio::test]
+async fn missing_merge_fields_fail_closed() {
+    let gh = MockGitHub::start().await;
+    gh.mount("GET", PR_PATH, serde_json::json!({"title": "no state"}))
+        .await;
+    let client = mock_client(&gh);
+    let err = poll_pr_merge_status(&client, OWNER, REPO, PR_NUMBER)
+        .await
+        .expect_err("missing merged/state must not default to StillOpen");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("unrecognised PR merge payload"),
+        "expected fail-closed merge error: {text}"
+    );
+}
+
+#[tokio::test]
 async fn watcher_accept_does_not_poison_finalizer_etag_cache() {
     // Two Accept headers → two cache keys on the same Client cache.
     // A watcher poll that caches an open body must not make the

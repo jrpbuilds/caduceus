@@ -808,6 +808,10 @@ name = "rate_limit_test"
 path = "tests/github/rate_limit_test.rs"
 
 [[test]]
+name = "pagination_origin_test"
+path = "tests/github/pagination_origin_test.rs"
+
+[[test]]
 name = "voice_rule_test"
 path = "tests/github/voice_rule_test.rs"
 

@@ -1,14 +1,51 @@
 //! Shared Link-header parsing for GitHub pagination.
+//!
+//! RFC 8288 values are `<URI-reference>` segments. Commas inside
+//! `<...>` are part of the URL, not segment separators. A malformed
+//! segment is skipped so a later `rel="next"` can still be used.
+//! [`parse_next_link`] additionally refuses a next URL whose scheme,
+//! host, or effective port differs from the client's `api_base`.
+
+use url::Url;
+
+use crate::github::client::http_helpers::same_origin;
+use crate::github::Response;
+use crate::infra::error::{CaduceusError, CaduceusResult};
+
+/// Split a Link header on commas that sit outside `<...>`.
+fn link_segments(header: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut in_brackets = false;
+    for (i, ch) in header.char_indices() {
+        match ch {
+            '<' => in_brackets = true,
+            '>' => in_brackets = false,
+            ',' if !in_brackets => {
+                segments.push(header[start..i].trim());
+                start = i + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    segments.push(header[start..].trim());
+    segments
+}
 
 fn url_for_rel(header: &str, rel_name: &str) -> Option<String> {
     let wanted = format!("rel=\"{rel_name}\"");
-    for segment in header.split(',') {
-        let segment = segment.trim();
+    for segment in link_segments(header) {
+        if segment.is_empty() {
+            continue;
+        }
         let mut parts = segment.split(';');
-        let url_part = parts.next()?.trim();
-        let url = url_part
-            .strip_prefix('<')
-            .and_then(|s| s.strip_suffix('>'))?;
+        let Some(url_part) = parts.next() else {
+            continue;
+        };
+        let url_part = url_part.trim();
+        let Some(url) = url_part.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+            continue;
+        };
         for rel in parts {
             if rel.trim() == wanted {
                 return Some(url.to_string());
@@ -32,4 +69,37 @@ pub fn next_url_from_link_header(header: &str) -> Option<String> {
 /// responses).
 pub fn last_url_from_link_header(header: &str) -> Option<String> {
     url_for_rel(header, "last")
+}
+
+/// Parse `Link: rel="next"` and require the URL to share `api_base`'s
+/// scheme, host, and effective port. `Ok(None)` means the last page.
+/// A cross-origin or unparseable next URL is a hard error so the hop
+/// is never fetched.
+pub fn parse_next_link(api_base: &Url, response: &Response) -> CaduceusResult<Option<Url>> {
+    use reqwest::header::LINK;
+    let Some(header) = response.headers.get(LINK).and_then(|h| h.to_str().ok()) else {
+        return Ok(None);
+    };
+    let Some(raw) = next_url_from_link_header(header) else {
+        return Ok(None);
+    };
+    same_origin_next_url(api_base, &raw)
+}
+
+/// Parse *raw* as an absolute URL and refuse it unless it is
+/// same-origin with *api_base*.
+pub fn same_origin_next_url(api_base: &Url, raw: &str) -> CaduceusResult<Option<Url>> {
+    let url = Url::parse(raw).map_err(|err| {
+        CaduceusError::Other(format!(
+            "pagination Link rel=next URL is unparseable: {err}"
+        ))
+    })?;
+    if !same_origin(api_base, &url) {
+        return Err(CaduceusError::Other(format!(
+            "pagination refused cross-origin next URL {}://{}",
+            url.scheme(),
+            url.host_str().unwrap_or("?")
+        )));
+    }
+    Ok(Some(url))
 }

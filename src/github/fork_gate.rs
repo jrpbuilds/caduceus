@@ -67,7 +67,7 @@ impl ForkStatus {
 
 /// Classify a PR row for the fork gate. Pure: no I/O, no
 /// logging, never panics on any wire shape. Evaluation order: head
-/// side, then base side, then exact string comparison.
+/// side, then base side, then case-insensitive full-name comparison.
 pub fn classify_fork(pr: &PullRequestDetail) -> ForkStatus {
     let head_full = pr
         .head
@@ -87,7 +87,7 @@ pub fn classify_fork(pr: &PullRequestDetail) -> ForkStatus {
             head_repo: head_full.to_string(),
         };
     };
-    if head_full == base_full {
+    if head_full.eq_ignore_ascii_case(base_full) {
         ForkStatus::SameRepo
     } else {
         ForkStatus::Fork {

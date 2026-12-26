@@ -18,9 +18,9 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::github::ci_status::is_safe_commit_sha;
-use crate::github::link_header::next_url_from_link_header;
+use crate::github::link_header::parse_next_link;
 use crate::github::poll::MAX_PAGES_PER_ENDPOINT;
-use crate::github::{check_voice_or_error, Client, Response, VoiceChannel, ACCEPT_VALUE};
+use crate::github::{check_voice_or_error, Client, VoiceChannel, ACCEPT_VALUE};
 use crate::infra::config::Config;
 use crate::infra::error::CaduceusError;
 
@@ -370,7 +370,8 @@ pub async fn list_check_runs_for_head(
             ))
         })?;
         collected.extend(page.check_runs);
-        next = parse_next_link(&response);
+        next =
+            parse_next_link(client.base_url(), &response).map_err(CheckClientError::Transport)?;
         if next.is_some() && pages >= MAX_PAGES_PER_ENDPOINT {
             return Err(CheckClientError::Transport(CaduceusError::Other(format!(
                 "check-runs list for {owner}/{repo}@{head_sha} truncated at page cap \
@@ -575,10 +576,4 @@ fn voice_gate(text: &str, cfg: &Config, channel: VoiceChannel) -> Result<(), Che
 fn parse_detail(body: &[u8], context: String) -> Result<CheckRunDetail, CheckClientError> {
     serde_json::from_slice(body)
         .map_err(|err| CheckClientError::MalformedResponse(format!("{context}: JSON parse: {err}")))
-}
-
-fn parse_next_link(response: &Response) -> Option<Url> {
-    use reqwest::header::LINK;
-    let header = response.headers.get(LINK)?.to_str().ok()?;
-    next_url_from_link_header(header).and_then(|raw| Url::parse(&raw).ok())
 }

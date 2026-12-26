@@ -577,7 +577,7 @@ async fn test_scenario_3_two_issues_same_repo_serial() {
 // ---------------------------------------------------------------------------
 // Scenario 4: rate-limit handling and retry.
 //
-// Discovery returns 200 with `X-RateLimit-Remaining: 0`. The
+// Discovery returns 403 with `X-RateLimit-Remaining: 0`. The
 // daemon must observe the exhaustion, persist it in
 // `state_meta.json`, and exit 0 with outcome `RateLimited`.
 // ---------------------------------------------------------------------------
@@ -594,11 +594,11 @@ async fn test_scenario_4_rate_limit_handling_and_retry() {
     Mock::given(method("GET"))
         .and(path("/user/repos"))
         .respond_with(
-            ResponseTemplate::new(200)
+            ResponseTemplate::new(403)
                 .insert_header("X-RateLimit-Remaining", "0")
                 .insert_header("X-RateLimit-Reset", reset_at_unix.to_string())
                 .insert_header("X-RateLimit-Limit", "5000")
-                .set_body_string(r#"[{"full_name":"octocat/Hello-World"}]"#),
+                .set_body_string("API rate limit exceeded"),
         )
         .mount(&server)
         .await;

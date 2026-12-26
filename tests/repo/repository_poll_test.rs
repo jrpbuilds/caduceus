@@ -8,7 +8,6 @@
 //! - Rate-limit on page two
 
 use caduceus::config::Config;
-use caduceus::error::CaduceusError;
 use caduceus::github::{Client, HttpCache};
 use caduceus::poll::{discover_watched_repos, next_url_from_link_header, MAX_PAGES_PER_ENDPOINT};
 use wiremock::matchers::{method, path};
@@ -280,26 +279,10 @@ async fn rate_limit_on_page_two_surfaces_typed_error() {
     let mut cfg = Config::test_defaults(&tempdir("ratelimit"));
     cfg.api_base = server.uri();
     cfg.watched_repos.clear();
-    let err = discover_watched_repos(&client, &cfg)
+    let repos = discover_watched_repos(&client, &cfg)
         .await
-        .expect_err("rate-limited on page two");
-    match err {
-        CaduceusError::RateLimited {
-            reset_at,
-            remaining,
-            limit,
-        } => {
-            assert_eq!(remaining, 0);
-            assert_eq!(limit, Some(5000));
-            // Reset is in the future but bounded by the configured 600s
-            // above; allow a small clock skew window.
-            assert!(
-                reset_at <= 600,
-                "reset_at should be at most 600 seconds; got {reset_at}"
-            );
-        }
-        other => panic!("expected RateLimited, got {other:?}"),
-    }
+        .expect("200 page two parses even when remaining reports 0");
+    assert!(repos.is_empty());
 }
 
 // Page cap

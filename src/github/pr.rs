@@ -16,9 +16,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use url::Url;
 
-use crate::github::link_header::next_url_from_link_header;
+use crate::github::link_header::parse_next_link;
 use crate::github::poll::MAX_PAGES_PER_ENDPOINT;
-use crate::github::{check_voice_or_error, Client, Response, VoiceChannel, ACCEPT_VALUE};
+use crate::github::{check_voice_or_error, Client, VoiceChannel, ACCEPT_VALUE};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
@@ -130,7 +130,7 @@ pub async fn list_pull_requests(
                 ))
             })?;
         collected.extend(wire);
-        next = parse_next_link(&response);
+        next = parse_next_link(client.base_url(), &response)?;
     }
     Ok(collected)
 }
@@ -225,12 +225,4 @@ pub async fn update_pr_comment(
         });
     }
     Ok(())
-}
-
-/// Parse the GitHub Link header and return the URL marked
-/// `rel="next"` if any. Mirrors the poll loop's helper.
-fn parse_next_link(response: &Response) -> Option<Url> {
-    use reqwest::header::LINK;
-    let header = response.headers.get(LINK)?.to_str().ok()?;
-    next_url_from_link_header(header).and_then(|raw| Url::parse(&raw).ok())
 }

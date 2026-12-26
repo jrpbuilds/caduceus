@@ -178,11 +178,11 @@ pub async fn fetch_issue_detail(
 ) -> CaduceusResult<IssueDetail> {
     let issue_path = format!("/repos/{}/{}/issues/{}", key.owner, key.repo, key.number);
     let comments_path = format!(
-        "/repos/{}/{}/issues/{}/comments",
+        "/repos/{}/{}/issues/{}/comments?per_page={COMMENTS_PER_PAGE}",
         key.owner, key.repo, key.number
     );
     let events_path = format!(
-        "/repos/{}/{}/issues/{}/events",
+        "/repos/{}/{}/issues/{}/events?per_page={EVENTS_PER_PAGE}",
         key.owner, key.repo, key.number
     );
 
@@ -282,7 +282,12 @@ async fn fetch_comments(
                 created_at: c.created_at.unwrap_or_else(Utc::now),
             });
         }
-        url = next_page(&response, page as u32 + 1, COMMENTS_PER_PAGE);
+        url = next_page(
+            client.base_url(),
+            &response,
+            page as u32 + 1,
+            COMMENTS_PER_PAGE,
+        )?;
     }
     // Most recent 100 in chronological order: sort ascending by
     // created_at, then take the last 100.
@@ -322,7 +327,12 @@ async fn fetch_events(
                 label_name: e.label.and_then(|l| l.name),
             });
         }
-        url = next_page(&response, page as u32 + 1, EVENTS_PER_PAGE);
+        url = next_page(
+            client.base_url(),
+            &response,
+            page as u32 + 1,
+            EVENTS_PER_PAGE,
+        )?;
     }
     all.sort_by_key(|e| e.created_at);
     if all.len() > MAX_RETAINED_EVENTS {
@@ -376,24 +386,35 @@ fn split_path_query(input: &str) -> (&str, &str) {
     }
 }
 
-fn next_page(response: &Response, next_page_number: u32, per_page: u32) -> Option<Url> {
+fn next_page(
+    api_base: &Url,
+    response: &Response,
+    next_page_number: u32,
+    per_page: u32,
+) -> CaduceusResult<Option<Url>> {
+    use crate::github::link_header::same_origin_next_url;
     use reqwest::header::LINK;
-    let header = response.headers.get(LINK)?.to_str().ok()?;
-    let next_url = next_url_from_link_header(header)?;
+    let Some(header) = response.headers.get(LINK).and_then(|h| h.to_str().ok()) else {
+        return Ok(None);
+    };
+    let Some(next_url) = next_url_from_link_header(header) else {
+        return Ok(None);
+    };
     // Some Link headers don't carry a query; construct a synthetic
     // page=N+1 URL on the same path so the test fixtures don't
     // have to know the page index ahead of time.
-    if next_url.contains("page=") {
-        return Url::parse(&next_url).ok();
-    }
-    let (path, query) = split_path_query(&next_url);
-    let extra = format!("page={next_page_number}&per_page={per_page}");
-    let combined = if query.is_empty() {
-        format!("{path}?{extra}")
+    let raw = if next_url.contains("page=") {
+        next_url
     } else {
-        format!("{path}?{query}&{extra}")
+        let (path, query) = split_path_query(&next_url);
+        let extra = format!("page={next_page_number}&per_page={per_page}");
+        if query.is_empty() {
+            format!("{path}?{extra}")
+        } else {
+            format!("{path}?{query}&{extra}")
+        }
     };
-    Url::parse(&combined).ok()
+    same_origin_next_url(api_base, &raw)
 }
 
 pub(crate) fn validate_owner(owner: &str) -> CaduceusResult<()> {

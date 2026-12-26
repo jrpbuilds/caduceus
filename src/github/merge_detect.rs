@@ -78,30 +78,25 @@ pub async fn poll_pr_merge_status_with_accept(
     let body: serde_json::Value = serde_json::from_slice(&resp.body)
         .map_err(|err| CaduceusError::Other(format!("malformed PR response: {err}")))?;
 
-    let merged = body
-        .get("merged")
-        .and_then(|m| m.as_bool())
-        .unwrap_or(false);
-    let state = body
-        .get("state")
-        .and_then(|s| s.as_str())
-        .unwrap_or("unknown");
+    let merged = body.get("merged").and_then(|m| m.as_bool());
+    let state = body.get("state").and_then(|s| s.as_str());
 
-    if merged {
-        let sha = body
-            .get("merge_commit_sha")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        return Ok(MergeStatus::Merged {
-            merge_commit_sha: sha,
-        });
-    }
-
-    match state {
-        "closed" => Ok(MergeStatus::ClosedWithoutMerge),
-        "open" => Ok(MergeStatus::StillOpen),
-        _ => Ok(MergeStatus::StillOpen), // default to still open for safety
+    match (merged, state) {
+        (Some(true), _) => {
+            let sha = body
+                .get("merge_commit_sha")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(MergeStatus::Merged {
+                merge_commit_sha: sha,
+            })
+        }
+        (Some(false), Some("closed")) => Ok(MergeStatus::ClosedWithoutMerge),
+        (Some(false), Some("open")) => Ok(MergeStatus::StillOpen),
+        _ => Err(CaduceusError::Other(format!(
+            "unrecognised PR merge payload: merged={merged:?} state={state:?}"
+        ))),
     }
 }
 

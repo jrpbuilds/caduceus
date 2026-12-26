@@ -23,7 +23,8 @@
 //!
 //! Pins here require every path to fail the request with a
 //! typed error under App auth (zero unauthenticated requests
-//! recorded), while static/no-auth keeps its quiet path. Also
+//! recorded). Cross-origin hop-0 is refused under static/PAT
+//! as well as App auth. Also
 //! pins the exact production construction (`Client::with_config`)
 //! full tick sequence and the unparseable-PEM construction error
 //! (#689 acceptance; gen-3 gap from #685).
@@ -153,7 +154,7 @@ async fn cross_origin_hop0_fails_without_wire_call_under_app() {
 }
 
 #[tokio::test]
-async fn cross_origin_hop0_under_static_keeps_quiet_path() {
+async fn cross_origin_hop0_under_static_is_refused() {
     let origin_server = MockServer::start().await;
     let target_server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -162,8 +163,8 @@ async fn cross_origin_hop0_under_static_keeps_quiet_path() {
         .mount(&target_server)
         .await;
 
-    // Static-token client (no github_app block): the historical
-    // quiet no-credential path for off-origin hop-0 is preserved.
+    // Static-token client (no github_app block): off-origin hop-0
+    // is refused rather than fetched unauthenticated.
     let state_dir = tempdir("app-guard-static-cross-origin");
     let mut cfg = Config::test_defaults(&state_dir);
     cfg.api_base = origin_server.uri();
@@ -179,18 +180,22 @@ async fn cross_origin_hop0_under_static_keeps_quiet_path() {
         .base_url()
         .join(&format!("{}/repos/Barkway/app/pulls", target_server.uri()))
         .expect("absolute join parses");
-    client
+    let err = client
         .get_url(&url, "application/vnd.github+json")
         .await
-        .expect("static cross-origin hop-0 keeps the quiet path");
+        .expect_err("static cross-origin hop-0 must be refused");
+    assert!(
+        err.to_string().contains("cross-origin"),
+        "typed refusal names the origin guard: {err}"
+    );
     let requests = target_server
         .received_requests()
         .await
         .expect("recorded requests");
-    assert_eq!(requests.len(), 1);
-    assert!(
-        !requests[0].headers.contains_key("authorization"),
-        "static off-origin request remains credential-free (no leak, no refusal)"
+    assert_eq!(
+        requests.len(),
+        0,
+        "cross-origin hop must not reach the wire"
     );
 }
 
