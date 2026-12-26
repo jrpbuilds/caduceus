@@ -293,6 +293,7 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             usd_upstream_micro: 0,
             usd_computed_micro: 0,
             usd_estimated_micro: 0,
+            usd_unavailable_n: 0,
             billed_equiv_tokens: None,
             billed_equiv_incomplete_n: 0,
             counted_face_tokens: None,

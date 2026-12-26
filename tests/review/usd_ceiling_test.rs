@@ -240,11 +240,47 @@ fn accumulator_splits_by_judged_source() {
     assert_eq!(acc.estimated_micro, 360_000, "rung-3 split");
     assert_eq!(acc.missing, 2, "only Unavailable responses count missing");
     assert_eq!(
+        acc.unavailable_n, 1,
+        "only the rateless token-basis row counts unavailable"
+    );
+    assert_eq!(
         acc.micro_usd,
         acc.upstream_micro + acc.computed_micro + acc.estimated_micro,
         "judged total equals the per-source split sum"
     );
     assert_eq!(acc.micro_usd, 661_210);
+}
+
+#[test]
+fn unavailable_counter_counts_only_rateless_token_basis_responses() {
+    let zero_card = UsdRates {
+        input_nano: 0,
+        cache_read_nano: 0,
+        cache_write_nano: None,
+        output_nano: 0,
+        reasoning_nano: None,
+        long_context: None,
+        context_tiers: Vec::new(),
+    };
+    let mut acc = UsdAccumulator::default();
+    // Rateless with a token basis: counts.
+    acc.add(Some(&worked_example_usage()), None);
+    // Absent usage: missing only.
+    acc.add(None, None);
+    // Usage object with no token figures: missing only.
+    acc.add(Some(&TokenUsage::default()), None);
+    // Upstream witness needs no card: does not count.
+    let mut upstream = worked_example_usage();
+    upstream.upstream_micro_usd = Some(10);
+    acc.add(Some(&upstream), None);
+    // Operator-declared $0 card judges Computed: does not count.
+    acc.add(Some(&worked_example_usage()), Some(&zero_card));
+    // A priced card: does not count.
+    acc.add(Some(&worked_example_usage()), Some(&standard_card()));
+    assert_eq!(acc.unavailable_n, 1, "only the rateless basis row counts");
+    assert_eq!(acc.missing, 3, "absent/basis-less rows still count missing");
+    acc.add(Some(&worked_example_usage()), None);
+    assert_eq!(acc.unavailable_n, 2);
 }
 
 #[tokio::test]
@@ -316,6 +352,10 @@ async fn engine_meta_persists_usd_ceiling_pooled_and_source_splits() {
     assert_eq!(
         result.meta.usd_pooled_micro, 1_161_200,
         "pooled judged spend across stages"
+    );
+    assert_eq!(
+        result.meta.usd_unavailable_n, 0,
+        "upstream-witnessed and card-priced responses never count unavailable"
     );
 }
 
@@ -794,6 +834,7 @@ fn set_usd(h: &mut Harness, ceiling_micro: Option<u64>, rates: BTreeMap<String, 
         budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
         limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: ceiling_micro,
+        usd_pricing_lookup: false,
         usd_rates: rates,
         usd_rate_sources: Default::default(),
     });
@@ -949,6 +990,139 @@ async fn missing_usage_note_surfaces_only_with_ceiling_set() {
         !degraded.contains("missing coverage"),
         "no ceiling => no USD coverage note: {degraded}"
     );
+    assert_eq!(
+        result.meta.usd_unavailable_n, 0,
+        "absent-usage rows never count unavailable"
+    );
+}
+
+async fn run_rateless_case(
+    label: &str,
+    ceiling_micro: Option<u64>,
+    pricing_lookup: bool,
+    show_spend: bool,
+) -> (u32, u32, Option<String>, u64) {
+    // Every stage response carries usage but no card resolves,
+    // so each judges $0 unavailable regardless of the flags.
+    let root = tempdir(label);
+    let mut h = harness(&root).await;
+    set_usd(&mut h, ceiling_micro, BTreeMap::new());
+    if let Some(review) = h.cfg.review.as_mut() {
+        review.usd_pricing_lookup = pricing_lookup;
+        review.show_spend = show_spend;
+    }
+    let prep = prep_for(&h).await;
+    let verdict = r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#;
+    let client = StageClient::new(
+        vec![
+            with_usage(
+                text_response(FINDING_JSON, "fake-model"),
+                worked_example_usage(),
+            ),
+            with_usage(empty_finder(), worked_example_usage()),
+            with_usage(empty_finder(), worked_example_usage()),
+        ],
+        vec![with_usage(
+            text_response(verdict, "fake-verifier"),
+            worked_example_usage(),
+        )],
+        vec![SynthStep::Respond(with_usage(
+            text_response("Summary.", "fake-model"),
+            worked_example_usage(),
+        ))],
+    );
+    let budgets = caduceus::review::engine::r#loop::LoopBudgets {
+        max_tokens: 100_000_000,
+        ..caduceus::review::engine::r#loop::LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs_with_budgets(&h.cfg, budgets),
+    )
+    .await
+    .expect("run publishes");
+    (
+        result.meta.usd_unavailable_n,
+        capture.usd_unavailable_n,
+        result.meta.degraded_reason.clone(),
+        result.meta.usd_pooled_micro,
+    )
+}
+
+#[tokio::test]
+async fn rateless_usage_counts_unavailable_without_degrading_by_default() {
+    let (meta_n, capture_n, degraded, pooled) =
+        run_rateless_case("usd-rateless-default", None, false, false).await;
+    assert_eq!(pooled, 0, "rateless work judges $0");
+    assert!(
+        meta_n >= 3,
+        "finder responses with usage but no card count unavailable: {meta_n}"
+    );
+    assert_eq!(
+        capture_n, meta_n,
+        "capture echoes the meta unavailable count"
+    );
+    assert!(
+        degraded.is_none(),
+        "default ceiling-less run stays clean PASS: {degraded:?}"
+    );
+    let (spend_meta_n, spend_capture_n, spend_degraded, _) =
+        run_rateless_case("usd-rateless-default-spend", None, false, true).await;
+    assert_eq!(
+        spend_meta_n, meta_n,
+        "show_spend flip does not change the unavailable count"
+    );
+    assert_eq!(spend_capture_n, spend_meta_n);
+    assert!(
+        spend_degraded.is_none(),
+        "show_spend flip does not stamp a degraded note: {spend_degraded:?}"
+    );
+}
+
+#[tokio::test]
+async fn rateless_usage_degrades_when_pricing_lookup_on_without_ceiling() {
+    let (meta_n, capture_n, degraded, pooled) =
+        run_rateless_case("usd-rateless-lookup", None, true, false).await;
+    assert_eq!(pooled, 0, "rateless work judges $0");
+    assert!(
+        meta_n >= 3,
+        "finder responses with usage but no card count unavailable: {meta_n}"
+    );
+    assert_eq!(
+        capture_n, meta_n,
+        "capture echoes the meta unavailable count"
+    );
+    let degraded = degraded.as_deref().unwrap_or("");
+    assert!(
+        degraded.contains("USD pricing unavailable"),
+        "lookup on stamps the rates-cause note without a ceiling: {degraded}"
+    );
+    assert!(
+        !degraded.contains("missing coverage"),
+        "usage-missing note stays ceiling-gated: {degraded}"
+    );
+}
+
+#[tokio::test]
+async fn rateless_usage_degrades_when_ceiling_set_with_lookup_off() {
+    let (meta_n, capture_n, degraded, pooled) =
+        run_rateless_case("usd-rateless-ceiling", Some(1_500_000), false, false).await;
+    assert_eq!(pooled, 0, "rateless work judges $0");
+    assert!(
+        meta_n >= 3,
+        "finder responses with usage but no card count unavailable: {meta_n}"
+    );
+    assert_eq!(
+        capture_n, meta_n,
+        "capture echoes the meta unavailable count"
+    );
+    let degraded = degraded.as_deref().unwrap_or("");
+    assert!(
+        degraded.contains("USD pricing unavailable"),
+        "a set ceiling stamps the rates-cause note even with lookup off: {degraded}"
+    );
 }
 
 #[tokio::test]
@@ -998,7 +1172,7 @@ async fn declared_zero_rates_never_bind_or_note() {
         max_tokens: 100_000_000,
         ..caduceus::review::engine::r#loop::LoopBudgets::default()
     };
-    let (result, _) = run_engine(
+    let (result, capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -1011,6 +1185,11 @@ async fn declared_zero_rates_never_bind_or_note() {
         1,
         "$0-by-configuration judges $0: gate enters"
     );
+    assert_eq!(
+        result.meta.usd_unavailable_n, 0,
+        "operator-$0 Computed responses never count unavailable"
+    );
+    assert_eq!(capture.usd_unavailable_n, 0);
     let degraded = result.meta.degraded_reason.as_deref().unwrap_or("");
     assert!(
         !degraded.contains("USD ceiling"),

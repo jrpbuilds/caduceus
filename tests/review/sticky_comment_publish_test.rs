@@ -990,6 +990,7 @@ async fn pr_merged_publishes_when_cancel_disabled() {
         budget_preset: caduceus::config::BudgetPreset::Recommended,
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });

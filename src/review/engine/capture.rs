@@ -95,9 +95,12 @@ use crate::review::{
 /// OCI at envelope persist, plus `execution_regime`
 /// (`in_process` | `oci_binary`, host-stamped at the
 /// persist seams; assembly leaves it absent) — all
-/// serde-defaulted `Option`, skip-at-`None`;
-/// the current assignment is 16.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 16;
+/// serde-defaulted `Option`, skip-at-`None`; v17 adds
+/// `usd_unavailable_n` on the record (responses judged
+/// Unavailable for lack of a rate card; serde-defaulted,
+/// skip-at-zero, visibility only);
+/// the current assignment is 17.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 17;
 /// Capture directory name under the daemon state dir. The
 /// retention prune and a snapshot test pin the same literal.
 pub const CAPTURE_DIR_NAME: &str = "capture";
@@ -157,6 +160,10 @@ pub struct CaptureRecord {
     pub review_usd_ceiling_micro: u64,
     /// Pooled judged USD spend at capture time.
     pub pooled_judged_micro_usd: u64,
+    /// Responses judged Unavailable for lack of a rate card
+    /// (v17; serde-defaulted, skip-at-zero).
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub usd_unavailable_n: u32,
     /// Raw changed files (reviewable + prep-skipped).
     #[serde(default)]
     pub changed_files: u32,
@@ -702,6 +709,7 @@ pub struct CaptureAssembly<'a> {
     pub ceiling_pre_gate: bool,
     pub review_usd_ceiling_micro: u64,
     pub pooled_judged_micro_usd: u64,
+    pub usd_unavailable_n: u32,
     pub prep_facts: CapturePrepFacts,
     pub leg_weight_stage: String,
     pub leg_weight_stamp: LegWeightStamp,
@@ -1017,6 +1025,7 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         ceiling_pre_gate: input.ceiling_pre_gate,
         review_usd_ceiling_micro: input.review_usd_ceiling_micro,
         pooled_judged_micro_usd: input.pooled_judged_micro_usd,
+        usd_unavailable_n: input.usd_unavailable_n,
         changed_files: input.prep_facts.changed_files,
         reviewable_files: input.prep_facts.reviewable_files,
         total_churn: input.prep_facts.total_churn,

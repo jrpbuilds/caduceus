@@ -35,14 +35,14 @@ pub fn apply_pricing_cache(ar: &mut ReviewConfig, cache: &CachedPricing) {
 
 /// Refresh the gateway cache when needed, then apply it here: the
 /// long-lived loop reuses one startup-loaded `Config`, so a refetch
-/// would otherwise wait for the next restart. Runs only with a USD
-/// ceiling set (whose resolution depends on fetched cards), when
-/// the cache is missing or past TTL, and once the throttle expires.
-/// Best-effort — failures keep the previous cache (stale still
-/// binds), never fail the tick, and a persist failure still applies
-/// this tick's fetched cards.
+/// would otherwise wait for the next restart. Runs only when USD
+/// pricing lookup resolved on (absent key follows the ceiling),
+/// when the cache is missing or past TTL, and once the throttle
+/// expires. Best-effort — failures keep the previous cache (stale
+/// still binds), never fail the tick, and a persist failure still
+/// applies this tick's fetched cards.
 pub async fn maybe_refresh_pricing_cache(cfg: &mut crate::infra::config::Config) {
-    if crate::infra::config::review_usd_ceiling_micro(cfg).is_none() {
+    if !crate::infra::config::usd_pricing_lookup(cfg) {
         return;
     }
     // One read per tick: the apply leg consumes this copy or its

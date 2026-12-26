@@ -77,6 +77,7 @@ fn ar_config() -> ReviewConfig {
         budget_preset: caduceus::config::BudgetPreset::Recommended,
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     }

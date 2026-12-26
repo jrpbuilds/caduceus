@@ -59,6 +59,7 @@ fn budgets_wire() -> WorkerBudgetsWire {
         deadline_secs: Some(3600),
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
+        usd_pricing_lookup: false,
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
@@ -1323,7 +1324,8 @@ fn apply_usd_posture_preserves_token_ceiling_fallback() {
     // ceiling / Recommended preset through the fallbacks, and
     // creating the block must reproduce exactly those values.
     use caduceus::infra::config::{
-        review_token_ceiling, review_usd_ceiling_micro, review_usd_rates, BudgetPreset,
+        review_token_ceiling, review_usd_ceiling_micro, review_usd_rates, usd_pricing_lookup,
+        BudgetPreset,
     };
     use std::collections::BTreeMap;
 
@@ -1343,6 +1345,7 @@ fn apply_usd_posture_preserves_token_ceiling_fallback() {
                 context_tiers: Vec::new(),
             },
         )]),
+        true,
     );
     assert_eq!(review_token_ceiling(&cfg), ceiling_before);
     assert_eq!(
@@ -1351,6 +1354,7 @@ fn apply_usd_posture_preserves_token_ceiling_fallback() {
     );
     assert_eq!(review_usd_ceiling_micro(&cfg), Some(123_456));
     assert_eq!(review_usd_rates(&cfg).map(|rates| rates.len()), Some(1));
+    assert!(usd_pricing_lookup(&cfg));
 }
 
 #[test]
@@ -1370,12 +1374,17 @@ fn budgets_wire_omits_absent_usd_posture_and_reads_legacy_shape() {
         !obj.contains_key("usd_rates"),
         "empty rates must be omitted from the wire"
     );
+    assert!(
+        !obj.contains_key("usd_pricing_lookup"),
+        "false usd_pricing_lookup must be omitted from the wire"
+    );
 
     let legacy = r#"{"max_rounds":40,"max_calls":120,"max_tool_bytes":2000000,"max_tokens":5000000,"diet_retain_keys":8,"deadline_secs":3600}"#;
     let parsed: WorkerBudgetsWire =
         serde_json::from_str(legacy).expect("legacy budgets without USD keys must parse");
     assert_eq!(parsed.usd_ceiling_micro, None);
     assert!(parsed.usd_rates.is_empty());
+    assert!(!parsed.usd_pricing_lookup);
 }
 
 #[test]
@@ -1413,17 +1422,108 @@ fn apply_usd_posture_existing_block_branch_only_touches_usd_fields() {
     // Second apply on a config that already carries a block must
     // update only the USD fields — token ceiling and preset from
     // the first transplant (or a real config block) survive.
-    use caduceus::infra::config::{review_token_ceiling, review_usd_ceiling_micro};
+    use caduceus::infra::config::{
+        review_token_ceiling, review_usd_ceiling_micro, usd_pricing_lookup,
+    };
     use std::collections::BTreeMap;
 
     let mut cfg = Config::test_defaults(Path::new("/nonexistent-worker-root"));
-    cfg.apply_usd_posture(Some(111_111), BTreeMap::new());
+    cfg.apply_usd_posture(Some(111_111), BTreeMap::new(), true);
     let ceiling_after_first = review_token_ceiling(&cfg);
-    cfg.apply_usd_posture(Some(222_222), BTreeMap::new());
+    assert!(usd_pricing_lookup(&cfg));
+    cfg.apply_usd_posture(Some(222_222), BTreeMap::new(), false);
     assert_eq!(review_token_ceiling(&cfg), ceiling_after_first);
     assert_eq!(review_usd_ceiling_micro(&cfg), Some(222_222));
+    assert!(!usd_pricing_lookup(&cfg));
+    cfg.apply_usd_posture(None, BTreeMap::new(), true);
+    assert_eq!(review_token_ceiling(&cfg), ceiling_after_first);
+    assert_eq!(review_usd_ceiling_micro(&cfg), None);
+    assert!(usd_pricing_lookup(&cfg));
     assert_eq!(
         cfg.review().map(|ar| ar.budget_preset),
         Some(caduceus::infra::config::BudgetPreset::Recommended)
+    );
+}
+
+#[tokio::test]
+async fn binary_worker_run_propagates_usd_pricing_lookup_without_ceiling() {
+    async fn run_once(
+        root: &Path,
+        bare: &Path,
+        envelope: &WorkerInputEnvelope,
+        server: &MockServer,
+        tag: &str,
+    ) -> WorkerOutputEnvelope {
+        let result_path = root.join(format!("result-{tag}.json"));
+        let mut envs = base_env(root, bare, envelope, &result_path);
+        set_env(&mut envs, ENV_BASE_URL, &format!("{}/v1", server.uri()));
+        let output = spawn_worker_run(envs).await;
+        assert!(
+            output.status.success(),
+            "{tag}: exit={:?}\nstderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = std::fs::read_to_string(&result_path).expect("result envelope written");
+        serde_json::from_str(&text).expect("typed output")
+    }
+
+    let root = tempdir("worker-run-usd-lookup");
+    let (bare, base, head) = init_v2_remote(&root);
+    let server = MockServer::start().await;
+    mount_empty_findings(&server).await;
+
+    let mut off = real_envelope(&base, &head);
+    off.verifier_model = off.model.clone();
+    let off_wire = serde_json::to_value(&off.budgets).expect("serialize off budgets");
+    assert!(
+        !off_wire
+            .as_object()
+            .expect("budgets object")
+            .contains_key("usd_pricing_lookup"),
+        "false usd_pricing_lookup must be omitted on the wire"
+    );
+    let off_out = run_once(&root, &bare, &off, &server, "lookup-off").await;
+    assert_eq!(off_out.result.meta.usd_ceiling_micro, 0);
+    assert_eq!(off_out.result.meta.usd_pooled_micro, 0);
+    assert!(
+        off_out.result.meta.usd_unavailable_n > 0,
+        "rateless responses with usage must count unavailable"
+    );
+    assert!(
+        off_out.result.meta.degraded_reason.is_none(),
+        "lookup off without ceiling must not stamp degraded_reason: {:?}",
+        off_out.result.meta.degraded_reason
+    );
+
+    let mut on = real_envelope(&base, &head);
+    on.verifier_model = on.model.clone();
+    on.budgets.usd_pricing_lookup = true;
+    let on_wire = serde_json::to_value(&on.budgets).expect("serialize on budgets");
+    assert_eq!(
+        on_wire.get("usd_pricing_lookup"),
+        Some(&serde_json::json!(true)),
+        "true usd_pricing_lookup must serialize on the wire"
+    );
+    let on_out = run_once(&root, &bare, &on, &server, "lookup-on").await;
+    assert_eq!(on_out.result.meta.usd_ceiling_micro, 0);
+    assert_eq!(on_out.result.meta.usd_pooled_micro, 0);
+    assert!(
+        on_out.result.meta.usd_unavailable_n > 0,
+        "rateless responses with usage must count unavailable"
+    );
+    assert_eq!(
+        on_out.capture.get("usd_unavailable_n"),
+        Some(&serde_json::json!(on_out.result.meta.usd_unavailable_n)),
+        "capture must echo usd_unavailable_n"
+    );
+    let degraded = on_out.result.meta.degraded_reason.as_deref().unwrap_or("");
+    assert!(
+        degraded.contains("USD pricing unavailable"),
+        "lookup on without ceiling must stamp rates-unavailable note: {degraded}"
+    );
+    assert!(
+        !degraded.contains("missing coverage"),
+        "missing-coverage note must stay ceiling-gated: {degraded}"
     );
 }

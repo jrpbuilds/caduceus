@@ -90,6 +90,7 @@ fn meta_started(started_at: Option<DateTime<Utc>>) -> RunMetaV3 {
         usd_upstream_micro: 0,
         usd_computed_micro: 0,
         usd_estimated_micro: 0,
+        usd_unavailable_n: 0,
         billed_equiv_tokens: None,
         billed_equiv_incomplete_n: 0,
         counted_face_tokens: None,
@@ -2486,6 +2487,7 @@ async fn w_e43_multibyte_summary_respects_byte_cap_and_reserve() {
         budget_preset: BudgetPreset::Recommended,
         limits: ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });
@@ -2592,6 +2594,7 @@ fn enable_spend(cfg: &mut Config) {
         budget_preset: BudgetPreset::Recommended,
         limits: ExpertLimits::default(),
         usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
     });

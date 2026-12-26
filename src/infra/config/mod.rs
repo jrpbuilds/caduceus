@@ -585,6 +585,13 @@ pub struct ReviewConfig {
     /// from the YAML dollar value; never accumulated in floats.
     #[serde(default)]
     pub usd_ceiling_micro: Option<u64>,
+    /// Automatic USD rates sourcing (gateway fetch, registry
+    /// fetch, fetched-cache reuse) runs only when this resolves
+    /// on. Absent key follows the ceiling; explicit `false`
+    /// leaves hand-written `usd_rates` overrides as the only
+    /// pricing source. Resolved to a plain bool at load.
+    #[serde(default)]
+    pub usd_pricing_lookup: bool,
     /// Standard (undiscounted manufacturer-list) rates per
     /// configured model id, integer nano-USD per million
     /// tokens per leg category. Empty when unset. While a
@@ -826,6 +833,7 @@ pub struct RawReviewConfig {
     pub budget_preset: Option<String>,
     pub limits: Option<RawExpertLimits>,
     pub usd_ceiling: Option<f64>,
+    pub usd_pricing_lookup: Option<bool>,
     pub usd_rates: Option<std::collections::BTreeMap<String, RawUsdRates>>,
 }
 
@@ -2031,6 +2039,10 @@ impl Config {
             // exactly to integer nano-USD/Mtok.
             let usd_ceiling_set = raw_ar.usd_ceiling.is_some();
             let show_spend = raw_ar.show_spend.unwrap_or(false);
+            // Absent key follows the ceiling, so today's
+            // ceiling-gated fetches resolve identically; an
+            // explicit value decouples lookup from the governor.
+            let usd_pricing_lookup = raw_ar.usd_pricing_lookup.unwrap_or(usd_ceiling_set);
             let usd_ceiling_micro = match raw_ar.usd_ceiling {
                 None => None,
                 Some(value) if !value.is_finite() || value <= 0.0 => {
@@ -2081,6 +2093,7 @@ impl Config {
                 budget_preset,
                 limits,
                 usd_ceiling_micro,
+                usd_pricing_lookup,
                 usd_rates,
                 usd_rate_sources: std::collections::BTreeMap::new(),
             }
@@ -2094,7 +2107,12 @@ impl Config {
         // binds). The startup-fetch leg below touches the
         // network only when resolution would otherwise fail
         // closed; the daemon also refreshes both cache files
-        // at loop start and lazily per tick.
+        // at loop start and lazily per tick. The cache legs run
+        // only when pricing lookup resolved on: with lookup off
+        // the cache files stay on disk untouched and hand-written
+        // overrides are the only pricing source, so an absent key
+        // means ceiling-following uniformly (no stale-card pricing
+        // leaking into a ceiling-less daemon).
         if let Some(ar) = review.as_mut() {
             let mut sources: std::collections::BTreeMap<String, UsdRateSource> = ar
                 .usd_rates
@@ -2104,65 +2122,68 @@ impl Config {
             let now_unix = chrono::Utc::now().timestamp();
             let mut stale_gateway: Option<(std::collections::BTreeMap<String, UsdRates>, i64)> =
                 None;
-            if let Some(cache) = crate::llm::pricing::load_pricing_cache(&state_dir) {
-                let fetched_at_unix = cache.fetched_at_unix;
-                if cache.is_fresh(now_unix) {
-                    let source = UsdRateSource::Fetched { fetched_at_unix };
-                    for (model, card) in cache.models {
+            if ar.usd_pricing_lookup {
+                if let Some(cache) = crate::llm::pricing::load_pricing_cache(&state_dir) {
+                    let fetched_at_unix = cache.fetched_at_unix;
+                    if cache.is_fresh(now_unix) {
+                        let source = UsdRateSource::Fetched { fetched_at_unix };
+                        for (model, card) in cache.models {
+                            ar.usd_rates.entry(model.clone()).or_insert_with(|| {
+                                sources.insert(model, source);
+                                card
+                            });
+                        }
+                    } else {
+                        stale_gateway = Some((cache.models, fetched_at_unix));
+                    }
+                }
+                if let Some(registry_cache) = crate::llm::registry::load_registry_cache(&state_dir)
+                {
+                    if registry_cache.is_fresh(now_unix) {
+                        let llm_now = LlmConfig::from_raw_env(&ctx.env);
+                        let wanted: Vec<String> = usd_stage_models(&llm_now)
+                            .into_iter()
+                            .filter_map(|(_, model)| model.map(str::to_string))
+                            .collect();
+                        let source = UsdRateSource::Registry {
+                            fetched_at_unix: registry_cache.fetched_at_unix,
+                        };
+                        let index = registry_cache.index();
+                        let mut ambiguous: Vec<String> = Vec::new();
+                        for model in &wanted {
+                            if ar.usd_rates.contains_key(model) {
+                                continue;
+                            }
+                            match index.lookup(model) {
+                                crate::llm::registry::RegistryLookup::Hit(card) => {
+                                    sources.insert(model.clone(), source);
+                                    ar.usd_rates.insert(model.clone(), card);
+                                }
+                                crate::llm::registry::RegistryLookup::Ambiguous => {
+                                    ambiguous.push(model.clone());
+                                }
+                                crate::llm::registry::RegistryLookup::Miss => {}
+                            }
+                        }
+                        if !ambiguous.is_empty() {
+                            tracing::warn!(
+                                event = "usd_registry_ambiguous",
+                                models = %ambiguous.join(", "),
+                                "stage models match multiple registry entries at different \
+                                 prices; treated as unresolved (unknown is never priced \
+                                 by guessing)"
+                            );
+                        }
+                    }
+                }
+                if let Some((models, fetched_at_unix)) = stale_gateway {
+                    let source = UsdRateSource::Stale { fetched_at_unix };
+                    for (model, card) in models {
                         ar.usd_rates.entry(model.clone()).or_insert_with(|| {
                             sources.insert(model, source);
                             card
                         });
                     }
-                } else {
-                    stale_gateway = Some((cache.models, fetched_at_unix));
-                }
-            }
-            if let Some(registry_cache) = crate::llm::registry::load_registry_cache(&state_dir) {
-                if registry_cache.is_fresh(now_unix) {
-                    let llm_now = LlmConfig::from_raw_env(&ctx.env);
-                    let wanted: Vec<String> = usd_stage_models(&llm_now)
-                        .into_iter()
-                        .filter_map(|(_, model)| model.map(str::to_string))
-                        .collect();
-                    let source = UsdRateSource::Registry {
-                        fetched_at_unix: registry_cache.fetched_at_unix,
-                    };
-                    let index = registry_cache.index();
-                    let mut ambiguous: Vec<String> = Vec::new();
-                    for model in &wanted {
-                        if ar.usd_rates.contains_key(model) {
-                            continue;
-                        }
-                        match index.lookup(model) {
-                            crate::llm::registry::RegistryLookup::Hit(card) => {
-                                sources.insert(model.clone(), source);
-                                ar.usd_rates.insert(model.clone(), card);
-                            }
-                            crate::llm::registry::RegistryLookup::Ambiguous => {
-                                ambiguous.push(model.clone());
-                            }
-                            crate::llm::registry::RegistryLookup::Miss => {}
-                        }
-                    }
-                    if !ambiguous.is_empty() {
-                        tracing::warn!(
-                            event = "usd_registry_ambiguous",
-                            models = %ambiguous.join(", "),
-                            "stage models match multiple registry entries at different \
-                             prices; treated as unresolved (unknown is never priced \
-                             by guessing)"
-                        );
-                    }
-                }
-            }
-            if let Some((models, fetched_at_unix)) = stale_gateway {
-                let source = UsdRateSource::Stale { fetched_at_unix };
-                for (model, card) in models {
-                    ar.usd_rates.entry(model.clone()).or_insert_with(|| {
-                        sources.insert(model, source);
-                        card
-                    });
                 }
             }
             ar.usd_rate_sources = sources;
@@ -2250,10 +2271,13 @@ impl Config {
         // catalog once here (sync, on a scoped thread — load
         // runs pre-runtime on daemon paths) and merge before
         // validation. Only on this would-fail leg: a resolving
-        // load never touches the network.
+        // load never touches the network. Lookup off skips the
+        // fetch entirely — the coverage check below then refuses
+        // naming the missing override instead.
         let mut startup_fetch_failure: Option<String> = None;
         if let Some(ar) = review.as_mut() {
-            if ar.usd_ceiling_micro.is_some()
+            if ar.usd_pricing_lookup
+                && ar.usd_ceiling_micro.is_some()
                 && usd_stage_models(&llm)
                     .iter()
                     .any(|(_, model)| model.is_some_and(|m| !ar.usd_rates.contains_key(m)))
@@ -2397,6 +2421,13 @@ impl Config {
                              (rate coverage cannot be established)"
                         )),
                         Some(model) if !ar.usd_rates.contains_key(model) => {
+                            let lookup_context = if ar.usd_pricing_lookup {
+                                String::new()
+                            } else {
+                                "; usd_pricing_lookup is off, so no automatic \
+                                 pricing lookup ran"
+                                    .to_string()
+                            };
                             let fetch_context = match &startup_fetch_failure {
                                 Some(reason) => {
                                     format!("; startup pricing fetch failed: {reason}")
@@ -2411,7 +2442,7 @@ impl Config {
                                  (required while usd_ceiling is set); add a \
                                  review.usd_rates override entry for \
                                  '{model}', unset usd_ceiling, or restore \
-                                 gateway pricing fetch{fetch_context}"
+                                 gateway pricing fetch{lookup_context}{fetch_context}"
                             ));
                         }
                         _ => {}
@@ -2470,13 +2501,19 @@ impl Config {
                     })
                     .collect();
                 if !unresolved.is_empty() {
+                    let lookup_context = if ar.usd_pricing_lookup {
+                        ""
+                    } else {
+                        "; usd_pricing_lookup is off, so automatic pricing \
+                         lookup did not run"
+                    };
                     tracing::warn!(
                         event = "usd_rates_unresolved",
                         models = %unresolved.join(", "),
                         "stage models have no resolvable USD rate (review.usd_rates \
                          override, gateway pricing cache, or models.dev registry); \
                          usd_ceiling is unset so the \
-                         USD governor stays off and footers omit USD"
+                         USD governor stays off and footers omit USD{lookup_context}"
                     );
                 }
             }
@@ -2912,6 +2949,17 @@ pub fn show_spend(cfg: &Config) -> bool {
     cfg.review().map(|ar| ar.show_spend).unwrap_or(false)
 }
 
+/// Whether automatic USD rates sourcing runs
+/// (`review.usd_pricing_lookup`, resolved at load with the
+/// ceiling as the absent-key default). Default `false` (also
+/// when the block is absent): hand-written `usd_rates`
+/// overrides stay the only pricing source.
+pub fn usd_pricing_lookup(cfg: &Config) -> bool {
+    cfg.review()
+        .map(|ar| ar.usd_pricing_lookup)
+        .unwrap_or(false)
+}
+
 /// Whether PR-H1 execution-only tool batching is enabled
 /// (`review.tool_batching`). Default `false` (also when
 /// the block is absent): the serial dispatch serves.
@@ -2982,22 +3030,23 @@ pub fn review_usd_rates(cfg: &Config) -> Option<&std::collections::BTreeMap<Stri
 }
 
 impl Config {
-    /// Transplant a host-resolved USD posture (ceiling + standard
-    /// rates) onto this config. The OCI worker builds its engine
-    /// config from [`Config::test_defaults`] (no `review`
-    /// block), so without this its engine stamps zero USD meta
-    /// and the host-rendered footer hides the USD column entirely.
+    /// Transplant a host-resolved USD posture (ceiling, standard
+    /// rates, and pricing lookup) onto this config. The OCI worker
+    /// builds its engine config from [`Config::test_defaults`] (no
+    /// `review` block), so without this its engine stamps zero USD
+    /// meta and drops lookup-driven degraded notes.
     ///
     /// When no block is present one is created carrying the
     /// resolver's absent-key defaults — critically
     /// `token_ceiling` at the Recommended-preset default, the
     /// same value [`review_token_ceiling`] falls back to — so
     /// every non-USD accessor reads exactly as before. When a
-    /// block is already present only the two USD fields change.
+    /// block is already present only the USD fields change.
     pub fn apply_usd_posture(
         &mut self,
         ceiling: Option<u64>,
         rates: std::collections::BTreeMap<String, UsdRates>,
+        usd_pricing_lookup: bool,
     ) {
         let ar = self.review.get_or_insert_with(|| ReviewConfig {
             instruction: String::new(),
@@ -3019,11 +3068,13 @@ impl Config {
             budget_preset: BudgetPreset::Recommended,
             limits: ExpertLimits::default(),
             usd_ceiling_micro: None,
+            usd_pricing_lookup: false,
             usd_rates: std::collections::BTreeMap::new(),
             usd_rate_sources: std::collections::BTreeMap::new(),
         });
         ar.usd_ceiling_micro = ceiling;
         ar.usd_rates = rates;
+        ar.usd_pricing_lookup = usd_pricing_lookup;
     }
 }
 
