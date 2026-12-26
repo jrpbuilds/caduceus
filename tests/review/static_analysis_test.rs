@@ -550,11 +550,27 @@ fn extended_redactor_unquoted_assignment_guard() {
         "prefixed quoted DB_PASSWORD leaked"
     );
 
-    // Negatives: prose shapes stay unredacted (no-space guard is the
-    // separator — colon+spaces and spaced `=` both fall outside it).
-    for prose in ["password: correct horse battery", "secret = recipe-idea"] {
-        let out = redact_all_credential_patterns(prose);
-        assert!(out.contains(prose), "prose must stay unredacted");
+    // YAML colon and spaced `=` are credential shapes, not prose carve-outs.
+    for (leaked, secret) in [
+        ("password: correcthorsebattery", "correcthorsebattery"),
+        ("secret = recipe-idea-long", "recipe-idea-long"),
+        ("password = hunter2longvalue", "hunter2longvalue"),
+        (r#""api_key": "abcdef1234567890""#, "abcdef1234567890"),
+        (r#""password": "hunter2longvalue""#, "hunter2longvalue"),
+        (
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            "dXNlcjpwYXNzd29yZA==",
+        ),
+        (
+            "aws_secret_access_key = abcdef1234567890",
+            "abcdef1234567890",
+        ),
+    ] {
+        let out = redact_all_credential_patterns(leaked);
+        assert!(
+            !out.contains(secret),
+            "credential shape leaked for {leaked:?}:\n{out}"
+        );
     }
 
     // Floor (ruling condition (iii)): 7-char value unredacted by design —
@@ -590,22 +606,32 @@ fn static_snippet_redacts_token_shapes_at_minting() {
         vec![(9, "<<<<<<< HEAD ghp_1234567890abcdef sk-1234567890abcdef")],
     );
     let report = run_static(&bundle);
-    assert_eq!(report.findings.len(), 1, "findings: {:?}", report.findings);
-    let snippet = &report.findings[0].evidence[0].snippet;
     assert!(
-        !snippet.contains("ghp_1234567890abcdef"),
-        "token in snippet:\n{snippet}"
+        !report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
     );
-    assert!(
-        !snippet.contains("sk-1234567890abcdef"),
-        "token in snippet:\n{snippet}"
-    );
-    // Static findings carry the StaticExempt stratum (v3).
-    assert_eq!(
-        report.findings[0].gate,
-        Some(caduceus::review::GateStratum::StaticExempt)
-    );
-    assert_eq!(report.findings[0].finder_confidence, Some(95));
+    for finding in &report.findings {
+        let snippet = &finding.evidence[0].snippet;
+        assert!(
+            !snippet.contains("ghp_1234567890abcdef"),
+            "token in snippet:\n{snippet}"
+        );
+        assert!(
+            !snippet.contains("sk-1234567890abcdef"),
+            "token in snippet:\n{snippet}"
+        );
+        assert_eq!(
+            finding.gate,
+            Some(caduceus::review::GateStratum::StaticExempt)
+        );
+    }
+    let marker = report
+        .findings
+        .iter()
+        .find(|f| f.source_finder == "static:core/merge-conflict-marker")
+        .expect("marker finding");
+    assert_eq!(marker.finder_confidence, Some(95));
 }
 
 /// E1 · Merge-conflict markers in guarded paths (docs
@@ -822,6 +848,70 @@ fn scan_window_8kib_bounds_rule_matching() {
     );
     assert_eq!(report.findings[0].line, Some(1));
     assert_eq!(report.findings[0].evidence[0].line_start, 1);
+}
+
+#[test]
+fn extended_redactor_strips_new_token_and_url_shapes() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+    for (shape, secret) in [
+        ("glpat-1234567890abcdef", "glpat-1234567890abcdef"),
+        (
+            "AIzaSyA-1234567890abcdefghijk",
+            "AIzaSyA-1234567890abcdefghijk",
+        ),
+        ("npm_1234567890abcdef", "npm_1234567890abcdef"),
+        ("pypi-1234567890abcdef", "pypi-1234567890abcdef"),
+        ("hf_1234567890abcdef", "hf_1234567890abcdef"),
+        ("ASIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"),
+        ("sk_live_1234567890abcd", "sk_live_1234567890abcd"),
+        ("rk_live_1234567890abcd", "rk_live_1234567890abcd"),
+        ("whsec_1234567890abcd", "whsec_1234567890abcd"),
+        ("xapp-1-1234567890abcd", "xapp-1-1234567890abcd"),
+        ("xoxe.1234567890-abcdef", "xoxe.1234567890-abcdef"),
+        (
+            "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQ",
+            "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQ",
+        ),
+    ] {
+        let out = redact_all_credential_patterns(&format!("value {shape} end"));
+        assert!(!out.contains(secret), "shape {shape} leaked:\n{out}");
+    }
+    let out =
+        redact_all_credential_patterns("clone https://user:s3cretpass@github.com/org/repo.git");
+    assert!(
+        !out.contains("s3cretpass"),
+        "URL userinfo password leaked:\n{out}"
+    );
+}
+
+#[test]
+fn high_confidence_prefix_fires_on_comment_lines() {
+    let bundle = bundle_with(
+        "src/config.rs",
+        vec![
+            (1, "# AKIAIOSFODNN7EXAMPLE"),
+            (2, "// ghp_1234567890abcdef"),
+            (3, "# password = \"hunter2hunter2\""),
+        ],
+    );
+    let report = run_static(&bundle);
+    let ids: Vec<&str> = report
+        .findings
+        .iter()
+        .map(|f| f.source_finder.as_str())
+        .collect();
+    assert!(
+        ids.contains(&"static:core/cloud-credential"),
+        "AKIA comment must fire: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"static:core/high-confidence-token"),
+        "ghp_ comment must fire: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"static:core/credential-assignment"),
+        "generic password assignment must keep the comment guard: {ids:?}"
+    );
 }
 
 /// Snippet window (#505): a hit located past the 2048-byte

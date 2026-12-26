@@ -230,14 +230,64 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// `.env*` files (except exactly `.env.example`) may hold live
-/// credentials: never diffed or tool-readable; shared deny set.
+/// Credential-bearing paths: never diffed or tool-readable; shared deny set.
+/// `.env.example` / `.env.sample` / `.env.template` stay allowed placeholders.
 pub fn is_secret_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let lower_path = normalized.to_lowercase();
+    let base = basename(&lower_path);
+
     // Case-insensitive `.env*` prefix, fail-closed: `.ENV`,
-    // `.env.local`, `.env_old` all deny; exactly `.env.example`
-    // (any case) is the placeholder exception.
-    let lower = basename(path).to_lowercase();
-    lower.starts_with(".env") && lower != ".env.example"
+    // `.env.local`, `.env_old` all deny; documented placeholder
+    // names (any case) stay readable.
+    if base.starts_with(".env") && !matches!(base, ".env.example" | ".env.sample" | ".env.template")
+    {
+        return true;
+    }
+
+    if matches!(
+        base,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | ".netrc"
+            | ".git-credentials"
+            | ".npmrc"
+            | ".pypirc"
+            | "secrets.yaml"
+            | "secrets.yml"
+    ) {
+        return true;
+    }
+
+    if base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".p12")
+        || base.ends_with(".pfx")
+        || base.ends_with(".jks")
+        || base.ends_with(".kdbx")
+    {
+        return true;
+    }
+
+    if base.ends_with(".json")
+        && (base.starts_with("service-account") || base.contains("credentials"))
+    {
+        return true;
+    }
+
+    if lower_path == ".aws/credentials"
+        || lower_path.ends_with("/.aws/credentials")
+        || lower_path == ".kube/config"
+        || lower_path.ends_with("/.kube/config")
+        || lower_path == ".docker/config.json"
+        || lower_path.ends_with("/.docker/config.json")
+    {
+        return true;
+    }
+
+    lower_path.split('/').any(|component| component == ".gnupg")
 }
 
 const LOCKFILE_BASENAMES: &[&str] = &[

@@ -4,12 +4,11 @@
 //! findings out, sorted by (severity, path, line, id) so the
 //! dedupe merge is deterministic.
 //!
-//! Phase 1 consciously ships four rules. Merge-conflict markers
-//! and private-key blocks are Tier A defects (blocking at high
-//! confidence); credential patterns are Tier B (warning). The
-//! broader catalogue (eval/debug calls, TODO markers) is deferred
-//! to the Phase 2.4 evaluation gate, which arbitrates noise
-//! thresholds with data.
+//! Merge-conflict markers and private-key blocks are Tier A
+//! defects (blocking at high confidence); credential patterns
+//! and high-precision token prefixes are Tier B (warning).
+//! High-precision prefixes still fire on comment lines; the
+//! generic assignment rule keeps its comment-line noise guard.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -49,6 +48,8 @@ struct RuleDef {
     body: &'static str,
     remediation: &'static str,
     redact_match: bool,
+    /// When false, comment lines skip this rule (Tier B noise guard).
+    scan_comments: bool,
 }
 
 const RULES: &[RuleDef] = &[
@@ -63,6 +64,7 @@ const RULES: &[RuleDef] = &[
         body: "An unresolved merge-conflict marker was added on this line. The file likely contains a conflicted region that was committed without resolution.",
         remediation: "Resolve the conflicted region, remove all markers (`<<<<<<<`, `=======`, `>>>>>>>`), and re-run the merge/tests before committing.",
         redact_match: false,
+        scan_comments: true,
     },
     RuleDef {
         id: "core/private-key-block",
@@ -75,6 +77,7 @@ const RULES: &[RuleDef] = &[
         body: "A private-key header (PEM or OpenPGP) was added. Key material must never live in the repository — anyone with clone access has the credential.",
         remediation: "Remove the key from the tree, rotate/revoke it (treat it as compromised), and load keys from the environment or a secret manager instead.",
         redact_match: true,
+        scan_comments: true,
     },
     RuleDef {
         id: "core/cloud-credential",
@@ -87,6 +90,20 @@ const RULES: &[RuleDef] = &[
         body: "Text matching an AWS access-key-id shape was added. If this is a live credential it must be rotated immediately.",
         remediation: "Confirm whether the key is live; if so rotate it now, remove it from the tree and history, and inject credentials via the environment.",
         redact_match: true,
+        scan_comments: true,
+    },
+    RuleDef {
+        id: "core/high-confidence-token",
+        tier: Tier::B,
+        severity: Severity::Warning,
+        category: Category::Security,
+        confidence: 90,
+        pattern: r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9]{8,}|ASIA[0-9A-Z]{16}",
+        title: "High-confidence credential token committed",
+        body: "Text matching a high-confidence credential prefix was added. If this is a live token it must be rotated immediately.",
+        remediation: "Confirm whether the token is live; if so rotate it now, remove it from the tree and history, and inject credentials via the environment.",
+        redact_match: true,
+        scan_comments: true,
     },
     RuleDef {
         id: "core/credential-assignment",
@@ -99,6 +116,7 @@ const RULES: &[RuleDef] = &[
         body: "A credential-shaped name was assigned a string literal on this line. Hard-coded secrets leak through clones, forks, and CI logs.",
         remediation: "Move the value to the environment or a secret manager and reference it by name; treat the committed value as compromised.",
         redact_match: true,
+        scan_comments: false,
     },
 ];
 
@@ -157,24 +175,37 @@ pub struct StaticReport {
 /// extended by #518): GitHub personal-access tokens,
 /// fine-grained PATs, `sk-` keys, bearer credentials, Slack
 /// `xox[baprs]-` tokens, bare JWTs, and unquoted env-style
-/// credential assignments (no-space `=` guard). Minimum
-/// lengths keep ordinary prose ("sk-" prefixes, short words)
-/// out of the redactor.
+/// credential assignments. Minimum lengths keep ordinary
+/// prose ("sk-" prefixes, short words) out of the redactor.
 fn token_shape_regexes() -> &'static [Regex] {
     static TOKEN_SHAPES: OnceLock<Vec<Regex>> = OnceLock::new();
     TOKEN_SHAPES.get_or_init(|| {
         [
             r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}",
             r"github_pat_[A-Za-z0-9_]{8,}",
+            r"glpat-[A-Za-z0-9_-]{8,}",
             r"sk-[A-Za-z0-9_-]{8,}",
+            r"sk_live_[A-Za-z0-9]{8,}",
+            r"rk_live_[A-Za-z0-9]{8,}",
+            r"whsec_[A-Za-z0-9]{8,}",
+            r"AIza[0-9A-Za-z_-]{8,}",
+            r"npm_[A-Za-z0-9]{8,}",
+            r"pypi-[A-Za-z0-9_-]{8,}",
+            r"hf_[A-Za-z0-9]{8,}",
+            r"ASIA[0-9A-Z]{16}",
+            r"AGE-SECRET-KEY-1[A-Z0-9]+",
             r"(?i)\bBearer\s+\S{8,}",
+            r"(?i)\bAuthorization\s*:\s*Basic\s+\S{8,}",
             r"xox[baprs]-[A-Za-z0-9-]{10,}",
+            r"xoxe\.[A-Za-z0-9-]{10,}",
+            r"xapp-[A-Za-z0-9-]{10,}",
             r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-            r"(?i)\w*password\w*=\S{8,}",
-            r"(?i)\w*passwd\w*=\S{8,}",
-            r"(?i)\w*secret\w*=\S{8,}",
-            r"(?i)\w*apikey\w*=\S{8,}",
-            r"(?i)\w*api[_-]key\w*=\S{8,}",
+            r"(?i)\w*password\w*\s*[:=]\s*\S{8,}",
+            r"(?i)\w*passwd\w*\s*[:=]\s*\S{8,}",
+            r"(?i)\w*secret\w*\s*[:=]\s*\S{8,}",
+            r"(?i)\w*apikey\w*\s*[:=]\s*\S{8,}",
+            r"(?i)\w*api[_-]key\w*\s*[:=]\s*\S{8,}",
+            r#"(?i)"(?:password|passwd|secret|api[_-]?key|token|aws_secret_access_key)"\s*:\s*"[^"]{8,}""#,
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("token shape pattern must compile"))
@@ -308,7 +339,30 @@ pub fn redact_all_credential_patterns(text: &str) -> String {
     for shape in token_shape_regexes() {
         out = replace_regex_matches(&out, shape);
     }
-    out
+    redact_url_userinfo(&out)
+}
+
+fn redact_url_userinfo(text: &str) -> String {
+    static URL_USERINFO: OnceLock<Regex> = OnceLock::new();
+    let regex = URL_USERINFO.get_or_init(|| {
+        Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+            .expect("URL userinfo pattern must compile")
+    });
+    if !regex.is_match(text) {
+        return text.to_string();
+    }
+    let mut next = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for caps in regex.captures_iter(text) {
+        let whole = caps.get(0).expect("url userinfo match");
+        next.push_str(&text[last..whole.start()]);
+        next.push_str(&caps[1]);
+        next.push_str(&caps[2]);
+        next.push_str(":\u{00ab}redacted\u{00bb}@");
+        last = whole.end();
+    }
+    next.push_str(&text[last..]);
+    next
 }
 
 fn is_comment_line(text: &str) -> bool {
@@ -405,9 +459,10 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
             }
             let scan_text = &added.text[..scan_end];
             for (rule_idx, rule) in rules.iter().enumerate() {
-                // Comment-line guard applies to Tier B only (m9):
-                // Tier A markers/keys fire even on comment lines.
-                if rule.def.tier == Tier::B && is_comment_line(&added.text) {
+                // Comment-line guard: generic Tier B assignment
+                // stays noise-controlled; high-precision prefixes
+                // and Tier A rules still fire on comment lines.
+                if !rule.def.scan_comments && is_comment_line(&added.text) {
                     continue;
                 }
                 let Some(_found) = rule.regex.find(scan_text) else {

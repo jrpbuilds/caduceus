@@ -71,10 +71,10 @@ fn tamper_secret_in_result() {
         ("GH_TOKEN=ghp_1234567890abcdefghijklmnop", true),
         // ghp_ token in CADUCEUS_GITHUB_TOKEN assignment
         ("CADUCEUS_GITHUB_TOKEN=ghp_xyz789abc", true),
-        // Non-credential string with ghp_ (not after a credential name)
+        // PAT under a non-credential key is still a live token shape.
         (
             "some_output=ghp_not_a_credential",
-            false, // not redacted (no credential name prefix)
+            true, // redacted by token-shape scrub
         ),
         // Plain string without any credential
         ("hello world", false),

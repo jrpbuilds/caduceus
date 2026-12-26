@@ -1108,6 +1108,11 @@ impl LlmConfig {
         if let Some(api_key) = &llm.api_key {
             crate::infra::error::register_secret_value(api_key);
         }
+        // Distinct worker key: a dedicated OCI credential must scrub
+        // even when it differs from the host `CADUCEUS_LLM_API_KEY`.
+        if let Some(worker_key) = clean(&env.caduceus_worker_llm_api_key) {
+            crate::infra::error::register_secret_value(&worker_key);
+        }
         llm
     }
 
@@ -1360,6 +1365,7 @@ pub struct RawEnv {
     pub caduceus_llm_model: Option<String>,
     pub caduceus_llm_api_key: Option<String>,
     pub caduceus_llm_model_verifier: Option<String>,
+    pub caduceus_worker_llm_api_key: Option<String>,
 }
 
 impl RawEnv {
@@ -1379,6 +1385,8 @@ impl RawEnv {
             caduceus_llm_api_key: std::env::var_os("CADUCEUS_LLM_API_KEY")
                 .map(|v| v.to_string_lossy().to_string()),
             caduceus_llm_model_verifier: std::env::var_os("CADUCEUS_LLM_MODEL_VERIFIER")
+                .map(|v| v.to_string_lossy().to_string()),
+            caduceus_worker_llm_api_key: std::env::var_os("CADUCEUS_WORKER_LLM_API_KEY")
                 .map(|v| v.to_string_lossy().to_string()),
         }
     }

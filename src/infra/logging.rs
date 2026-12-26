@@ -621,125 +621,15 @@ where
     tracing_subscriber::registry().with(file_layer)
 }
 
-/// Sanitise *value* before it reaches a log line. Replaces
-/// ``GITHUB_TOKEN=...`` / ``GH_TOKEN=...`` / ``CADUCEUS_GITHUB_TOKEN=...``
-/// assignments (bare or quoted) with the literal ``<redacted>`` while
-/// keeping the variable name intact so operators can still see which
-/// field was leaked.
+/// Sanitise *value* before it reaches a log line. Delegates to
+/// [`crate::infra::error::scrub`] so log lines and Debug renders share
+/// one implementation: credential-name assignments (`=`, `:`, JSON),
+/// registered secret values, token shapes, and URL userinfo.
 ///
 /// Empty input is returned unchanged. Strings that contain no
 /// recognised credential-shaped substring are returned verbatim.
 pub fn redact(value: &str) -> String {
-    if value.is_empty() {
-        return value.to_string();
-    }
-    // Env-file path pattern (`caduceus_env_*.env`): the
-    // daemon-private env file holds the assembled worker environment
-    // at rest, so its path is never loggable content — replace the
-    // whole token before any other redaction.
-    let mut redacted = redact_env_file_paths(value);
-    // Value pass first (B11): mirror `scrub` so log lines and
-    // Debug renders cannot diverge on a bare echoed secret.
-    redacted = crate::infra::error::redact_registered_values(&redacted);
-    for needle in [
-        "GITHUB_TOKEN",
-        "CADUCEUS_GITHUB_TOKEN",
-        "GH_TOKEN",
-        "CADUCEUS_LLM_API_KEY",
-    ] {
-        let mut search_from = 0usize;
-        while let Some(pos) = redacted[search_from..].find(needle) {
-            let abs = search_from + pos;
-            // Skip if needle is part of a larger identifier (e.g.
-            // ``MY_GITHUB_TOKEN``). The set of denied names is
-            // small; we conservatively require a non-identifier
-            // boundary on the left.
-            if abs > 0 {
-                let prev = redacted.as_bytes()[abs - 1];
-                if prev.is_ascii_alphanumeric() || prev == b'_' {
-                    search_from = abs + needle.len();
-                    continue;
-                }
-            }
-            let after = abs + needle.len();
-            // Skip whitespace and an optional `=` / `:` between the
-            // name and the value.
-            let mut cursor = after;
-            while cursor < redacted.len() && redacted.as_bytes()[cursor] == b' ' {
-                cursor += 1;
-            }
-            if cursor < redacted.len() && redacted.as_bytes()[cursor] == b'=' {
-                cursor += 1;
-                while cursor < redacted.len() && redacted.as_bytes()[cursor] == b' ' {
-                    cursor += 1;
-                }
-            }
-            let value_start = cursor;
-            let value_end = advance_to_end_of_value(&redacted, value_start);
-            redacted.replace_range(value_start..value_end, "<redacted>");
-            search_from = value_start + "<redacted>".len();
-        }
-    }
-    redacted
-}
-
-/// Replace every `caduceus_env_*.env` path token with `<redacted>`
-///. The env file carries the assembled OCI environment
-/// at rest, so its path must never be mistaken for loggable content;
-/// only the random file name is replaced — the daemon-private run
-/// directory prefix carries no secret. A `caduceus_env_` prefix whose
-/// `.env` suffix never arrives is redacted to the end of the token.
-fn redact_env_file_paths(value: &str) -> String {
-    const NEEDLE: &str = "caduceus_env_";
-    const SUFFIX: &str = ".env";
-    let mut out = value.to_string();
-    let mut search_from = 0usize;
-    while let Some(pos) = out[search_from..].find(NEEDLE) {
-        let start = search_from + pos;
-        let end = match out[start..].find(SUFFIX) {
-            Some(rel) => start + rel + SUFFIX.len(),
-            None => out.len(),
-        };
-        out.replace_range(start..end, "<redacted>");
-        search_from = start + "<redacted>".len();
-    }
-    out
-}
-
-fn advance_to_end_of_value(s: &str, start: usize) -> usize {
-    let bytes = s.as_bytes();
-    if start >= bytes.len() {
-        return start;
-    }
-    let first = bytes[start];
-    if first == b'"' || first == b'\'' {
-        // Quoted value — scan for the matching close quote, ignoring
-        // backslash escapes. We only need a coarse match; logs are
-        // not parsed.
-        let quote = first;
-        let mut i = start + 1;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == quote {
-                return i + 1;
-            }
-            i += 1;
-        }
-        return bytes.len();
-    }
-    // Bare value — scan until whitespace, comma, semicolon, closing
-    // brace, or end of string.
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\n' | b'\r' | b',' | b';' | b'}' | b']' => break,
-            _ => i += 1,
-        }
-    }
-    i
+    crate::infra::error::scrub(value)
 }
 
 /// Best-effort mode tightening for an existing directory. Returns

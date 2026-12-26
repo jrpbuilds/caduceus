@@ -43,8 +43,19 @@ pub fn redact_registered_values(text: &str) -> String {
     redacted
 }
 
+/// Canonical credential names scrubbed from logs, Debug, and error text.
+const SCRUB_NEEDLES: &[&str] = &[
+    "GITHUB_TOKEN",
+    "CADUCEUS_GITHUB_TOKEN",
+    "GH_TOKEN",
+    "CADUCEUS_LLM_API_KEY",
+    "CADUCEUS_WORKER_LLM_API_KEY",
+    "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+];
+
 /// Replace recognised credential values with `<redacted>`; safe for
 /// `Debug`/logs. The deny-list mirrors the worker-env allowlist.
+/// Shared by [`crate::infra::logging::redact`].
 pub fn scrub(value: &str) -> String {
     if value.is_empty() {
         return value.to_string();
@@ -53,42 +64,104 @@ pub fn scrub(value: &str) -> String {
     let mut scrubbed = redact_env_file_paths(value);
     // Value pass first: a bare echoed secret must go before name-based redaction.
     scrubbed = redact_registered_values(&scrubbed);
-    for needle in [
-        "GITHUB_TOKEN",
-        "CADUCEUS_GITHUB_TOKEN",
-        "GH_TOKEN",
-        "CADUCEUS_LLM_API_KEY",
-        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
-    ] {
-        let mut search_from = 0usize;
-        while let Some(pos) = scrubbed[search_from..].find(needle) {
-            let abs = search_from + pos;
-            // Left boundary check: do not match `MY_GITHUB_TOKEN`.
-            if abs > 0 {
-                let prev = scrubbed.as_bytes()[abs - 1];
-                if prev.is_ascii_alphanumeric() || prev == b'_' {
-                    search_from = abs + needle.len();
-                    continue;
-                }
+    for needle in SCRUB_NEEDLES {
+        scrubbed = redact_needle_assignments(&scrubbed, needle);
+    }
+    redact_token_shapes(&scrubbed)
+}
+
+fn redact_needle_assignments(input: &str, needle: &str) -> String {
+    let mut scrubbed = input.to_string();
+    let mut search_from = 0usize;
+    while let Some(pos) = scrubbed[search_from..].find(needle) {
+        let abs = search_from + pos;
+        // Left boundary check: do not match `MY_GITHUB_TOKEN`.
+        if abs > 0 {
+            let prev = scrubbed.as_bytes()[abs - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                search_from = abs + needle.len();
+                continue;
             }
-            let after = abs + needle.len();
-            let mut cursor = after;
+        }
+        let after = abs + needle.len();
+        let mut cursor = after;
+        // JSON/quoted keys close the name before the separator: `"KEY": "val"`.
+        if cursor < scrubbed.len() && matches!(scrubbed.as_bytes()[cursor], b'"' | b'\'') {
+            cursor += 1;
+        }
+        while cursor < scrubbed.len() && scrubbed.as_bytes()[cursor] == b' ' {
+            cursor += 1;
+        }
+        if cursor < scrubbed.len() && matches!(scrubbed.as_bytes()[cursor], b'=' | b':') {
+            cursor += 1;
             while cursor < scrubbed.len() && scrubbed.as_bytes()[cursor] == b' ' {
                 cursor += 1;
             }
-            if cursor < scrubbed.len() && scrubbed.as_bytes()[cursor] == b'=' {
-                cursor += 1;
-                while cursor < scrubbed.len() && scrubbed.as_bytes()[cursor] == b' ' {
-                    cursor += 1;
-                }
-            }
-            let value_start = cursor;
-            let value_end = advance_to_end_of_value(&scrubbed, value_start);
+        }
+        let value_start = cursor;
+        let value_end = advance_to_end_of_value(&scrubbed, value_start);
+        if value_end > value_start {
             scrubbed.replace_range(value_start..value_end, "<redacted>");
             search_from = value_start + "<redacted>".len();
+        } else {
+            search_from = after;
         }
     }
     scrubbed
+}
+
+/// Bare token shapes and URL userinfo survive name-based scrub when
+/// they appear under a non-credential key (git stderr, result output).
+fn redact_token_shapes(text: &str) -> String {
+    static SHAPES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let shapes = SHAPES.get_or_init(|| {
+        [
+            r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}",
+            r"github_pat_[A-Za-z0-9_]{8,}",
+            r"glpat-[A-Za-z0-9_-]{8,}",
+            r"sk-[A-Za-z0-9_-]{8,}",
+            r"sk_live_[A-Za-z0-9]{8,}",
+            r"AIza[0-9A-Za-z_-]{8,}",
+            r"AKIA[0-9A-Z]{16}",
+            r"ASIA[0-9A-Z]{16}",
+            r"xox[baprs]-[A-Za-z0-9-]{10,}",
+            r"xoxe\.[A-Za-z0-9-]{10,}",
+            r"xapp-[A-Za-z0-9-]{10,}",
+            r"(?i)\bBearer\s+\S{8,}",
+            r"(?i)\bAuthorization\s*:\s*Basic\s+\S{8,}",
+        ]
+        .iter()
+        .map(|pattern| regex::Regex::new(pattern).expect("scrub token shape must compile"))
+        .collect()
+    });
+    let mut out = text.to_string();
+    for shape in shapes {
+        out = replace_regex_with_marker(&out, shape, "<redacted>");
+    }
+    redact_url_userinfo(&out, "<redacted>")
+}
+
+fn replace_regex_with_marker(text: &str, regex: &regex::Regex, marker: &str) -> String {
+    if !regex.is_match(text) {
+        return text.to_string();
+    }
+    regex.replace_all(text, marker).into_owned()
+}
+
+fn redact_url_userinfo(text: &str, marker: &str) -> String {
+    static URL_USERINFO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let regex = URL_USERINFO.get_or_init(|| {
+        regex::Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+            .expect("URL userinfo pattern must compile")
+    });
+    if !regex.is_match(text) {
+        return text.to_string();
+    }
+    regex
+        .replace_all(text, |caps: &regex::Captures| {
+            format!("{}{}:{}@", &caps[1], &caps[2], marker)
+        })
+        .into_owned()
 }
 
 /// Replace every `caduceus_env_*.env` token: the env file holds the

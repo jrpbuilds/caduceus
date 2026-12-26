@@ -85,6 +85,16 @@ pub const REVIEW_SKIPPED_PR_GONE_EVENT: &str = "review_skipped_pr_gone";
 /// (pre-dispatch) and from operator/timeout `finish_cancelled`.
 pub const REVIEW_CANCELLED_PR_MERGED_EVENT: &str = "review_cancelled_pr_merged";
 
+/// Effective OCI worker LLM key: dedicated worker env if non-empty,
+/// otherwise the host key the sandbox copies into the worker slot.
+fn effective_worker_llm_secret(cfg: &Config) -> Option<String> {
+    let worker = std::env::var(crate::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    worker.or_else(|| cfg.llm.api_key.clone())
+}
+
 fn emit_started(target: &ReviewTarget, run_id: &str) {
     info!(
         target: "caduceus",
@@ -1936,10 +1946,14 @@ async fn run_review_claim_oci_binary(
     // Intake the result envelope as untrusted input: size cap,
     // strict parse, run binding, inner v3 validation, capture
     // coherence, host re-scrub — all before anything persists.
+    // Envelope scrub uses the effective worker key (dedicated
+    // worker value if set, otherwise the host key the sandbox
+    // copies into the worker slot).
+    let worker_secret = effective_worker_llm_secret(&cfg);
     let expectation = crate::executor::oci_tail::EnvelopeExpectation {
         run_id: &run_id,
         head_sha: &target.head_sha,
-        secret: cfg.llm.api_key.as_deref(),
+        secret: worker_secret.as_deref(),
     };
     let validated = match crate::executor::oci_tail::parse_worker_output_envelope_file(
         &exec_outcome.result_path,
