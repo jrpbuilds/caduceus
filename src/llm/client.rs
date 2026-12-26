@@ -2,13 +2,14 @@
 //! POST `{base_url}/chat/completions`, redirects never followed,
 //! `Authorization: Bearer` only when a key is configured.
 //! Bodies are capped at 2 MiB; retries use jittered exponential
-//! backoff on retryable statuses, with `Retry-After` as a floor.
+//! backoff on retryable statuses, with `Retry-After` as a floor
+//! capped at `MAX_RETRY_DELAY`.
 //! Error text is scrubbed by name and by the resolved key value.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
@@ -168,7 +169,17 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// sum far beyond this; exceeding it surfaces exhaustion like a
 /// spent retry count. Attempt time stays bounded by the timeout.
 const MAX_RETRY_SLEEP_BUDGET: Duration = Duration::from_secs(120);
+/// Default TTL for live format-ladder downgrades so a transient
+/// gateway schema rejection does not permanently lock a long-lived
+/// client out of stricter schema rungs.
+const DEFAULT_LADDER_TTL: Duration = Duration::from_secs(3600);
 const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 504];
+
+#[derive(Clone, Debug, Default)]
+struct LadderState {
+    seeded: HashMap<String, u8>,
+    live: HashMap<(String, String), (u8, Instant)>,
+}
 
 /// Replace every occurrence of the resolved secret value (only
 /// when at least 8 chars, so short strings cannot deface text)
@@ -226,8 +237,10 @@ pub struct ReqwestChatClient {
     max_retries: usize,
     base_delay: Duration,
     retry_sleep_budget: Duration,
-    /// Per-model ladder level (0 strict, 1 non-strict, 2 json_object, 3 text).
-    ladder: Mutex<HashMap<String, u8>>,
+    /// Per-model seed and `(model, schema_name)` live ladder level
+    /// (0 strict, 1 non-strict, 2 json_object, 3 text) with TTL.
+    ladder: Mutex<LadderState>,
+    ladder_ttl: Duration,
     /// HTTP sends by this client (retries and downgrade resends
     /// included); probe budgets from this counter's delta.
     sends: AtomicU64,
@@ -332,7 +345,8 @@ impl ReqwestChatClient {
             max_retries: DEFAULT_MAX_RETRIES,
             base_delay: DEFAULT_BASE_DELAY,
             retry_sleep_budget: MAX_RETRY_SLEEP_BUDGET,
-            ladder: Mutex::new(HashMap::new()),
+            ladder: Mutex::new(LadderState::default()),
+            ladder_ttl: DEFAULT_LADDER_TTL,
             sends: AtomicU64::new(0),
             jitter_state: AtomicU64::new(
                 std::time::SystemTime::now()
@@ -359,6 +373,11 @@ impl ReqwestChatClient {
         self
     }
 
+    pub fn with_ladder_ttl(mut self, ttl: Duration) -> Self {
+        self.ladder_ttl = ttl;
+        self
+    }
+
     /// Test seam: pin jitter for deterministic backoff sequences.
     pub fn with_jitter_seed(self, seed: u64) -> Self {
         self.jitter_state.store(seed, Ordering::SeqCst);
@@ -381,17 +400,25 @@ impl ReqwestChatClient {
         self.sends.load(Ordering::SeqCst)
     }
 
-    /// Seed `model`'s ladder level, clamped to the text rung.
+    /// Seed `model`'s ladder baseline, clamped to the text rung,
+    /// clearing any stale live bumps for `model`.
     pub fn seed_model_level(&self, model: &str, level: u8) {
-        if let Ok(mut map) = self.ladder.lock() {
-            map.insert(model.to_string(), level.min(3));
+        if let Ok(mut state) = self.ladder.lock() {
+            let clamped = level.min(3);
+            if clamped == 0 {
+                state.seeded.remove(model);
+            } else {
+                state.seeded.insert(model.to_string(), clamped);
+            }
+            state.live.retain(|(m, _), _| m != model);
         }
     }
 
-    /// Current ladder level for `model` (0 when unseeded). A bump
-    /// during a tier call means the gateway rejected that shape.
+    /// Current ladder level for `model` (0 when unseeded and no
+    /// active live bumps). A bump during a tier call means the
+    /// gateway rejected that shape.
     pub fn model_ladder_level(&self, model: &str) -> u8 {
-        self.ladder_level(model)
+        self.ladder_level_for_model(model)
     }
 
     fn endpoint(&self) -> Url {
@@ -402,24 +429,92 @@ impl ReqwestChatClient {
         url
     }
 
-    fn ladder_level(&self, model: &str) -> u8 {
-        self.ladder
-            .lock()
-            .ok()
-            .and_then(|map| map.get(model).copied())
-            .unwrap_or(0)
+    fn schema_name_of(format: &ResponseFormat) -> Option<&str> {
+        match format {
+            ResponseFormat::JsonSchemaStrict { name, .. }
+            | ResponseFormat::JsonSchema { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
     }
 
-    fn bump_ladder_to(&self, model: &str, target: u8) {
-        if let Ok(mut map) = self.ladder.lock() {
-            let entry = map.entry(model.to_string()).or_insert(0);
-            *entry = (*entry).max(target.min(3));
+    fn ladder_level_for_model(&self, model: &str) -> u8 {
+        let Ok(mut state) = self.ladder.lock() else {
+            return 0;
+        };
+        let now = Instant::now();
+        state.live.retain(|_, (_, expires_at)| *expires_at > now);
+        let base = state.seeded.get(model).copied().unwrap_or(0);
+        let live_max = state
+            .live
+            .iter()
+            .filter(|((m, _), _)| m == model)
+            .map(|(_, (lvl, _))| *lvl)
+            .max()
+            .unwrap_or(0);
+        base.max(live_max)
+    }
+
+    fn ladder_level_for_schema(&self, model: &str, schema_name: &str) -> u8 {
+        let Ok(mut state) = self.ladder.lock() else {
+            return 0;
+        };
+        let now = Instant::now();
+        state.live.retain(|_, (_, expires_at)| *expires_at > now);
+        let base = state.seeded.get(model).copied().unwrap_or(0);
+        let live = state
+            .live
+            .get(&(model.to_string(), schema_name.to_string()))
+            .map(|(lvl, _)| *lvl)
+            .unwrap_or(0);
+        base.max(live)
+    }
+
+    fn live_ladder_entry(&self, model: &str, schema_name: &str) -> Option<(u8, Instant)> {
+        let Ok(mut state) = self.ladder.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        state.live.retain(|_, (_, expires_at)| *expires_at > now);
+        state
+            .live
+            .get(&(model.to_string(), schema_name.to_string()))
+            .copied()
+    }
+
+    fn bump_ladder_to(&self, model: &str, schema_name: &str, target: u8) {
+        if let Ok(mut state) = self.ladder.lock() {
+            let now = Instant::now();
+            state.live.retain(|_, (_, expires_at)| *expires_at > now);
+            let expires_at = now + self.ladder_ttl;
+            let key = (model.to_string(), schema_name.to_string());
+            let entry = state.live.entry(key).or_insert((0, expires_at));
+            entry.0 = entry.0.max(target.min(3));
+            entry.1 = expires_at;
+        }
+    }
+
+    fn rollback_failed_walk(&self, model: &str, schema_name: &str, prior: Option<(u8, Instant)>) {
+        if let Ok(mut state) = self.ladder.lock() {
+            let key = (model.to_string(), schema_name.to_string());
+            if state.live.get(&key).is_some_and(|(lvl, _)| *lvl >= 3) {
+                match prior {
+                    Some(prev) => {
+                        state.live.insert(key, prev);
+                    }
+                    None => {
+                        state.live.remove(&key);
+                    }
+                }
+            }
         }
     }
 
     /// Apply the cached ladder level; non-schema requests pass through.
     fn effective_format(&self, model: &str, requested: &ResponseFormat) -> ResponseFormat {
-        let level = self.ladder_level(model);
+        let Some(schema_name) = Self::schema_name_of(requested) else {
+            return requested.clone();
+        };
+        let level = self.ladder_level_for_schema(model, schema_name);
         match (requested, level) {
             (ResponseFormat::JsonSchema { name, schema }, 0) => ResponseFormat::JsonSchema {
                 name: name.clone(),
@@ -467,11 +562,12 @@ impl ReqwestChatClient {
     }
 
     /// Equal-jitter exponential backoff: nominal delay doubles per
-    /// retry (capped); actual wait uniform in `[nominal/2, nominal]`.
-    /// A server `Retry-After` is a floor on the wait, never below it.
+    /// retry (capped at [`MAX_RETRY_DELAY`]); actual wait is uniform
+    /// in `[nominal/2, nominal]`. A server `Retry-After` floors the
+    /// wait up to [`MAX_RETRY_DELAY`] (the hard per-retry cap).
     fn backoff(&self, retry_index: usize, retry_after: Option<Duration>) -> Duration {
         let factor = 1u32.checked_shl(retry_index as u32).unwrap_or(u32::MAX);
-        let nominal = (self.base_delay * factor).min(MAX_RETRY_DELAY);
+        let nominal = self.base_delay.saturating_mul(factor).min(MAX_RETRY_DELAY);
         let half = nominal / 2;
         let half_ms = half.as_millis() as u64;
         let jitter = if half_ms == 0 {
@@ -589,15 +685,14 @@ impl ReqwestChatClient {
                 }));
             }
         }
-        if status_code == 400 && self.ladder_level(&request.model) < 3 {
-            if let Some(
-                ResponseFormat::JsonSchemaStrict { .. } | ResponseFormat::JsonSchema { .. },
-            ) = requested_format
+        if status_code == 400 && is_format_rejection_400(&error_body) {
+            if let Some(schema_name) = requested_format
+                .as_ref()
+                .and_then(Self::schema_name_of)
+                .filter(|name| self.ladder_level_for_schema(&request.model, name) < 3)
             {
-                // Any 400 to a schema-asking request walks the ladder,
-                // even when the body never mentions response_format.
                 // Raise only past the rung this send used.
-                self.bump_ladder_to(&request.model, rung_used + 1);
+                self.bump_ladder_to(&request.model, schema_name, rung_used + 1);
                 return Err(SendOutcome::Downgrade);
             }
         }
@@ -624,11 +719,68 @@ enum SendOutcome {
     Terminal(CaduceusError),
 }
 
+/// True when an HTTP 400 body signals a `response_format` /
+/// `json_schema` / structured-output rejection (not unrelated
+/// errors such as context-length limits, invalid tool arguments,
+/// or unknown models).
+fn is_format_rejection_400(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    let param_is_format = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|json| {
+            json.get("error")
+                .and_then(|err| err.get("param"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_ascii_lowercase)
+        })
+        .is_some_and(|p| matches!(p.as_str(), "response_format" | "json_schema" | "schema"));
+    if param_is_format {
+        return true;
+    }
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    const FORMAT_NEEDLES: &[&str] = &[
+        "response_format",
+        "json_schema",
+        "json_object",
+        "structured output",
+        "structured_output",
+        "additionalproperties",
+        "strict mode",
+        "strict schema",
+        "strict: true",
+        "strict=true",
+        "invalid schema",
+        "unsupported schema",
+        "schema is not",
+        "json schema",
+    ];
+    FORMAT_NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get(reqwest::header::RETRY_AFTER)?;
     let text = value.to_str().ok()?.trim();
-    let seconds: u64 = text.parse().ok()?;
-    Some(Duration::from_secs(seconds))
+    parse_retry_after_at(text, chrono::Utc::now())
+}
+
+fn parse_retry_after_at(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    if let Ok(seconds) = text.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    // RFC 9110 §5.6.7 HTTP-date: IMF-fixdate (RFC 2822 subset),
+    // plus obsolete RFC 850 and ANSI C asctime forms.
+    let target = chrono::DateTime::parse_from_rfc2822(text)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(text, "%A, %d-%b-%y %H:%M:%S GMT")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(text, "%a %b %e %H:%M:%S %Y"))
+                .ok()
+                .map(|naive| naive.and_utc())
+        })?;
+    Some((target - now).to_std().unwrap_or(Duration::ZERO))
 }
 
 async fn read_bounded(response: reqwest::Response, cap: usize) -> CaduceusResult<Vec<u8>> {
@@ -721,8 +873,15 @@ fn extract_usage(value: &serde_json::Value) -> Option<TokenUsage> {
             let prompt_cost = cost_detail("upstream_inference_prompt_cost");
             let completion_cost = cost_detail("upstream_inference_completions_cost");
             match (prompt_cost, completion_cost) {
-                (None, None) => None,
-                _ => dollars_to_micro(prompt_cost.unwrap_or(0.0) + completion_cost.unwrap_or(0.0)),
+                (Some(prompt), Some(completion))
+                    if prompt.is_finite()
+                        && prompt >= 0.0
+                        && completion.is_finite()
+                        && completion >= 0.0 =>
+                {
+                    dollars_to_micro(prompt + completion)
+                }
+                _ => None,
             }
         }
     };
@@ -887,6 +1046,14 @@ impl ReqwestChatClient {
         // The ladder maps the caller's requested format; recompute
         // per attempt so a mid-loop downgrade is picked up at once.
         let requested_format = request.response_format.clone();
+        let schema_name = requested_format
+            .as_ref()
+            .and_then(Self::schema_name_of)
+            .map(str::to_string);
+        let prior_live = schema_name
+            .as_deref()
+            .and_then(|name| self.live_ladder_entry(&request.model, name));
+        let mut downgraded_in_call = false;
         let mut retries_left = self.max_retries;
         let mut retry_index = 0usize;
         let mut slept = Duration::ZERO;
@@ -921,7 +1088,10 @@ impl ReqwestChatClient {
                     response.retry_sleep_ms = u64::try_from(slept.as_millis()).unwrap_or(u64::MAX);
                     return Ok(response);
                 }
-                Err(SendOutcome::Downgrade) => continue,
+                Err(SendOutcome::Downgrade) => {
+                    downgraded_in_call = true;
+                    continue;
+                }
                 Err(SendOutcome::Retryable {
                     status,
                     retry_after,
@@ -942,7 +1112,19 @@ impl ReqwestChatClient {
                     slept += delay;
                     Self::sleep_or_cancelled(delay, &cancel).await?;
                 }
-                Err(SendOutcome::Terminal(err)) => return Err(err),
+                Err(SendOutcome::Terminal(err)) => {
+                    // If a downgrade walk failed all the way down through
+                    // plain Text with 400, response_format was not the cause;
+                    // roll back the live bump so the schema is not locked at 3.
+                    if downgraded_in_call
+                        && matches!(err, CaduceusError::LlmApi { status: 400, .. })
+                    {
+                        if let Some(name) = schema_name.as_deref() {
+                            self.rollback_failed_walk(&request.model, name, prior_live);
+                        }
+                    }
+                    return Err(err);
+                }
             }
         }
     }

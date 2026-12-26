@@ -3599,17 +3599,16 @@ async fn pool_nudge_silent_below_three_quarters_of_pool() {
     assert_eq!(capture.pooled_finder_tokens, 100_000);
 }
 
-/// Extend the harness config with a USD ceiling at a fixed
-/// standard rate for the fake model (1M nano/token ⇒
-/// 1 µUSD per token, so lane_usd_cap ≈ usd_ceiling_micro
-/// thousands of tokens: 200 µUSD ⇒ 200k tokens).
+// Configure a USD ceiling with a 4:1 output:input rate card (max rate
+// 1M nano/Mtok = 1 µUSD per 1k tokens, so lane_usd_cap = usd_ceiling_micro
+// × 1k tokens while prompt-only rounds stay under the pooled USD ceiling).
 fn set_usd_ceiling(h: &mut Harness, token_ceiling: u64, usd_ceiling_micro: u64) {
     set_small_review_ceiling(h, token_ceiling);
     let mut rates = std::collections::BTreeMap::new();
     rates.insert(
         "fake-model".to_string(),
         caduceus::infra::config::UsdRates {
-            input_nano: 1_000_000,
+            input_nano: 250_000,
             cache_read_nano: 0,
             cache_write_nano: None,
             output_nano: 1_000_000,
@@ -3802,6 +3801,66 @@ async fn usd_ceiling_clamps_pool_cap_so_nudge_stays_reachable() {
             .iter()
             .any(|row| row.pool_nudge_fired),
         "the last lane to check observes the crossed USD-clamped pool"
+    );
+}
+
+#[tokio::test]
+async fn shared_pool_usd_ceiling_stops_parallel_lanes_in_loop() {
+    // Under flat 1M nano/Mtok rates (1 µUSD per 1k tokens) and a 200 µUSD
+    // ceiling, each lane's 150k round stays under the per-lane ceiling (150
+    // < 200 µUSD) and token wall (150k < 200k), while pooled spend across
+    // lanes crosses 200 µUSD and stops subsequent rounds via the shared pool.
+    let root = tempdir("loop-pool-usd-stop");
+    let mut h = harness(&root).await;
+    set_usd_ceiling(&mut h, 6_000_000, 200);
+    if let Some(rates) = h
+        .cfg
+        .review
+        .as_mut()
+        .and_then(|ar| ar.usd_rates.get_mut("fake-model"))
+    {
+        rates.input_nano = 1_000_000;
+    }
+    let prep = prep_for(&h).await;
+    let lane_script = || {
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 150_000),
+            json_response(FINDING_JSON),
+        ]
+    };
+    let client = FakeClient::laned(
+        lane_script(),
+        lane_script(),
+        lane_script(),
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("shared USD ceiling stop completes via forced-final");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        capture
+            .finder_lane_loop_stats
+            .iter()
+            .any(|row| row.break_reason == CaptureLoopBreakReason::Pool),
+        "crossing the shared USD ceiling breaks lanes on Pool: {:?}",
+        capture.finder_lane_loop_stats
+    );
+    assert!(
+        result
+            .meta
+            .degraded_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("shared review USD ceiling reached"),
+        "degraded reason names the shared USD ceiling: {:?}",
+        result.meta.degraded_reason
     );
 }
 
@@ -7846,4 +7905,185 @@ async fn multi_round_usage_sums_into_pooled_denominators() {
     assert_eq!(usage.prompt_tokens, Some(400));
     assert_eq!(usage.completion_tokens, Some(60));
     assert_eq!(usage.total_tokens, Some(440));
+}
+
+#[tokio::test]
+async fn forced_final_degraded_ok_preserves_harvested_salvage() {
+    // A tool round emits one valid finding and one malformed item
+    // alongside tool calls, then call budget exhausts and the
+    // forced-final pass degrades (refusal or undecodable JSON).
+    // Salvaged captures, drops, and suspect_decode_failures must
+    // survive on the degraded Ok(FinderOutcome) instead of being
+    // discarded as empty vectors.
+    let mixed_salvage = r#"{"findings":[
+        {"severity":"warning","category":"correctness","confidence":80,"title":"salvaged finding","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null},
+        {"title":"broken item","severity":"not-a-severity"}
+    ]}"#;
+
+    for (tag, final_reply, expected_note) in [
+        (
+            "refusal",
+            refusal_response("final refusal reason"),
+            "final synthesis refused",
+        ),
+        (
+            "undecodable",
+            json_response("not valid json at all"),
+            "final synthesis could not be decoded",
+        ),
+    ] {
+        let root = tempdir(&format!("loop-salvage-{tag}"));
+        let h = harness(&root).await;
+        let prep = prep_for(&h).await;
+        let mut two_calls = tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#);
+        two_calls.content = Some(mixed_salvage.to_string());
+        two_calls.tool_calls.push(ToolCall {
+            id: "c2".to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":"src/main.rs"}"#.to_string(),
+        });
+        let client = FakeClient::laned(
+            vec![two_calls, final_reply],
+            vec![],
+            vec![],
+            vec![verifier_confirmed()],
+        );
+        let budgets = LoopBudgets {
+            max_calls: 1,
+            ..LoopBudgets::default()
+        };
+        let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+            .await
+            .expect("degraded forced-final publishes");
+        let review = result.review.expect("review");
+        assert!(
+            review.summary.contains(expected_note),
+            "{tag}: expected degraded note '{expected_note}' in {}",
+            review.summary
+        );
+        assert!(
+            review
+                .findings
+                .iter()
+                .any(|f| f.title == "salvaged finding"),
+            "{tag}: salvaged finding must survive degraded forced-final Ok"
+        );
+        assert!(
+            capture.suspect_decode_failures >= 1,
+            "{tag}: salvaged suspect decode failure must survive"
+        );
+        assert!(
+            !capture.finder_drops.is_empty(),
+            "{tag}: salvaged drops must survive"
+        );
+    }
+}
+
+#[tokio::test]
+async fn batch_duplicate_calls_respect_max_calls_parity_with_serial() {
+    // Intra-round parity: max_calls = 2 on [a, a, b] must freeze
+    // and stub `b` in both batched and serial modes (duplicates
+    // cannot bypass max_calls).
+    let root = tempdir("batch-dup-maxcalls-intra");
+    let h = harness(&root).await;
+    let specs = [
+        ("c1", "read_file", r#"{"path":"a.txt"}"#),
+        ("c2", "read_file", r#"{"path":"a.txt"}"#),
+        ("c3", "read_file", r#"{"path":"b.txt"}"#),
+    ];
+    let make_fake = || {
+        let mut fake = FakeExecutor::new();
+        fake.script("read_file", r#"{"path":"a.txt"}"#, "alpha");
+        fake.script("read_file", r#"{"path":"b.txt"}"#, "bravo");
+        Arc::new(fake)
+    };
+    let mut b_budgets = batch_budgets();
+    b_budgets.max_calls = 2;
+    let mut s_budgets = serial_budgets();
+    s_budgets.max_calls = 2;
+
+    let batched_fake = make_fake();
+    let (batched_out, batched_reqs) = run_loop_with(
+        &h,
+        &batched_fake,
+        vec![tool_reply(&specs), synth_empty_finder()],
+        b_budgets,
+        None,
+        4,
+    )
+    .await;
+    let serial_fake = make_fake();
+    let (serial_out, serial_reqs) = run_loop_with(
+        &h,
+        &serial_fake,
+        vec![tool_reply(&specs), synth_empty_finder()],
+        s_budgets,
+        None,
+        4,
+    )
+    .await;
+
+    let batched_stats = loop_stats(&batched_out.expect("batched lane"));
+    let serial_stats = loop_stats(&serial_out.expect("serial lane"));
+    assert_eq!(
+        batched_stats.stubbed_calls, 1,
+        "b.txt stubbed at max_calls=2"
+    );
+    assert_eq!(batched_stats.stubbed_calls, serial_stats.stubbed_calls);
+    assert_eq!(
+        batched_fake.executions_of("read_file", r#"{"path":"a.txt"}"#),
+        1,
+        "a.txt still single-flights to one execution"
+    );
+    assert_eq!(
+        batched_fake.executions_of("read_file", r#"{"path":"b.txt"}"#),
+        0,
+        "b.txt never executed past max_calls"
+    );
+    assert_eq!(
+        serde_json::to_string(&batched_reqs[1].messages).expect("serialise"),
+        serde_json::to_string(&serial_reqs[1].messages).expect("serialise"),
+        "batched and serial served messages match byte-for-byte"
+    );
+
+    // Cross-round parity: round 1 runs [a, a] (consuming both
+    // calls of max_calls = 2); round 2's [b] must freeze and stub.
+    let round1 = [
+        ("c1", "read_file", r#"{"path":"a.txt"}"#),
+        ("c2", "read_file", r#"{"path":"a.txt"}"#),
+    ];
+    let round2 = [("c3", "read_file", r#"{"path":"b.txt"}"#)];
+    let cross_fake = make_fake();
+    let (cross_out, cross_reqs) = run_loop_with(
+        &h,
+        &cross_fake,
+        vec![
+            tool_reply(&round1),
+            tool_reply(&round2),
+            synth_empty_finder(),
+        ],
+        b_budgets,
+        None,
+        4,
+    )
+    .await;
+    let cross_stats = loop_stats(&cross_out.expect("cross-round batched lane"));
+    assert_eq!(
+        cross_stats.stubbed_calls, 1,
+        "round 2 call stubbed because round 1 duplicates spent max_calls"
+    );
+    assert_eq!(
+        cross_fake.executions_of("read_file", r#"{"path":"b.txt"}"#),
+        0
+    );
+    let r2_texts = served_tool_texts(&cross_reqs, 2);
+    assert_eq!(
+        r2_texts.len(),
+        3,
+        "two round-1 serves plus one round-2 stub"
+    );
+    assert_eq!(
+        r2_texts[2],
+        "[tool error] budget exhausted; call not executed"
+    );
 }

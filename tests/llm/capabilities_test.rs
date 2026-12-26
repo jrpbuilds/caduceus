@@ -913,7 +913,12 @@ async fn s01_tick_seeds_from_row_and_sends_downgraded_first() {
     let fixture = tick_fixture("tick-s01").await;
     seed_fixture_row(&fixture, 2, 2);
     // Strict shapes are refused; the seeded rung answers findings.
-    mount_shape(&fixture.server, is_strict_shape, ResponseTemplate::new(400)).await;
+    mount_shape(
+        &fixture.server,
+        is_strict_shape,
+        ResponseTemplate::new(400).set_body_string("response_format json_schema not supported"),
+    )
+    .await;
     mount_shape(&fixture.server, is_json_object_shape, findings_template()).await;
     mount_llm_catch_all(&fixture.server, toolcall_template()).await;
 
@@ -1016,11 +1021,16 @@ fn capture_record_count(state_dir: &Path) -> usize {
 #[serial_test::serial]
 async fn s02_mid_run_bump_persists_once_and_reseeds() {
     let fixture = tick_fixture("tick-s02").await;
-    mount_shape(&fixture.server, is_strict_shape, ResponseTemplate::new(400)).await;
+    mount_shape(
+        &fixture.server,
+        is_strict_shape,
+        ResponseTemplate::new(400).set_body_string("response_format json_schema not supported"),
+    )
+    .await;
     mount_shape(
         &fixture.server,
         is_non_strict_shape,
-        ResponseTemplate::new(400),
+        ResponseTemplate::new(400).set_body_string("response_format json_schema not supported"),
     )
     .await;
     mount_shape(&fixture.server, is_json_object_shape, findings_template()).await;
@@ -1094,7 +1104,7 @@ struct CancelOnStrict {
 impl wiremock::Respond for CancelOnStrict {
     fn respond(&self, _request: &Request) -> ResponseTemplate {
         self.token.cancel();
-        ResponseTemplate::new(400)
+        ResponseTemplate::new(400).set_body_string("response_format json_schema not supported")
     }
 }
 
@@ -1114,7 +1124,7 @@ async fn s09_engine_error_still_flushes_bump() {
     mount_shape(
         &fixture.server,
         is_non_strict_shape,
-        ResponseTemplate::new(400),
+        ResponseTemplate::new(400).set_body_string("response_format json_schema not supported"),
     )
     .await;
     mount_shape(&fixture.server, is_json_object_shape, findings_template()).await;

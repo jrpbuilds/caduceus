@@ -836,11 +836,7 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         .zip(input.verified.iter().zip(input.decisions.iter()))
     {
         let rep = &cluster.representative;
-        let joined = input
-            .finder_outcome
-            .captures
-            .iter()
-            .find(|c| c.finding.id == rep.id);
+        let joined = super::join_representative_capture(&input.finder_outcome.captures, rep);
         let proposed_severity = joined.map_or_else(
             || rep.proposed_severity.unwrap_or(rep.severity),
             |c| c.proposed_severity,

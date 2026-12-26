@@ -691,6 +691,9 @@ async fn verifier_shadow_replay_live() {
         token_cap: 0,
         stage_before: 0,
         leg_weights: caduceus::review::engine::r#loop::LegWeights::FACE,
+        usd_ceiling_micro: None,
+        usd_spent_before_micro: 0,
+        verifier_rates: None,
     };
 
     let cases = build_cases(&spans);

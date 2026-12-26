@@ -252,13 +252,14 @@ type BatchHandle = JoinHandle<(Result<ToolResult, String>, u64)>;
 ///
 /// Launches are a prefix of the reply's launchable calls in
 /// reply order: the launcher (running in the caller's task)
-/// consults `gate` before each unique launchable call and
-/// inline resolution, acquires the semaphore permit itself,
-/// re-verifies `launch_ok` at the launch moment (the permit
-/// wait may have crossed the deadline), then spawns the
-/// execution task owning the permit — so launch starts are
-/// in reply order by construction and completion order is
-/// unconstrained.
+/// consults `gate` before every call (leaders, single-flight
+/// duplicates, and inline resolutions alike, preserving
+/// serial `max_calls`/cancel/deadline parity), acquires the
+/// semaphore permit for unique leaders, re-verifies
+/// `launch_ok` at the launch moment (the permit wait may have
+/// crossed the deadline), then spawns the execution task
+/// owning the permit — so launch starts are in reply order by
+/// construction and completion order is unconstrained.
 /// Malformed-argument calls and calls whose tool is not in
 /// the read-only allowlist resolve inline at their position
 /// (exact serial error strings; v1 has no known non-read-only
@@ -330,11 +331,9 @@ where
             // Malformed calls resolved inline above.
             continue;
         };
-        let key = (call.name.clone(), canonical_arguments(&call.arguments));
-        if let Some(&leader) = leaders.get(&key) {
-            slots[idx] = Some(CallOutcome::DuplicateOf(leader));
-            continue;
-        }
+        // Consult the gate before deduplicating so single-flight
+        // duplicates count against `max_calls`, cancel, and
+        // deadline identically to the serial dispatch.
         match gate(idx) {
             LaunchGate::Abort => return Err(BatchCancelled),
             LaunchGate::Freeze(kind) => {
@@ -343,6 +342,11 @@ where
                 continue;
             }
             LaunchGate::Proceed => {}
+        }
+        let key = (call.name.clone(), canonical_arguments(&call.arguments));
+        if let Some(&leader) = leaders.get(&key) {
+            slots[idx] = Some(CallOutcome::DuplicateOf(leader));
+            continue;
         }
         // The launcher acquires in reply order before
         // spawning, so launch order needs no semaphore
