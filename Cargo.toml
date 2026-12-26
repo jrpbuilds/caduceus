@@ -396,6 +396,10 @@ name = "worktree_gc_test"
 path = "tests/repo/worktree_gc_test.rs"
 
 [[test]]
+name = "worktree_gc_age_test"
+path = "tests/repo/worktree_gc_age_test.rs"
+
+[[test]]
 name = "worktree_review_test"
 path = "tests/repo/worktree_review_test.rs"
 
@@ -454,6 +458,10 @@ path = "tests/infra/config/sandbox_config_test.rs"
 [[test]]
 name = "review_config_test"
 path = "tests/infra/config/review_config_test.rs"
+
+[[test]]
+name = "pre_3_0_bounds_test"
+path = "tests/infra/config/pre_3_0_bounds_test.rs"
 
 [[test]]
 name = "sandbox_pass_env_test"

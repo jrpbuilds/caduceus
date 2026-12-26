@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 Caduceus 3.0 is a standalone, pull-only, review-only daemon for GitHub
 pull requests: it reviews PRs and nothing else. The upgrade from 2.x is
 config-breaking and one-way — run `caduceus doctor --config-check` on
-your config first, back up `state.db`, and follow
-[docs/migration.md](docs/migration.md).
+your config first, and follow [docs/migration.md](docs/migration.md).
+JSON is the default state backend; SQLite installs should back up
+`state.db`.
 
 ### Breaking
 
@@ -21,9 +22,10 @@ your config first, back up `state.db`, and follow
   polled (it is inert). The SQLite schema bumps to v13 and drops the
   queue tables; review state, review history, checkpoints, circuits,
   leases, and OCI-run tables survive the upgrade in place. **This is a
-  point of no return**: a pre-3.0 binary refuses a v13 store, so back
-  up `state.db` before upgrading — an in-place downgrade is not
-  possible. The ticket-family config keys (`ticket_label_code`,
+  point of no return**: a pre-3.0 binary refuses a v13 store, so
+  SQLite installs must back up `state.db` before upgrading — an
+  in-place downgrade is not possible. The ticket-family config keys
+  (`ticket_label_code`,
   `max_issues_per_tick`, `remove_label_on_completion`,
   `archive_on_retry`, `attic_retention_days`,
   `comment_ignore_patterns`) fail load with a named migration message.
@@ -153,7 +155,7 @@ your config first, back up `state.db`, and follow
 - **RPM and deb packages with systemd units.** `packaging/` builds RPM
   (Fedora) and deb (Ubuntu) packages that install a systemd unit
   running `caduceus run --loop`; CI builds and smoke-tests both
-  packages on every change to `main`.
+  packages on packaging/`Cargo.toml` changes to `main`.
 - **Operator docs regenerated for 3.0.** Install, configuration,
   operations, recovery, CLI reference, GitHub App setup, migration, and
   auto-review guides rewritten against the shipped daemon.

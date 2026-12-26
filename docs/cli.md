@@ -168,10 +168,11 @@ report is written into the state directory. Exits `1` when the verdict is
 
 ## worktree-gc [--older-than-days N] [--dry-run]
 
-Sweep stale worktrees across every watched repository, defaulting to an age
-threshold of 30 days. `--dry-run` reports eligible worktrees without removing
-them. The sweep takes the daemon lock and refuses to run while another tick
-holds it.
+Sweep stale worktrees across every watched repository. When
+`--older-than-days` is omitted, the threshold is
+`worktree_gc_older_than_days` (default 1). `--dry-run` reports eligible
+worktrees without removing them. The sweep takes the daemon lock and
+refuses to run while another tick holds it.
 
 ## worker-run
 

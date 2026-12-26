@@ -1,5 +1,4 @@
-//! Write verbs for [`Client`]: POST, PATCH, DELETE, label removal,
-//! and the auto-merge refusal.
+//! Write verbs for [`Client`]: POST, PATCH, DELETE, and label removal.
 
 use reqwest::header::{HeaderMap, HeaderName, ACCEPT, AUTHORIZATION, USER_AGENT};
 use url::Url;
@@ -261,12 +260,5 @@ impl Client {
             let text = String::from_utf8_lossy(&body_bytes).into_owned();
             return Err(map_status_with_headers(status, text, &headers_snapshot));
         }
-    }
-
-    /// Always errors: runtime defence against enabling
-    /// auto-merge. Every path that would call the GitHub merge
-    /// API must route through this first.
-    pub fn enable_auto_merge(&self) -> CaduceusResult<()> {
-        crate::runtime::audit::refuse_auto_merge()
     }
 }

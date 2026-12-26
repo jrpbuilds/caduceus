@@ -40,7 +40,7 @@ loads only if a `sandbox:` section is present (see
 | `max_attempts_per_review` | `3` | Per-review retry budget. |
 | `retry_backoff_seconds` | `300` | Spacing between retries. |
 | `dry_run` | `false` | Skip the review pipeline (see below). |
-| `worker_parallelism` | `1` | Global concurrent-review cap. |
+| `worker_parallelism` | `1` | Global concurrent-review cap. Must be > 0. |
 | `per_repo_parallelism` | `1` | Same-repo concurrency cap. |
 | `max_reviews_per_tick` | `parallelism × 4` | New heads admitted per tick. |
 | `feedback_author_allowlist` | `[]` | Trusted rerun-command authors. |
@@ -62,7 +62,8 @@ loads only if a `sandbox:` section is present (see
 - `feedback_author_allowlist` — exact GitHub `user.login` strings (not
   numeric IDs) whose comment matching `review.rerun_command` triggers a
   re-review of the current head; bot comments are rejected before the
-  allowlist check, even allowlisted bots.
+  allowlist check, even allowlisted bots. Empty or padded entries fail
+  load; matching stays exact.
 - `comment_forbidden_strings` — outbound comment text carrying any
   configured substring is rejected.
 - `repo_storage_root` is created mode `0700`; a symlink is refused.
@@ -80,7 +81,12 @@ Reference keys (defaults): `log_path` `<state_dir>/processor.log`,
 `backpressure_budget_ms` 5000, `circuit_failure_threshold` 3,
 `circuit_backoff_seconds` `[30, 120, 600]`, `circuit_open_interval_seconds`
 1800, `circuit_max_degraded_seconds` 86400. A `0` byte-ceiling disables that
-ceiling; a `0` retention or GC age is rejected.
+ceiling; a `0` retention or GC age is rejected. `worker_lease_ttl_seconds`,
+`drain_timeout_seconds`, and `backpressure_budget_ms` must be > 0.
+Reserved (parsed, unused by the daemon): `transcript_max_bytes`,
+`attic_bytes_ceiling`, `scheduler_lease_ttl_seconds`,
+`scheduler_transaction_budget_ms`, `circuit_backoff_seconds`.
+`circuit_backoff_seconds` still rejects empty lists and zero entries.
 
 ## GitHub authentication
 
@@ -156,6 +162,8 @@ Without a `github_app:` block the token chain resolves a PAT:
   sticky comments only.
 - `usd_rates` defaults to automatic sourcing (gateway fetch or the
   models.dev registry); a hand-written card overrides per model id.
+  Hand-written entries must include `cache_read` when `usd_ceiling` is
+  set or `show_spend` is true.
 
 ## `sandbox:` keys
 
@@ -181,7 +189,8 @@ at all. Not required (and unused) by the in-process engine.
 - `image` must be digest-pinned; releases publish
   `ghcr.io/jrpbuilds/caduceus-worker@sha256:...`.
 - Default `resources`: `{cpus: 2.0, memory_mb: 2048, pids: 256,
-  tmpfs_mb: 256, shm_mb: 64}`.
+  tmpfs_mb: 256, shm_mb: 64}`. Ceilings: `cpus` ≤ 256,
+  `memory_mb`/`pids`/`tmpfs_mb`/`shm_mb` ≤ 1048576.
 - `network: none` is loopback-only; `unrestricted` is the engine's isolated
   bridge (NAT egress). Host networking is unrepresentable.
 - `pass_env` matches exact names; credential names are refused at load.

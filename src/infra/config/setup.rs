@@ -235,6 +235,18 @@ pub(crate) fn validate_comment_forbidden_strings(values: &[String], errors: &mut
     }
 }
 
+pub(crate) fn validate_feedback_author_allowlist(values: &[String], errors: &mut Vec<String>) {
+    for value in values {
+        if value.is_empty() || value.trim() != value {
+            errors.push(
+                "feedback_author_allowlist entries must be non-empty GitHub logins \
+                 without leading or trailing whitespace"
+                    .to_string(),
+            );
+        }
+    }
+}
+
 /// OCI `sandbox.pass_env` deny validation (spec "Config-time pass_env
 /// deny validation"; design D2). Uses the SHARED `denied_name`
 /// authority — no copied credential-name table.
