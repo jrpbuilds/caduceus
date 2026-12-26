@@ -294,7 +294,8 @@ fn idle_cancellation_does_not_mutate_state() {
         .map(|e| e.file_name())
         .collect::<BTreeSet<_>>();
     // The daemon may legitimately create the daemon lock file,
-    // the scheduler lock file, the GitHub HTTP cache directory,
+    // the scheduler lock file, the meta lock file, the GitHub
+    // HTTP cache directory,
     // the structured log file — the `run` handler now calls
     // `logging::init` right after config resolution, before any
     // tick work — and the installation identity file (since
@@ -310,6 +311,7 @@ fn idle_cancellation_does_not_mutate_state() {
         assert!(
             name == "daemon.lock"
                 || name == "scheduler.lock"
+                || name == "state_meta.json.lock"
                 || name == "cache"
                 || name == "repos"
                 || name == "processor.log"

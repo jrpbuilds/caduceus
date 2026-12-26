@@ -169,10 +169,14 @@ async fn container_kill_then_restart_reaps_orphan_claim() {
     // Restart: the tick runs step 3.1 (reconcile_installation — the
     // post-reconcile state is already seeded: no OCI run row survives)
     // and then step 3.2, the real stale review-claim reaper.
-    let _ =
-        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
-            .await
-            .expect("review reap succeeds");
+    let _ = caduceus::state::review::reap_stale_review_claims(
+        &dir,
+        Utc::now(),
+        cfg.stale_run_hours,
+        false,
+    )
+    .await
+    .expect("review reap succeeds");
 
     // AC2 assertion: no orphan review claim remains.
     let orphan_claims = std::fs::read_dir(dir.join("review-claims"))

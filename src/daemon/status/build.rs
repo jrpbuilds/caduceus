@@ -25,13 +25,18 @@ pub fn build_report(
         return Ok((report, Some(StatusDiagnostic::NoState)));
     }
 
-    // 1. Load metadata strictly. A corrupt metadata file
-    //    preserves the file and surfaces a diagnostic.
-    let meta = match MetaStore::open(state_dir) {
-        Ok(m) => m,
+    // 1. Load metadata strictly from the configured backend.
+    //    A corrupt metadata file preserves the file and
+    //    surfaces a diagnostic.
+    let (meta_snapshot, meta_corrupt) = match load_status_meta(state_dir, state_backend) {
+        Ok(loaded) => loaded,
         Err(err) => {
             let (path, message) = match &err {
                 CaduceusError::StateCorrupt { path, message } => (path.clone(), message.clone()),
+                _ if state_backend == "sqlite" => (
+                    state_dir.join(crate::state::store::DB_FILENAME),
+                    format!("metadata load failed: {err}"),
+                ),
                 _ => (
                     state_dir.join("state_meta.json"),
                     format!("metadata load failed: {err}"),
@@ -50,7 +55,6 @@ pub fn build_report(
     //    alone — the same core the synthetic-snapshot seam
     //    (`build_report_from_state`) runs. Disk-derived
     //    fields overwrite the core's defaults below.
-    let meta_snapshot = meta.snapshot();
     let mut report = build_report_from_state(state_dir, &meta_snapshot);
 
     // 3. Live workers from heartbeats. The reporter
@@ -71,7 +75,7 @@ pub fn build_report(
     // 5. The metadata reports `state_corrupt` if the
     //    marker file is present. The CLI refuses to tick
     //    in that mode.
-    report.state_corrupt = meta.is_corrupt();
+    report.state_corrupt = meta_corrupt;
 
     // 6. Readiness diagnostics: provider status. The worker
     //    script probe died with the host worker setting in
@@ -83,6 +87,25 @@ pub fn build_report(
     report.readiness = Some(readiness);
 
     Ok((report, None))
+}
+
+/// Load the status metadata snapshot from the configured
+/// backend. The SQLite branch never creates a missing store:
+/// status is read-only, so an absent database reads as the
+/// empty envelope exactly like a missing JSON file.
+fn load_status_meta(state_dir: &Path, state_backend: &str) -> CaduceusResult<(StateMeta, bool)> {
+    if state_backend == "sqlite" {
+        let db_path = state_dir.join(crate::state::store::DB_FILENAME);
+        if !db_path.is_file() {
+            return Ok((StateMeta::empty(), false));
+        }
+        let store = MetaStore::open_sqlite(state_dir)?;
+        let corrupt = store.is_corrupt();
+        return Ok((store.snapshot(), corrupt));
+    }
+    let store = MetaStore::open(state_dir)?;
+    let corrupt = store.is_corrupt();
+    Ok((store.snapshot(), corrupt))
 }
 
 fn empty_report(state_dir: &Path) -> StatusReport {

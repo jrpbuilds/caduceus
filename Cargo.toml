@@ -64,6 +64,7 @@ assert_fs = "1"
 predicates = "3"
 serial_test = "4"
 temp-env = "0.3"
+fs2 = "0.4"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 
 [profile.release]
@@ -494,6 +495,10 @@ path = "tests/state/logging_test.rs"
 [[test]]
 name = "meta_test"
 path = "tests/state/meta_test.rs"
+
+[[test]]
+name = "sqlite_parity_test"
+path = "tests/state/sqlite_parity_test.rs"
 
 [[test]]
 name = "migration_framework_test"

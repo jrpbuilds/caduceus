@@ -113,10 +113,14 @@ async fn symlink_in_review_claims_is_reported_and_never_followed() {
     let link = dir.join("review-claims").join("evil.claim");
     std::os::unix::fs::symlink(&outside, &link).expect("create symlink");
 
-    let report =
-        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
-            .await
-            .expect("reap succeeds");
+    let report = caduceus::state::review::reap_stale_review_claims(
+        &dir,
+        Utc::now(),
+        cfg.stale_run_hours,
+        false,
+    )
+    .await
+    .expect("reap succeeds");
 
     assert_eq!(report.count, 0, "no claim file acted on: {report:?}");
     assert!(
@@ -146,10 +150,14 @@ async fn malformed_review_claim_is_quarantined_not_reaped() {
 
     std::fs::write(&claim_path, b"this is not json {").expect("write garbage claim");
 
-    let report =
-        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
-            .await
-            .expect("reap succeeds");
+    let report = caduceus::state::review::reap_stale_review_claims(
+        &dir,
+        Utc::now(),
+        cfg.stale_run_hours,
+        false,
+    )
+    .await
+    .expect("reap succeeds");
 
     assert_eq!(report.quarantined, 1, "{report:?}");
     assert_eq!(report.count, 1, "{report:?}");
@@ -200,10 +208,14 @@ async fn live_pid_claim_is_not_reaped() {
     )
     .expect("rewrite aged claim");
 
-    let report =
-        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
-            .await
-            .expect("reap succeeds");
+    let report = caduceus::state::review::reap_stale_review_claims(
+        &dir,
+        Utc::now(),
+        cfg.stale_run_hours,
+        false,
+    )
+    .await
+    .expect("reap succeeds");
 
     assert_eq!(
         report.stale_reaped, 0,
@@ -250,10 +262,14 @@ async fn reaped_entry_returns_to_queued_without_burning_attempts() {
     let claim_path = dir.join("review-claims").join(format!("{digest}.claim"));
     write_stale_claim(&dir, &claim_path, "run-2", Utc::now() - Duration::hours(2));
 
-    let report =
-        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
-            .await
-            .expect("reap succeeds");
+    let report = caduceus::state::review::reap_stale_review_claims(
+        &dir,
+        Utc::now(),
+        cfg.stale_run_hours,
+        false,
+    )
+    .await
+    .expect("reap succeeds");
     assert_eq!(report.stale_reaped, 1, "{report:?}");
     assert!(!claim_path.exists(), "orphan claim unlinked");
 
@@ -289,10 +305,14 @@ async fn symlinked_corrupt_dir_is_refused_and_never_followed_for_quarantine() {
     let corrupt_link = dir.join("review-claims").join("corrupt");
     std::os::unix::fs::symlink(&outside, &corrupt_link).expect("plant corrupt symlink");
 
-    let report =
-        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
-            .await
-            .expect("reap succeeds");
+    let report = caduceus::state::review::reap_stale_review_claims(
+        &dir,
+        Utc::now(),
+        cfg.stale_run_hours,
+        false,
+    )
+    .await
+    .expect("reap succeeds");
 
     assert_eq!(report.quarantined, 0, "nothing quarantined: {report:?}");
     assert_eq!(report.count, 0, "no claim file acted on: {report:?}");
@@ -422,10 +442,14 @@ async fn multiple_stale_claims_reaped_in_single_batched_pass() {
     write_stale_claim_for(&orphan_path, &orphan_target, "run-orphan", stale_at);
     stale_paths.push(orphan_path);
 
-    let report =
-        caduceus::state::review::reap_stale_review_claims(&dir, Utc::now(), cfg.stale_run_hours)
-            .await
-            .expect("reap succeeds");
+    let report = caduceus::state::review::reap_stale_review_claims(
+        &dir,
+        Utc::now(),
+        cfg.stale_run_hours,
+        false,
+    )
+    .await
+    .expect("reap succeeds");
 
     assert_eq!(report.stale_reaped, 5, "{report:?}");
     assert_eq!(report.count, 5, "{report:?}");

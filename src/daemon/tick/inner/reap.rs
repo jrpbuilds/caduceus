@@ -31,6 +31,7 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         state_dir,
         services.clock.now(),
         cfg.stale_run_hours,
+        use_sqlite,
     )
     .await
     {
