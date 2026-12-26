@@ -1,7 +1,10 @@
-//! Sticky-marker identity and the uncapped marker-search scan:
+//! Sticky-marker identity and bounded marker-search scans:
 //! exact-generation targets search last-page-first and `Latest`
-//! walks the full Link chain (the page const bounds only the
-//! rerun listener's own scan).
+//! walks the `Link` chain, enforcing same-origin links, cycle
+//! detection, and a defensive page ceiling.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 use url::Url;
@@ -45,12 +48,18 @@ pub fn notify_marker_for_generation(generation: u64) -> String {
 }
 
 /// Pagination cap for the rerun listener's comment scan (its
-/// own budget guard). The sticky marker search no longer caps:
-/// exact-generation targets search last-page-first and `Latest`
-/// scans the full Link chain, so a long-lived PR's comment
-/// count can no longer wedge publication (previously a hard
-/// error past 20 pages).
+/// own budget guard). Sticky marker scans use the higher
+/// defensive ceiling [`MAX_MARKER_PAGES`] so long-lived PRs do
+/// not wedge at 20 pages while still bounding hostile pagination.
 pub const STICKY_MARKER_SEARCH_MAX_PAGES: usize = 20;
+
+/// Defensive page ceiling for sticky-marker scans (`Latest`,
+/// exact-generation `rel="last"`, and `rel="next"` fallback).
+const MAX_MARKER_PAGES: u32 = 200;
+
+/// Bound on cached `(api_base, auth_discriminant) -> login`
+/// entries for static/PAT identity lookups.
+const STATIC_LOGIN_CACHE_MAX_ENTRIES: usize = 256;
 
 /// The marker prefix shared by the untagged legacy marker
 /// ([`REVIEW_MARKER`]) and every generation-tagged marker
@@ -84,54 +93,107 @@ pub(super) struct MarkerUserWire {
     pub(super) login: String,
 }
 
-/// Publishing-identity filter for sticky adoption (S3.4a, bot
-/// hygiene): under App identity only the bot's own comments are
-/// adoptable — operator PAT stickies are orphaned by design
-/// (never adopted, edited, or deleted) and the first bot
-/// publication supersedes via create-new. Under static/PAT
-/// identity the filter is `AnyAuthor` (pre-switch behaviour
-/// unchanged).
-///
-/// Post-flip slice: the derivation is correct only when the
-/// actual publisher is the App bot, which the §2.5 engine flip
-/// establishes. Landing pre-flip would compare App-derived
-/// identity against PAT-authored stickies and orphan every
-/// sticky — land only after the flip per the Phase 3 freeze
-/// rule (publish paths untouched during the cutover window).
-///
-/// S3.4b note: rerun-trust exclusion needs no derivation — it
-/// excludes by payload account type (`sender.type == Bot`, a
-/// superset of this bot), so this derivation stays S3.4a-local
-/// (adoption filtering only).
+/// Publishing-identity filter for sticky adoption: under App
+/// auth only the bot's own comments are adoptable; under
+/// static/PAT auth only the authenticated user's own comments
+/// are adoptable (preventing third-party commenters from forging
+/// a marker to DoS publication). `AnyAuthor` applies only when
+/// unauthenticated or when `/user` is unavailable for the token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdoptionIdentity {
-    /// Static/PAT/no-auth publisher: adopt by marker only.
+    /// Unauthenticated publisher (or `/user`-unavailable
+    /// fallback): adopt by marker only.
     AnyAuthor,
-    /// App publisher: adopt only this login's comments.
+    /// App publisher: adopt only this bot login's comments.
     BotOnly(String),
+    /// Static/PAT publisher: adopt only this authenticated
+    /// user's comments (ASCII case-insensitive).
+    UserOnly(String),
 }
 
 impl AdoptionIdentity {
     /// Whether a comment authored by `login` may be adopted.
-    /// A missing author (wire shapes without `user`) is
-    /// adoptable only under `AnyAuthor` — under `BotOnly`,
-    /// unprovable authorship fails closed to create-new.
+    /// Unprovable authorship (`None` or empty) fails closed
+    /// under `BotOnly` and `UserOnly`.
     pub fn allows_author(&self, login: Option<&str>) -> bool {
         match self {
             AdoptionIdentity::AnyAuthor => true,
-            AdoptionIdentity::BotOnly(bot) => login == Some(bot.as_str()),
+            AdoptionIdentity::BotOnly(expected) | AdoptionIdentity::UserOnly(expected) => {
+                !expected.is_empty()
+                    && login.is_some_and(|author| author.eq_ignore_ascii_case(expected))
+            }
         }
     }
 }
 
-/// Resolve the adoption identity for `client` (S3.4a identity
-/// source: the active App credentials via
-/// [`Client::bot_login`], never comment text).
+fn static_login_cache() -> &'static Mutex<HashMap<(String, String), String>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn resolve_static_user_login(client: &Client) -> CaduceusResult<Option<String>> {
+    let key = (
+        client.base_url().as_str().to_string(),
+        client.cache_auth_discriminant().to_string(),
+    );
+    let cached = static_login_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(login) = cached {
+        return Ok(Some(login));
+    }
+    let response = match client.get("/user", ACCEPT_VALUE).await {
+        Ok(resp) => resp,
+        Err(CaduceusError::GitHubApi {
+            status: status @ (403 | 404),
+            ..
+        }) => {
+            tracing::warn!(
+                status,
+                "authenticated user lookup unavailable; falling back to unfiltered adoption"
+            );
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    let wire: MarkerUserWire = serde_json::from_slice(&response.body).map_err(|err| {
+        CaduceusError::Other(format!("authenticated user lookup JSON parse: {err}"))
+    })?;
+    let login = wire.login.trim().to_string();
+    if login.is_empty() {
+        return Err(CaduceusError::Other(
+            "authenticated user lookup: response missing login".to_string(),
+        ));
+    }
+    {
+        let mut cache = static_login_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= STATIC_LOGIN_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, login.clone());
+    }
+    Ok(Some(login))
+}
+
+/// Resolve the adoption identity for `client`: App credentials
+/// resolve via [`Client::bot_login`], static/PAT credentials
+/// resolve once via cached `GET /user`, and unauthenticated
+/// clients return [`AdoptionIdentity::AnyAuthor`].
 pub async fn resolve_adoption_identity(client: &Client) -> CaduceusResult<AdoptionIdentity> {
-    Ok(match client.bot_login().await? {
-        Some(login) => AdoptionIdentity::BotOnly(login),
-        None => AdoptionIdentity::AnyAuthor,
-    })
+    if let Some(login) = client.bot_login().await? {
+        return Ok(AdoptionIdentity::BotOnly(login));
+    }
+    if client.token().is_none() {
+        return Ok(AdoptionIdentity::AnyAuthor);
+    }
+    match resolve_static_user_login(client).await? {
+        Some(login) => Ok(AdoptionIdentity::UserOnly(login)),
+        None => Ok(AdoptionIdentity::AnyAuthor),
+    }
 }
 
 /// What the marker scan is looking for.
@@ -175,30 +237,21 @@ fn marker_generation(body: &str) -> u64 {
 }
 
 /// Find the existing sticky comment's id by scanning the PR's comment
-/// list for the caduceus marker. No page cap: the scan always
-/// terminates at the end of the Link chain, so a long-lived PR
-/// (tens of thousands of comments) cannot wedge publication the
-/// way the former 20-page hard error did.
+/// list for the caduceus marker, bounded by [`MAX_MARKER_PAGES`],
+/// same-origin Link enforcement, and cycle detection.
 ///
 /// * [`MarkerTarget::Generation`]`(n)` /
 ///   [`MarkerTarget::NotifyGeneration`]`(n)`: returns the comment
 ///   carrying exactly `gen=n` under the target's marker (`None` if
-///   absent). Searched last-page-first when the first response
-///   advertises `rel="last"` — the newest generation is
-///   chronologically last, so the common case costs two requests
-///   at any thread length; an absent target still scans every
-///   page before returning `None` (the create path's proof).
+///   absent). Searched last-page-first when page 1 advertises a
+///   same-origin `rel="last"`, capped at [`MAX_MARKER_PAGES`] with
+///   early exit on empty pages.
 /// * [`MarkerTarget::Latest`]: returns the sticky-marker comment
 ///   with the HIGHEST generation tag (untagged = 0; first-seen
-///   wins ties) — update mode's "the sticky comment is the latest
-///   generation" rule. Scans every page (the max may be on any
-///   page; a PATCHed-in-place sticky keeps its creation-time
-///   position). Notify-lane comments are skipped.
+///   wins ties), skipping notify-lane comments.
 ///
 /// This is the ownership fallback: `sticky_comment_id` is
-/// authoritative; this is the recovery path when the id is stale
-/// (gone-state A) or when a crash happened between create and
-/// id-persist (crash-heal, AC3).
+/// authoritative; this recovers stale or unpersisted ids.
 pub async fn find_sticky_comment_by_marker(
     client: &Client,
     owner: &str,
@@ -241,10 +294,12 @@ pub async fn find_sticky_comment_by_marker_for_identity(
     let first = fetch_marker_page(client, &first_url, hint.as_ref(), 1).await?;
     match target {
         MarkerTarget::Latest => {
+            let mut visited = HashSet::new();
+            visited.insert(first_url.as_str().to_string());
             let mut best: Option<(u64, u64)> = None; // (generation, id)
             let mut page = 0u32;
-            let mut current = Some((first_url, first));
-            while let Some((_, (wire, response))) = current.take() {
+            let mut current = Some(first);
+            while let Some((wire, response)) = current.take() {
                 page += 1;
                 for comment in &wire {
                     let body = comment.body.as_deref().unwrap_or_default();
@@ -262,12 +317,26 @@ pub async fn find_sticky_comment_by_marker_for_identity(
                         best = Some((generation, comment.id));
                     }
                 }
-                let next = next_page_url(&response, page + 1);
+                if page >= MAX_MARKER_PAGES {
+                    tracing::warn!(
+                        cap = MAX_MARKER_PAGES,
+                        "sticky marker Latest scan hit page ceiling"
+                    );
+                    break;
+                }
+                let next = next_page_url(client, &response, page + 1);
                 current = match next {
-                    Some(url) => {
+                    Some(url) if visited.insert(url.as_str().to_string()) => {
                         let fetched =
                             fetch_marker_page(client, &url, hint.as_ref(), page + 1).await?;
-                        Some((url, fetched))
+                        Some(fetched)
+                    }
+                    Some(url) => {
+                        tracing::warn!(
+                            url = %url,
+                            "sticky marker Latest scan stopped on cyclic rel=\"next\" link"
+                        );
+                        None
                     }
                     None => None,
                 };
@@ -282,6 +351,7 @@ pub async fn find_sticky_comment_by_marker_for_identity(
                 pr_number,
                 hint.as_ref(),
                 &marker_for_generation(n),
+                &first_url,
                 first,
                 identity,
             )
@@ -295,6 +365,7 @@ pub async fn find_sticky_comment_by_marker_for_identity(
                 pr_number,
                 hint.as_ref(),
                 &notify_marker_for_generation(n),
+                &first_url,
                 first,
                 identity,
             )
@@ -322,11 +393,11 @@ async fn fetch_marker_page(
 }
 
 /// Exact-marker search, last-page-first. `first` is the already
-/// fetched page 1 (its `rel="last"` Link, when present, names the
-/// final page). Walks pages last→2, then falls back to following
-/// `rel="next"` from page 1 when no `rel="last"` was advertised.
-/// Returns the first matching comment id in scan order, or `None`
-/// after every page was scanned (the create path's absence proof).
+/// fetched page 1 (its same-origin `rel="last"` Link, when
+/// present, names the final page capped at [`MAX_MARKER_PAGES`]).
+/// Walks pages `last..=2` with early exit on empty pages, or
+/// falls back to following a bounded, cycle-checked `rel="next"`
+/// chain from page 1 when no `rel="last"` was advertised.
 #[allow(clippy::too_many_arguments)] // fixed scan surface
 async fn find_exact_marker_from_last_page(
     client: &Client,
@@ -335,6 +406,7 @@ async fn find_exact_marker_from_last_page(
     pr_number: u64,
     hint: Option<&crate::review::RepositoryId>,
     exact_marker: &str,
+    first_url: &Url,
     first: (Vec<MarkerCommentWire>, Response),
     identity: &AdoptionIdentity,
 ) -> CaduceusResult<Option<u64>> {
@@ -342,7 +414,9 @@ async fn find_exact_marker_from_last_page(
     if let Some(id) = find_exact_in_page(wire, exact_marker, identity) {
         return Ok(Some(id));
     }
-    if let Some(last) = last_page_number(response) {
+    let mut visited = HashSet::new();
+    visited.insert(first_url.as_str().to_string());
+    if let Some(last) = last_page_number(client, response) {
         for page in (2..=last).rev() {
             let url = join_api_path(
                 client,
@@ -351,24 +425,47 @@ async fn find_exact_marker_from_last_page(
                      ?per_page={COMMENTS_PER_PAGE}&page={page}"
                 ),
             );
+            if !visited.insert(url.as_str().to_string()) {
+                break;
+            }
             let (page_wire, _) = fetch_marker_page(client, &url, hint, page).await?;
+            if page_wire.is_empty() {
+                break;
+            }
             if let Some(id) = find_exact_in_page(&page_wire, exact_marker, identity) {
                 return Ok(Some(id));
             }
         }
         return Ok(None);
     }
-    // No rel="last" (single-page thread, or a fixture that omits
-    // it): follow the next chain from page 1 to its end.
+    // No usable rel="last": follow a bounded, cycle-checked next
+    // chain from page 1.
     let mut page = 1u32;
-    let mut url = next_page_url(response, page + 1);
+    let mut url = next_page_url(client, response, page + 1);
     while let Some(current) = url.take() {
+        if page >= MAX_MARKER_PAGES {
+            tracing::warn!(
+                cap = MAX_MARKER_PAGES,
+                "sticky marker exact-generation scan hit page ceiling"
+            );
+            break;
+        }
+        if !visited.insert(current.as_str().to_string()) {
+            tracing::warn!(
+                url = %current,
+                "sticky marker exact-generation scan stopped on cyclic rel=\"next\" link"
+            );
+            break;
+        }
         page += 1;
         let (page_wire, page_response) = fetch_marker_page(client, &current, hint, page).await?;
+        if page_wire.is_empty() {
+            break;
+        }
         if let Some(id) = find_exact_in_page(&page_wire, exact_marker, identity) {
             return Ok(Some(id));
         }
-        url = next_page_url(&page_response, page + 1);
+        url = next_page_url(client, &page_response, page + 1);
     }
     Ok(None)
 }
@@ -389,17 +486,39 @@ fn find_exact_in_page(
         .map(|comment| comment.id)
 }
 
-/// The final page number from a response's `rel="last"` Link (or
-/// `None` when absent/unparseable).
-fn last_page_number(response: &Response) -> Option<u32> {
+fn same_origin(base: &Url, candidate: &Url) -> bool {
+    base.scheme() == candidate.scheme()
+        && base.host_str() == candidate.host_str()
+        && base.port_or_known_default() == candidate.port_or_known_default()
+}
+
+/// The final page number from a response's same-origin
+/// `rel="last"` Link, capped at [`MAX_MARKER_PAGES`] (or `None`
+/// when absent, cross-origin, or unparseable).
+fn last_page_number(client: &Client, response: &Response) -> Option<u32> {
     use reqwest::header::LINK;
     let header = response.headers.get(LINK)?.to_str().ok()?;
     let last_url = last_url_from_link_header(header)?;
     let parsed = Url::parse(&last_url).ok()?;
-    parsed
+    if !same_origin(client.base_url(), &parsed) {
+        tracing::warn!(
+            last_url = %parsed,
+            "sticky marker scan ignored cross-origin rel=\"last\" link"
+        );
+        return None;
+    }
+    let raw_last = parsed
         .query_pairs()
         .find(|(key, _)| key == "page")
-        .and_then(|(_, value)| value.parse::<u32>().ok())
+        .and_then(|(_, value)| value.parse::<u32>().ok())?;
+    if raw_last > MAX_MARKER_PAGES {
+        tracing::warn!(
+            raw_last,
+            cap = MAX_MARKER_PAGES,
+            "sticky marker scan capped rel=\"last\" page number"
+        );
+    }
+    Some(raw_last.min(MAX_MARKER_PAGES))
 }
 
 /// Join an API path (with optional query) onto the client's base URL.
@@ -413,22 +532,32 @@ fn join_api_path(client: &Client, path: &str) -> Url {
     url
 }
 
-/// Parse the `Link: rel="next"` header and build the next page URL,
-/// synthesizing `page=N&per_page=…` when the header omits a query
-/// (mirrors `fetch_comments` so test fixtures stay simple).
-fn next_page_url(response: &Response, next_page_number: u32) -> Option<Url> {
+/// Parse the `Link: rel="next"` header and build the same-origin
+/// next page URL, synthesizing `page=N&per_page=…` when the
+/// header omits a query (mirrors `fetch_comments` so test
+/// fixtures stay simple). Cross-origin targets return `None`.
+fn next_page_url(client: &Client, response: &Response, next_page_number: u32) -> Option<Url> {
     use reqwest::header::LINK;
     let header = response.headers.get(LINK)?.to_str().ok()?;
     let next_url = next_url_from_link_header(header)?;
-    if next_url.contains("page=") {
-        return Url::parse(&next_url).ok();
-    }
-    let (path, query) = next_url.split_once('?').unwrap_or((&next_url, ""));
-    let extra = format!("page={next_page_number}&per_page={COMMENTS_PER_PAGE}");
-    let combined = if query.is_empty() {
-        format!("{path}?{extra}")
+    let parsed = if next_url.contains("page=") {
+        Url::parse(&next_url).ok()?
     } else {
-        format!("{path}?{query}&{extra}")
+        let (path, query) = next_url.split_once('?').unwrap_or((&next_url, ""));
+        let extra = format!("page={next_page_number}&per_page={COMMENTS_PER_PAGE}");
+        let combined = if query.is_empty() {
+            format!("{path}?{extra}")
+        } else {
+            format!("{path}?{query}&{extra}")
+        };
+        Url::parse(&combined).ok()?
     };
-    Url::parse(&combined).ok()
+    if !same_origin(client.base_url(), &parsed) {
+        tracing::warn!(
+            next_url = %parsed,
+            "sticky marker scan ignored cross-origin rel=\"next\" link"
+        );
+        return None;
+    }
+    Some(parsed)
 }
