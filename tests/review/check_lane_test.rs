@@ -1418,6 +1418,161 @@ async fn w_a11d_retryable_failure_on_any_predecessor_aborts_create() {
     );
 }
 
+fn count_check_list(gh: &MockGitHub, head_sha: &str) -> usize {
+    count_requests(
+        gh,
+        "GET",
+        &format!("/repos/{OWNER}/{REPO}/commits/{head_sha}/check-runs"),
+    )
+}
+
+#[tokio::test]
+async fn w_a11e_multi_head_predecessor_list_calls_are_exactly_one_per_head() {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(
+        &gh,
+        PRED_SHA,
+        vec![check_run_json(5, PRED_SHA, "in_progress", None)],
+    )
+    .await;
+    mount_check_list(&gh, SHA, vec![check_run_json(6, SHA, "in_progress", None)]).await;
+    mount_patch_run(
+        &gh,
+        5,
+        200,
+        check_run_json(5, PRED_SHA, "completed", Some("neutral")),
+    )
+    .await;
+    mount_patch_run(
+        &gh,
+        6,
+        200,
+        check_run_json(6, SHA, "completed", Some("neutral")),
+    )
+    .await;
+    mount_check_list(&gh, SHA2, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA2, "completed", Some("success")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let (store, _dir) = successor_seed3("a11e");
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(3, SHA2), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    assert_eq!(
+        count_check_list(&gh, PRED_SHA),
+        1,
+        "gen1 predecessor: exactly one list call"
+    );
+    assert_eq!(
+        count_check_list(&gh, SHA),
+        1,
+        "gen2 predecessor: exactly one list call"
+    );
+    assert_eq!(
+        count_check_list(&gh, SHA2),
+        1,
+        "successor adopt: exactly one list call"
+    );
+    assert_eq!(
+        count_requests(&gh, "POST", &format!("/repos/{OWNER}/{REPO}/check-runs")),
+        1
+    );
+}
+
+fn pred_sha(index: usize) -> String {
+    format!("{index:040x}")
+}
+
+#[tokio::test]
+async fn w_a11f_predecessor_head_cap_truncates_and_creates_successor() {
+    use caduceus::review::check_lane::MAX_PREDECESSOR_HEADS;
+
+    let pred_count = MAX_PREDECESSOR_HEADS + 1;
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    let mut heads = Vec::with_capacity(pred_count);
+    for i in 1..=pred_count {
+        let sha = pred_sha(i);
+        mount_check_list(&gh, &sha, vec![]).await;
+        heads.push(sha);
+    }
+    mount_check_list(&gh, SHA2, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA2, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA2, "completed", Some("success")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let generation = pred_count as u64 + 1;
+    let mut state = base_state(generation, PublicationState::Pending);
+    CheckFields {
+        check_review_generation: Some(generation),
+        ..Default::default()
+    }
+    .apply_to(&mut state);
+    let mut rows = Vec::with_capacity(pred_count + 1);
+    for (i, sha) in heads.iter().enumerate() {
+        let gen = (i + 1) as u64;
+        rows.push(history_row(&format!("run-{gen}"), gen, sha, &blob));
+    }
+    rows.push(history_row(
+        &format!("run-{generation}"),
+        generation,
+        SHA2,
+        &blob,
+    ));
+    let (store, _dir) = seed_store("a11f", &state, rows);
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome = caduceus::review::finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(generation, SHA2),
+        now(),
+        &ctx,
+    )
+    .await
+    .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let listed: usize = heads.iter().map(|sha| count_check_list(&gh, sha)).sum();
+    assert_eq!(
+        listed, MAX_PREDECESSOR_HEADS,
+        "predecessor list calls stop at the cap"
+    );
+    assert_eq!(
+        count_check_list(&gh, &heads[0]),
+        0,
+        "oldest predecessor beyond the cap is not listed"
+    );
+    assert_eq!(
+        count_requests(&gh, "POST", &format!("/repos/{OWNER}/{REPO}/check-runs")),
+        1,
+        "successor create proceeds after truncating predecessor heads to the cap"
+    );
+    assert_eq!(
+        check_fields_of(&load_state(&store)).check_state,
+        CheckState::Completed
+    );
+}
+
 #[tokio::test]
 async fn w_a12_retry_budget_across_ticks_honours_retry_after() {
     let gh = MockGitHub::start().await;
@@ -2163,6 +2318,61 @@ async fn w_d43b_sweep_stale_generation_names_current_head_as_successor() {
     assert!(
         !summary.contains(&format!("Successor head SHA: {SHA}")),
         "stale run's own head must not be named successor: {summary}"
+    );
+}
+
+#[tokio::test]
+async fn w_d43c_sweep_stale_generation_without_queue_uses_orphan_wording() {
+    // No queue entry for the current generation: successor lookup
+    // misses and supersede-complete uses the orphan template.
+    let gh = MockGitHub::start().await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("neutral")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let state = base_state(2, PublicationState::Published);
+    let (store, _dir) = seed_store("d43c", &state, vec![history_row("run-2", 2, SHA2, &blob)]);
+    let stale = CheckFields {
+        check_state: CheckState::Running,
+        check_head_sha: Some(SHA.to_string()),
+        check_run_id: Some(7),
+        check_review_generation: Some(1),
+        check_conclusion: None,
+        check_last_error: None,
+        check_last_error_class: None,
+        check_attempt_count: 0,
+        check_next_attempt_at: None,
+    };
+    let mut state = load_state(&store);
+    stale.apply_to(&mut state);
+    store.save_review_state(&state).expect("save stale binding");
+    let before = check_fields_of(&load_state(&store));
+    let ctx = LaneContext::enabled_for_tests();
+    let stats = run_startup_check_sweep(&client, &cfg, &store, &ctx).await;
+    assert_eq!(stats.superseded_upstream, 1);
+    let bodies = patch_bodies(&gh, 7);
+    assert_eq!(bodies.len(), 1);
+    let summary = bodies[0]["output"]["summary"]
+        .as_str()
+        .expect("summary string");
+    assert_eq!(
+        summary, "Superseded (no successor recorded; orphan sweep or operator action).",
+        "orphan wording when no queue entry names a successor: {summary}"
+    );
+    assert!(
+        !summary.contains("Successor head SHA:"),
+        "no successor head named: {summary}"
+    );
+    assert_eq!(
+        check_fields_of(&load_state(&store)),
+        before,
+        "stale-gen sweep is HTTP-only (no local persist)"
     );
 }
 
