@@ -329,3 +329,54 @@ async fn tick_sweeps_orphaned_quarantine_clones() {
         "removal markers are written by the tick-driven sweep"
     );
 }
+
+#[tokio::test]
+async fn snapshot_failure_skips_sweep_and_keeps_live_clones() {
+    let root = tempdir("sweep-snapshot-failure");
+    let (remote, base_sha) = base_remote(&root);
+    let remote_url = format!("file://{}", remote.display());
+    let runner = GitRunner::new(&Config::test_defaults(&root));
+    let state_dir = root.join("state");
+
+    let quarantine = ForkQuarantine::create(
+        &runner,
+        &state_dir,
+        OWNER,
+        REPO,
+        7,
+        "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+        &base_sha,
+        &remote_url,
+        "forkuser/r",
+    )
+    .await
+    .expect("quarantine creates");
+    assert!(quarantine.path.exists(), "clone exists before sweep");
+
+    // Injected snapshot failure: the sweep must not run at all, so
+    // the live clone survives (an assumed-empty active set would
+    // delete it as an orphan).
+    let removed = caduceus::daemon::tick::inner::sweep_orphan_quarantines_for_tests(
+        &state_dir,
+        &runner,
+        Err(caduceus::error::CaduceusError::Other(
+            "injected snapshot failure".to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(removed, 0, "snapshot failure removes nothing");
+    assert!(
+        quarantine.path.exists(),
+        "snapshot failure must leave live clones intact"
+    );
+
+    // Control: an Ok snapshot with no active entries does sweep it.
+    let removed = caduceus::daemon::tick::inner::sweep_orphan_quarantines_for_tests(
+        &state_dir,
+        &runner,
+        Ok(caduceus::state::review::ReviewQueueState::empty()),
+    )
+    .await;
+    assert_eq!(removed, 1, "Ok empty snapshot sweeps the orphan");
+    assert!(!quarantine.path.exists(), "clone removed by control sweep");
+}

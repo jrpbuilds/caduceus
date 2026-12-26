@@ -1194,6 +1194,61 @@ async fn cancelled_without_merge_still_requeues() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn cancelled_persist_failure_propagates_instead_of_reporting_cancelled() {
+    // The executor corrupts the queue file before returning a
+    // cancelled outcome, so `finish_cancelled` cannot persist:
+    // the claim must surface Err, never Ok(Cancelled) over an
+    // entry left InProgress.
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-cancel-persist-git");
+    let fixture = claim_fixture(
+        "claim-cancel-persist",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    let queue_path = fixture
+        .cfg
+        .state_dir
+        .join(caduceus::state::review::REVIEW_QUEUE_FILENAME);
+    let backup = std::fs::read(&queue_path).expect("queue file exists after claim");
+    let queue_path_for_mock = queue_path.clone();
+    let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
+        f: move |_spec: &ExecutorSpec| {
+            std::fs::write(&queue_path_for_mock, b"not json").expect("corrupt queue file");
+            ExecutorOutcome {
+                outcome: SupervisorOutcome {
+                    status: 130,
+                    signaled: true,
+                    timed_out: false,
+                    cancelled: true,
+                    disk_pressure: false,
+                },
+                result_path: PathBuf::from("/dev/null/none"),
+                image_digest: None,
+                image_repo_digest: None,
+                image_pin_digest: None,
+            }
+        },
+    });
+    let mut guard = fixture.new_guard();
+    let outcome = run_claim_for(&fixture, &mut guard, mock).await;
+    assert!(
+        outcome.is_err(),
+        "failed cancelled persist must propagate, not report Cancelled"
+    );
+
+    std::fs::write(&queue_path, &backup).expect("restore queue file");
+    assert_eq!(
+        queue_entry(&fixture.store).phase,
+        ReviewPhase::InProgress,
+        "failed finish leaves the entry InProgress for the reaper"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn cancel_disabled_spawns_no_watcher() {
     let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-nowatch-git");
     let mock: Arc<dyn Executor> = Arc::new(MockExecutor {

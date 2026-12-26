@@ -358,41 +358,67 @@ pub(super) async fn dispatch_reviews(
         //      at terminal status; this sweep catches clones whose
         //      daemon crashed before the guard ran. Best-effort:
         //      log-and-continue, never aborts the tick.
-        let active_keys: Vec<String> = match review_store.review_queue_snapshot() {
-            Ok(snapshot) => snapshot
-                .entries
-                .values()
-                .filter(|entry| entry.phase.is_active())
-                .map(|entry| crate::state::review::review_queue_key(&entry.target))
-                .collect(),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "review quarantine sweep: queue snapshot failed; skipping sweep"
-                );
-                Vec::new()
-            }
-        };
         let sweep_runner = services.git.runner().clone();
-        match crate::repo::fork_quarantine::ForkQuarantine::sweep(
+        let _ = sweep_orphan_quarantines(
             state_dir,
             &sweep_runner,
-            &active_keys,
+            review_store.review_queue_snapshot(),
         )
-        .await
-        {
-            Ok(removed) => {
-                if removed > 0 {
-                    info!(removed, "fork quarantine sweep removed orphan clones");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "fork quarantine sweep failed; continuing tick"
-                );
-            }
-        }
+        .await;
     }
     Ok((http_status, last_error))
+}
+
+/// Quarantine orphan sweep over one queue snapshot. A failed
+/// snapshot skips the sweep entirely: sweeping against an
+/// assumed-empty active set would delete every live fork clone.
+/// Best-effort like the tick sweeps — failures log and the tick
+/// continues; returns the number of clones removed.
+pub(super) async fn sweep_orphan_quarantines(
+    state_dir: &Path,
+    runner: &crate::worktree::GitRunner,
+    snapshot: CaduceusResult<crate::state::review::ReviewQueueState>,
+) -> u64 {
+    let snapshot = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "review quarantine sweep: queue snapshot failed; skipping sweep"
+            );
+            return 0;
+        }
+    };
+    let active_keys: Vec<String> = snapshot
+        .entries
+        .values()
+        .filter(|entry| entry.phase.is_active())
+        .map(|entry| crate::state::review::review_queue_key(&entry.target))
+        .collect();
+    match crate::repo::fork_quarantine::ForkQuarantine::sweep(state_dir, runner, &active_keys).await
+    {
+        Ok(removed) => {
+            if removed > 0 {
+                info!(removed, "fork quarantine sweep removed orphan clones");
+            }
+            removed
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "fork quarantine sweep failed; continuing tick"
+            );
+            0
+        }
+    }
+}
+
+/// Test seam for [`sweep_orphan_quarantines`]: drives the sweep
+/// decision with an injected snapshot result.
+pub async fn sweep_orphan_quarantines_for_tests(
+    state_dir: &Path,
+    runner: &crate::worktree::GitRunner,
+    snapshot: CaduceusResult<crate::state::review::ReviewQueueState>,
+) -> u64 {
+    sweep_orphan_quarantines(state_dir, runner, snapshot).await
 }

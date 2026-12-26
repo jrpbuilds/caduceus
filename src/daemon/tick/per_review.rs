@@ -46,6 +46,7 @@ use crate::state::review::{ClaimedReview, ReviewHistoryRow, ReviewPhase, ReviewS
 use crate::worker::prompt::write_prompt;
 use crate::worker::review_prompt::{
     build_review_prompt, emit_oversized_pr_skip, ReviewPromptInput, ReviewPromptOutcome,
+    MAX_REVIEW_DIFF_BYTES,
 };
 
 use super::awaiting_review::{outcome_for_class, quiet_skip_kind, QuietSkipKind};
@@ -233,7 +234,7 @@ pub(crate) async fn handle_review_infra_or_retry(
                 emit_skipped_pr_gone(guard.target(), &run_id, &reason);
             }
         }
-        let _ = guard.finish_skip(&err.to_string()).await;
+        guard.finish_skip(&err.to_string()).await?;
         return Ok(TickOutcome::Processed);
     }
     if class.is_terminal() {
@@ -267,9 +268,9 @@ pub(crate) async fn handle_review_infra_or_retry(
     }
     let now = Utc::now();
     let not_before = now + chrono::Duration::seconds(cfg.retry_backoff_seconds as i64);
-    let _ = guard
+    guard
         .finish_infrastructure(&err.to_string(), not_before)
-        .await;
+        .await?;
     Ok(outcome_for_class(class))
 }
 
@@ -473,20 +474,23 @@ pub(crate) async fn run_review_claim(
     }
 
     // 4. Compute the merge-base diff: review scope is
-    //    ALWAYS `git diff <merge_base> <head_sha>`. The RAW runner
-    //    variant is required — `run_args`'s stdout is capped at
-    //    `GIT_OUTPUT_BYTE_CAP` (32 KiB), and the prompt builder's
-    //    oversized detection needs the TRUE diff length.
+    //    ALWAYS `git diff <merge_base> <head_sha>`. The capped raw
+    //    runner stores at most the prompt budget + 1 byte while
+    //    draining the rest, so an oversize PR is skipped from
+    //    `stdout_truncated` alone — the full diff is never
+    //    buffered, and the prompt builder never sees a partial diff.
+    let worktree_arg = worktree.path.to_string_lossy().into_owned();
     let diff_output = match runner
-        .run_in_raw(
-            &cfg,
+        .run_args_raw_capped(
             "review-diff",
-            &[
-                "diff".as_ref(),
-                target.merge_base.as_ref(),
-                target.head_sha.as_ref(),
+            [
+                "-C",
+                worktree_arg.as_str(),
+                "diff",
+                target.merge_base.as_str(),
+                target.head_sha.as_str(),
             ],
-            Some(worktree.path.as_path()),
+            MAX_REVIEW_DIFF_BYTES + 1,
         )
         .await
     {
@@ -508,6 +512,19 @@ pub(crate) async fn run_review_claim(
         };
         let class = classify_error(&err);
         return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+    }
+    if diff_output.stdout_truncated {
+        emit_oversized_pr_skip(
+            &target.repository.full_name(),
+            target.pull_request,
+            &target.head_sha,
+            diff_output.stdout.len(),
+            MAX_REVIEW_DIFF_BYTES,
+        );
+        guard
+            .finish_skip("oversized review diff (deterministically unreviewable)")
+            .await?;
+        return Ok(TickOutcome::Processed);
     }
     let diff = String::from_utf8_lossy(&diff_output.stdout).into_owned();
 
@@ -552,9 +569,9 @@ pub(crate) async fn run_review_claim(
                 diff_bytes,
                 budget,
             );
-            let _ = guard
+            guard
                 .finish_skip("oversized review diff (deterministically unreviewable)")
-                .await;
+                .await?;
             return Ok(TickOutcome::Processed);
         }
         Err(err) => {
@@ -643,14 +660,14 @@ pub(crate) async fn run_review_claim(
     let supervisor_outcome = exec_outcome.outcome.clone();
     if supervisor_outcome.cancelled && merge_killed {
         emit_cancelled_pr_merged(&target, &run_id, merge_sha.as_deref());
-        let _ = guard.finish_skip("review target gone: merged").await;
+        guard.finish_skip("review target gone: merged").await?;
         return Ok(TickOutcome::Processed);
     }
     if supervisor_outcome.timed_out
         || supervisor_outcome.cancelled
         || supervisor_outcome.disk_pressure
     {
-        let _ = guard.finish_cancelled().await;
+        guard.finish_cancelled().await?;
         return Ok(TickOutcome::Cancelled);
     }
     let _ = services.clock.now();
@@ -791,12 +808,12 @@ async fn merge_skip_if_killed(
     guard: &mut ReviewRunGuard,
     target: &ReviewTarget,
     run_id: &str,
-) -> bool {
+) -> CaduceusResult<bool> {
     let killed = merge_watch
         .as_ref()
         .is_some_and(|w| w.killed.load(std::sync::atomic::Ordering::Acquire));
     if !killed {
-        return false;
+        return Ok(false);
     }
     if let Some(watch) = merge_watch.take() {
         watch.join.abort();
@@ -804,8 +821,8 @@ async fn merge_skip_if_killed(
         let sha = watch.merge_commit_sha.lock().ok().and_then(|g| g.clone());
         emit_cancelled_pr_merged(target, run_id, sha.as_deref());
     }
-    let _ = guard.finish_skip("review target gone: merged").await;
-    true
+    guard.finish_skip("review target gone: merged").await?;
+    Ok(true)
 }
 
 /// Coalesced capabilities flush for one tick claim (#503).
@@ -1049,7 +1066,9 @@ async fn finish_zero_ok_partial(
     }
     let now = Utc::now();
     let not_before = now + chrono::Duration::seconds(cfg.retry_backoff_seconds as i64);
-    let _ = guard.finish_infrastructure(degraded_text, not_before).await;
+    guard
+        .finish_infrastructure(degraded_text, not_before)
+        .await?;
     Ok(TickOutcome::Failed)
 }
 
@@ -1230,7 +1249,7 @@ async fn run_review_claim_in_process(
         let remote = match resolve_remote(&target.repository.owner, &target.repository.repo) {
             Ok(remote) => remote,
             Err(err) => {
-                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                     return Ok(TickOutcome::Processed);
                 }
                 stop_merge_watch(&mut merge_watch).await;
@@ -1250,7 +1269,7 @@ async fn run_review_claim_in_process(
         {
             Ok(mirror) => mirror,
             Err(err) => {
-                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                     return Ok(TickOutcome::Processed);
                 }
                 stop_merge_watch(&mut merge_watch).await;
@@ -1259,7 +1278,7 @@ async fn run_review_claim_in_process(
             }
         };
         if let Err(err) = mirror.fetch_sha(&runner, &target.head_sha).await {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1279,7 +1298,7 @@ async fn run_review_claim_in_process(
     {
         Ok(d) => d,
         Err(err) => {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1334,7 +1353,7 @@ async fn run_review_claim_in_process(
     {
         Ok(pair) => pair,
         Err(err) => {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1353,7 +1372,7 @@ async fn run_review_claim_in_process(
     {
         Ok(tools) => tools,
         Err(err) => {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1427,13 +1446,13 @@ async fn run_review_claim_in_process(
         },
         Err(err) => record_llm_failure(&llm_binding, services.clock.as_ref(), classify_error(err)),
     }
-    if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+    if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
         return Ok(TickOutcome::Processed);
     }
     let (result, capture) = match engine_result {
         Ok(pair) => pair,
         Err(err) => {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1501,7 +1520,7 @@ async fn run_review_claim_in_process(
         Ok(json) => json,
         Err(err) => {
             let err = CaduceusError::Other(format!("serialize ReviewResultV3: {err}"));
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1519,7 +1538,7 @@ async fn run_review_claim_in_process(
         result_json,
     };
     if let Err(err) = review_store.append_history(row) {
-        if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+        if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
             return Ok(TickOutcome::Processed);
         }
         stop_merge_watch(&mut merge_watch).await;
@@ -1529,7 +1548,7 @@ async fn run_review_claim_in_process(
     let review_state = match review_store.review_state(&target.repository, target.pull_request) {
         Ok(state) => state,
         Err(err) => {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1544,7 +1563,7 @@ async fn run_review_claim_in_process(
             current.last_run_id = Some(run_id.clone());
             current.last_verdict = result.review.as_ref().map(|r| r.verdict);
             if let Err(err) = review_store.save_review_state(&current) {
-                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                     return Ok(TickOutcome::Processed);
                 }
                 stop_merge_watch(&mut merge_watch).await;
@@ -1661,7 +1680,7 @@ async fn run_review_claim_oci_binary(
         let remote = match resolve_remote(&target.repository.owner, &target.repository.repo) {
             Ok(remote) => remote,
             Err(err) => {
-                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                     return Ok(TickOutcome::Processed);
                 }
                 stop_merge_watch(&mut merge_watch).await;
@@ -1681,7 +1700,7 @@ async fn run_review_claim_oci_binary(
         {
             Ok(mirror) => mirror,
             Err(err) => {
-                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+                if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                     return Ok(TickOutcome::Processed);
                 }
                 stop_merge_watch(&mut merge_watch).await;
@@ -1690,7 +1709,7 @@ async fn run_review_claim_oci_binary(
             }
         };
         if let Err(err) = mirror.fetch_sha(&runner, &target.head_sha).await {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1710,7 +1729,7 @@ async fn run_review_claim_oci_binary(
     {
         Ok(d) => d,
         Err(err) => {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1764,7 +1783,7 @@ async fn run_review_claim_oci_binary(
     {
         Ok(pair) => pair,
         Err(err) => {
-            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await {
+            if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
             stop_merge_watch(&mut merge_watch).await;
@@ -1903,14 +1922,14 @@ async fn run_review_claim_oci_binary(
     };
     if exec_outcome.outcome.cancelled && merge_killed {
         emit_cancelled_pr_merged(&target, &run_id, merge_sha.as_deref());
-        let _ = guard.finish_skip("review target gone: merged").await;
+        guard.finish_skip("review target gone: merged").await?;
         return Ok(TickOutcome::Processed);
     }
     if exec_outcome.outcome.timed_out
         || exec_outcome.outcome.cancelled
         || exec_outcome.outcome.disk_pressure
     {
-        let _ = guard.finish_cancelled().await;
+        guard.finish_cancelled().await?;
         return Ok(TickOutcome::Cancelled);
     }
 

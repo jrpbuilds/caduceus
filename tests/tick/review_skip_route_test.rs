@@ -330,3 +330,75 @@ async fn infrastructure_requeues_with_backoff() {
         .unwrap_or_default()
         .contains("GitHub transport error"));
 }
+
+// ---------------------------------------------------------------------------
+// Finish-persist failure: errors propagate, never report tick success
+// ---------------------------------------------------------------------------
+
+/// Overwrite the queue file with garbage so the next store load
+/// fails; returns the original bytes for restoration.
+fn corrupt_queue(state_dir: &std::path::Path) -> Vec<u8> {
+    let queue_path = state_dir.join(caduceus::state::review::REVIEW_QUEUE_FILENAME);
+    let backup = std::fs::read(&queue_path).expect("queue file exists after claim");
+    std::fs::write(&queue_path, b"not json").expect("corrupt queue file");
+    backup
+}
+
+fn restore_queue(state_dir: &std::path::Path, backup: &[u8]) {
+    let queue_path = state_dir.join(caduceus::state::review::REVIEW_QUEUE_FILENAME);
+    std::fs::write(&queue_path, backup).expect("restore queue file");
+}
+
+#[tokio::test]
+async fn quiet_skip_persist_failure_propagates_and_stays_in_progress() {
+    let state_dir = tempdir("review-skip-persist-fails");
+    let cfg = cfg(&state_dir);
+    let (store, mut guard) = seed_review_guard(&state_dir);
+    let backup = corrupt_queue(&state_dir);
+
+    let err = CaduceusError::HeadShaUnavailable {
+        sha: "b".repeat(40),
+    };
+    let class = classify_error(&err);
+    let outcome = handle_review_infra_or_retry_for_tests(cfg, &mut guard, &err, class).await;
+    assert!(
+        outcome.is_err(),
+        "failed skip persist must not report tick success"
+    );
+
+    restore_queue(&state_dir, &backup);
+    let entry = queue_entry(&store);
+    assert_eq!(
+        entry.phase,
+        ReviewPhase::InProgress,
+        "failed finish leaves the entry InProgress for the reaper"
+    );
+}
+
+#[tokio::test]
+async fn infrastructure_persist_failure_propagates_and_stays_in_progress() {
+    let state_dir = tempdir("review-infra-persist-fails");
+    let cfg = cfg(&state_dir);
+    let (store, mut guard) = seed_review_guard(&state_dir);
+    let backup = corrupt_queue(&state_dir);
+
+    let err = CaduceusError::GitHubApi {
+        status: 500,
+        message: "GitHub transport error".to_string(),
+    };
+    let class = classify_error(&err);
+    assert_eq!(class, FailureClass::Infrastructure);
+    let outcome = handle_review_infra_or_retry_for_tests(cfg, &mut guard, &err, class).await;
+    assert!(
+        outcome.is_err(),
+        "failed infrastructure persist must not report tick success"
+    );
+
+    restore_queue(&state_dir, &backup);
+    let entry = queue_entry(&store);
+    assert_eq!(
+        entry.phase,
+        ReviewPhase::InProgress,
+        "failed finish leaves the entry InProgress for the reaper"
+    );
+}

@@ -27,12 +27,38 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
     // `review-claims/` with the same liveness rule as the issue
     // reaper. The issue pass above never touches the review dir and
     // this pass never touches `claims/` (sibling-queue invariant).
-    let _ = crate::state::review::reap_stale_review_claims(
+    match crate::state::review::reap_stale_review_claims(
         state_dir,
         services.clock.now(),
         cfg.stale_run_hours,
     )
-    .await;
+    .await
+    {
+        Ok(report) if !report.errors.is_empty() => {
+            tracing::warn!(
+                count = report.count,
+                stale_reaped = report.stale_reaped,
+                quarantined = report.quarantined,
+                errors = ?report.errors,
+                "stale review claim reap completed with errors; continuing tick"
+            );
+        }
+        Ok(report) if report.count > 0 => {
+            info!(
+                count = report.count,
+                stale_reaped = report.stale_reaped,
+                quarantined = report.quarantined,
+                "stale review claims reaped"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "stale review claim reap failed; continuing tick"
+            );
+        }
+    }
 
     // 3.4. Recover orphaned atomic-write temporaries in the
     //      state root (`<target>.tmp.<16hex>` left behind by
