@@ -10,6 +10,8 @@ mod load;
 mod reap;
 mod review_dispatch;
 
+pub use review_dispatch::sweep_orphan_quarantines_for_tests;
+
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};

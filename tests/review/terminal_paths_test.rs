@@ -249,6 +249,49 @@ async fn zero_ok_terminal_hint_differs_from_error() {
     );
 }
 
+#[tokio::test]
+async fn zero_ok_infrastructure_persist_failure_propagates() {
+    let dir = tempdir("zero-ok-infra-persist-fails");
+    let cfg = Config::test_defaults(&dir);
+    let (store, claimed) = seed_claimed(&dir);
+    let store = Arc::new(store);
+    let target = claimed.entry.target.clone();
+    let mut guard = guard_for(&cfg, Arc::clone(&store), &claimed);
+
+    let queue_path = dir.join(caduceus::state::review::REVIEW_QUEUE_FILENAME);
+    let backup = std::fs::read(&queue_path).expect("queue file exists after claim");
+    std::fs::write(&queue_path, b"not json").expect("corrupt queue file");
+
+    let outcome = finish_zero_ok_partial_for_tests(
+        cfg,
+        &mut guard,
+        &target,
+        "run-zero-ok",
+        FailureClass::Infrastructure,
+        "lane core/correctness failed (infrastructure)",
+    )
+    .await;
+    assert!(
+        outcome.is_err(),
+        "failed infrastructure persist must not report tick success"
+    );
+
+    std::fs::write(&queue_path, &backup).expect("restore queue file");
+    let entry = store
+        .review_queue_snapshot()
+        .expect("load queue")
+        .entries
+        .values()
+        .next()
+        .expect("entry exists")
+        .clone();
+    assert_eq!(
+        entry.phase,
+        ReviewPhase::InProgress,
+        "failed finish leaves the entry InProgress for the reaper"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Terminal route: mutation violation → NeedsAttention (worktree KEPT)
 // ---------------------------------------------------------------------------
