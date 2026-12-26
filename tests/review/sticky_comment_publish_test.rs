@@ -24,6 +24,8 @@ use caduceus::review::sticky_comment::{
 use caduceus::review::{
     Category, FindingV3, RepositoryId, ReviewState, ReviewV3, Severity, Verdict,
 };
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -284,6 +286,279 @@ async fn latest_target_adopts_legacy_untagged_comment() {
             .await
             .expect("search succeeds");
     assert_eq!(found, Some(12), "legacy untagged comment adopted");
+}
+
+struct InfiniteNextResponder {
+    base_uri: String,
+}
+
+impl Respond for InfiniteNextResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let page: u32 = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "page")
+            .and_then(|(_, v)| v.parse::<u32>().ok())
+            .unwrap_or(1);
+        let next = page + 1;
+        let link = format!(
+            "<{}/repos/octocat/hello-world/issues/42/comments?page={next}>; rel=\"next\"",
+            self.base_uri
+        );
+        ResponseTemplate::new(200)
+            .insert_header("Link", link)
+            .set_body_json(serde_json::json!([comment_json(
+                u64::from(page),
+                &format!("page {page} plain")
+            )]))
+    }
+}
+
+struct HostileLastResponder {
+    last_link: String,
+    empty_after_first: bool,
+}
+
+impl Respond for HostileLastResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let page = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "page")
+            .and_then(|(_, v)| v.parse::<u32>().ok());
+        match page {
+            None => ResponseTemplate::new(200)
+                .insert_header("Link", self.last_link.as_str())
+                .set_body_json(serde_json::json!([comment_json(1, "page 1")])),
+            Some(_) if self.empty_after_first => {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([]))
+            }
+            Some(p) => ResponseTemplate::new(200).set_body_json(serde_json::json!([comment_json(
+                u64::from(p),
+                &format!("page {p} plain")
+            )])),
+        }
+    }
+}
+
+#[tokio::test]
+async fn latest_scan_terminates_on_cyclic_next_link() {
+    let gh = MockGitHub::start().await;
+    let list_path = "/repos/octocat/hello-world/issues/42/comments";
+    let link_to_2 = format!("<{}{list_path}?page=2>; rel=\"next\"", gh.uri());
+    let link_to_1 = format!("<{}{list_path}?page=1>; rel=\"next\"", gh.uri());
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", link_to_2.clone())
+                .set_body_json(serde_json::json!([comment_json(1, "page 1")])),
+        )
+        .mount(gh.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", link_to_2)
+                .set_body_json(serde_json::json!([comment_json(1, "page 1")])),
+        )
+        .mount(gh.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", link_to_1)
+                .set_body_json(serde_json::json!([comment_json(2, "page 2")])),
+        )
+        .mount(gh.server())
+        .await;
+
+    let (client, _cfg) = mock_client(&gh);
+    let found =
+        find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
+            .await
+            .expect("cyclic Link chain terminates cleanly");
+    assert_eq!(found, None);
+    let requests = gh.server().received_requests().await.expect("recorded");
+    assert!(
+        requests.len() <= 3,
+        "cyclic scan must stop immediately once a URL repeats, got {}",
+        requests.len()
+    );
+}
+
+#[tokio::test]
+async fn latest_scan_ignores_cross_origin_next_link() {
+    let gh = MockGitHub::start().await;
+    let list_path = "/repos/octocat/hello-world/issues/42/comments";
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Link",
+                    "<https://evil.example.invalid/repos/octocat/hello-world/issues/42/comments?page=2>; rel=\"next\"",
+                )
+                .set_body_json(serde_json::json!([comment_json(1, "page 1")])),
+        )
+        .mount(gh.server())
+        .await;
+
+    let (client, _cfg) = mock_client(&gh);
+    let found =
+        find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
+            .await
+            .expect("cross-origin next link ignored");
+    assert_eq!(found, None);
+    let requests = gh.server().received_requests().await.expect("recorded");
+    assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn latest_scan_enforces_page_ceiling() {
+    let gh = MockGitHub::start().await;
+    let list_path = "/repos/octocat/hello-world/issues/42/comments";
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .respond_with(InfiniteNextResponder { base_uri: gh.uri() })
+        .mount(gh.server())
+        .await;
+
+    let (client, _cfg) = mock_client(&gh);
+    let found =
+        find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
+            .await
+            .expect("unbounded Link chain terminates at defensive ceiling");
+    assert_eq!(found, None);
+    let requests = gh.server().received_requests().await.expect("recorded");
+    assert_eq!(requests.len(), 200, "scan stops at MAX_MARKER_PAGES");
+}
+
+#[tokio::test]
+async fn generation_scan_caps_hostile_rel_last_and_exits_on_empty_page() {
+    let gh = MockGitHub::start().await;
+    let list_path = "/repos/octocat/hello-world/issues/42/comments";
+    let hostile_last = format!("<{}{list_path}?page=100000000>; rel=\"last\"", gh.uri());
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .respond_with(HostileLastResponder {
+            last_link: hostile_last,
+            empty_after_first: true,
+        })
+        .mount(gh.server())
+        .await;
+
+    let (client, _cfg) = mock_client(&gh);
+    let found = find_sticky_comment_by_marker(
+        &client,
+        "octocat",
+        "hello-world",
+        42,
+        MarkerTarget::Generation(7),
+    )
+    .await
+    .expect("hostile rel=last terminates on capped empty page");
+    assert_eq!(found, None);
+    let requests = gh.server().received_requests().await.expect("recorded");
+    assert_eq!(
+        requests.len(),
+        2,
+        "page 1 + single capped empty page, then early exit"
+    );
+    assert!(
+        requests.iter().any(|req| req
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "page" && v == "200")),
+        "rel=last capped at MAX_MARKER_PAGES (200)"
+    );
+    assert!(
+        !requests.iter().any(|req| req
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "page" && v == "100000000")),
+        "raw hostile page=100000000 must never be requested"
+    );
+}
+
+#[tokio::test]
+async fn generation_scan_caps_non_empty_rel_last_at_page_ceiling() {
+    let gh = MockGitHub::start().await;
+    let list_path = "/repos/octocat/hello-world/issues/42/comments";
+    let hostile_last = format!("<{}{list_path}?page=100000000>; rel=\"last\"", gh.uri());
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .respond_with(HostileLastResponder {
+            last_link: hostile_last,
+            empty_after_first: false,
+        })
+        .mount(gh.server())
+        .await;
+
+    let (client, _cfg) = mock_client(&gh);
+    let found = find_sticky_comment_by_marker(
+        &client,
+        "octocat",
+        "hello-world",
+        42,
+        MarkerTarget::Generation(7),
+    )
+    .await
+    .expect("non-empty hostile rel=last bounded at ceiling");
+    assert_eq!(found, None);
+    let requests = gh.server().received_requests().await.expect("recorded");
+    assert_eq!(requests.len(), 200, "page 1 + capped pages 200..=2");
+}
+
+#[tokio::test]
+async fn generation_scan_next_fallback_stops_on_cycle_and_ignores_cross_origin_last() {
+    let gh = MockGitHub::start().await;
+    let list_path = "/repos/octocat/hello-world/issues/42/comments";
+    let link_page_1 = format!(
+        "<https://evil.example.invalid{list_path}?page=99>; rel=\"last\", \
+         <{}{list_path}?page=2>; rel=\"next\"",
+        gh.uri()
+    );
+    let link_page_2 = format!("<{}{list_path}?page=2>; rel=\"next\"", gh.uri());
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", link_page_1)
+                .set_body_json(serde_json::json!([comment_json(1, "page 1")])),
+        )
+        .mount(gh.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", link_page_2)
+                .set_body_json(serde_json::json!([comment_json(2, "page 2")])),
+        )
+        .mount(gh.server())
+        .await;
+
+    let (client, _cfg) = mock_client(&gh);
+    let found = find_sticky_comment_by_marker(
+        &client,
+        "octocat",
+        "hello-world",
+        42,
+        MarkerTarget::Generation(7),
+    )
+    .await
+    .expect("cross-origin rel=last ignored and cyclic rel=next stops");
+    assert_eq!(found, None);
+    let requests = gh.server().received_requests().await.expect("recorded");
+    assert_eq!(requests.len(), 2, "page 1 + page 2 then cyclic stop");
 }
 
 // -----------------------------------------------------------------------

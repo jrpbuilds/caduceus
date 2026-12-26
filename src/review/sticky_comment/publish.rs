@@ -399,10 +399,26 @@ async fn publish_notify_comment(
     {
         Some(id) => match fetch_comment_body(client, owner, repo, id).await {
             Ok(existing) if existing == notify_body => Ok(()),
-            Ok(_) => {
-                update_pr_comment(client, cfg, owner, repo, id, &notify_body).await?;
-                Ok(())
-            }
+            Ok(_) => match update_pr_comment(client, cfg, owner, repo, id, &notify_body).await {
+                Ok(()) => Ok(()),
+                Err(CaduceusError::GitHubApi {
+                    status: status @ (403 | 404),
+                    ..
+                }) => {
+                    if status == 403 {
+                        tracing::warn!(
+                            owner,
+                            repo,
+                            pr_number,
+                            comment_id = id,
+                            "notify comment PATCH returned 403; creating a new notify comment"
+                        );
+                    }
+                    create_pr_comment(client, cfg, owner, repo, pr_number, &notify_body).await?;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
             Err(CaduceusError::GitHubApi { status: 404, .. }) => {
                 create_pr_comment(client, cfg, owner, repo, pr_number, &notify_body).await?;
                 Ok(())
@@ -416,9 +432,10 @@ async fn publish_notify_comment(
     }
 }
 
-/// PATCH an existing (authoritative or adopted) comment id. A 404 here
-/// is gone-state A and routes to recovery with the caller's
-/// [`MarkerTarget`]; everything else propagates.
+/// PATCH an existing (authoritative or adopted) comment id.
+/// A 404 routes to gone-state A recovery; a permission 403 falls
+/// back to creating a new comment so an uneditable adopted
+/// comment cannot wedge publication. Everything else propagates.
 #[allow(clippy::too_many_arguments)] // fixed 8-arg internal surface
 async fn apply_update(
     client: &Client,
@@ -447,18 +464,29 @@ async fn apply_update(
             )
             .await
         }
+        Err(CaduceusError::GitHubApi { status: 403, .. }) => {
+            tracing::warn!(
+                owner,
+                repo,
+                pr_number,
+                comment_id,
+                "comment PATCH returned 403; falling back to creating a new comment"
+            );
+            let new_id = create_pr_comment(client, cfg, owner, repo, pr_number, body).await?;
+            Ok(StickyOutcome::Published { comment_id: new_id })
+        }
         Err(err) => Err(err),
     }
 }
 
 /// Gone-state A recovery (row A): the comment id is stale
-/// (deleted by a human). Search the marker (capped pages, using the
-/// caller's [`MarkerTarget`]); adopt the found comment via PATCH —
-/// never create a duplicate when adoption is possible — otherwise
-/// create a new one. Either way the caller gets
-/// `CommentGoneRecreated` with the id to persist. A single recovery
-/// pass: if the adopted PATCH 404s too (deleted in the race window),
-/// fall through to create-new; if the create fails, the error
+/// (deleted by a human). Search the marker (bounded pages, using
+/// the caller's [`MarkerTarget`]); adopt the found comment via
+/// PATCH — never create a duplicate when adoption is possible —
+/// otherwise create a new one. Either way the caller gets
+/// `CommentGoneRecreated` with the id to persist. A single
+/// recovery pass: if the adopted PATCH 404s or 403s, fall
+/// through to create-new; if the create fails, the error
 /// propagates for retryable-failure handling.
 #[allow(clippy::too_many_arguments)] // fixed 8-arg internal surface
 async fn recreate_after_comment_gone(
@@ -480,7 +508,19 @@ async fn recreate_after_comment_gone(
         Some(id) if Some(id) != failed_id => {
             match update_pr_comment(client, cfg, owner, repo, id, body).await {
                 Ok(()) => Ok(StickyOutcome::CommentGoneRecreated { new_comment_id: id }),
-                Err(CaduceusError::GitHubApi { status: 404, .. }) => {
+                Err(CaduceusError::GitHubApi {
+                    status: status @ (403 | 404),
+                    ..
+                }) => {
+                    if status == 403 {
+                        tracing::warn!(
+                            owner,
+                            repo,
+                            pr_number,
+                            comment_id = id,
+                            "adopted comment PATCH returned 403 during recovery; creating a new comment"
+                        );
+                    }
                     let new_id =
                         create_pr_comment(client, cfg, owner, repo, pr_number, body).await?;
                     Ok(StickyOutcome::CommentGoneRecreated {

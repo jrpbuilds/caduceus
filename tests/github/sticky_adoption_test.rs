@@ -30,12 +30,13 @@ use caduceus::github::merge_detect::MergeStatus;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::sticky_comment::{
     find_sticky_comment_by_marker, find_sticky_comment_by_marker_for_identity,
-    marker_for_generation, publish_v3, AdoptionIdentity, MarkerTarget, RenderInputV3,
-    StickyOutcome,
+    marker_for_generation, publish_v3, resolve_adoption_identity, AdoptionIdentity, MarkerTarget,
+    RenderInputV3, StickyOutcome,
 };
 use caduceus::review::{
     Category, FindingV3, RepositoryId, ReviewState, ReviewV3, Severity, Verdict,
 };
+use caduceus::CaduceusError;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -125,11 +126,18 @@ async fn mount_comments_list(server: &MockServer, rows: Vec<serde_json::Value>) 
         .await;
 }
 
+async fn mount_pat_user(server: &MockServer, login: &str) {
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"login": login})))
+        .mount(server)
+        .await;
+}
+
 async fn identity_for(client: &Client) -> AdoptionIdentity {
-    match client.bot_login().await.expect("identity derivation") {
-        Some(login) => AdoptionIdentity::BotOnly(login),
-        None => AdoptionIdentity::AnyAuthor,
-    }
+    resolve_adoption_identity(client)
+        .await
+        .expect("identity derivation")
 }
 
 async fn count_requests(server: &MockServer, method: &str, path_contains: &str) -> usize {
@@ -283,28 +291,472 @@ async fn generation_target_skips_pat_authored() {
     assert_eq!(found, None);
 }
 
-/// Pre-switch behaviour preserved: static/PAT identity adopts
-/// by marker regardless of author (unfiltered wrapper).
+/// Static/PAT identity resolves the authenticated login once via
+/// `GET /user` (cached) and scopes adoption case-insensitively to
+/// that login instead of `AnyAuthor`.
 #[tokio::test]
-async fn static_identity_adopts_any_author() {
+async fn static_identity_scopes_adoption_to_authenticated_login() {
     let server = MockServer::start().await;
+    mount_pat_user(&server, "Operator-User").await;
+    mount_comments_list(
+        &server,
+        vec![
+            comment_row(
+                50,
+                &format!("{} forged", marker_for_generation(9999)),
+                "attacker",
+            ),
+            comment_row(
+                10,
+                &format!("{} own", marker_for_generation(3)),
+                "operator-user",
+            ),
+        ],
+    )
+    .await;
+    let state_dir = tempdir("pat-scoped-adopt");
+    let (client, _cfg) = pat_client(&server.uri(), &state_dir);
+
+    let first_id = resolve_adoption_identity(&client)
+        .await
+        .expect("PAT identity resolves");
+    let second_id = resolve_adoption_identity(&client)
+        .await
+        .expect("cached PAT identity resolves");
+    assert_eq!(first_id, AdoptionIdentity::UserOnly("Operator-User".into()));
+    assert_eq!(second_id, first_id);
+    assert_eq!(
+        count_requests(&server, "GET", "/user").await,
+        1,
+        "GET /user must be cached across calls"
+    );
+
+    assert!(first_id.allows_author(Some("operator-user")));
+    assert!(first_id.allows_author(Some("OPERATOR-USER")));
+    assert!(!first_id.allows_author(Some("attacker")));
+    assert!(!first_id.allows_author(None));
+    assert!(!first_id.allows_author(Some("")));
+
+    let found = find_sticky_comment_by_marker_for_identity(
+        &client,
+        "octocat",
+        "hello-world",
+        42,
+        MarkerTarget::Latest,
+        &first_id,
+    )
+    .await
+    .expect("marker search completes");
+    assert_eq!(
+        found,
+        Some(10),
+        "forged higher-gen comment by attacker must be ignored"
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_client_resolves_any_author() {
+    let server = MockServer::start().await;
+    let client = Client::new(server.uri());
+    let identity = resolve_adoption_identity(&client)
+        .await
+        .expect("unauthenticated identity resolves");
+    assert_eq!(identity, AdoptionIdentity::AnyAuthor);
+    assert_eq!(
+        count_requests(&server, "GET", "/user").await,
+        0,
+        "unauthenticated client must not query /user"
+    );
+}
+
+#[tokio::test]
+async fn pat_publish_ignores_forged_comment_and_creates_own_sticky() {
+    let server = MockServer::start().await;
+    mount_pat_user(&server, PAT_LOGIN).await;
     mount_comments_list(
         &server,
         vec![comment_row(
-            10,
-            &format!("{} old", marker_for_generation(3)),
-            PAT_LOGIN,
+            50,
+            &format!("{} forged", marker_for_generation(9999)),
+            "attacker",
         )],
     )
     .await;
-    let state_dir = tempdir("s34a-static-adopt");
-    let (client, _cfg) = pat_client(&server.uri(), &state_dir);
-    assert_eq!(identity_for(&client).await, AdoptionIdentity::AnyAuthor);
-    let found =
-        find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
-            .await
-            .expect("marker search completes");
-    assert_eq!(found, Some(10));
+    Mock::given(method("POST"))
+        .and(path("/repos/octocat/hello-world/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 99})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(
+            ResponseTemplate::new(403).set_body_json(serde_json::json!({"message": "Forbidden"})),
+        )
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("pat-forged-create");
+    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let state = ReviewState::new(sample_repo(), 42, 7);
+    let review = review();
+    let input = RenderInputV3 {
+        review: &review,
+        meta: None,
+        reviewed_head_sha: "abc123",
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: false,
+        min_display_confidence: None,
+    };
+    let outcome = publish_v3(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect("publish succeeds by creating own comment");
+    assert_eq!(outcome, StickyOutcome::Published { comment_id: 99 });
+    assert_eq!(
+        count_requests(&server, "PATCH", "/issues/comments/").await,
+        0,
+        "forged comment must never be PATCHed"
+    );
+    assert_eq!(
+        count_requests(&server, "POST", "/issues/42/comments").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn pat_publish_updates_own_comment_ignoring_forged_higher_gen() {
+    let server = MockServer::start().await;
+    mount_pat_user(&server, "Operator-User").await;
+    mount_comments_list(
+        &server,
+        vec![
+            comment_row(
+                50,
+                &format!("{} forged", marker_for_generation(9999)),
+                "attacker",
+            ),
+            comment_row(
+                12,
+                &format!("{} own", marker_for_generation(2)),
+                "operator-user",
+            ),
+        ],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/comments/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comment_row(
+            12,
+            "stale body",
+            "operator-user",
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/octocat/hello-world/issues/comments/12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("pat-forged-update-own");
+    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let state = ReviewState::new(sample_repo(), 42, 7);
+    let review = review();
+    let input = RenderInputV3 {
+        review: &review,
+        meta: None,
+        reviewed_head_sha: "abc123",
+        current_head_sha: None,
+        review_generation: 3,
+        publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: false,
+        min_display_confidence: None,
+    };
+    let outcome = publish_v3(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect("publish updates own comment");
+    assert_eq!(outcome, StickyOutcome::Published { comment_id: 12 });
+    assert_eq!(
+        count_requests(&server, "PATCH", "/issues/comments/12").await,
+        1
+    );
+    assert_eq!(
+        count_requests(&server, "POST", "/issues/42/comments").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn pat_publish_ignores_forged_authoritative_comment_id() {
+    let server = MockServer::start().await;
+    mount_pat_user(&server, PAT_LOGIN).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/comments/50"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comment_row(
+            50,
+            "forged sticky body",
+            "attacker",
+        )))
+        .mount(&server)
+        .await;
+    mount_comments_list(
+        &server,
+        vec![comment_row(
+            50,
+            &format!("{} forged", marker_for_generation(1)),
+            "attacker",
+        )],
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/octocat/hello-world/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 101})))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("pat-forged-auth-id");
+    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let mut state = ReviewState::new(sample_repo(), 42, 7);
+    state.sticky_comment_id = Some(50);
+    let review = review();
+    let input = RenderInputV3 {
+        review: &review,
+        meta: None,
+        reviewed_head_sha: "abc123",
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: false,
+        min_display_confidence: None,
+    };
+    let outcome = publish_v3(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect("publish supersedes forged authoritative id");
+    assert_eq!(outcome, StickyOutcome::Published { comment_id: 101 });
+    assert_eq!(
+        count_requests(&server, "PATCH", "/issues/comments/").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn patch_403_falls_back_to_creating_new_comment() {
+    let server = MockServer::start().await;
+    // Token cannot call /user (e.g. GITHUB_TOKEN), so adoption falls back
+    // to unfiltered; permission 403 on PATCH must fall back to create-new.
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "message": "Resource not accessible by integration"
+        })))
+        .mount(&server)
+        .await;
+    mount_comments_list(
+        &server,
+        vec![comment_row(
+            50,
+            &format!("{} forged", marker_for_generation(99)),
+            "attacker",
+        )],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/comments/50"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comment_row(
+            50,
+            "forged body",
+            "attacker",
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/octocat/hello-world/issues/comments/50"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "message": "You do not have permission to edit this comment"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/octocat/hello-world/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 102})))
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("patch-403-fallback");
+    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let state = ReviewState::new(sample_repo(), 42, 7);
+    let review = review();
+    let input = RenderInputV3 {
+        review: &review,
+        meta: None,
+        reviewed_head_sha: "abc123",
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: false,
+        min_display_confidence: None,
+    };
+    let outcome = publish_v3(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect("403 on PATCH falls back to creating a new comment");
+    assert_eq!(outcome, StickyOutcome::Published { comment_id: 102 });
+    assert_eq!(
+        count_requests(&server, "PATCH", "/issues/comments/50").await,
+        1
+    );
+    assert_eq!(
+        count_requests(&server, "POST", "/issues/42/comments").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn patch_rate_limit_403_propagates_without_creating_duplicate() {
+    let server = MockServer::start().await;
+    mount_pat_user(&server, PAT_LOGIN).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/comments/10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comment_row(
+            10,
+            "stale body",
+            PAT_LOGIN,
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/octocat/hello-world/issues/comments/10"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .set_body_json(serde_json::json!({"message": "API rate limit exceeded"})),
+        )
+        .mount(&server)
+        .await;
+
+    let state_dir = tempdir("patch-403-ratelimit");
+    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let mut state = ReviewState::new(sample_repo(), 42, 7);
+    state.sticky_comment_id = Some(10);
+    let review = review();
+    let input = RenderInputV3 {
+        review: &review,
+        meta: None,
+        reviewed_head_sha: "abc123",
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: false,
+        min_display_confidence: None,
+    };
+    let err = publish_v3(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect_err("rate-limit 403 must propagate as RateLimited");
+    assert!(
+        matches!(err, CaduceusError::RateLimited { .. }),
+        "expected RateLimited, got {err:?}"
+    );
+    assert_eq!(
+        count_requests(&server, "POST", "/issues/42/comments").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn pat_user_lookup_500_fails_publish_closed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(serde_json::json!({"message": "boom"})),
+        )
+        .mount(&server)
+        .await;
+    let state_dir = tempdir("pat-user-500");
+    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let state = ReviewState::new(sample_repo(), 42, 7);
+    let review = review();
+    let input = RenderInputV3 {
+        review: &review,
+        meta: None,
+        reviewed_head_sha: "abc123",
+        current_head_sha: None,
+        review_generation: 1,
+        publication_mode: PublicationMode::Update,
+        repo_full_name: None,
+        show_spend: false,
+        min_display_confidence: None,
+    };
+    let err = publish_v3(
+        &client,
+        &cfg,
+        "octocat",
+        "hello-world",
+        42,
+        &state,
+        &input,
+        MergeStatus::StillOpen,
+    )
+    .await
+    .expect_err("500 on /user must propagate instead of downgrading to AnyAuthor");
+    assert!(
+        matches!(err, CaduceusError::GitHubApi { status: 500, .. }),
+        "expected 500 GitHubApi error, got {err:?}"
+    );
+    assert_eq!(
+        count_requests(&server, "GET", "/issues/42/comments").await,
+        0
+    );
+    assert_eq!(count_requests(&server, "POST", "/comments").await, 0);
 }
 
 /// Cold-cache + per-identity discriminant: a PAT-era cached
@@ -575,8 +1027,11 @@ async fn derivation_missing_or_empty_slug_fails_closed() {
 #[tokio::test]
 async fn missing_author_invisible_under_bot_only() {
     let bot = AdoptionIdentity::BotOnly(BOT_LOGIN.to_string());
+    let user = AdoptionIdentity::UserOnly(PAT_LOGIN.to_string());
     assert!(!bot.allows_author(None));
     assert!(!bot.allows_author(Some("")));
+    assert!(!user.allows_author(None));
+    assert!(!user.allows_author(Some("")));
     assert!(AdoptionIdentity::AnyAuthor.allows_author(None));
 
     let server = MockServer::start().await;
