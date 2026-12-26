@@ -1217,3 +1217,58 @@ async fn disclosure_identity_agrees_with_repaired_flag() {
         Some(LegsIncompleteReason::TotalMismatch)
     );
 }
+
+#[tokio::test]
+async fn partial_split_upstream_cost_returns_none_and_falls_through_to_computed() {
+    let rates = zai_flash_rates();
+
+    // Prompt leg only (missing completion leg): must NOT fabricate $0 completion.
+    let prompt_only = usage_of(full_details_with(json!({
+        "cost_details": {
+            "upstream_inference_prompt_cost": 0.01
+        }
+    })))
+    .await;
+    assert_eq!(
+        prompt_only.upstream_micro_usd, None,
+        "partial split upstream cost must not price missing completion leg as $0"
+    );
+    let (micro, source, _) = judge_response(Some(&prompt_only), Some(&rates));
+    assert_eq!(source, CostSource::Computed);
+    assert_eq!(micro, 151, "falls through to rung-2 token-leg pricing");
+
+    // Completion leg only (missing prompt leg): must NOT fabricate $0 prompt.
+    let completion_only = usage_of(full_details_with(json!({
+        "cost_details": {
+            "upstream_inference_completions_cost": 0.0078
+        }
+    })))
+    .await;
+    assert_eq!(
+        completion_only.upstream_micro_usd, None,
+        "partial split upstream cost must not price missing prompt leg as $0"
+    );
+    let (micro, source, _) = judge_response(Some(&completion_only), Some(&rates));
+    assert_eq!(source, CostSource::Computed);
+    assert_eq!(micro, 151);
+
+    // Negative leg in split pair is rejected instead of offsetting the positive leg.
+    let negative_leg = usage_of(full_details_with(json!({
+        "cost_details": {
+            "upstream_inference_prompt_cost": -0.01,
+            "upstream_inference_completions_cost": 0.05
+        }
+    })))
+    .await;
+    assert_eq!(negative_leg.upstream_micro_usd, None);
+
+    // Explicit 0.0 on one leg alongside a valid sibling IS complete (both legs reported).
+    let explicit_zero_leg = usage_of(full_details_with(json!({
+        "cost_details": {
+            "upstream_inference_prompt_cost": 0.01,
+            "upstream_inference_completions_cost": 0.0
+        }
+    })))
+    .await;
+    assert_eq!(explicit_zero_leg.upstream_micro_usd, Some(10_000));
+}

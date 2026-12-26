@@ -3835,3 +3835,88 @@ fn e29_assemblies_leave_host_provenance_absent() {
         "assembly never attests regime: {text}"
     );
 }
+
+#[test]
+fn capture_join_uses_representative_identity_on_fingerprint_collision() {
+    // Two captures from different lanes share the same fingerprint id
+    // with different confidence and proposed severity; dedupe selected
+    // the higher-confidence lane-B finding as representative. Capture
+    // join must pick lane B's metadata, not first-in-lane-order lane A.
+    let mut lane_a = finding(
+        "f-collide",
+        Severity::Warning,
+        Category::Correctness,
+        62,
+        "lane A title",
+        Some("src/a.rs"),
+        Some(10),
+        "core/correctness",
+    );
+    lane_a.evidence = vec![ev("src/a.rs", 10, "shared line")];
+    let mut lane_b = finding(
+        "f-collide",
+        Severity::Blocking,
+        Category::Correctness,
+        93,
+        "lane B title",
+        Some("src/a.rs"),
+        Some(10),
+        "core/security",
+    );
+    lane_b.evidence = vec![ev("src/a.rs", 10, "shared line")];
+    let cap_a = CandidateCapture {
+        finding: lane_a.clone(),
+        proposed_severity: Severity::Suggestion,
+        finder_confidence: 62,
+        evidence_resolved: false,
+        downgraded: false,
+    };
+    let cap_b = CandidateCapture {
+        finding: lane_b.clone(),
+        proposed_severity: Severity::Blocking,
+        finder_confidence: 93,
+        evidence_resolved: true,
+        downgraded: false,
+    };
+    let cluster = Cluster {
+        representative: lane_b.clone(),
+        members: vec![lane_a],
+        static_tier: None,
+    };
+    let verified = outcome_verified(Verification::Confirmed, 95, "confirmed", true);
+    let decision = decision_for(
+        PreGate::Verifiable,
+        Severity::Blocking,
+        93,
+        Some(verified.half),
+        true,
+        1,
+        Category::Correctness,
+    );
+    let meta = meta();
+    // Lane A appears first in `captures`, before representative Lane B.
+    let finder = finder_outcome(vec![cap_a, cap_b], Vec::new());
+    let record = assemble_capture(assembly(
+        &meta,
+        &finder,
+        std::slice::from_ref(&cluster),
+        std::slice::from_ref(&verified),
+        std::slice::from_ref(&decision),
+        &no_truncation(),
+    ));
+    let row = &record.clusters[0].representative;
+    assert_eq!(row.source_finder, "core/security");
+    assert_eq!(
+        row.finder_confidence, 93,
+        "must join lane B's confidence, not lane A's 62"
+    );
+    assert_eq!(
+        row.proposed_severity,
+        Severity::Blocking,
+        "must join lane B's proposed severity, not lane A's Suggestion"
+    );
+    assert!(
+        row.evidence_resolved,
+        "must join lane B's evidence_resolved flag"
+    );
+}

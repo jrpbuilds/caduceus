@@ -414,13 +414,61 @@ fn price_micro<const N: usize>(lines: [(u64, u64); N]) -> u64 {
     u64::try_from(micro).unwrap_or(u64::MAX)
 }
 
+/// Worst-case per-million-token nano-USD rate across every base
+/// leg (`input`, `cache_read`, `cache_write`, `output`,
+/// `reasoning`) and every active prompt-size tier (`long_context`
+/// with a positive threshold, and `context_tiers`). Used as the
+/// conservative pre-history conversion rate in [`affordable_tokens`].
+fn max_rate_nano(rates: &UsdRates) -> u64 {
+    let mut max_rate = rates
+        .input_nano
+        .max(rates.cache_read_nano)
+        .max(rates.cache_write_nano.unwrap_or(0))
+        .max(rates.output_nano)
+        .max(rates.reasoning_nano.unwrap_or(0));
+    if let Some(lc) = rates
+        .long_context
+        .as_ref()
+        .filter(|lc| lc.threshold_tokens > 0)
+    {
+        for rate in [
+            lc.input_nano,
+            lc.cache_read_nano,
+            lc.cache_write_nano,
+            lc.output_nano,
+            lc.reasoning_nano,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            max_rate = max_rate.max(rate);
+        }
+    }
+    for tier in &rates.context_tiers {
+        for rate in [
+            tier.input_nano,
+            tier.cache_read_nano,
+            tier.cache_write_nano,
+            tier.output_nano,
+            tier.reasoning_nano,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            max_rate = max_rate.max(rate);
+        }
+    }
+    max_rate
+}
+
 /// Tokens affordable for `remaining_micro` at this run's
 /// accumulated mix-weighted rate (judged µUSD per countable
 /// token over the stage's responses so far); before anything
-/// accumulates, the conservative max(input, output) standard
-/// rate converts. `u64::MAX` = unbounded (declared-free model).
-/// Pure conversion: a `0` result is possible for tiny remainders
-/// against huge rates; callers clamp lane walls to ≥ 1.
+/// accumulates, the conservative max standard rate across all
+/// base legs and prompt-size tiers converts. `u64::MAX` =
+/// unbounded (declared-free model). Pure conversion: a `0`
+/// result is possible for tiny remainders against huge rates;
+/// callers clamp lane walls to ≥ 1.
 pub fn affordable_tokens(
     remaining_micro: u64,
     rates: &UsdRates,
@@ -431,7 +479,7 @@ pub fn affordable_tokens(
         let affordable = (remaining_micro as u128 * acc_tokens as u128) / acc_micro as u128;
         return u64::try_from(affordable).unwrap_or(u64::MAX);
     }
-    let rate = rates.input_nano.max(rates.output_nano);
+    let rate = max_rate_nano(rates);
     if rate == 0 {
         return u64::MAX;
     }

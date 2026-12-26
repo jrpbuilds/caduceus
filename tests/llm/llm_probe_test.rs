@@ -646,7 +646,12 @@ async fn s1_partial_loud_break_names_diagnostic_exit1() {
     // structured failure alone — exit 1 must still be named,
     // never none.
     let server = MockServer::start().await;
-    mount_shape(&server, is_strict_shape, status_template(400)).await;
+    mount_shape(
+        &server,
+        is_strict_shape,
+        status_template(400).set_body_string("response_format json_schema strict not supported"),
+    )
+    .await;
     // First non-strict send (inside tier 0's downgrade walk)
     // answers valid; every later non-strict send 500s, so the
     // seeded tier-1 call terminally fails unrecorded.
