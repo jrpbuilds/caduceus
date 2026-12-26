@@ -1307,3 +1307,87 @@ fn json_review_files_ignore_legacy_issue_fossils() {
     assert_eq!(fs::read(dir.join("state.json")).unwrap(), b"{}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Part 6 — claim atomic_write hardening: planted symlinks never followed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn review_persist_does_not_follow_planted_temp_symlink() {
+    let dir = tempdir("rv-atomic-temp-symlink");
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, b"sentinel").unwrap();
+    let store = ReviewStore::open(&dir).unwrap();
+    // The legacy fixed temp name for `review_queue.json`
+    // (`target.with_extension("json.tmp")`). A symlink planted there
+    // must never be followed: following it would clobber the victim
+    // and rename the link itself over the queue file.
+    let planted = dir.join("review_queue.json.tmp");
+    std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+    store.enqueue_review(&sample_target()).unwrap();
+
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"sentinel",
+        "planted temp symlink target must be untouched"
+    );
+    assert!(
+        fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "planted temp symlink itself must be untouched"
+    );
+    let queue_path = dir.join("review_queue.json");
+    assert!(
+        !fs::symlink_metadata(&queue_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "queue file must be a regular file installed by rename"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&queue_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "queue file is born mode 0600");
+    }
+    let reopened = ReviewStore::open(&dir).unwrap();
+    assert_eq!(reopened.review_queue_snapshot().unwrap().entries.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_persist_replaces_planted_target_symlink_without_following() {
+    let dir = tempdir("rv-atomic-target-symlink");
+    let victim = dir.join("victim.txt");
+    // Valid empty queue envelope, so the store load that precedes the
+    // persist succeeds through the link; the persist itself must then
+    // replace the link by rename rather than writing through it.
+    let empty_queue = b"{\"version\":1,\"entries\":{}}";
+    fs::write(&victim, empty_queue).unwrap();
+    let store = ReviewStore::open(&dir).unwrap();
+    // A symlink planted at the target itself must be replaced by the
+    // rename, never written through.
+    std::os::unix::fs::symlink(&victim, dir.join("review_queue.json")).unwrap();
+
+    store.enqueue_review(&sample_target()).unwrap();
+
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        empty_queue.to_vec(),
+        "target symlink victim must be untouched"
+    );
+    let queue_path = dir.join("review_queue.json");
+    assert!(
+        !fs::symlink_metadata(&queue_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "rename replaces the planted link with a regular file"
+    );
+    let reopened = ReviewStore::open(&dir).unwrap();
+    assert_eq!(reopened.review_queue_snapshot().unwrap().entries.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}

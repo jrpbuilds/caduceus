@@ -439,30 +439,40 @@ impl ReviewStore {
         self.with_shared(|store, conn| store.load_queue(conn))
     }
 
-    /// Reaper-only revert: return an `InProgress` review
-    /// entry to `Queued` with `next_attempt_at = now` and `attempts`
-    /// deliberately UNCHANGED — the stale-claim reaper never burns
-    /// retry budget. The caller has already determined staleness;
-    /// this is the queue-mutation half of the orphan-claim reap.
-    /// Runs inside the store's exclusive section (`review.lock`
-    /// flock / `BEGIN IMMEDIATE`) so the mutation is serialised with
-    /// normal store operations. If no entry matches `key` the
-    /// persist is a no-op (the claim is orphan residue; the caller
-    /// unlinks it).
-    pub(crate) fn revert_stale_claim_for_reap(
+    /// Reaper-only batched revert: return each listed `InProgress`
+    /// review entry to `Queued` with `next_attempt_at = now` and
+    /// `attempts` deliberately UNCHANGED — the stale-claim reaper
+    /// never burns retry budget. The caller has already determined
+    /// staleness (and `InProgress` phase from one snapshot); this is
+    /// the queue-mutation half of the stale-claim reap, applied to
+    /// every stale claim in one load/persist inside the store's
+    /// exclusive section (`review.lock` flock / `BEGIN IMMEDIATE`)
+    /// so a reap pass does not reload and rewrite the whole queue
+    /// once per claim. A key listed more than once keeps the first
+    /// `run_id`, matching a fresh snapshot that would no longer see
+    /// the entry as `InProgress` after the first revert. Keys with
+    /// no entry are skipped; the persist still runs (the claim is
+    /// orphan residue; the caller unlinks it).
+    pub(crate) fn revert_stale_claims_for_reap(
         &self,
-        key: &str,
-        run_id: &str,
+        reverts: &[(String, String)],
         now: DateTime<Utc>,
     ) -> CaduceusResult<()> {
         self.with_exclusive(|store, conn| {
             let mut queue = store.load_queue(conn)?;
-            if let Some(e) = queue.entries.get_mut(key) {
-                e.phase = ReviewPhase::Queued;
-                e.last_run_id = None;
-                e.last_error = Some(format!("reaper: stale claim for run {run_id}"));
-                e.next_attempt_at = Some(now);
-                e.updated_at = now;
+            let mut applied: Vec<&str> = Vec::new();
+            for (key, run_id) in reverts {
+                if applied.contains(&key.as_str()) {
+                    continue;
+                }
+                applied.push(key);
+                if let Some(e) = queue.entries.get_mut(key) {
+                    e.phase = ReviewPhase::Queued;
+                    e.last_run_id = None;
+                    e.last_error = Some(format!("reaper: stale claim for run {run_id}"));
+                    e.next_attempt_at = Some(now);
+                    e.updated_at = now;
+                }
             }
             store.persist_queue(conn, &queue)?;
             Ok(())

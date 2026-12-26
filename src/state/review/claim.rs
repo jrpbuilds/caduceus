@@ -12,8 +12,7 @@
 //! [`crate::state::review::reap_stale_review_claims`];
 //! this module ships the acquire/release primitives.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -104,26 +103,11 @@ impl ReviewClaimFileBody {
 }
 
 pub(crate) fn atomic_write(target: &Path, body: &[u8]) -> CaduceusResult<()> {
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    // Same-directory temp file. The temp name uses a counter and a
-    // random-ish suffix so concurrent writers in the same tick do
-    // not collide.
-    let tmp = target.with_extension("json.tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(body)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, target)?;
-    Ok(())
+    // The install primitive mints a unique `create_new` + `O_NOFOLLOW`
+    // temp beside the target and renames it over the target, so a
+    // symlink planted at a predictable temp name is never followed and
+    // a symlink at the target is replaced rather than written through.
+    crate::infra::install::atomic_write_0600(target, body)
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> CaduceusResult<()> {
