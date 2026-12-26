@@ -216,6 +216,9 @@ fn native_v3() -> ReviewResultV3 {
             finder_usd_micro: None,
             verifier_usd_micro: None,
             synth_usd_micro: None,
+            finder_tool_calls: None,
+            verifier_tool_calls: None,
+            synth_tool_calls: None,
         },
     }
 }
@@ -1143,4 +1146,34 @@ fn barkley_gate_ran_cross_check_and_blind_usage_counts() {
     doc.meta.usage_completion_n = 0;
     doc.meta.usage_total_n = 0;
     validate_review_result_v3(&doc).expect("migrated usage shape validates");
+}
+
+#[test]
+fn stage_tool_calls_serde_defaults_none_and_round_trips() {
+    let mut doc = native_v3();
+    doc.meta.finder_tool_calls = Some(12);
+    doc.meta.verifier_tool_calls = Some(0);
+    doc.meta.synth_tool_calls = None;
+
+    let mut value = serde_json::to_value(&doc.meta).expect("meta serialises");
+    assert_eq!(value["finder_tool_calls"], serde_json::json!(12));
+    assert_eq!(value["verifier_tool_calls"], serde_json::json!(0));
+    assert_eq!(value["synth_tool_calls"], serde_json::Value::Null);
+
+    let round_tripped: RunMetaV3 =
+        serde_json::from_value(value.clone()).expect("populated meta deserialises");
+    assert_eq!(round_tripped.finder_tool_calls, Some(12));
+    assert_eq!(round_tripped.verifier_tool_calls, Some(0));
+    assert_eq!(round_tripped.synth_tool_calls, None);
+
+    // Legacy v3 blobs lacking all three keys deserialize as None.
+    let obj = value.as_object_mut().expect("meta object");
+    obj.remove("finder_tool_calls");
+    obj.remove("verifier_tool_calls");
+    obj.remove("synth_tool_calls");
+    let legacy: RunMetaV3 =
+        serde_json::from_value(value).expect("legacy v3 meta without stage tool calls parses");
+    assert_eq!(legacy.finder_tool_calls, None);
+    assert_eq!(legacy.verifier_tool_calls, None);
+    assert_eq!(legacy.synth_tool_calls, None);
 }

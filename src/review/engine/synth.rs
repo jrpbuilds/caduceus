@@ -841,7 +841,10 @@ pub fn build_accepted_summary(
 }
 
 /// Token legs are `None` when absent or unreported; USD legs
-/// are `Some` only on recorded judged spend.
+/// are `Some` only on recorded judged spend; tool-call legs
+/// are `Some` iff the stage ran and every response carried a
+/// usage row (any blind response drops the leg rather than
+/// undercounting).
 #[derive(Debug)]
 pub struct StageLegs {
     pub finder_usage: Option<TokenUsage>,
@@ -850,6 +853,26 @@ pub struct StageLegs {
     pub finder_usd_micro: Option<u64>,
     pub verifier_usd_micro: Option<u64>,
     pub synth_usd_micro: Option<u64>,
+    pub finder_tool_calls: Option<u64>,
+    pub verifier_tool_calls: Option<u64>,
+    pub synth_tool_calls: Option<u64>,
+}
+
+/// Sums per-response `tool_calls` across one stage's
+/// responses; returns `None` when the stage did not run or
+/// any response was blind (`None` usage), so a stage leg
+/// never renders a subset count known to undercount.
+fn stage_tool_calls(responses: &[Option<TokenUsage>]) -> Option<u64> {
+    if responses.is_empty() || responses.iter().any(Option::is_none) {
+        return None;
+    }
+    Some(
+        responses
+            .iter()
+            .flatten()
+            .map(|u| u64::from(u.tool_calls))
+            .fold(0u64, u64::saturating_add),
+    )
 }
 
 /// Per-field sums, with a subset-sum total dropped: a total
@@ -895,15 +918,18 @@ pub fn stage_legs(
     verifier_usd_micro: u64,
     synth_usd_micro: u64,
 ) -> StageLegs {
+    let synth_slice = synth_response.cloned().map(Some);
+    let synth_responses = synth_slice.as_slice();
     StageLegs {
         finder_usage: stage_usage(finder_responses),
         verifier_usage: stage_usage(verifier_responses),
-        synth_usage: synth_response
-            .cloned()
-            .and_then(|u| stage_usage(&[Some(u)])),
+        synth_usage: stage_usage(synth_responses),
         finder_usd_micro: (finder_usd_micro > 0).then_some(finder_usd_micro),
         verifier_usd_micro: (verifier_usd_micro > 0).then_some(verifier_usd_micro),
         synth_usd_micro: (synth_usd_micro > 0).then_some(synth_usd_micro),
+        finder_tool_calls: stage_tool_calls(finder_responses),
+        verifier_tool_calls: stage_tool_calls(verifier_responses),
+        synth_tool_calls: stage_tool_calls(synth_responses),
     }
 }
 
@@ -976,5 +1002,8 @@ pub fn build_meta(
         finder_usd_micro: stage_legs.finder_usd_micro,
         verifier_usd_micro: stage_legs.verifier_usd_micro,
         synth_usd_micro: stage_legs.synth_usd_micro,
+        finder_tool_calls: stage_legs.finder_tool_calls,
+        verifier_tool_calls: stage_legs.verifier_tool_calls,
+        synth_tool_calls: stage_legs.synth_tool_calls,
     }
 }

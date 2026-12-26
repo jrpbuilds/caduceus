@@ -43,6 +43,12 @@ fn stage_legs_pools_finder_and_verifier_responses() {
     assert_eq!(legs.finder_usd_micro, Some(250_000));
     assert_eq!(legs.verifier_usd_micro, None, "zero micro stays absent");
     assert_eq!(legs.synth_usd_micro, Some(1_000_000));
+    // Finder carried a blind `None` response, so its tool-call
+    // count stays absent rather than undercounting; verifier and
+    // synth had complete usage coverage with zero tool calls.
+    assert_eq!(legs.finder_tool_calls, None);
+    assert_eq!(legs.verifier_tool_calls, Some(0));
+    assert_eq!(legs.synth_tool_calls, Some(0));
 }
 
 #[test]
@@ -140,4 +146,83 @@ fn stage_legs_folds_cached_reads_per_stage() {
     assert_eq!(finder_usage.cache_read, Some(1_000));
     let verifier_usage = legs.verifier_usage.expect("verifier leg present");
     assert_eq!(verifier_usage.cache_read, None, "no reporter stays absent");
+}
+
+fn usage_tools(
+    prompt: Option<u64>,
+    completion: Option<u64>,
+    total: Option<u64>,
+    tool_calls: u32,
+) -> Option<TokenUsage> {
+    Some(TokenUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: total,
+        tool_calls,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn stage_legs_pools_tool_calls_per_stage() {
+    let finder = vec![
+        usage_tools(Some(60), Some(40), Some(100), 3),
+        usage_tools(Some(10), Some(5), Some(15), 2),
+        usage_tools(Some(5), Some(5), Some(10), 0),
+    ];
+    let verifier = vec![
+        usage_tools(Some(7), Some(3), Some(10), 0),
+        usage_tools(Some(4), Some(2), Some(6), 1),
+    ];
+    let synth_one = usage_tools(Some(1), Some(1), Some(2), 0);
+    let legs = stage_legs(&finder, &verifier, synth_one.as_ref(), 0, 0, 0);
+    assert_eq!(legs.finder_tool_calls, Some(5));
+    assert_eq!(legs.verifier_tool_calls, Some(1));
+    assert_eq!(legs.synth_tool_calls, Some(0));
+}
+
+#[test]
+fn stage_legs_tool_calls_absent_and_mixed_reporting() {
+    // Absent stages yield None (never zero).
+    let absent = stage_legs(&[], &[], None, 0, 0, 0);
+    assert_eq!(absent.finder_tool_calls, None);
+    assert_eq!(absent.verifier_tool_calls, None);
+    assert_eq!(absent.synth_tool_calls, None);
+
+    // All-blind responses yield None.
+    let all_blind = stage_legs(&[None, None], &[None], None, 0, 0, 0);
+    assert_eq!(all_blind.finder_tool_calls, None);
+    assert_eq!(all_blind.verifier_tool_calls, None);
+
+    // Mixed reporting (some Some, some None) drops the stage
+    // tool-call count rather than rendering a subset sum that
+    // could undercount blind responses.
+    let mixed_finder = vec![
+        usage_tools(Some(60), Some(40), Some(100), 4),
+        None,
+        usage_tools(Some(10), Some(5), Some(15), 2),
+    ];
+    let mixed_verifier = vec![None, usage_tools(Some(7), Some(3), Some(10), 1)];
+    let mixed = stage_legs(&mixed_finder, &mixed_verifier, None, 0, 0, 0);
+    assert_eq!(mixed.finder_tool_calls, None);
+    assert_eq!(mixed.verifier_tool_calls, None);
+}
+
+#[test]
+fn stage_legs_disjoint_token_reporting_keeps_complete_tool_calls() {
+    // Both responses carried a usage row (no blind responses):
+    // subset total_tokens drops as usual, while per-response
+    // tool_calls are complete across both calls and sum cleanly.
+    let finder = vec![
+        usage_tools(None, None, Some(10), 2),
+        usage_tools(Some(10), Some(5), None, 3),
+    ];
+    let legs = stage_legs(&finder, &[], None, 0, 0, 0);
+    let finder_usage = legs.finder_usage.expect("finder leg present");
+    assert_eq!(finder_usage.total_tokens, None);
+    assert_eq!(finder_usage.prompt_tokens, Some(10));
+    assert_eq!(finder_usage.completion_tokens, Some(5));
+    assert_eq!(legs.finder_tool_calls, Some(5));
+    assert_eq!(legs.verifier_tool_calls, None);
+    assert_eq!(legs.synth_tool_calls, None);
 }

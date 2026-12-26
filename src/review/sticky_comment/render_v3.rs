@@ -111,22 +111,22 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
     let mut footer = String::new();
     footer.push_str("### 💰 Spend & tokens\n\n");
     if show_usd {
-        footer.push_str("| Stage | Model | Tokens | Cached | Cost USD |\n");
-        footer.push_str("| --- | --- | --- | --- | --- |\n");
+        footer.push_str("| Stage | Model | Tokens | Cached | Tools | Cost USD |\n");
+        footer.push_str("| --- | --- | --- | --- | --- | --- |\n");
     } else {
-        footer.push_str("| Stage | Model | Tokens | Cached |\n");
-        footer.push_str("| --- | --- | --- | --- |\n");
+        footer.push_str("| Stage | Model | Tokens | Cached | Tools |\n");
+        footer.push_str("| --- | --- | --- | --- | --- |\n");
     }
     // Stage cached cells share the pooled coverage
-    // signal (gen-1 #815 warning): legs carry no
-    // per-stage coverage bit, so every stage sum is
-    // `~`-marked whenever any response lacked a
-    // cache-read leg — the same condition that marks
-    // the Total cell, keeping the table consistent.
+    // signal: legs carry no per-stage coverage bit, so
+    // every stage sum is `~`-marked whenever any response
+    // lacked a cache-read leg — the same condition that
+    // marks the Total cell, keeping the table consistent.
     let cached_partial = meta.cached_read_incomplete_n > 0;
     let stage_row = |stage: &str,
                      model: &Option<String>,
                      usage: &Option<crate::review::TokenUsage>,
+                     tool_calls: Option<u64>,
                      usd_micro: Option<u64>| {
         let tokens = stage_token_cell(usage.as_ref());
         let cached = match usage.as_ref().and_then(|u| u.cache_read) {
@@ -137,18 +137,22 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
             ),
             None => "—".to_string(),
         };
+        let tools = match tool_calls {
+            Some(v) => crate::review::engine::usd::group_thousands(v),
+            None => "—".to_string(),
+        };
         if show_usd {
             let usd = match usd_micro {
                 Some(micro) => format!("${}", fmt_cents(micro)),
                 None => "—".to_string(),
             };
             format!(
-                "| {stage} | {} | {tokens} | {cached} | {usd} |\n",
+                "| {stage} | {} | {tokens} | {cached} | {tools} | {usd} |\n",
                 model_cell(model)
             )
         } else {
             format!(
-                "| {stage} | {} | {tokens} | {cached} |\n",
+                "| {stage} | {} | {tokens} | {cached} | {tools} |\n",
                 model_cell(model)
             )
         }
@@ -157,25 +161,27 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
         "Finder",
         &meta.finder_model,
         &meta.finder_usage,
+        meta.finder_tool_calls,
         meta.finder_usd_micro,
     ));
     footer.push_str(&stage_row(
         "Verifier",
         &meta.verifier_model,
         &meta.verifier_usage,
+        meta.verifier_tool_calls,
         meta.verifier_usd_micro,
     ));
     footer.push_str(&stage_row(
         "Synth",
         &meta.synth_model,
         &meta.synth_usage,
+        meta.synth_tool_calls,
         meta.synth_usd_micro,
     ));
-    // Stamped pooled cached reads (#811): gated on
-    // the Slice B stamp's presence, `~`-marked when
-    // read coverage was incomplete. Shared by the
-    // Total row and the tokens line below so the two
-    // renderings cannot drift (gen-1 #815 suggestion).
+    // Stamped pooled cached reads: gated on the stamp's
+    // presence and `~`-marked when read coverage was
+    // incomplete. Shared by the Total row and the tokens
+    // line below so the two renderings cannot drift.
     let stamped_cached = || -> Option<String> {
         meta.counted_face_tokens.as_ref().map(|_| {
             let marker = if meta.cached_read_incomplete_n > 0 {
@@ -191,18 +197,21 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
         })
     };
     let total_cached = stamped_cached().unwrap_or_else(|| "—".to_string());
+    let total_tools = crate::review::engine::usd::group_thousands(u64::from(meta.tool_calls));
     if show_usd {
         footer.push_str(&format!(
-            "| **Total** | | **{}** | **{}** | **${}** |\n",
+            "| **Total** | | **{}** | **{}** | **{}** | **${}** |\n",
             token_summary(meta),
             total_cached,
+            total_tools,
             fmt_cents(meta.usd_pooled_micro)
         ));
     } else {
         footer.push_str(&format!(
-            "| **Total** | | **{}** | **{}** |\n",
+            "| **Total** | | **{}** | **{}** | **{}** |\n",
             token_summary(meta),
-            total_cached
+            total_cached,
+            total_tools
         ));
     }
     footer.push('\n');

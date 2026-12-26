@@ -68,6 +68,9 @@ fn meta() -> RunMetaV3 {
         finder_usd_micro: None,
         verifier_usd_micro: None,
         synth_usd_micro: None,
+        finder_tool_calls: None,
+        verifier_tool_calls: None,
+        synth_tool_calls: None,
     }
 }
 
@@ -196,11 +199,11 @@ fn footer_shows_spend_table_and_provenance_line() {
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(a.contains("### 💰 Spend & tokens"), "spend heading: {a}");
     assert!(
-        a.contains("| Finder | `test-model` | — | — |"),
+        a.contains("| Finder | `test-model` | — | — | — |"),
         "finder row: {a}"
     );
     assert!(
-        a.contains("| **Total** | | **150** | **—** |"),
+        a.contains("| **Total** | | **150** | **—** | **3** |"),
         "pooled total: {a}"
     );
     assert!(
@@ -587,7 +590,7 @@ fn t16_footer_usd_column_follows_ceiling_and_spend() {
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(a.contains("| Cost USD |"), "usd column:\n{a}");
     assert!(
-        a.contains("| **Total** | | **150** | **—** | **$1.50** |"),
+        a.contains("| **Total** | | **150** | **—** | **3** | **$1.50** |"),
         "pooled usd total:\n{a}"
     );
     assert!(a.contains("Cost $1.50\n"), "computed-only usd line:\n{a}");
@@ -1059,7 +1062,7 @@ fn footer_is_spend_table_with_provenance_line() {
     let a = render_sticky_comment_v3(&input(&rev, Some(&m)));
     assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
     assert!(
-        a.contains("| Stage | Model | Tokens | Cached |"),
+        a.contains("| Stage | Model | Tokens | Cached | Tools |"),
         "spend table header:\n{a}"
     );
     let provenance = a
@@ -1343,7 +1346,7 @@ fn below_threshold_details_admit_to_true_budget_boundary() {
     let m = meta();
     let mut big = finding_at("low-big", Severity::Warning, 30);
     big.id = "f-low-big".to_string();
-    big.body = "x".repeat(64210);
+    big.body = "x".repeat(64170);
     let mut mid = finding_at("low-mid", Severity::Warning, 30);
     mid.id = "f-low-mid".to_string();
     mid.body = "y".repeat(10);
@@ -1400,6 +1403,9 @@ fn full_meta() -> RunMetaV3 {
     m.finder_usd_micro = Some(120_000);
     m.verifier_usd_micro = Some(240_000);
     m.synth_usd_micro = Some(360_000);
+    m.finder_tool_calls = Some(17);
+    m.verifier_tool_calls = Some(0);
+    m.synth_tool_calls = Some(0);
     m.usage_calls_total = 3;
     m.usage_prompt_n = 3;
     m.usage_completion_n = 3;
@@ -1462,12 +1468,12 @@ use env
 
 ### 💰 Spend & tokens
 
-| Stage | Model | Tokens | Cached | Cost USD |
-| --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 | $0.12 |
-| Verifier | `verifier-model/2` | 2,700 | 300 | $0.24 |
-| Synth | `synth-model:3` | 3,900 | 400 | $0.36 |
-| **Total** | | **150** | **900** | **$0.72** |
+| Stage | Model | Tokens | Cached | Tools | Cost USD |
+| --- | --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | 17 | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | 300 | 0 | $0.24 |
+| Synth | `synth-model:3` | 3,900 | 400 | 0 | $0.36 |
+| **Total** | | **150** | **900** | **17** | **$0.72** |
 
 Cost $0.72 / $1.00
 Input 100 · Output 50 · Cached 900
@@ -1514,12 +1520,12 @@ Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
 
 const FOOTER_FULL: &str = r##"### 💰 Spend & tokens
 
-| Stage | Model | Tokens | Cached | Cost USD |
-| --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 | $0.12 |
-| Verifier | `verifier-model/2` | 2,700 | 300 | $0.24 |
-| Synth | `synth-model:3` | 3,900 | 400 | $0.36 |
-| **Total** | | **150** | **900** | **$0.72** |
+| Stage | Model | Tokens | Cached | Tools | Cost USD |
+| --- | --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | 17 | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | 300 | 0 | $0.24 |
+| Synth | `synth-model:3` | 3,900 | 400 | 0 | $0.36 |
+| **Total** | | **150** | **900** | **17** | **$0.72** |
 
 Cost $0.72 / $1.00
 Input 100 · Output 50 · Cached 900
@@ -1529,12 +1535,12 @@ Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
 
 const FOOTER_NO_USD: &str = r##"### 💰 Spend & tokens
 
-| Stage | Model | Tokens | Cached |
-| --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 |
-| Verifier | `verifier-model/2` | 2,700 | 300 |
-| Synth | `synth-model:3` | 3,900 | 400 |
-| **Total** | | **150** | **900** |
+| Stage | Model | Tokens | Cached | Tools |
+| --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | 17 |
+| Verifier | `verifier-model/2` | 2,700 | 300 | 0 |
+| Synth | `synth-model:3` | 3,900 | 400 | 0 |
+| **Total** | | **150** | **900** | **17** |
 
 Input 100 · Output 50 · Cached 900
 Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
@@ -1543,12 +1549,12 @@ Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
 
 const FOOTER_CEILING_ONLY: &str = r##"### 💰 Spend & tokens
 
-| Stage | Model | Tokens | Cached | Cost USD |
-| --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 | — |
-| Verifier | `verifier-model/2` | 2,700 | 300 | — |
-| Synth | `synth-model:3` | 3,900 | 400 | — |
-| **Total** | | **150** | **900** | **$0.00** |
+| Stage | Model | Tokens | Cached | Tools | Cost USD |
+| --- | --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | 17 | — |
+| Verifier | `verifier-model/2` | 2,700 | 300 | 0 | — |
+| Synth | `synth-model:3` | 3,900 | 400 | 0 | — |
+| **Total** | | **150** | **900** | **17** | **$0.00** |
 
 Cost $0.00 / $1.00
 Input 100 · Output 50 · Cached 900
@@ -1558,12 +1564,12 @@ Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
 
 const FOOTER_POOLED_ONLY: &str = r##"### 💰 Spend & tokens
 
-| Stage | Model | Tokens | Cached | Cost USD |
-| --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 | — |
-| Verifier | `verifier-model/2` | 2,700 | 300 | — |
-| Synth | `synth-model:3` | 3,900 | 400 | — |
-| **Total** | | **150** | **900** | **$0.72** |
+| Stage | Model | Tokens | Cached | Tools | Cost USD |
+| --- | --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | 17 | — |
+| Verifier | `verifier-model/2` | 2,700 | 300 | 0 | — |
+| Synth | `synth-model:3` | 3,900 | 400 | 0 | — |
+| **Total** | | **150** | **900** | **17** | **$0.72** |
 
 Cost $0.72
 Input 100 · Output 50 · Cached 900
@@ -1573,12 +1579,12 @@ Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
 
 const FOOTER_NO_USAGE: &str = r##"### 💰 Spend & tokens
 
-| Stage | Model | Tokens | Cached | Cost USD |
-| --- | --- | --- | --- | --- |
-| Finder | `test-model` | — | — | $0.12 |
-| Verifier | `verifier-model/2` | — | — | $0.24 |
-| Synth | `synth-model:3` | — | — | $0.36 |
-| **Total** | | **—** | **900** | **$0.72** |
+| Stage | Model | Tokens | Cached | Tools | Cost USD |
+| --- | --- | --- | --- | --- | --- |
+| Finder | `test-model` | — | — | — | $0.12 |
+| Verifier | `verifier-model/2` | — | — | — | $0.24 |
+| Synth | `synth-model:3` | — | — | — | $0.36 |
+| **Total** | | **—** | **900** | **17** | **$0.72** |
 
 Cost $0.72 / $1.00
 Cached 900
@@ -1588,12 +1594,12 @@ Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
 
 const FOOTER_MIGRATED: &str = r##"### 💰 Spend & tokens
 
-| Stage | Model | Tokens | Cached | Cost USD |
-| --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 | $0.12 |
-| Verifier | `verifier-model/2` | 2,700 | 300 | $0.24 |
-| Synth | `synth-model:3` | 3,900 | 400 | $0.36 |
-| **Total** | | **150** | **—** | **$0.72** |
+| Stage | Model | Tokens | Cached | Tools | Cost USD |
+| --- | --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | 200 | — | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | 300 | — | $0.24 |
+| Synth | `synth-model:3` | 3,900 | 400 | — | $0.36 |
+| **Total** | | **150** | **—** | **17** | **$0.72** |
 
 Cost $0.72 / $1.00
 Input 100 · Output 50
@@ -1603,12 +1609,12 @@ Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
 
 const FOOTER_INCOMPLETE_CACHE: &str = r##"### 💰 Spend & tokens
 
-| Stage | Model | Tokens | Cached | Cost USD |
-| --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | ~200 | $0.12 |
-| Verifier | `verifier-model/2` | 2,700 | ~300 | $0.24 |
-| Synth | `synth-model:3` | 3,900 | ~400 | $0.36 |
-| **Total** | | **150** | **~900** | **$0.72** |
+| Stage | Model | Tokens | Cached | Tools | Cost USD |
+| --- | --- | --- | --- | --- | --- |
+| Finder | `test-model` | 1,500 | ~200 | 17 | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | ~300 | 0 | $0.24 |
+| Synth | `synth-model:3` | 3,900 | ~400 | 0 | $0.36 |
+| **Total** | | **150** | **~900** | **17** | **$0.72** |
 
 Cost $0.72 / $1.00
 Input 100 · Output 50 · Cached ~900
@@ -1677,9 +1683,15 @@ fn variant_metas() -> Vec<(RunMetaV3, &'static str)> {
     no_usage.finder_usage = None;
     no_usage.verifier_usage = None;
     no_usage.synth_usage = None;
+    no_usage.finder_tool_calls = None;
+    no_usage.verifier_tool_calls = None;
+    no_usage.synth_tool_calls = None;
     let mut migrated = full_meta();
     migrated.counted_face_tokens = None;
     migrated.cached_read_tokens = 0;
+    migrated.finder_tool_calls = None;
+    migrated.verifier_tool_calls = None;
+    migrated.synth_tool_calls = None;
     let mut incomplete = full_meta();
     incomplete.cached_read_incomplete_n = 2;
     vec![
@@ -1711,7 +1723,7 @@ fn w_f_a4_truncation_reserve_undisturbed() {
     let big_review = review(vec![huge_a, huge_b]);
     let full = full_meta();
     let body = render_sticky_comment_v3(&input(&big_review, Some(&full)));
-    assert_eq!(body.len(), 41_029, "truncation point unmoved");
+    assert_eq!(body.len(), 41_065, "truncation point unmoved");
     let tail = format!("{FOOTER_FULL}{}\n", marker_for_generation(1));
     assert!(
         body.ends_with(&tail),
