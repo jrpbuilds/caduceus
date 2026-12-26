@@ -16,9 +16,32 @@ use std::fs;
 use std::path::PathBuf;
 
 use caduceus::state::checkpoints::FinalizationStage;
-use caduceus::state::checkpoints::{
-    checkpoint_for_run, last_checkpoint_for_run, persist_checkpoint, CheckpointRow,
-};
+use caduceus::state::checkpoints::{checkpoint_for_run, last_checkpoint_for_run, CheckpointRow};
+
+/// Seed a checkpoint row directly (the production write seam was
+/// pruned; these tests pin the read paths).
+fn seed_checkpoint(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    stage: FinalizationStage,
+    checkpoint_data: Option<&str>,
+    operation_id: Option<&str>,
+    remote_marker: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO checkpoints (run_id, stage, checkpoint_data, created_at, operation_id, remote_marker) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            run_id,
+            stage.as_str(),
+            checkpoint_data,
+            chrono::Utc::now().to_rfc3339(),
+            operation_id,
+            remote_marker
+        ],
+    )?;
+    Ok(())
+}
 
 // Helpers
 
@@ -43,7 +66,7 @@ fn checkpoint_has_operation_id_and_remote_marker_columns() {
     let op_id = "abc123opid";
     let marker = "def456marker";
 
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Pushed,
@@ -73,7 +96,7 @@ fn pre_effect_checkpoint_has_operation_id_but_no_marker() {
     let op_id = "test-op-id-push".to_string();
 
     // Simulate: checkpoint persisted BEFORE the effect fires.
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Pushed,
@@ -103,7 +126,7 @@ fn post_effect_checkpoint_has_both_operation_id_and_marker() {
     let marker = "sha256:abc123def456";
 
     // Simulate: checkpoint persisted AFTER the effect succeeds.
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Pushed,
@@ -167,7 +190,7 @@ fn schema_v2_adds_nullable_columns() {
     // Write a checkpoint without operation_id/remote_marker
     // (simulating a pre-migration row).
     let run_id = "pre-migration-run";
-    persist_checkpoint(
+    seed_checkpoint(
         &conn,
         run_id,
         FinalizationStage::Committed,

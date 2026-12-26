@@ -22,7 +22,9 @@ pub struct RuntimeFacts {
     /// the `caduceus.issue_id` label, `CADUCEUS_ISSUE_ID` (issue arm),
     /// and the `oci_runs.issue_id` column all consume this value.
     pub target: String,
-    /// Worker command argv (bridge script + args).
+    /// Harness argv override for live tests driving probe commands
+    /// through resolve/render; production probes always leave this
+    /// empty so the image entrypoint runs.
     pub worker_command: Vec<String>,
     /// Host path to the worktree root.
     pub worktree: PathBuf,

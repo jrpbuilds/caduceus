@@ -378,8 +378,8 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
                     // resumes at v7 so every later step — including
                     // the conditional ones and the v13 issue-table
                     // drop — actually fires, instead of stalling
-                    // into the gap fallback below. (A real v6 store
-                    // never reaches here: it is rejected above.)
+                    // below SCHEMA_VERSION. (A real v6 store never
+                    // reaches here: it is rejected above.)
                     current = step.from;
                 }
                 if current == step.from {
@@ -388,13 +388,16 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
                 }
             }
             if current < SCHEMA_VERSION {
-                tracing::warn!(
-                    from = current,
-                    to = SCHEMA_VERSION,
-                    "migration registry gap: chain reaches v{current}, below SCHEMA_VERSION v{SCHEMA_VERSION}; applying schema and recording the current version"
-                );
-                apply_schema(&conn, &db_path)?;
-                record_version(&conn, &db_path)?;
+                // Fail closed: stamping SCHEMA_VERSION here would
+                // bless a store that never ran the missing ALTERs.
+                return Err(CaduceusError::StateCorrupt {
+                    path: db_path,
+                    message: format!(
+                        "migration registry gap: chain reaches v{current}, below \
+                         SCHEMA_VERSION v{SCHEMA_VERSION}; refusing to stamp the \
+                         version without running the missing migrations"
+                    ),
+                });
             }
         }
 
@@ -438,19 +441,6 @@ fn apply_schema_in_tx(tx: &Transaction, db_path: &Path) -> CaduceusResult<()> {
             path: db_path.to_path_buf(),
             message: format!("cannot apply schema in tx: {e}"),
         })
-}
-
-fn record_version(conn: &Connection, db_path: &Path) -> CaduceusResult<()> {
-    let now = chrono::Utc::now().to_rfc3339();
-    conn.execute(
-        "INSERT INTO schema_version (version, migrated_at) VALUES (?1, ?2)",
-        params![SCHEMA_VERSION, now],
-    )
-    .map_err(|e| CaduceusError::StateCorrupt {
-        path: db_path.to_path_buf(),
-        message: format!("cannot record schema version: {e}"),
-    })?;
-    Ok(())
 }
 
 fn record_version_in_tx(tx: &Transaction, db_path: &Path) -> CaduceusResult<()> {

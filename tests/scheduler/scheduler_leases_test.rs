@@ -560,6 +560,67 @@ fn acquire_fails_closed_on_unreadable_lease_row() {
     assert_eq!(token, 7, "fencing token unchanged after refused acquire");
 }
 
+/// Seed a lease row whose `state` is outside the CHECK set
+/// (possible only by bypassing the constraint on a raw
+/// connection — the shape on-disk corruption would take).
+fn seed_unknown_state_lease(dir: &std::path::Path, key: &str) {
+    let conn = store::open_in(dir).expect("open to seed corrupt lease");
+    conn.execute("PRAGMA ignore_check_constraints = ON", [])
+        .expect("bypass CHECK for corrupt-state seed");
+    conn.execute(
+        "INSERT INTO leases (issue_key, owner_id, fencing_token, expires_at, state) \
+         VALUES (?1, 'victim', 7, 9999999999, 'bogus-state')",
+        rusqlite::params![key],
+    )
+    .expect("seed unknown-state lease row");
+}
+
+#[test]
+fn acquire_refuses_unknown_lease_state() {
+    let dir = temp_state_dir();
+    let mut ls = open_lease_store(dir.path());
+    seed_unknown_state_lease(dir.path(), "victim/key");
+
+    let result = ls.acquire("victim/key", "attacker", Duration::from_secs(60));
+    assert!(
+        matches!(result, Err(CaduceusError::LeaseStale { context, .. }) if context == "acquire"),
+        "unknown lease state must fail closed, got {result:?}"
+    );
+
+    let conn = store::open_in(dir.path()).expect("reopen to verify row");
+    let (owner, token): (String, i64) = conn
+        .query_row(
+            "SELECT owner_id, fencing_token FROM leases WHERE issue_key = 'victim/key'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read lease row back");
+    assert_eq!(
+        owner, "victim",
+        "lease owner unchanged after refused acquire"
+    );
+    assert_eq!(token, 7, "fencing token unchanged after refused acquire");
+}
+
+#[test]
+fn verify_refuses_unknown_lease_state() {
+    let dir = temp_state_dir();
+    let ls = open_lease_store(dir.path());
+    seed_unknown_state_lease(dir.path(), "victim/key");
+
+    let result = ls.verify_fencing_token("victim/key", "victim", 7);
+    match result {
+        Err(CaduceusError::LeaseStale { context, stderr }) => {
+            assert_eq!(context, "verify_fencing_token");
+            assert!(
+                stderr.contains("unknown lease state"),
+                "unknown state must be named, got: {stderr}"
+            );
+        }
+        other => panic!("expected LeaseStale from unknown state, got {other:?}"),
+    }
+}
+
 /// Two stores racing on one key (separate connections, the
 /// cross-process shape) must produce exactly one winner; the
 /// loser gets `LeadershipContended`, never a silent steal via

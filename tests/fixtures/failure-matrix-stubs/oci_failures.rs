@@ -33,10 +33,9 @@ pub fn failing_worker_script_body() -> &'static str {
 
 /// Build an `ExecutorSpec` for a pure-state OCI lifecycle test
 /// that has no live container engine behind it. The
-/// `worker_command` points at a script that will fail, and the
 /// `cancellation` token is fresh so the lifecycle runs to
 /// completion of whichever step first surfaces an error.
-pub fn spec_for_stage(run_id: &str, worker_script: PathBuf) -> ExecutorSpec {
+pub fn spec_for_stage(run_id: &str) -> ExecutorSpec {
     ExecutorSpec {
         self_exe: PathBuf::from("/usr/bin/caduceus"),
         target: caduceus::executor::WorkTarget::Issue(caduceus::executor::IssueWorkTarget {
@@ -49,7 +48,6 @@ pub fn spec_for_stage(run_id: &str, worker_script: PathBuf) -> ExecutorSpec {
         worktree: PathBuf::from("/tmp/worktree"),
         run_id: run_id.to_string(),
         context_json: r#"{"stage":"fail"}"#.to_string(),
-        worker_command: vec![worker_script.to_string_lossy().to_string()],
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }

@@ -646,7 +646,6 @@ pub(crate) async fn run_review_claim(
         // passes `context_json` through to CADUCEUS_CONTEXT_JSON
         // verbatim, and the empty object is the documented default.
         context_json: "{}".to_string(),
-        worker_command: Vec::new(),
         cancellation: spec_cancel,
     };
     emit_started(&target, &run_id);
@@ -1910,7 +1909,6 @@ async fn run_review_claim_oci_binary(
         worktree: mirror.path.clone(),
         run_id: run_id.clone(),
         context_json: "{}".to_string(),
-        worker_command: Vec::new(),
         cancellation: run_cancel.clone(),
     };
     emit_started(&target, &run_id);

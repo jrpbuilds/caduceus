@@ -990,13 +990,15 @@ fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatRespons
         .into_iter()
         .next()
         .ok_or_else(|| "response had no choices".to_string())?;
-    // Accumulate by id: first-seen order wins, repeats concatenate args.
+    // Accumulate by id: first-seen order wins, repeats concatenate
+    // args. An empty id carries no identity and a name change means
+    // a distinct call reusing the id — merging either would fuse
+    // separate calls into one garbled invocation.
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     for call in choice.message.tool_calls.unwrap_or_default() {
-        match tool_calls
-            .iter_mut()
-            .find(|existing| existing.id == call.id)
-        {
+        match tool_calls.iter_mut().find(|existing| {
+            !call.id.is_empty() && existing.id == call.id && existing.name == call.name
+        }) {
             Some(existing) => existing.arguments.push_str(&call.arguments),
             None => tool_calls.push(call),
         }

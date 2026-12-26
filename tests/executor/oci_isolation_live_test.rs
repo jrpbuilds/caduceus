@@ -98,7 +98,6 @@ fn executor_spec_for(
         worktree: runtime.worktree.clone(),
         run_id: runtime.run_id.clone(),
         context_json: "{}".to_string(),
-        worker_command: runtime.worker_command.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }
@@ -963,13 +962,12 @@ fn disk_pressure_watchdog_terminates_in_flight_and_refuses_new_dispatch() {
             worktree: std::path::PathBuf::from("/tmp/worktree"),
             run_id: run_id.clone(),
             context_json: "{}".to_string(),
-            worker_command: vec!["sleep".to_string(), "3600".to_string()],
             cancellation: CancellationToken::new(),
         };
         let runtime = caduceus::executor::sandbox_spec::RuntimeFacts {
             run_id: run_id.clone(),
             target: spec.target.display(),
-            worker_command: spec.worker_command.clone(),
+            worker_command: vec!["sleep".to_string(), "3600".to_string()],
             worktree: worktree.clone(),
             output_dir: fx_cfg
                 .state_dir
@@ -2056,7 +2054,6 @@ fn lifecycle_harness(fx: &LiveFixture, worker_command: Vec<String>) -> Lifecycle
         worktree: fx.worktree.clone(),
         run_id: fx.run_id.clone(),
         context_json: "{}".to_string(),
-        worker_command,
         cancellation: CancellationToken::new(),
     };
     let spec = resolve(fx.cfg.sandbox(), &runtime, &spec_exec).expect("sandbox must resolve");

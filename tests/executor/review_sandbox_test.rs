@@ -77,7 +77,6 @@ fn pr_spec(worktree: &Path, run_id: &str) -> ExecutorSpec {
         worktree: worktree.to_path_buf(),
         run_id: run_id.to_string(),
         context_json: "{\"context\":true}".to_string(),
-        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }
@@ -97,7 +96,6 @@ fn issue_spec(worktree: &Path, run_id: &str) -> ExecutorSpec {
         worktree: worktree.to_path_buf(),
         run_id: run_id.to_string(),
         context_json: "{\"context\":true}".to_string(),
-        worker_command: Vec::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     }
 }

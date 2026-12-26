@@ -38,8 +38,3 @@ pub use crate::state::review::{
     ReviewHistoryFile, ReviewHistoryRow, ReviewPhase, ReviewQueueEntry, ReviewQueueState,
     ReviewStateMap, ReviewStore,
 };
-
-pub use crate::state::checkpoints::{
-    checkpoint_for_run, delete_checkpoint, delete_checkpoints_for_run,
-    delete_checkpoints_for_run_in, last_checkpoint_for_run, persist_checkpoint, CheckpointRow,
-};

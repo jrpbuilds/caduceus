@@ -202,6 +202,78 @@ async fn tool_calls_accumulate_by_id_in_first_seen_order() {
 }
 
 #[tokio::test]
+async fn tool_calls_with_empty_ids_never_merge() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "model": "test-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":"}},
+                    {"id": "", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+                ]},
+                "finish_reason": "tool_calls"
+            }]
+        })),
+    )
+    .await;
+
+    let client = client_for(&server);
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("look")]),
+            None,
+        )
+        .await
+        .expect("complete succeeds");
+    assert_eq!(
+        response.tool_calls.len(),
+        2,
+        "empty-id calls must stay separate: {:?}",
+        response.tool_calls
+    );
+    assert_eq!(response.tool_calls[0].arguments, "{\"path\":");
+    assert_eq!(response.tool_calls[1].arguments, "{}");
+}
+
+#[tokio::test]
+async fn tool_calls_with_same_id_but_different_name_never_merge() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "model": "test-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{"}},
+                    {"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "}"}}
+                ]},
+                "finish_reason": "tool_calls"
+            }]
+        })),
+    )
+    .await;
+
+    let client = client_for(&server);
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("look")]),
+            None,
+        )
+        .await
+        .expect("complete succeeds");
+    assert_eq!(
+        response.tool_calls.len(),
+        2,
+        "id reuse under a new name must stay separate: {:?}",
+        response.tool_calls
+    );
+    assert_eq!(response.tool_calls[0].name, "read_file");
+    assert_eq!(response.tool_calls[1].name, "search");
+}
+
+#[tokio::test]
 async fn unauthorized_is_terminal_no_retry_and_key_redacted() {
     let server = MockServer::start().await;
     mount_completion(

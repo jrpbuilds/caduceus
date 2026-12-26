@@ -217,7 +217,6 @@ fn live_fixture((engine, engine_mode): (SandboxEngine, EngineMode), container_sc
         worktree: runtime.worktree.clone(),
         run_id: runtime.run_id.clone(),
         context_json: "{}".to_string(),
-        worker_command: runtime.worker_command.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     let spec = resolve_with_env(cfg.sandbox(), &runtime, &spec, &daemon_snapshot)

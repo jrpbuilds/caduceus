@@ -119,12 +119,10 @@ pub enum CheckOutcome {
     Skipped,
 }
 
-/// Why an external event invalidated the check (PR closed/merged,
-/// or the head moved under it via force-push).
+/// Why an external event invalidated the check (PR closed/merged).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExternalReason {
     ClosedMerged,
-    ForcePush,
 }
 
 /// FSM inputs. Every event carries the review generation it belongs
