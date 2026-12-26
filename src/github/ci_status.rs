@@ -15,7 +15,18 @@
 //! can be unit-tested without HTTP. [`fetch_ci_rollup`] owns the
 //! GETs, the legacy-failure short-circuit, pagination, and
 //! rate-limit / auth error mapping.
+//!
+//! Named check runs are deduped to their latest attempt per
+//! publishing App before classification: a rerun supersedes
+//! earlier attempts from the same App under the same name, so
+//! only the replacement's verdict gates the SHA. Same-named
+//! runs from different Apps are independent and never deduped
+//! together. Unnamed runs carry no attempt identity and are
+//! never deduped.
 
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use url::Url;
 
@@ -67,10 +78,13 @@ pub struct CheckRunApp {
 /// One check-run row from `GET …/commits/{ref}/check-runs`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct CheckRun {
+    pub id: Option<u64>,
     pub status: Option<String>,
     pub conclusion: Option<String>,
     pub name: Option<String>,
     pub app: Option<CheckRunApp>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 /// Slug of Caduceus's own GitHub App. One App serves every
@@ -96,6 +110,87 @@ fn is_own_check_run(run: &CheckRun) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case(OWN_CHECK_APP_SLUG))
 }
 
+/// True when *candidate* is a later attempt of the same named check
+/// than *incumbent*. Ids are allocated monotonically, so a shared id
+/// pair decides first (timestamps are second-granular and can tie
+/// across a fast rerun); a shared timestamp pair decides next. With
+/// no field both sides carry, the caller's fold order decides —
+/// later in the collected order wins — keeping the outcome
+/// deterministic for id-less payloads.
+fn is_later_attempt(candidate: &CheckRun, incumbent: &CheckRun) -> bool {
+    if let (Some(candidate_id), Some(incumbent_id)) = (candidate.id, incumbent.id) {
+        if candidate_id != incumbent_id {
+            return candidate_id > incumbent_id;
+        }
+    }
+    if let (Some(candidate_at), Some(incumbent_at)) = (candidate.started_at, incumbent.started_at) {
+        if candidate_at != incumbent_at {
+            return candidate_at > incumbent_at;
+        }
+    }
+    if let (Some(candidate_at), Some(incumbent_at)) =
+        (candidate.completed_at, incumbent.completed_at)
+    {
+        if candidate_at != incumbent_at {
+            return candidate_at > incumbent_at;
+        }
+    }
+    true
+}
+
+/// Dedupe identity of a run's publishing App. Runs that cannot
+/// be attributed to an App (`NoApp`) only supersede each other:
+/// an identified App's run must never collapse with an
+/// unattributed one or with another App's, because same-named
+/// checks from different Apps are independent verdicts and
+/// collapsing across Apps would let one App's success mask
+/// another's failure.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum AppKey {
+    NoApp,
+    AppId(u64),
+    AppSlug(String),
+}
+
+fn app_key(run: &CheckRun) -> AppKey {
+    let Some(app) = run.app.as_ref() else {
+        return AppKey::NoApp;
+    };
+    if let Some(id) = app.id {
+        return AppKey::AppId(id);
+    }
+    match app.slug.as_deref() {
+        Some(slug) if !slug.is_empty() => AppKey::AppSlug(slug.to_ascii_lowercase()),
+        _ => AppKey::NoApp,
+    }
+}
+
+/// Latest attempt per (publishing App, non-empty name); unnamed
+/// runs pass through untouched (no identity exists to supersede
+/// on, so collapsing them would drop independent sibling
+/// verdicts), and runs from different Apps are never collapsed
+/// together. Callers exclude own runs first so an own run can
+/// never suppress a same-named foreign run.
+fn dedupe_latest_attempts<'a>(runs: impl Iterator<Item = &'a CheckRun>) -> Vec<&'a CheckRun> {
+    let mut named: BTreeMap<(AppKey, &str), &CheckRun> = BTreeMap::new();
+    let mut effective: Vec<&CheckRun> = Vec::new();
+    for run in runs {
+        let Some(name) = run.name.as_deref().filter(|n| !n.trim().is_empty()) else {
+            effective.push(run);
+            continue;
+        };
+        let key = (app_key(run), name);
+        match named.get(&key) {
+            Some(incumbent) if !is_later_attempt(run, incumbent) => {}
+            _ => {
+                named.insert(key, run);
+            }
+        }
+    }
+    effective.extend(named.into_values());
+    effective
+}
+
 /// Check-runs list envelope.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct CheckRunsPage {
@@ -114,10 +209,10 @@ pub fn is_safe_commit_sha(sha: &str) -> bool {
 /// Pure rollup of already-fetched, well-formed payloads.
 ///
 /// Own check runs (see [`is_own_check_run`]) are excluded before
-/// classification: the lane's own advisory run must never gate
-/// admission of the head it reviews. The envelope guard still
-/// keys on the raw collected set, while the `Absent` tail keys
-/// on the effective (non-own) set.
+/// dedupe and classification: the lane's own advisory run must
+/// never gate admission of the head it reviews. The envelope
+/// guard still keys on the raw collected set, while the `Absent`
+/// tail keys on the effective (non-own, deduped) set.
 ///
 /// Callers that decode from the wire must reject unrecognized
 /// conclusions before invoking this (see [`fetch_ci_rollup`]).
@@ -145,12 +240,14 @@ pub fn rollup(combined: &CombinedStatus, checks: &CheckRunsPage) -> CiRollup {
         }
     }
 
-    let mut non_own_runs = 0usize;
-    for run in &checks.check_runs {
-        if is_own_check_run(run) {
-            continue;
-        }
-        non_own_runs += 1;
+    let effective = dedupe_latest_attempts(
+        checks
+            .check_runs
+            .iter()
+            .filter(|run| !is_own_check_run(run)),
+    );
+    let non_own_runs = effective.len();
+    for run in effective {
         match classify_check_run(run) {
             CheckVerdict::HardFailure => failure = true,
             CheckVerdict::TransientFailure => transient = true,
@@ -265,13 +362,17 @@ pub async fn fetch_ci_rollup(
     }
 
     let checks = fetch_check_runs(client, owner, repo, head_sha).await?;
-    // Single classifier pass: unrecognized completed conclusions
-    // become Retryable and never reach rollup (so they are not
-    // durable-skipped as pending/failure).
-    for run in &checks.check_runs {
-        if is_own_check_run(run) {
-            continue;
-        }
+    // Single classifier pass over the effective set (own runs
+    // excluded, superseded attempts deduped away): unrecognized
+    // completed conclusions become Retryable and never reach
+    // rollup (so they are not durable-skipped as pending/failure),
+    // while a superseded attempt's conclusion cannot wedge the SHA.
+    for run in dedupe_latest_attempts(
+        checks
+            .check_runs
+            .iter()
+            .filter(|run| !is_own_check_run(run)),
+    ) {
         if classify_check_run(run) == CheckVerdict::Unrecognized {
             let detail = match run.conclusion.as_deref() {
                 Some(other) => format!("unrecognized check-run conclusion '{other}'"),
