@@ -10,9 +10,12 @@
 //!   worktree) are removed by `git worktree remove --force`.
 //! * Registered metadata (`<repo>/.git/worktrees/<run_id>`) is
 //!   removed alongside the worktree directory.
-//! * Path-escape rejection: a `Worktree` whose `path` is NOT
-//!   beneath `<repo>/.worktrees/` is refused with a typed
-//!   error.
+//! * Containment: `remove` takes the per-repo worker home
+//!   (`state_dir/worktrees/<owner>/<repo>/`) as its containment
+//!   base; a `Worktree` whose `path` is not a strict child of it
+//!   (sibling, parent, symlink escape) is refused with a typed
+//!   error, as is the base itself and a base that cannot be
+//!   canonicalised. A valid child under the base is removed.
 //! * Failure teardown surfaces a typed error when the worktree
 //!   path can't be removed by git (simulated by a
 //!   read-only mount).
@@ -33,7 +36,7 @@ mod fixtures;
 use fixtures::tempdir;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Unique tempdir per call so parallel test invocations don't
@@ -51,6 +54,13 @@ fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
         repo: repo.to_string(),
         number,
     }
+}
+
+/// The containment base the daemon hands `remove` for a repo: the
+/// per-repo worker home under the state directory. Never derived
+/// from the handle under test.
+fn worker_home(cfg: &Config, owner: &str, repo: &str) -> PathBuf {
+    cfg.state_dir.join("worktrees").join(owner).join(repo)
 }
 
 fn run_command(cmd: &mut Command) {
@@ -127,7 +137,7 @@ fn info_for(repo_path: &Path, base_branch: &str) -> RepositoryInfo {
     }
 }
 
-/// Provision a worktree at `dest/.worktrees/<run_id>` and
+/// Provision a worktree at `<state_dir>/worktrees/octocat/Hello-World/<run_id>` and
 /// return the `Worktree` handle. Tests use this helper to
 /// focus on the teardown semantics instead of repeating the
 /// create() success path (which is covered by
@@ -256,7 +266,9 @@ async fn remove_succeeds_for_worker_failure_worktree() {
     let worktree_path = worktree.path.clone();
     let branch = worktree.branch_name.clone();
 
-    remove_worktree(&worktree).await.expect("remove worktree");
+    remove_worktree(&worktree, &worker_home(&cfg, owner, repo))
+        .await
+        .expect("remove worktree");
 
     // Worktree directory is gone.
     assert!(!worktree_path.exists(), "worktree path should be removed");
@@ -299,7 +311,7 @@ async fn remove_retains_pushed_branch() {
     let worktree_path = worktree.path.clone();
     let branch = worktree.branch_name.clone();
 
-    remove_worktree(&worktree)
+    remove_worktree(&worktree, &worker_home(&cfg, owner, repo))
         .await
         .expect("remove pushed worktree");
 
@@ -381,7 +393,7 @@ async fn remove_retains_merged_branch() {
     ]));
     let branch = worktree.branch_name.clone();
 
-    remove_worktree(&worktree)
+    remove_worktree(&worktree, &worker_home(&cfg, owner, repo))
         .await
         .expect("remove merged worktree");
 
@@ -418,11 +430,14 @@ async fn remove_is_idempotent_for_already_missing_path() {
     let worktree = provision(&cfg, &runner, &dest, 21, "01H9Z3Y4G8W2J7N5K1QXV0F8P6").await;
     let worktree_path = worktree.path.clone();
     let branch = worktree.branch_name.clone();
+    let base = worker_home(&cfg, owner, repo);
 
     // First remove is a success.
-    remove_worktree(&worktree).await.expect("first remove");
+    remove_worktree(&worktree, &base)
+        .await
+        .expect("first remove");
     // Second remove of the same handle is idempotent.
-    let second = remove_worktree(&worktree).await;
+    let second = remove_worktree(&worktree, &base).await;
     assert!(
         second.is_ok(),
         "second remove must be idempotent, got: {second:?}"
@@ -469,8 +484,12 @@ async fn remove_is_idempotent_when_tempdir_uses_prefix_symlink() {
         .to_path_buf();
     let sibling = worktree_dir.join(".keep");
     fs::write(&sibling, "keep\n").unwrap();
+    // The base is handed through the symlinked prefix exactly as the
+    // daemon would derive it from `cfg.state_dir`; containment must
+    // be decided on the canonicalised form.
+    let base = worker_home(&cfg, owner, repo);
 
-    remove_worktree(&worktree)
+    remove_worktree(&worktree, &base)
         .await
         .expect("first remove through symlinked prefix");
     assert!(!worktree_path.exists(), "worktree path should be removed");
@@ -481,12 +500,12 @@ async fn remove_is_idempotent_when_tempdir_uses_prefix_symlink() {
         "worktree parent should still canonicalize"
     );
 
-    let second = remove_worktree(&worktree).await;
+    let second = remove_worktree(&worktree, &base).await;
     assert!(
         second.is_ok(),
         "second remove through symlinked prefix must be idempotent, got: {second:?}"
     );
-    let third = remove_worktree(&worktree).await;
+    let third = remove_worktree(&worktree, &base).await;
     assert!(
         third.is_ok(),
         "third remove through symlinked prefix must be idempotent, got: {third:?}"
@@ -523,7 +542,9 @@ async fn remove_handles_nested_filesystem_contents() {
     fs::write(deep.join("leaf.txt"), "x").unwrap();
     fs::write(worktree.path.join("top.txt"), "x").unwrap();
 
-    remove_worktree(&worktree).await.expect("remove nested");
+    remove_worktree(&worktree, &worker_home(&cfg, owner, repo))
+        .await
+        .expect("remove nested");
     assert!(!worktree.path.exists());
 }
 
@@ -555,7 +576,9 @@ async fn remove_clears_registered_worktree_metadata() {
     let head_file = metadata_dir.join("HEAD");
     assert!(head_file.exists(), "worktree metadata HEAD exists");
 
-    remove_worktree(&worktree).await.expect("remove");
+    remove_worktree(&worktree, &worker_home(&cfg, owner, repo))
+        .await
+        .expect("remove");
     assert!(
         !metadata_dir.exists(),
         "git worktree metadata should be removed"
@@ -574,15 +597,16 @@ async fn remove_clears_registered_worktree_metadata() {
     );
 }
 
-// Path-escape rejection
+// Containment rejection
 
 #[tokio::test]
 async fn remove_rejects_path_outside_worktrees_dir() {
-    // Synthesise a Worktree whose path lies outside the
-    // `.worktrees/` directory — e.g. an attacker-crafted
-    // handle. The daemon must refuse with a typed error
-    // rather than perform a recursive deletion at the
-    // foreign path.
+    // Synthesise a Worktree whose path lies outside the per-repo
+    // worker home — e.g. an attacker-crafted handle. The daemon
+    // must refuse with a typed error rather than perform a
+    // recursive deletion at the foreign path. The sibling shares
+    // the base's name as a string prefix, so a textual
+    // `starts_with` would wrongly accept it.
     let owner = "octocat";
     let repo = "Hello-World";
     let root = tempdir("remove-escape");
@@ -592,8 +616,12 @@ async fn remove_rejects_path_outside_worktrees_dir() {
     fs::create_dir_all(&dest).unwrap();
     fs::write(dest.join("README.md"), "x\n").unwrap();
 
-    // Foreign worktree path: outside `.worktrees/`.
-    let foreign_path = dest.parent().unwrap().join("Hello-World-evil");
+    let cfg = config_for(&root, "https://api.github.com");
+    let base = worker_home(&cfg, owner, repo);
+    fs::create_dir_all(&base).unwrap();
+
+    // Foreign worktree path: a sibling of the worker home.
+    let foreign_path = base.with_file_name(format!("{repo}-evil"));
     fs::create_dir_all(&foreign_path).unwrap();
     fs::write(foreign_path.join("harmless.md"), "y\n").unwrap();
     let bad_handle = Worktree {
@@ -606,15 +634,12 @@ async fn remove_rejects_path_outside_worktrees_dir() {
         fresh: false,
         created_at: chrono::Utc::now(),
     };
-    let err = remove_worktree(&bad_handle)
+    let err = remove_worktree(&bad_handle, &base)
         .await
         .expect_err("escape must error");
     let text = format!("{err:?}");
     assert!(
-        text.contains("escape")
-            || text.contains("outside")
-            || text.contains("invalid path")
-            || text.contains("Worktree"),
+        text.contains("escape") || text.contains("invalid path"),
         "got: {text}"
     );
     // The foreign path was NOT touched.
@@ -628,17 +653,13 @@ async fn remove_rejects_path_above_worktrees_dir() {
     let owner = "octocat";
     let repo = "Hello-World";
     let root = tempdir("remove-escape-up");
-    let workdir = root.join("workdirs");
-    fs::create_dir_all(&workdir).unwrap();
-    let dest = workdir.join(owner).join(repo);
+    let cfg = config_for(&root, "https://api.github.com");
+    let base = worker_home(&cfg, owner, repo);
+    fs::create_dir_all(&base).unwrap();
+    let dest = root.join("workdirs").join(owner).join(repo);
     fs::create_dir_all(&dest).unwrap();
-    fs::create_dir_all(dest.join(".worktrees")).unwrap();
 
-    let escape_path = dest
-        .join(".worktrees")
-        .join("..")
-        .join("..")
-        .join("escape.txt");
+    let escape_path = base.join("..").join("..").join("..").join("escape.txt");
     fs::write(&escape_path, "x\n").unwrap();
     let bad_handle = Worktree {
         issue: key(owner, repo, 61),
@@ -650,19 +671,148 @@ async fn remove_rejects_path_above_worktrees_dir() {
         fresh: false,
         created_at: chrono::Utc::now(),
     };
-    let err = remove_worktree(&bad_handle)
+    let err = remove_worktree(&bad_handle, &base)
         .await
         .expect_err("escape must error");
     let text = format!("{err:?}");
     assert!(
-        text.contains("escape")
-            || text.contains("outside")
-            || text.contains("invalid path")
-            || text.contains("Worktree"),
+        text.contains("escape") || text.contains("invalid path"),
         "got: {text}"
     );
-    // No path under the main clone was removed.
+    // No path outside the worker home was removed.
     assert!(escape_path.exists());
+}
+
+#[tokio::test]
+async fn remove_refuses_the_containment_base_itself() {
+    // The worker home is a directory the daemon owns but is not a
+    // worktree: handing it as the target must be refused even
+    // though it trivially starts_with itself, while a real child
+    // under the same base is still torn down.
+    let owner = "octocat";
+    let repo = "Hello-World";
+    let root = tempdir("remove-base-itself");
+    let bare = root.join("remote.git");
+    init_bare_repo(&bare);
+    let workdir = root.join("workdirs");
+    fs::create_dir_all(&workdir).unwrap();
+    let dest = workdir.join(owner).join(repo);
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    clone_into(&bare, &dest);
+
+    let cfg = config_for(&root, "https://api.github.com");
+    let runner = GitRunner::new(&cfg);
+    let base = worker_home(&cfg, owner, repo);
+    let child = provision(&cfg, &runner, &dest, 81, "01H9Z3Y4G8W2J7N5K1QXV0F8PC").await;
+    let child_path = child.path.clone();
+    let base_handle = Worktree {
+        issue: key(owner, repo, 82),
+        run_id: "01H9Z3Y4G8W2J7N5K1QXV0F8PD".to_string(),
+        branch_name: "automation/issue-82-01h9z3y4g8w2j7n5k1qxv0f8pd".to_string(),
+        path: base.clone(),
+        main_path: dest.clone(),
+        base_oid: "deadbeef".to_string(),
+        fresh: false,
+        created_at: chrono::Utc::now(),
+    };
+    let err = remove_worktree(&base_handle, &base)
+        .await
+        .expect_err("removing the base itself must error");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("escape") || text.contains("invalid path"),
+        "got: {text}"
+    );
+    assert!(base.is_dir(), "worker home must remain");
+    assert!(child_path.is_dir(), "child worktree must remain");
+
+    // A genuine child of the same base is removable.
+    remove_worktree(&child, &base)
+        .await
+        .expect("child worktree under the base is removable");
+    assert!(!child_path.exists(), "child worktree should be removed");
+    assert!(base.is_dir(), "worker home must outlive its children");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_rejects_symlink_escaping_the_containment_base() {
+    // A symlink planted inside the worker home and pointing outside
+    // it must be refused: canonicalisation resolves the link target,
+    // so containment is decided on where the path lands, not on
+    // where the link lives.
+    let owner = "octocat";
+    let repo = "Hello-World";
+    let root = tempdir("remove-symlink-escape");
+    let cfg = config_for(&root, "https://api.github.com");
+    let base = worker_home(&cfg, owner, repo);
+    fs::create_dir_all(&base).unwrap();
+    let dest = root.join("workdirs").join(owner).join(repo);
+    fs::create_dir_all(&dest).unwrap();
+
+    let foreign = root.join("foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("harmless.md"), "y\n").unwrap();
+    let link = base.join("01H9Z3Y4G8W2J7N5K1QXV0F8PE");
+    symlink(&foreign, &link).expect("plant symlink");
+
+    let bad_handle = Worktree {
+        issue: key(owner, repo, 83),
+        run_id: "01H9Z3Y4G8W2J7N5K1QXV0F8PE".to_string(),
+        branch_name: "automation/issue-83-01h9z3y4g8w2j7n5k1qxv0f8pe".to_string(),
+        path: link.clone(),
+        main_path: dest.clone(),
+        base_oid: "deadbeef".to_string(),
+        fresh: false,
+        created_at: chrono::Utc::now(),
+    };
+    let err = remove_worktree(&bad_handle, &base)
+        .await
+        .expect_err("symlink escape must error");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("escape") || text.contains("invalid path"),
+        "got: {text}"
+    );
+    assert!(
+        foreign.join("harmless.md").exists(),
+        "foreign target untouched"
+    );
+    assert!(fs::symlink_metadata(&link).is_ok(), "link itself untouched");
+}
+
+#[tokio::test]
+async fn remove_refuses_when_containment_base_is_missing() {
+    // Without a canonicalisable base containment cannot be proven;
+    // the guard must fail closed even for an already-vanished
+    // leaf instead of falling back to a textual prefix match.
+    let owner = "octocat";
+    let repo = "Hello-World";
+    let root = tempdir("remove-missing-base");
+    let cfg = config_for(&root, "https://api.github.com");
+    let base = worker_home(&cfg, owner, repo);
+    let dest = root.join("workdirs").join(owner).join(repo);
+    fs::create_dir_all(&dest).unwrap();
+
+    let handle = Worktree {
+        issue: key(owner, repo, 84),
+        run_id: "01H9Z3Y4G8W2J7N5K1QXV0F8PF".to_string(),
+        branch_name: "automation/issue-84-01h9z3y4g8w2j7n5k1qxv0f8pf".to_string(),
+        path: base.join("01H9Z3Y4G8W2J7N5K1QXV0F8PF"),
+        main_path: dest.clone(),
+        base_oid: "deadbeef".to_string(),
+        fresh: false,
+        created_at: chrono::Utc::now(),
+    };
+    let err = remove_worktree(&handle, &base)
+        .await
+        .expect_err("missing base must error");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("containment base") && text.contains("Worktree"),
+        "got: {text}"
+    );
+    assert!(!base.exists(), "nothing may be created for a missing base");
 }
 
 // Failure teardown
@@ -699,7 +849,7 @@ async fn remove_surfaces_typed_error_when_worktree_path_unremovable() {
     perms.set_mode(0o555);
     fs::set_permissions(&worktree.path, perms.clone()).unwrap();
 
-    let result = remove_worktree(&worktree).await;
+    let result = remove_worktree(&worktree, &worker_home(&cfg, owner, repo)).await;
     // Restore permissions so cleanup works regardless of
     // what the assertion below said.
     let mut restore = perms;

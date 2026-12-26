@@ -9,17 +9,20 @@ use crate::worktree::{runner_inner_cfg, GitRunner};
 use super::handle::{canonicalize_dir, resolve_main_path_from_worktree, Worktree};
 use super::runner::{build_runner, git_rev, runner_run_in_std};
 
-/// Tear down a worktree, refusing to remove anything claimed or
-/// heartbeat-live.
+/// Tear down a worktree, refusing to remove anything outside the
+/// caller-owned containment base or claimed/heartbeat-live.
 ///
-/// 1. **Path safety.** Reject any worktree whose `path` is
-///    not beneath the daemon's per-repo state directory
-///    (`cfg.state_dir/worktrees/<owner>/<repo>/`) and not a
-///    narrowly-scoped legacy path under `<main>/.worktrees/<run_id>`.
-///    This is the daemon's first defence against an attacker-crafted
-///    `Worktree` handle pointing at an arbitrary location. The
-///    canonicalisation strips trailing slashes; symlink escapes are
-///    detected because `canonicalize` resolves the link target.
+/// 1. **Path safety.** *containment_base* is the directory the
+///    caller owns (the per-repo worker home
+///    `cfg.state_dir/worktrees/<owner>/<repo>/`); it never comes
+///    from the handle, so a crafted handle cannot widen its own
+///    boundary. The base must exist and canonicalise, and the
+///    worktree path must canonicalise to a strict child of it —
+///    not the base itself. Symlink escapes are detected because
+///    `canonicalize` resolves the link target; a vanished leaf is
+///    re-joined onto its canonicalised parent so idempotent replays
+///    still prove containment. A base or parent that cannot be
+///    canonicalised refuses teardown.
 /// 2. **Idempotency.** If the worktree path is already gone,
 ///    return success without further action. This keeps the
 ///    caller from having to know whether a previous tick
@@ -54,23 +57,21 @@ use super::runner::{build_runner, git_rev, runner_run_in_std};
 ///    after the git registration is gone. The daemon never
 ///    does a raw recursive deletion; an operator must
 ///    intervene.
-pub async fn remove(handle: &Worktree) -> CaduceusResult<()> {
-    // (1) Path safety. The authoritative main clone is the
-    //     `main_path` carried by the handle. If it is missing
-    //     (e.g. a handle rehydrated from an old claim file), fall
-    //     back to reading the worktree's `.git` file.
+pub async fn remove(handle: &Worktree, containment_base: &Path) -> CaduceusResult<()> {
+    // (1) Path safety. Containment is proven against the
+    //     caller-supplied base, never against a path derived
+    //     from the handle. A base that cannot be canonicalised
+    //     proves nothing, so teardown is refused outright.
     let worktree_path = &handle.path;
-    let main_path = if handle.main_path.as_os_str().is_empty() {
-        resolve_main_path_from_worktree(worktree_path).ok_or_else(|| CaduceusError::Worktree {
+    let canonical_base =
+        canonicalize_dir(containment_base).map_err(|err| CaduceusError::Worktree {
             context: "destroy",
             stderr: format!(
-                "refusing to remove {}: no main_path and cannot resolve from .git file",
-                worktree_path.display()
+                "refusing to remove {}: containment base {} cannot be canonicalised: {err}",
+                worktree_path.display(),
+                containment_base.display()
             ),
-        })?
-    } else {
-        handle.main_path.clone()
-    };
+        })?;
 
     let worktree_dir = worktree_path
         .parent()
@@ -87,8 +88,14 @@ pub async fn remove(handle: &Worktree) -> CaduceusResult<()> {
         Err(_) => {
             // Leaf already removed (idempotent replay): canonicalize the
             // parent, which still exists, and rejoin the final component.
-            let parent =
-                canonicalize_dir(worktree_dir).unwrap_or_else(|_| worktree_dir.to_path_buf());
+            let parent = canonicalize_dir(worktree_dir).map_err(|err| CaduceusError::Worktree {
+                context: "destroy",
+                stderr: format!(
+                    "refusing to remove {}: parent {} cannot be canonicalised: {err}",
+                    worktree_path.display(),
+                    worktree_dir.display()
+                ),
+            })?;
             parent.join(
                 worktree_path
                     .file_name()
@@ -97,35 +104,32 @@ pub async fn remove(handle: &Worktree) -> CaduceusResult<()> {
         }
     };
 
-    // Accept the path when it lives under the daemon's per-repo
-    // state directory.
-    let canonical_worktree_dir = canonicalize_dir(worktree_dir).unwrap_or_else(|_| {
-        // If the parent cannot be canonicalised, use the non-canonical
-        // form; the candidate check below will reject symlink escapes.
-        worktree_dir.to_path_buf()
-    });
-    let contained_in_state = canonical_path.starts_with(&canonical_worktree_dir)
-        && canonical_path != canonical_worktree_dir;
-
-    // Narrow legacy compatibility: accept an exact path under
-    // `<main>/.worktrees/<run_id>` only when the path is present.
-    let legacy_worktrees_dir = main_path.join(".worktrees");
-    let canonical_legacy_dir =
-        canonicalize_dir(&legacy_worktrees_dir).unwrap_or(legacy_worktrees_dir.clone());
-    let contained_in_legacy = canonical_path.starts_with(&canonical_legacy_dir)
-        && canonical_path != canonical_legacy_dir
-        && legacy_worktrees_dir.is_dir();
-
-    if !contained_in_state && !contained_in_legacy {
+    if !canonical_path.starts_with(&canonical_base) || canonical_path == canonical_base {
         return Err(CaduceusError::Worktree {
             context: "destroy",
             stderr: format!(
-                "refusing to remove {}: path escapes the worker-home {}",
+                "refusing to remove {}: path escapes the worker-home {} (not a strict child)",
                 worktree_path.display(),
-                canonical_worktree_dir.display()
+                canonical_base.display()
             ),
         });
     }
+
+    // The authoritative main clone is the `main_path` carried by
+    // the handle. If it is missing (e.g. a handle rehydrated from
+    // an old claim file), fall back to reading the worktree's
+    // `.git` file.
+    let main_path = if handle.main_path.as_os_str().is_empty() {
+        resolve_main_path_from_worktree(worktree_path).ok_or_else(|| CaduceusError::Worktree {
+            context: "destroy",
+            stderr: format!(
+                "refusing to remove {}: no main_path and cannot resolve from .git file",
+                worktree_path.display()
+            ),
+        })?
+    } else {
+        handle.main_path.clone()
+    };
 
     // (2) Idempotency.
     if !worktree_path.exists() {
