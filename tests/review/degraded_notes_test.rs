@@ -60,6 +60,9 @@ fn meta(degraded_reason: Option<String>) -> RunMetaV3 {
         finder_usd_micro: None,
         verifier_usd_micro: None,
         synth_usd_micro: None,
+        finder_tool_calls: None,
+        verifier_tool_calls: None,
+        synth_tool_calls: None,
     }
 }
 

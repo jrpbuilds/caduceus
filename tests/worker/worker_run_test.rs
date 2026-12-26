@@ -1276,6 +1276,13 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         "empty findings: finder calls are the only judged calls"
     );
     assert_eq!(out_a.result.meta.usd_ceiling_micro, 1_500_000);
+    assert_eq!(
+        out_a.result.meta.finder_tool_calls,
+        Some(0),
+        "worker populates finder tool-call leg on complete usage coverage"
+    );
+    assert_eq!(out_a.result.meta.verifier_tool_calls, None);
+    assert_eq!(out_a.result.meta.synth_tool_calls, None);
 
     // Leg B: hand-written override beats the same cache card.
     let server_b = gateway824().await;

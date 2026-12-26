@@ -92,6 +92,9 @@ fn meta() -> RunMetaV3 {
         finder_usd_micro: None,
         verifier_usd_micro: None,
         synth_usd_micro: None,
+        finder_tool_calls: None,
+        verifier_tool_calls: None,
+        synth_tool_calls: None,
     }
 }
 
@@ -359,20 +362,20 @@ fn footer_tokens_only_table_and_provenance_line() {
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
     assert!(
-        a.contains("| Stage | Model | Tokens | Cached |\n| --- | --- | --- | --- |"),
+        a.contains("| Stage | Model | Tokens | Cached | Tools |\n| --- | --- | --- | --- | --- |"),
         "tokens-only header:\n{a}"
     );
     assert!(
-        a.contains("| Finder | `test-model` | — | — |"),
+        a.contains("| Finder | `test-model` | — | — | — |"),
         "finder row:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | — | — |"),
+        a.contains("| Verifier | — | — | — | — |"),
         "absent verifier leg is a dash, never zero:\n{a}"
     );
-    assert!(a.contains("| Synth | — | — | — |"), "synth row:\n{a}");
+    assert!(a.contains("| Synth | — | — | — | — |"), "synth row:\n{a}");
     assert!(
-        a.contains("| **Total** | | **150** | **—** |"),
+        a.contains("| **Total** | | **150** | **—** | **3** |"),
         "pooled total:\n{a}"
     );
     assert!(
@@ -392,15 +395,15 @@ fn footer_usd_column_and_provenance_line() {
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Stage | Model | Tokens | Cached | Cost USD |"),
+        a.contains("| Stage | Model | Tokens | Cached | Tools | Cost USD |"),
         "usd header:\n{a}"
     );
     assert!(
-        a.contains("| Finder | `test-model` | — | — | — |"),
+        a.contains("| Finder | `test-model` | — | — | — | — |"),
         "per-stage usd absent until split:\n{a}"
     );
     assert!(
-        a.contains("| **Total** | | **150** | **—** | **$1.50** |"),
+        a.contains("| **Total** | | **150** | **—** | **3** | **$1.50** |"),
         "pooled usd total:\n{a}"
     );
     assert!(
@@ -427,48 +430,56 @@ fn footer_stage_legs_render_per_row_tokens_and_usd() {
     m.finder_usage = Some(stage_usage(1_234));
     m.finder_usage.as_mut().expect("finder leg").cache_read = Some(321);
     m.finder_usd_micro = Some(250_000);
+    m.finder_tool_calls = Some(1_234);
     m.verifier_usage = Some(stage_usage(56));
     m.verifier_usd_micro = Some(7_500);
+    m.verifier_tool_calls = Some(0);
     m.synth_usage = Some(stage_usage(7_890));
     m.synth_usd_micro = Some(1_000_000);
+    m.synth_tool_calls = None;
     m.usd_pooled_micro = 1_257_500;
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | 1,234 | 321 | $0.25 |"),
+        a.contains("| Finder | `test-model` | 1,234 | 321 | 1,234 | $0.25 |"),
         "finder leg:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | 56 | — | $0.01 |"),
+        a.contains("| Verifier | — | 56 | — | 0 | $0.01 |"),
         "verifier leg (cents-rounded):\n{a}"
     );
     assert!(
-        a.contains("| Synth | — | 7,890 | — | $1.00 |"),
+        a.contains("| Synth | — | 7,890 | — | — | $1.00 |"),
         "synth leg:\n{a}"
     );
 }
 
 #[test]
 fn footer_absent_stage_legs_render_dash_never_zero() {
-    // #682 pin 2: absent stage legs keep the pre-#682 dash
-    // rows byte-identically, even with pooled spend present.
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
     m.usd_pooled_micro = 1_500_000;
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | — | — | — |"),
+        a.contains("| Finder | `test-model` | — | — | — | — |"),
         "finder dash:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | — | — | — |"),
+        a.contains("| Verifier | — | — | — | — | — |"),
         "verifier dash:\n{a}"
     );
-    assert!(a.contains("| Synth | — | — | — | — |"), "synth dash:\n{a}");
+    assert!(
+        a.contains("| Synth | — | — | — | — | — |"),
+        "synth dash:\n{a}"
+    );
     assert!(
         !a.contains("| Finder | `test-model` | 0 |"),
-        "absent is never zero:\n{a}"
+        "absent tokens is never zero:\n{a}"
+    );
+    assert!(
+        !a.contains("| Finder | `test-model` | — | — | 0 |"),
+        "absent tool calls is never zero:\n{a}"
     );
 }
 
@@ -487,7 +498,7 @@ fn footer_stage_cached_marked_partial_when_coverage_incomplete() {
     m.cached_read_incomplete_n = 1;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | 1,234 | ~321 |"),
+        a.contains("| Finder | `test-model` | 1,234 | ~321 | — |"),
         "stage cached cell marked partial:\n{a}"
     );
     assert!(
@@ -509,10 +520,13 @@ fn footer_totals_identical_with_and_without_stage_legs() {
     let mut with_legs = pooled_only.clone();
     with_legs.finder_usage = Some(stage_usage(100));
     with_legs.finder_usd_micro = Some(600_000);
+    with_legs.finder_tool_calls = Some(12);
     with_legs.verifier_usage = Some(stage_usage(40));
     with_legs.verifier_usd_micro = Some(400_000);
+    with_legs.verifier_tool_calls = Some(0);
     with_legs.synth_usage = Some(stage_usage(10));
     with_legs.synth_usd_micro = Some(500_000);
+    with_legs.synth_tool_calls = Some(0);
     let a = render_sticky_comment_v3(&input(&review, Some(&pooled_only)));
     let b = render_sticky_comment_v3(&input(&review, Some(&with_legs)));
     let total_line = |s: &str| {
@@ -527,6 +541,12 @@ fn footer_totals_identical_with_and_without_stage_legs() {
             .expect("judged line")
             .to_string()
     };
+    let provenance_line = |s: &str| {
+        s.lines()
+            .find(|l| l.starts_with("Engine "))
+            .expect("provenance line")
+            .to_string()
+    };
     assert_eq!(
         total_line(&a),
         total_line(&b),
@@ -536,6 +556,11 @@ fn footer_totals_identical_with_and_without_stage_legs() {
         judged_line(&a),
         judged_line(&b),
         "judged line unchanged:\n{a}\n---\n{b}"
+    );
+    assert_eq!(
+        provenance_line(&a),
+        provenance_line(&b),
+        "provenance line unchanged:\n{a}\n---\n{b}"
     );
 }
 
@@ -555,7 +580,7 @@ fn footer_stage_leg_without_total_renders_qualified_parts() {
     });
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 | — |"),
+        a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 | — | — |"),
         "qualified parts render:\n{a}"
     );
 }
@@ -584,15 +609,38 @@ fn footer_disjoint_stage_leg_renders_qualified_parts() {
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
     m.finder_usage = legs.finder_usage;
+    m.finder_tool_calls = legs.finder_tool_calls;
     m.verifier_usage = usage(Some(6), Some(4), Some(10));
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 | — |"),
-        "disjoint leg renders qualified parts:\n{a}"
+        a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 | — | 0 |"),
+        "disjoint leg renders qualified parts and complete tool calls:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | 10 | — |"),
+        a.contains("| Verifier | — | 10 | — | — |"),
         "complete leg renders its bare total:\n{a}"
+    );
+
+    // Mixed blind/reporting stage drops tool calls to dash rather
+    // than undercounting the blind response.
+    let mixed_finder = vec![
+        Some(TokenUsage {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            tool_calls: 4,
+            ..Default::default()
+        }),
+        None,
+    ];
+    let mixed_legs = stage_legs(&mixed_finder, &[], None, 0, 0, 0);
+    let mut mixed_meta = meta();
+    mixed_meta.finder_usage = mixed_legs.finder_usage;
+    mixed_meta.finder_tool_calls = mixed_legs.finder_tool_calls;
+    let mixed_render = render_sticky_comment_v3(&input(&review, Some(&mixed_meta)));
+    assert!(
+        mixed_render.contains("| Finder | `test-model` | 15 | — | — |"),
+        "mixed-reporting tool calls render dash:\n{mixed_render}"
     );
 }
 
@@ -777,7 +825,7 @@ fn spend_enabled_groups_token_and_usd_figures() {
     m.usd_pooled_micro = 1_234_567_890_000;
     let a = render_sticky_comment_v3(&input(&review, Some(&m)));
     assert!(
-        a.contains("| **Total** | | **5,357,451** | **—** | **$1,234,567.89** |"),
+        a.contains("| **Total** | | **5,357,451** | **—** | **3** | **$1,234,567.89** |"),
         "grouped totals:\n{a}"
     );
     assert!(
@@ -1253,7 +1301,7 @@ async fn footer_judged_usd_renders_from_fetched_only_meta() {
     let review = pass_review(vec![]);
     let rendered = render_sticky_comment_v3(&input(&review, Some(meta)));
     assert!(
-        rendered.contains("| Stage | Model | Tokens | Cached | Cost USD |"),
+        rendered.contains("| Stage | Model | Tokens | Cached | Tools | Cost USD |"),
         "usd column header:\n{rendered}"
     );
     let stage_row = |stage: &str| {
@@ -1298,5 +1346,83 @@ async fn footer_judged_usd_renders_from_fetched_only_meta() {
     assert!(
         !rendered_bare.contains("Cost USD") && !rendered_bare.contains("Cost $"),
         "no USD column without stamps:\n{rendered_bare}"
+    );
+}
+
+#[tokio::test]
+async fn footer_stage_tool_calls_populate_end_to_end_across_stages() {
+    let root = tempdir("sticky-stage-tools");
+    let h = harness824(&root).await;
+    let prep = prep824(&h).await;
+
+    let tool_resp = ChatResponse {
+        content: None,
+        raw_message: None,
+        tool_calls: vec![ToolCall {
+            id: "c1".to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":"src/main.rs"}"#.to_string(),
+        }],
+        usage: Some(full824_usage(90_000, 0, 0, 10_000, 0)),
+        model: "fake-model".to_string(),
+        finish_reason: Some("tool_calls".to_string()),
+        http_attempts: 0,
+        retry_sleep_ms: 0,
+    };
+    let mut final_resp = json824_response(FINDING824_JSON);
+    final_resp.usage = Some(full824_usage(60_000, 1_000, 0, 0, 0));
+    let mut empty_with_usage = json824_response(r#"{"findings":[]}"#);
+    empty_with_usage.usage = Some(full824_usage(1_000, 0, 0, 0, 0));
+    let mut verifier_resp = json824_response(
+        r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
+    );
+    verifier_resp.usage = Some(full824_usage(10_000, 0, 0, 0, 0));
+    let client = SynthUsageClient824 {
+        inner: FakeClient::laned_with_empty_finder(
+            vec![tool_resp, final_resp],
+            vec![],
+            vec![],
+            vec![verifier_resp],
+            empty_with_usage,
+        ),
+        synth_usage: full824_usage(20_000, 0, 0, 0, 0),
+    };
+
+    let cfg = Config::test_defaults(&root);
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs824(&cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("engine run");
+    let meta = &result.meta;
+    assert_eq!(meta.tool_calls, 1);
+    assert_eq!(meta.finder_tool_calls, Some(1));
+    assert_eq!(meta.verifier_tool_calls, Some(0));
+    assert_eq!(meta.synth_tool_calls, Some(0));
+
+    let review = result.review.as_ref().expect("review");
+    let rendered = render_sticky_comment_v3(&input(review, Some(meta)));
+    assert!(
+        rendered.contains("| Finder | `fake-model` | 163,000 | 1,000 | 1 |"),
+        "finder row tool calls:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("| Verifier | `fake-model` | 10,000 | 0 | 0 |"),
+        "verifier row tool calls:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("| Synth | — | 20,000 | 0 | 0 |"),
+        "synth row tool calls:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("| **Total** | | **193,000** | **1,000** | **1** |"),
+        "pooled total row:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Engine `caduceus-engine-3` · 1 tool calls"),
+        "provenance line untouched:\n{rendered}"
     );
 }

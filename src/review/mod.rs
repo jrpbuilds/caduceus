@@ -1117,6 +1117,16 @@ pub struct RunMetaV3 {
     pub verifier_usd_micro: Option<u64>,
     #[serde(default)]
     pub synth_usd_micro: Option<u64>,
+    /// Per-stage tool-call counts pooled from each stage's
+    /// responses; `None` when the stage did not run, any
+    /// response was blind, or the row predates this field
+    /// (renders `—`, never zero). Visibility only.
+    #[serde(default)]
+    pub finder_tool_calls: Option<u64>,
+    #[serde(default)]
+    pub verifier_tool_calls: Option<u64>,
+    #[serde(default)]
+    pub synth_tool_calls: Option<u64>,
 }
 
 /// v2 review payload. `verdict` is the wire copy of
@@ -1445,6 +1455,9 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
             finder_usd_micro: None,
             verifier_usd_micro: None,
             synth_usd_micro: None,
+            finder_tool_calls: None,
+            verifier_tool_calls: None,
+            synth_tool_calls: None,
         },
     }
 }

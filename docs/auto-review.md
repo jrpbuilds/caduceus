@@ -298,10 +298,10 @@ contains:
 4. Optional collapsed section for findings below `review.min_display_confidence` (default `40` —
    Medium and above; set `70` for High only; display-only with no verdict effect).
 5. **Spend footer (opt-in):** rendered **only when `review.show_spend: true`** (default `false`).
-   Emits `### 💰 Spend & tokens` with per-stage model/token/cached/USD rows, a compact cost line
-   (`Cost $X.XX / $Y.YY` when `usd_ceiling` is set, or `Cost $X.XX` when spend was recorded without
-   a ceiling), and a pooled `Input ... · Output ... · Cached ...` line. When `show_spend` is
-   `false`, token and USD figures remain in logs and capture only.
+   Emits `### 💰 Spend & tokens` with per-stage model/token/cached/tool-call/USD rows, a compact
+   cost line (`Cost $X.XX / $Y.YY` when `usd_ceiling` is set, or `Cost $X.XX` when spend was
+   recorded without a ceiling), and a pooled `Input ... · Output ... · Cached ...` line. When
+   `show_spend` is `false`, token, tool-call, and USD figures remain in logs and capture only.
 6. Provenance line (`Engine <version> · N tool calls · ⏱ <duration>`), always rendered.
 
 ### Publication modes (`review.publication_mode`)

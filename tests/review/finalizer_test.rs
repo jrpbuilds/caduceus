@@ -2013,6 +2013,9 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
             finder_usd_micro: None,
             verifier_usd_micro: None,
             synth_usd_micro: None,
+            finder_tool_calls: None,
+            verifier_tool_calls: None,
+            synth_tool_calls: None,
         },
     };
     let row = ReviewHistoryRow {
@@ -2167,6 +2170,9 @@ fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
             finder_usd_micro: None,
             verifier_usd_micro: None,
             synth_usd_micro: None,
+            finder_tool_calls: None,
+            verifier_tool_calls: None,
+            synth_tool_calls: None,
         },
     };
     ReviewHistoryRow {
@@ -2384,6 +2390,9 @@ fn spend_pin_meta() -> caduceus::review::RunMetaV3 {
         finder_usd_micro: Some(7_000),
         verifier_usd_micro: Some(3_500),
         synth_usd_micro: Some(2_000),
+        finder_tool_calls: Some(9),
+        verifier_tool_calls: Some(0),
+        synth_tool_calls: Some(0),
     }
 }
 
@@ -2490,6 +2499,9 @@ fn spend_pin_history_subset(result_json: &str) -> serde_json::Value {
         "finder_usd_micro": meta["finder_usd_micro"],
         "verifier_usd_micro": meta["verifier_usd_micro"],
         "synth_usd_micro": meta["synth_usd_micro"],
+        "finder_tool_calls": meta["finder_tool_calls"],
+        "verifier_tool_calls": meta["verifier_tool_calls"],
+        "synth_tool_calls": meta["synth_tool_calls"],
         "usage": meta["usage"],
         "finder_usage": meta["finder_usage"],
         "verifier_usage": meta["verifier_usage"],
