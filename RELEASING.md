@@ -151,6 +151,21 @@ from the new tip. Tags are cheap until they are published.
 
 ## Packages
 
+Confirm the published-package maintainer identity is
+`Jake Paine <jrp.builds@proton.me>` before building. That
+value must appear as `Maintainer:` in
+`packaging/debian/control`, as the `CADUCEUS_MAINTAINER`
+default in `packaging/debian/build-deb.sh`, and as
+`Packager:` in `packaging/rpm/caduceus.spec`. Do not
+publish packages that still carry a placeholder identity.
+
+Add a `%changelog` entry to `packaging/rpm/caduceus.spec`
+for this release build. Use the RPM date format
+(`* DDD MMM DD YYYY Name <email> - X.Y.Z-1`), the same
+maintainer identity, and a weekday that matches the
+calendar date (`date -d YYYY-MM-DD`). `rpmbuild` warns
+when `%changelog` has no entries.
+
 Build the release binary in a glibc 2.34 environment
 (RHEL 9 / Rocky 9) so the RPM and deb floor checks pass.
 Stage and build as documented in

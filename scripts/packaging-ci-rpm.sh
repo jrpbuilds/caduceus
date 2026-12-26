@@ -115,10 +115,14 @@ fi
 install -m0755 "$binary" "$topdir/SOURCES/caduceus-${version}-x86_64-binary"
 
 echo "== rpmbuild =="
-rpmbuild -bb --define "_topdir $topdir" "$spec"
+rpmbuild -bb --define "_topdir $topdir" "$spec" 2>&1 | tee /tmp/caduceus-rpmbuild.log
+if grep -q 'source_date_epoch_from_changelog' /tmp/caduceus-rpmbuild.log; then
+    die "rpmbuild warned that %changelog has no entries for %source_date_epoch_from_changelog"
+fi
 rpm_path="$(find "$topdir/RPMS" -name "caduceus-${version}-*.rpm" -print -quit)"
 [ -n "$rpm_path" ] && [ -f "$rpm_path" ] || die "rpmbuild produced no caduceus RPM"
 assert_eq "$(rpm -qp --qf '%{VERSION}\n' "$rpm_path")" "$cargo_version" "built RPM Version vs Cargo.toml"
+assert_eq "$(rpm -qp --qf '%{PACKAGER}\n' "$rpm_path")" "Jake Paine <jrp.builds@proton.me>" "built RPM Packager"
 
 echo "== fail-closed: rpmbuild rejects a spec Version that disagrees with Cargo.toml =="
 # %setup expects the tarball prefix to match the rewritten Version.

@@ -3,7 +3,7 @@ Version: @VERSION@
 Section: admin
 Priority: optional
 Architecture: @ARCH@
-Maintainer: @MAINTAINER@
+Maintainer: Jake Paine <jrp.builds@proton.me>
 Installed-Size: @INSTALLED_SIZE@
 Depends: adduser, git, libc6 (>= 2.34)
 Recommends: systemd
