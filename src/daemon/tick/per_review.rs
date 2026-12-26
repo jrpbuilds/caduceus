@@ -325,7 +325,7 @@ pub(crate) async fn run_review_claim(
 ) -> CaduceusResult<TickOutcome> {
     let target = claimed.entry.target.clone();
     let run_id = guard.run_id().to_string();
-    let runner = services.git.runner().clone();
+    let runner = services.git.clone();
 
     // 1. Fetch the PR wire row. 404 maps to `Ok(None)` in the
     //    transport (auto-review gone-state B) → gone skip;
@@ -1103,7 +1103,7 @@ async fn run_review_claim_in_process(
 
     let target = claimed.entry.target.clone();
     let run_id = guard.run_id().to_string();
-    let runner = services.git.runner().clone();
+    let runner = services.git.clone();
     let run_cancel = cancellation.child_token();
 
     // Model is required at engine entry (R04/B10): a missing
@@ -1635,7 +1635,7 @@ async fn run_review_claim_oci_binary(
 
     let target = claimed.entry.target.clone();
     let run_id = guard.run_id().to_string();
-    let runner = services.git.runner().clone();
+    let runner = services.git.clone();
     let run_cancel = cancellation.child_token();
 
     // Resolved model strings dispatched host-side (the worker
@@ -2157,6 +2157,7 @@ struct ReviewCommentUserWire {
 }
 
 /// Test seam: paginated PR discussion fetch used by the review engines.
+#[cfg(feature = "test-seams")]
 pub async fn fetch_review_discussion_for_tests(
     client: &Client,
     owner: &str,
@@ -2168,6 +2169,7 @@ pub async fn fetch_review_discussion_for_tests(
 
 /// Test seam: the zero-Ok partial finish, mirroring
 /// `finish_zero_ok_partial` exactly.
+#[cfg(feature = "test-seams")]
 pub async fn finish_zero_ok_partial_for_tests(
     cfg: Config,
     guard: &mut ReviewRunGuard,
@@ -2183,6 +2185,7 @@ pub async fn finish_zero_ok_partial_for_tests(
 /// mirroring the former issue-guard seam.
 /// Public so integration tests can prove the routing
 /// boundaries without owning a runtime.
+#[cfg(feature = "test-seams")]
 pub async fn handle_review_infra_or_retry_for_tests(
     cfg: Config,
     guard: &mut ReviewRunGuard,
@@ -2197,6 +2200,7 @@ pub async fn handle_review_infra_or_retry_for_tests(
 /// integration tests drive the pipeline against a real local remote
 /// without owning a GitHub-shaped `api_base`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "test-seams")]
 pub async fn run_review_claim_for_tests(
     cfg: Config,
     services: &Services,
@@ -2228,6 +2232,7 @@ pub async fn run_review_claim_for_tests(
 /// [`run_review_claim_for_tests`] with an explicit LLM circuit
 /// binding (#615 slice 2 pins).
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "test-seams")]
 pub async fn run_review_claim_for_tests_with_llm_binding(
     cfg: Config,
     services: &Services,

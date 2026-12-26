@@ -261,7 +261,7 @@ pub(crate) fn create_cred_tmp_dir(root: &Path) -> Option<(PathBuf, std::fs::File
 /// Test seam (house `*_for_tests` pattern): entry to
 /// `create_cred_tmp_dir` so pins can seed pre-planted
 /// parent shapes without a full `GitRunner`.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn create_cred_tmp_dir_for_tests(root: &Path) -> Option<PathBuf> {
     create_cred_tmp_dir(root).map(|(path, _fd)| path)
@@ -270,14 +270,14 @@ pub fn create_cred_tmp_dir_for_tests(root: &Path) -> Option<PathBuf> {
 /// Test seam: fd-returning entry so pins can prove
 /// credential files anchor to the validated directory inode
 /// rather than re-resolving the parent path.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn create_cred_tmp_dir_fd_for_tests(root: &Path) -> Option<(PathBuf, std::fs::File)> {
     create_cred_tmp_dir(root)
 }
 
 /// Test seam: token write against an opened cred-dir fd.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn write_token_file_fd_for_tests(
     token: &str,
@@ -290,7 +290,7 @@ pub fn write_token_file_fd_for_tests(
 /// Test seam: the parent-metadata trust predicate evaluated
 /// on caller-supplied `(is_dir, uid, euid, mode)` so the
 /// ownership leg is pinnable without a second uid.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn cred_tmp_parent_metadata_ok_for_tests(is_dir: bool, uid: u32, euid: u32, mode: u32) -> bool {
     cred_tmp_parent_metadata_ok(is_dir, uid, euid, mode)
@@ -300,7 +300,7 @@ pub fn cred_tmp_parent_metadata_ok_for_tests(is_dir: bool, uid: u32, euid: u32, 
 /// parent so empty vs non-empty removal is pinnable, including
 /// that `AT_REMOVEDIR` is still set (an empty dir would
 /// otherwise fail `EISDIR`).
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn unlinkat_dir_checked_for_tests(parent: &Path, name: &str) -> std::io::Result<()> {
     let parent_fd = open_validated_parent_fd(parent).ok_or_else(|| {
@@ -314,7 +314,7 @@ pub fn unlinkat_dir_checked_for_tests(parent: &Path, name: &str) -> std::io::Res
 
 /// Test seam: force the post-`mkdirat` `openat_dir` step to
 /// fail so the unlinkat cleanup path is observable.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn create_cred_tmp_dir_open_fail_for_tests(root: &Path) -> Option<PathBuf> {
     struct ResetOpenFail;
@@ -392,7 +392,7 @@ pub(crate) fn reap_stale_cred_tmp(root: &Path, max_age: std::time::Duration) -> 
 /// Test seam (house `*_for_tests` pattern): threshold-
 /// parameterised entry to the stale-dir reaper so pins never
 /// need mtime backdating.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn reap_stale_cred_tmp_for_tests(root: &Path, max_age: std::time::Duration) -> usize {
     reap_stale_cred_tmp(root, max_age)

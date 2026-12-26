@@ -1536,58 +1536,19 @@ fn record_lab_tap(
     guard.push(tap);
 }
 
-/// Production entry point: the finder loop with no lab tap
-/// sink (taps are lab-only, H0-TAP #871; see
-/// [`run_finder_loop_with_taps`] for the tap-recording form).
+/// Run the finder with tools over an explicit [`ToolExecutor`],
+/// with an optional shared [`BatchContext`] and an optional lab
+/// tap sink (production passes `None` — taps are lab-only and
+/// never enter the stats/capture record). The serial dispatch
+/// (batch context absent, or `budgets.tool_batching` false) is
+/// byte-identical to the pre-batching loop; the batched dispatch
+/// serves through the same post-processing in call order.
+/// `tools` stays for evidence resolution and tool schemas, which
+/// are not executor work. Public so integration tests can inject
+/// a fake executor.
 #[allow(clippy::result_large_err)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
-    client: &C,
-    model: &str,
-    prep: &PrepBundle,
-    tools: &RepoTools,
-    inputs: &FinderInputs<'_>,
-    budgets: LoopBudgets,
-    coverage_nudge_prototype: bool,
-    lane: &LaneDef,
-    lane_index: usize,
-    pool: Option<&FinderPool>,
-    executor: &E,
-    batch: Option<&BatchContext<E>>,
-) -> Result<FinderOutcome, super::LaneFailure> {
-    run_finder_loop_with_taps(
-        client,
-        model,
-        prep,
-        tools,
-        inputs,
-        budgets,
-        coverage_nudge_prototype,
-        lane,
-        lane_index,
-        pool,
-        executor,
-        batch,
-        None,
-    )
-    .await
-}
-
-/// Run the finder with tools over an explicit
-/// [`ToolExecutor`], with
-/// an optional shared [`BatchContext`] and an optional lab
-/// tap sink (H0-TAP, #871; production passes `None` — taps
-/// are lab-only and never enter the stats/capture record).
-/// The serial dispatch
-/// (batch context absent, or `budgets.tool_batching` false)
-/// is byte-identical to the pre-batching loop; the batched
-/// dispatch serves through the same post-processing in call
-/// order. `tools` stays for evidence resolution and tool
-/// schemas, which are not executor work. Public so
-/// integration tests can inject a fake executor.
-#[allow(clippy::result_large_err)]
-#[allow(clippy::too_many_arguments)]
-pub async fn run_finder_loop_with_taps<C: ChatClient, E: ToolExecutor + 'static>(
     client: &C,
     model: &str,
     prep: &PrepBundle,

@@ -68,6 +68,8 @@ pub use self::run::{
     run_with_config_and_clock, tick, tick_error_exits, MAX_CONSECUTIVE_ERROR_WINDOW_SECS,
 };
 
+pub use self::awaiting_review::exit_code_for;
+#[cfg(feature = "test-seams")]
 pub use self::awaiting_review::{
     exit_code_for_tests, extract_http_status_for_tests, outcome_for_class_for_tests,
 };

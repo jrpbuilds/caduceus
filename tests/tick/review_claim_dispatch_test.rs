@@ -39,9 +39,7 @@ use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec};
 use caduceus::github::{Client, HttpCache};
 use caduceus::infra::logging::build_test_subscriber;
 use caduceus::meta::TickOutcome;
-use caduceus::orchestration::{
-    GitRunnerAdapter, GithubClientAdapter, ReviewRunGuard, Services, SystemClock,
-};
+use caduceus::orchestration::{ReviewRunGuard, Services, SystemClock};
 use caduceus::repo::ForkQuarantine;
 use caduceus::review::engine::prep::{parse_added_lines, ChangedFile, PrepBundle};
 use caduceus::review::{RepositoryId, ReviewTarget};
@@ -613,8 +611,8 @@ async fn run_claim_for_claimed(
 ) -> CaduceusResult<TickOutcome> {
     let services = Services::for_tests(
         Arc::new(SystemClock),
-        Arc::new(GithubClientAdapter::new(Arc::clone(&fixture.client))),
-        Arc::new(GitRunnerAdapter::new(fixture.runner.clone())),
+        Arc::clone(&fixture.client),
+        fixture.runner.clone(),
         executor,
         Arc::clone(&fixture.pool),
     );
@@ -1161,8 +1159,8 @@ async fn cancelled_without_merge_still_requeues() {
 
     let services = Services::for_tests(
         Arc::new(SystemClock),
-        Arc::new(GithubClientAdapter::new(Arc::clone(&fixture.client))),
-        Arc::new(GitRunnerAdapter::new(fixture.runner.clone())),
+        Arc::clone(&fixture.client),
+        fixture.runner.clone(),
         mock,
         Arc::clone(&fixture.pool),
     );
@@ -2133,8 +2131,8 @@ async fn run_claim_with_llm_binding(
     });
     let services = Services::for_tests(
         Arc::new(SystemClock),
-        Arc::new(GithubClientAdapter::new(Arc::clone(&fixture.client))),
-        Arc::new(GitRunnerAdapter::new(fixture.runner.clone())),
+        Arc::clone(&fixture.client),
+        fixture.runner.clone(),
         mock,
         Arc::clone(&fixture.pool),
     );

@@ -60,7 +60,9 @@ use serde::Deserialize;
 use tracing::{info, warn};
 use url::Url;
 
-use crate::daemon::orchestration::{Clock, SystemClock};
+use crate::daemon::orchestration::Clock;
+#[cfg(feature = "test-seams")]
+use crate::daemon::orchestration::SystemClock;
 use crate::daemon::tick::pr_surface::{self, PrListCache, RepoList};
 use crate::daemon::tick::review_discovery::prepare_review_target;
 use crate::github::client::http_helpers::join_api_path as join_client_api_path;
@@ -250,24 +252,28 @@ pub struct ReviewRerunStats {
 
 /// Public test seam: the structured `review_rerun_requested`
 /// emitter, for event-capture tests.
+#[cfg(feature = "test-seams")]
 pub fn emit_rerun_requested_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
     emit_rerun_requested(repo, pr, author, head_sha)
 }
 
 /// Public test seam: the structured
 /// `review_rerun_skipped_untrusted` emitter, for event-capture tests.
+#[cfg(feature = "test-seams")]
 pub fn emit_rerun_skipped_untrusted_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
     emit_rerun_skipped_untrusted(repo, pr, author, head_sha)
 }
 
 /// Public test seam: the structured
 /// `review_rerun_skipped_bot` emitter, for event-capture tests.
+#[cfg(feature = "test-seams")]
 pub fn emit_rerun_skipped_bot_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
     emit_rerun_skipped_bot(repo, pr, author, head_sha)
 }
 
 /// Public test seam: the structured
 /// `review_rerun_skipped_in_progress` emitter, for event-capture tests.
+#[cfg(feature = "test-seams")]
 pub fn emit_rerun_skipped_in_progress_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
     emit_rerun_skipped_in_progress(repo, pr, author, head_sha)
 }
@@ -744,6 +750,7 @@ pub(crate) async fn poll_rerun_step(
 
 /// Public test seam: the listener step. Same body as
 /// `poll_rerun_step` with the circuit disabled and a fresh cache.
+#[cfg(feature = "test-seams")]
 pub async fn poll_rerun_step_for_tests(
     repos: &[String],
     client: &Client,
@@ -771,6 +778,7 @@ pub async fn poll_rerun_step_for_tests(
 /// Extended test seam: injectable PR-surface circuit, clock, and
 /// shared list cache (for the list-once and circuit lifecycle tests).
 #[allow(clippy::too_many_arguments)] // mirrors poll_rerun_step (#455)
+#[cfg(feature = "test-seams")]
 pub async fn poll_rerun_step_for_tests_with_surface(
     repos: &[String],
     client: &Client,

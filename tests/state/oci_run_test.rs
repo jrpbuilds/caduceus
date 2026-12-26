@@ -1,7 +1,7 @@
 //! Tests for the oci_runs SQLite migration v5 and ContainerRunRow DAO.
 
 use caduceus::infra::error::CaduceusError;
-use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao};
+use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao, OciRunState};
 
 /// Helper: open an in-memory SQLite database with the oci_runs schema
 /// applied (as the v5 migration would).

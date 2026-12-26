@@ -16,7 +16,3 @@ pub mod orchestration;
 pub mod signals;
 pub mod status;
 pub mod tick;
-
-// Explicit re-exports — `tick` exposes the test seams `run_blocking`
-// and `exit_code_for_tests` so they remain reachable at
-// `crate::daemon::tick::*`.

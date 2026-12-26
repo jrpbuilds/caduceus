@@ -42,7 +42,7 @@ use caduceus::review::engine::finder::{FinderInputs, FinderOutcome};
 use caduceus::review::engine::lanes::{LaneDef, LANES};
 use caduceus::review::engine::prep::{build_prep, PrepBundle, PrepInputs};
 use caduceus::review::engine::r#loop::{
-    new_lab_tap_sink, run_finder_loop_with_taps, LabCallTap, LabTapSink, LegWeights, LoopBudgets,
+    new_lab_tap_sink, run_finder_loop_with, LabCallTap, LabTapSink, LegWeights, LoopBudgets,
 };
 use caduceus::review::engine::tool_exec::{BatchContext, ToolExecutor};
 use caduceus::review::engine::tools::{RepoTools, ToolResult};
@@ -396,7 +396,7 @@ async fn run_lane(
         executor: Arc::clone(&executor),
         sema: Arc::new(Semaphore::new(batch_width.max(1))),
     });
-    run_finder_loop_with_taps(
+    run_finder_loop_with(
         client,
         "fake-model",
         prep,
@@ -691,7 +691,7 @@ async fn lab_taps_call_order_not_completion_order_batched() {
             executor: Arc::clone(&task_fake),
             sema: Arc::new(Semaphore::new(3)),
         };
-        run_finder_loop_with_taps(
+        run_finder_loop_with(
             &*task_client,
             "fake-model",
             &prep,

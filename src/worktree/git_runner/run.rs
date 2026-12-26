@@ -40,7 +40,7 @@ fn cred_tmp_reap_max_age(effective_timeout_seconds: u64) -> Duration {
 
 /// Test seam: applies the zero-config fallback, then computes
 /// the gate via `cred_tmp_reap_max_age`.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn cred_tmp_reap_max_age_for_tests(cfg_timeout_seconds: u64) -> Duration {
     let timeout = if cfg_timeout_seconds == 0 {

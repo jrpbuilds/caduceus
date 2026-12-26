@@ -10,6 +10,7 @@ mod load;
 mod reap;
 mod review_dispatch;
 
+#[cfg(feature = "test-seams")]
 pub use review_dispatch::sweep_orphan_quarantines_for_tests;
 
 use std::sync::Arc;
@@ -104,7 +105,7 @@ pub async fn tick_inner(
     //    persisted by the tick-finish paths (D14).
     let services = Arc::new(services);
     let meta = Arc::new(meta);
-    let client: Arc<Client> = Arc::clone(services.github.inner());
+    let client: Arc<Client> = Arc::clone(&services.github);
 
     let http_status: Option<u16> = pr_step_error.as_ref().and_then(extract_http_status);
     let last_error: Option<CaduceusError> = pr_step_error;

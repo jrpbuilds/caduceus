@@ -156,6 +156,7 @@ pub(crate) async fn poll_publication_step(
 /// counted, never propagated, so one bad entry cannot fail a test's
 /// surrounding assertions. Threads a gates-on test lane context
 /// (fork posture still polled per row).
+#[cfg(feature = "test-seams")]
 pub async fn poll_publication_step_for_tests(
     client: &crate::github::Client,
     cfg: &crate::infra::config::Config,

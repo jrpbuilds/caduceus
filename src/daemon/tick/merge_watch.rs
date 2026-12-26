@@ -144,6 +144,7 @@ pub fn spawn(
 }
 
 /// Test seam: same body as [`spawn`], exposed for integration tests.
+#[cfg(feature = "test-seams")]
 pub fn spawn_for_tests(
     client: Arc<Client>,
     owner: String,

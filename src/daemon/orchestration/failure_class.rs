@@ -90,6 +90,7 @@ impl FailureClass {
 /// is_cancellation)`. Tests that need to assert the
 /// orchestrator's branching logic can use this without
 /// importing the orchestrator's private methods.
+#[cfg(feature = "test-seams")]
 pub fn failure_class_predicates_for_tests(class: FailureClass) -> (bool, bool, bool) {
     (
         class.counts_against_retry_budget(),
@@ -102,6 +103,7 @@ pub fn failure_class_predicates_for_tests(class: FailureClass) -> (bool, bool, b
 /// the [`meta::TickOutcome`](crate::state::meta::TickOutcome) the
 /// orchestrator surfaces for each failure class. Mirrors the
 /// private [`outcome_for_class`] helper used by the tick.
+#[cfg(feature = "test-seams")]
 pub fn outcome_for_class_for_tests(class: FailureClass) -> crate::state::meta::TickOutcome {
     match class {
         FailureClass::RateLimit { .. } => crate::state::meta::TickOutcome::RateLimited,

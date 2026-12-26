@@ -1765,7 +1765,7 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     // iteration runs it, later iterations must not invoke any
     // stop argv against the straggler's container.
     use caduceus::state::meta::MetaStore;
-    use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao};
+    use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunDao, OciRunState};
 
     let root = tempfile::tempdir().expect("tempdir");
     let bare = root.path().join("bare.git");

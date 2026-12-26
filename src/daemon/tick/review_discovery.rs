@@ -52,6 +52,7 @@ mod classify;
 mod events;
 mod held;
 mod poll;
+#[cfg(feature = "test-seams")]
 mod seams;
 mod types;
 
@@ -62,6 +63,7 @@ pub use self::events::{
     SKIPPED_DRAFT_EVENT, STALE_SHA_EVENT,
 };
 pub(crate) use self::poll::poll_review_step;
+#[cfg(feature = "test-seams")]
 pub use self::seams::{
     admit_target_for_tests, classify_discovery_row_for_tests, emit_admitted_for_tests,
     emit_discovered_for_tests, emit_skipped_already_complete_for_tests,

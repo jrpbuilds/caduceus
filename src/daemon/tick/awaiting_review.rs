@@ -94,6 +94,7 @@ pub(crate) fn finish_tick_outcome(
 /// Test seam (D14): mirrors `finish_tick_outcome` exactly so
 /// integration tests can assert the rate-limit observation is
 /// persisted from `last_error`.
+#[cfg(feature = "test-seams")]
 pub fn finish_tick_outcome_for_tests(
     gate: &CadenceGate,
     meta: &MetaStore,
@@ -175,7 +176,7 @@ pub(crate) fn dummy_rate_limit_info(
     }
 }
 
-pub(crate) fn exit_code_for(outcome: &TickOutcome) -> u8 {
+pub fn exit_code_for(outcome: &TickOutcome) -> u8 {
     match outcome {
         TickOutcome::Processed => 0,
         TickOutcome::Idle304 | TickOutcome::IdleEmpty => 0,
@@ -190,6 +191,7 @@ pub(crate) fn exit_code_for(outcome: &TickOutcome) -> u8 {
 /// Test seam: re-export the exit-code mapping so integration
 /// tests can assert the cron-tick contract without owning a
 /// runtime. Identical to the private [`exit_code_for`].
+#[cfg(feature = "test-seams")]
 pub fn exit_code_for_tests(outcome: &TickOutcome) -> u8 {
     exit_code_for(outcome)
 }
@@ -197,6 +199,7 @@ pub fn exit_code_for_tests(outcome: &TickOutcome) -> u8 {
 /// Test seam: re-export the failure-class→outcome mapping so
 /// integration tests can assert the mapping without owning a
 /// runtime. Identical to the private [`outcome_for_class`].
+#[cfg(feature = "test-seams")]
 pub fn outcome_for_class_for_tests(class: FailureClass) -> TickOutcome {
     outcome_for_class(class)
 }
@@ -204,6 +207,7 @@ pub fn outcome_for_class_for_tests(class: FailureClass) -> TickOutcome {
 /// Test seam: re-export the HTTP-status extraction so integration
 /// tests can assert the mapping without owning a runtime.
 /// Identical to the private [`extract_http_status`].
+#[cfg(feature = "test-seams")]
 pub fn extract_http_status_for_tests(err: &CaduceusError) -> Option<u16> {
     extract_http_status(err)
 }

@@ -108,7 +108,7 @@ pub fn run() -> CaduceusResult<()> {
             // Map the outcome to the documented exit code so
             // the cron model (Processed / Idle / Cancelled →
             // 0; Failed → 1) holds without changing the CLI.
-            let exit_code = caduceus::tick::exit_code_for_tests(&outcome);
+            let exit_code = caduceus::tick::exit_code_for(&outcome);
             std::process::exit(exit_code as i32);
         }
         Some(Command::Status { json }) => {

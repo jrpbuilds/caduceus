@@ -166,6 +166,7 @@ pub(crate) fn refresh_throttled() -> bool {
     matches!(*guard, Some(at) if at.elapsed() < Duration::from_secs(RETRY_NOT_BEFORE_SECS))
 }
 
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub fn reset_refresh_throttle_for_tests() {
     let mut guard = LAST_FAILED_ATTEMPT

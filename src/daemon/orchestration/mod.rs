@@ -3,12 +3,11 @@
 //! This module owns the canonical types the per-tick controller
 //! passes between phases:
 //!
-//! * [`Services`] — the bundle of dependency-injection traits
-//!   (`clock`, `github`, `git`, `executor`) used only where deterministic
-//!   testing requires them. Production adapters are thin wrappers
-//!   around the concrete types owned by [`crate::infra::config`],
-//!   [`crate::github`], [`crate::worktree`], and
-//!   [`crate::executor`].
+//! * [`Services`] — the per-tick dependency bundle (`clock`,
+//!   `github`, `git`, `executor`, `disk`, `pool`). Only `clock`
+//!   and `executor` are trait objects; `github` and `git` are the
+//!   concrete [`crate::github::Client`] and
+//!   [`crate::worktree::GitRunner`] values.
 //! * [`FailureClass`] and [`classify_error`] — the exhaustive
 //!   mapping from a [`CaduceusError`] to the four failure classes
 //!   the orchestrator cares about (`Worker`, `Infrastructure`,
