@@ -116,8 +116,8 @@ caduceus doctor --skip-canary
 caduceus doctor --llm-probe   # for the default in_process review engine
 ```
 
-1. `doctor --config-check` checks flat 3.0 config shape and prints LLM env
-   advisories; it exits `0` when no legacy keys are present.
+1. `doctor --config-check` validates the flat 3.0 config and prints LLM env
+   advisories; it exits `0` when the config is valid.
 2. `doctor --skip-canary` runs `diagnostic github_app`, signing an App JWT and
    minting a live installation token for `installation_id` or the first
    `watched_repos` entry. Confirm the output contains:

@@ -54,7 +54,7 @@ scheduler lock and cadence gate make overlapping schedules safe.
 | `caduceus review show owner/repo PR` | One PR: state, verdict, history, publication fields. |
 | `caduceus logs --follow` | Tail `<state_dir>/processor.log` (rotates at 10 MiB, keeps 5). |
 | `caduceus doctor` | OCI readiness verdict and diagnostics. |
-| `caduceus doctor --config-check` | 3.0 config findings; exit `1` while any remain. |
+| `caduceus doctor --config-check` | Validate the flat 3.0 config and print LLM/engine advisories; exit `1` if invalid. |
 | `caduceus doctor --llm-probe` | Live probe of the configured LLM gateway and models. |
 
 `doctor` also writes an informational report into the state directory and
@@ -90,7 +90,7 @@ reports `Unavailable` — verify that path with `--config-check` and
 | Verdict not published | `review show`: `last_publish_error` names the cause. |
 | Engine fails terminally | LLM env set? `https` for public hosts. `doctor --llm-probe`. |
 | OCI review fails | `doctor` readiness verdict; digest-pinned image pulled. |
-| Config refused at load | `doctor --config-check` names removed/renamed keys. |
+| Config refused at load | `doctor --config-check` reports the syntax/schema error (`unknown field`). |
 | Poll rate-limited | Logged; retried after the reset. A repo 404 is skipped. |
 | Corrupt state | Stop the daemon; see [recovery.md](recovery.md). |
 

@@ -98,7 +98,7 @@ Bare `caduceus` prints help and exits `0`. Full flags and exit codes: [docs/cli.
 | Command | Purpose |
 |---|---|
 | `caduceus run [--loop]` | Run one tick (cron) or loop every `poll_interval_seconds` |
-| `caduceus doctor --config-check` | Preview 3.0 config migration findings without readiness |
+| `caduceus doctor --config-check` | Validate the flat 3.0 config and print LLM/engine advisories |
 | `caduceus doctor [--llm-probe]` | Check OCI readiness, or probe LLM gateway/model capabilities |
 | `caduceus status [--json]` | Daemon state and review counts (`0` ok, `1` corrupt, `2` empty) |
 | `caduceus review [list\|show\|reset\|reprocess\|remove]` | Inspect or recover review entries |
@@ -112,10 +112,10 @@ public-voice filter (`comment_forbidden_strings`).
 
 ## Upgrading from 2.x
 
-3.0 is review-only: the top-level `caduceus:` wrapper and removed keys (such as `ticket_label_code`,
-`worker_command`, and `workdir_base`) fail load. Run `caduceus doctor --config-check` before
-upgrading; see [docs/migration.md](docs/migration.md) and
-[docs/release-notes.md](docs/release-notes.md).
+3.0 is a clean-slate, review-only release. Use a fresh `state_dir` (pre-3.0 SQLite stores are
+refused unmodified) and a fresh flat YAML config (2.x keys and the `caduceus:` wrapper fail
+load). Validate it with `caduceus doctor --config-check`; see
+[docs/migration.md](docs/migration.md) and [docs/release-notes.md](docs/release-notes.md).
 
 ## Documentation
 

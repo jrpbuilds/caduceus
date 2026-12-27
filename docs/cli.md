@@ -42,7 +42,7 @@ caduceus logs [--lines N] [-f|--follow]
 |---|---|
 | `run` | `0` Processed / Idle / Cancelled; `1` Failed. Under `--loop`: transient tick failures retry in-process; only terminal or deterministic local/remote tick errors, or a continuous 60-minute streak of failed ticks, exit `1` |
 | `status` | `0` valid state; `1` corrupt state; `2` no state |
-| `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when 3.0 migration findings exist. With `--llm-probe`: `0` probe passed, `1` probe failed (see the probe exit table in the doctor section), `2` probe config fault |
+| `doctor` | `0`; `1` when the readiness verdict is `Unavailable`, or (`--config-check`) when the config fails to read, parse, or validate. With `--llm-probe`: `0` probe passed, `1` probe failed (see the probe exit table in the doctor section), `2` probe config fault |
 | `logs` | `0` on success; `1` on config or log-file error |
 | all others | `0` on success; non-zero on error |
 
@@ -87,17 +87,20 @@ appends a diagnostic note.
 
 ## doctor
 
-With `--config-check`, preview Caduceus 3.0 config migration issues (keys
-3.0 removes or renames) as a checklist and exit `1` when findings exist,
-without loading the daemon config, running readiness checks, or writing
-state. `--config PATH` selects the file to check (default: the standard
-load chain). Load hard-fails all removed/renamed keys, `review.enabled`,
-and the `caduceus:` wrapper; `--config-check` lists all legacy findings
-in one pass without failing on the first load error. `--config-check` also
-prints a cleartext-HTTP advisory warning when `CADUCEUS_LLM_BASE_URL` is
-`http://` and an API key is
-configured (loopback/LAN/public wording; advisory only — the exit
-code is unchanged).
+With `--config-check`, validate the flat 3.0 YAML syntax and schema and
+exit `1` when the file cannot be read, parsed, or validated. It needs no
+live GitHub auth or state directory, runs no readiness checks, and writes
+no state. `--config PATH` selects the file to check (default: the
+standard load chain). Unknown fields fail under `deny_unknown_fields`,
+so a removed or renamed 2.x key or the `caduceus:` wrapper is reported as
+an `unknown field` error; there is no 2.x migration scan.
+
+`--config-check` also prints live advisories from the LLM environment
+(advisory only — the exit code is unchanged): `CADUCEUS_LLM_MODEL` unset
+under the in-process engine, a cleartext-HTTP warning when
+`CADUCEUS_LLM_BASE_URL` is `http://` and an API key is configured
+(loopback/LAN/public wording), the egress origin of review content, and a
+verifier model that resolves to the finder model.
 
 Which `http://` base-URL hosts are allowed: the doctor advisory above
 fires only when an API key is configured; the engine-entry refusal in the

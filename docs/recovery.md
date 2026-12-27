@@ -112,7 +112,7 @@ sqlite3 <state_dir>/state.db ".backup <state_dir>/state.db.backup-<ts>"
 4. Verify `integrity_check` passes and `caduceus status --json` shows no
    corrupt diagnostic, then restart.
 
-A store written by a newer caduceus — or a stale schema-v6 store — is
+A store written by a newer caduceus — or a pre-3.0 store — is
 refused at open with guidance naming this page: upgrade the daemon, or
 move the state directory aside and reinitialise. A fresh store starts
 empty; watched-repo PRs are re-admitted on the next discovery pass.
