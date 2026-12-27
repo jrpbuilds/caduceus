@@ -127,7 +127,7 @@ impl StateMeta {
 #[serde(rename_all = "snake_case")]
 pub enum TickOutcome {
     /// A worker run completed successfully (code ticket or dry-run
-    /// preview; the investigation route was removed in v2.0.0).
+    /// preview).
     Processed,
     /// Every poll response was a cached 304 — no eligible
     /// entry exists.

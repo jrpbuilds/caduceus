@@ -449,14 +449,6 @@ name = "cadence_test"
 path = "tests/state/cadence_test.rs"
 
 [[test]]
-name = "checkpoint_crash_matrix_test"
-path = "tests/state/checkpoint_crash_matrix_test.rs"
-
-[[test]]
-name = "checkpoints_unit_test"
-path = "tests/state/checkpoints_unit_test.rs"
-
-[[test]]
 name = "config_bootstrap_test"
 path = "tests/state/config_bootstrap_test.rs"
 
@@ -495,10 +487,6 @@ path = "tests/state/credentials_audit_test.rs"
 [[test]]
 name = "error_test"
 path = "tests/state/error_test.rs"
-
-[[test]]
-name = "finalize_checkpoints_test"
-path = "tests/state/finalize_checkpoints_test.rs"
 
 [[test]]
 name = "lifecycle_matrix_test"
@@ -547,10 +535,6 @@ path = "tests/migrate_to_sqlite_lock_race_test.rs"
 [[test]]
 name = "identity_test"
 path = "tests/state/identity_test.rs"
-
-[[test]]
-name = "reconcile_side_effects_test"
-path = "tests/state/reconcile_side_effects_test.rs"
 
 [[test]]
 name = "retention_test"

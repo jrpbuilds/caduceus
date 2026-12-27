@@ -18,7 +18,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use serde::{Deserialize, Serialize};
 
 /// Maximum size of the encoded prompt file, in bytes.
 pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
@@ -112,14 +111,4 @@ pub(crate) fn sanitise_fences(s: &str) -> String {
         }
     }
     out
-}
-
-// No production caller; retained only because the integration suite's
-// fixtures-compile guard (`_fixtures_compile`) pins its existence.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[serde(deny_unknown_fields)]
-pub enum TicketType {
-    Code,
-    Investigation,
 }

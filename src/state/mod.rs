@@ -16,7 +16,6 @@
 //!   artifact, and terminal OCI run-dir pruning, driven by
 //!   `run_retention_days` on the tick cadence.
 
-pub mod checkpoints;
 pub mod daemon_lock;
 pub mod identity;
 pub mod meta;

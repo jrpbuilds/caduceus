@@ -14,27 +14,6 @@ use crate::daemon::orchestration::Clock;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::scheduler::circuit::{CircuitState, ExhaustedEntry};
 
-/// Deprecation audit event: an Investigation entry reached a
-/// terminal and its outcome was archived. The structured event name
-/// is a stable operator-facing contract (see
-/// [`emit_investigation_archived`]).
-pub const INVESTIGATION_ARCHIVED_EVENT: &str = "investigation_archived";
-
-/// Startup-reconcile audit event (v2.0.0):
-/// a non-terminal Investigation row was terminated by the reconcile
-/// pass at store open. The structured event name is the
-/// operator-visible outcome mandated by
-/// docs/architecture/auto-review.md §4.4 (see
-/// [`emit_review_migration_terminated_investigation`]).
-pub const REVIEW_MIGRATION_TERMINATED_INVESTIGATION_EVENT: &str =
-    "review_migration_terminated_investigation";
-
-/// Queue-level admission audit event (v2.0.0): a
-/// queue enqueue call tried to admit a new Investigation
-/// entry and was rejected. Replaces the v1.0.0 deprecation warning
-/// (`investigation_admitted_deprecated`).
-pub const INVESTIGATION_ADMISSION_REJECTED_EVENT: &str = "investigation_admission_rejected";
-
 /// Refuse any request to enable auto-merge on a pull request.
 ///
 /// This is the runtime defence for the "Never auto-merge"
@@ -44,7 +23,7 @@ pub const INVESTIGATION_ADMISSION_REJECTED_EVENT: &str = "investigation_admissio
 pub fn refuse_auto_merge() -> CaduceusResult<()> {
     Err(CaduceusError::Other(
         "auto-merge is refused: human review is required for all PR merges \
-  (FINAL-001 AC-04; see src/state/checkpoints.rs)"
+  (FINAL-001 AC-04)"
             .to_string(),
     ))
 }
@@ -84,44 +63,6 @@ pub fn emit_needs_attention(scope: &str, scope_id: &str, reason: &str, entry: &E
     );
 }
 
-/// Archive audit: an Investigation entry reached a terminal
-/// and its outcome was archived. In v2.0.0 this fires from
-/// the startup reconcile pass (`source = "reconcile/startup"`) that
-/// terminates non-terminal Investigation rows at store open. The
-/// `source` parameter keeps the operator log self-describing without
-/// duplicating the audit seam.
-pub fn emit_investigation_archived(repo: &str, issue: u64, source: &str, outcome: &str) {
-    info!(
-        target: "caduceus",
-        event = INVESTIGATION_ARCHIVED_EVENT,
-        repo = repo,
-        issue = issue,
-        source = source,
-        outcome = outcome,
-        "investigation entry archived under deprecation (DAR §12)"
-    );
-}
-
-/// Startup reconcile (v2.0.0): a
-/// non-terminal Investigation row was terminated by the reconcile
-/// pass at store open. `phase_before` is the phase the row carried
-/// before termination, as a stable snake_case string. Pairs with
-/// [`emit_investigation_archived`] (`source = "reconcile/startup"`)
-/// so operators see both the archive and the termination outcome for
-/// the same row.
-pub fn emit_review_migration_terminated_investigation(repo: &str, issue: u64, phase_before: &str) {
-    warn!(
-        target: "caduceus",
-        event = REVIEW_MIGRATION_TERMINATED_INVESTIGATION_EVENT,
-        repo = repo,
-        issue = issue,
-        phase_before = phase_before,
-        "investigation entry terminated by the startup reconcile pass \
-         (DAR §4.4); the work never executed — re-file as a \
-         review or code ticket if still needed"
-    );
-}
-
 /// Review event catalog.
 ///
 /// One seam that re-exports every structured review event name from
@@ -140,7 +81,6 @@ pub fn emit_review_migration_terminated_investigation(repo: &str, issue: u64, ph
 /// event kept for the finalizer's quiet skip; it is intentionally
 /// not listed here.
 pub mod review_events {
-    pub use super::REVIEW_MIGRATION_TERMINATED_INVESTIGATION_EVENT;
     pub use crate::daemon::tick::per_review::{
         REVIEW_CANCELLED_PR_MERGED_EVENT, REVIEW_EXECUTION_FAILED_EVENT,
         REVIEW_FAILED_VERDICT_EVENT, REVIEW_PASSED_EVENT, REVIEW_RETRY_SCHEDULED_EVENT,

@@ -590,5 +590,4 @@ async fn scenario_dry_run_does_not_mutate_git_or_github() {
 fn _fixtures_compile() {
     use caduceus::issue::IssueKey;
     let _ = IssueKey::parse;
-    let _ = caduceus::TicketType::Code;
 }

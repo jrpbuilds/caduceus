@@ -44,7 +44,6 @@ fn minimal_result() -> WorkerResult {
         commit_message: "fix: thing".to_string(),
         pull_request_title: "fix: thing".to_string(),
         artifacts: BTreeMap::new(),
-        investigation: false,
     }
 }
 
