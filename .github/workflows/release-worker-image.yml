@@ -15,6 +15,13 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "OCI tag to publish (e.g. 3.0.0-pre); never updates :latest"
+        required: true
+        type: string
+        default: "3.0.0-pre"
 
 permissions:
   # contents: write is required to append the image digest to the
@@ -45,7 +52,38 @@ jobs:
 
       - name: Extract version
         id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+            if [ "$tag" = "latest" ]; then
+              echo "::error::workflow_dispatch tag must not be 'latest'" >&2
+              exit 1
+            fi
+            if ! [[ "$tag" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+              echo "::error::invalid OCI tag: $tag" >&2
+              exit 1
+            fi
+            {
+              echo "version=$tag"
+              echo "tags<<EOF"
+              echo "${IMAGE_REPO}:${tag}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            ver="${GITHUB_REF_NAME#v}"
+            {
+              echo "version=$ver"
+              echo "tags<<EOF"
+              echo "${IMAGE_REPO}:${ver}"
+              echo "${IMAGE_REPO}:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Compute annotation timestamp
         id: created
@@ -64,9 +102,7 @@ jobs:
           file: oci-images/worker-reference-image/Containerfile
           platforms: linux/amd64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference:latest
+          tags: ${{ steps.version.outputs.tags }}
           # Manifest annotations (#857): bare key=value annotates the
           # image manifest (buildx --annotation default level), so
           # registry consumers can identify version, revision, and
@@ -162,17 +198,20 @@ jobs:
           PYEOF
 
       - name: Echo digest into workflow summary
+        env:
+          PUBLISHED_TAGS: ${{ steps.version.outputs.tags }}
         run: |
           {
             echo "## Published caduceus-worker-reference"
             echo ""
             echo "- Version: \`${{ steps.version.outputs.version }}\`"
             echo "- Digest: \`${{ steps.build.outputs.digest }}\`"
-            echo "- Tags: \`ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference:${{ steps.version.outputs.version }}\`, \`ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference:latest\`"
+            echo "- Tags: $(printf '%s\n' "$PUBLISHED_TAGS" | awk '{printf "%s`%s`", (NR>1?", ":""), $0}')"
             echo "- Image ref (digest-pinned): \`ghcr.io/${{ github.repository_owner }}/caduceus-worker-reference:${{ steps.version.outputs.version }}@${{ steps.build.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Append digest to release notes (idempotent)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -285,7 +324,38 @@ jobs:
 
       - name: Extract version
         id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/caduceus-worker
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+            if [ "$tag" = "latest" ]; then
+              echo "::error::workflow_dispatch tag must not be 'latest'" >&2
+              exit 1
+            fi
+            if ! [[ "$tag" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+              echo "::error::invalid OCI tag: $tag" >&2
+              exit 1
+            fi
+            {
+              echo "version=$tag"
+              echo "tags<<EOF"
+              echo "${IMAGE_REPO}:${tag}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            ver="${GITHUB_REF_NAME#v}"
+            {
+              echo "version=$ver"
+              echo "tags<<EOF"
+              echo "${IMAGE_REPO}:${ver}"
+              echo "${IMAGE_REPO}:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Compute annotation timestamp
         id: created
@@ -304,9 +374,7 @@ jobs:
           file: oci-images/worker-image/Containerfile
           platforms: linux/amd64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/caduceus-worker:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/caduceus-worker:latest
+          tags: ${{ steps.version.outputs.tags }}
           # Manifest annotations (#857): bare key=value annotates the
           # image manifest (buildx --annotation default level), so
           # registry consumers can identify version, revision, and
@@ -410,6 +478,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Append digest-only pin to release notes (idempotent)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

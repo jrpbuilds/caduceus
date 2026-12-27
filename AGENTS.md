@@ -71,7 +71,7 @@ table cannot say it. Update docs in the change that makes them false.
 
 - One fact, one home. Link to the canonical page; never restate it.
 - No history in normative pages. Amendment history, SHAs, and superseded
-  wording go to `CHANGELOG.md`, git, or `docs/spec/` — never inline.
+  wording go to `CHANGELOG.md` or git — never inline.
 - No filler: no opener boilerplate, no bullets restated as paragraphs,
   no implementation diaries in operator pages, no counts that rot.
 - Length budgets (ceilings): README ≤140 lines; install/recovery/architecture/testing ≤150;
@@ -80,8 +80,7 @@ table cannot say it. Update docs in the change that makes them false.
 - Every default/flag/exit claim must trace to shipped code or `--help`
   at the change head. Never document planned renames before they land.
 - Relative links only. No wiki links. If the target page does not exist
-  yet, drop the clause — never link nowhere, and never link from a
-  shipped operator doc into `docs/spec/` (removed at release tag).
+  yet, drop the clause — never link nowhere.
 - Canonical operator paths: `docs/cli.md`, `docs/recovery.md`,
   `docs/install.md`, `docs/configuration.md`, `docs/operations.md`.
 - Wrap Markdown prose at 100 columns or fewer. Keep lines readable.

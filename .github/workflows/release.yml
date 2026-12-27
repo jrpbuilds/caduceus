@@ -36,7 +36,7 @@ jobs:
       engine: podman
 
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [certify-rootful, certify-rootless, certify-podman]
     steps:
       - name: Checkout
@@ -53,15 +53,32 @@ jobs:
           git config --global user.email "ci@caduceus.local"
           git config --global user.name "caduceus-ci"
 
-      - name: Verify tag matches Cargo.toml
+      - name: Verify tag matches Cargo.toml and RPM spec
+        id: version
         run: |
-          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          set -euo pipefail
           tag_version="${GITHUB_REF_NAME#v}"
-          if [ "$cargo_version" != "$tag_version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version"
+          cargo_version=$(awk '
+            /^\[package\][ \t]*(#.*)?$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[ \t]*=[ \t]*"[^"]*"[ \t]*(#.*)?$/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          spec_version=$(awk '/^Version:[ \t]*/ { print $2; exit }' packaging/rpm/caduceus.spec)
+          if [ -z "$cargo_version" ] || [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version '$cargo_version'"
             exit 1
           fi
-          echo "version $cargo_version verified"
+          if [ -z "$spec_version" ] || [ "$spec_version" != "$tag_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match packaging/rpm/caduceus.spec Version '$spec_version'"
+            exit 1
+          fi
+          echo "version=$tag_version" >> "$GITHUB_OUTPUT"
+          echo "version $tag_version verified (Cargo.toml and RPM spec agree)"
 
       - name: Gate — formatting
         run: cargo fmt --check
@@ -72,16 +89,90 @@ jobs:
       - name: Gate — tests
         run: cargo test --locked --all-targets
 
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Package
+      - name: Build release binary (EL9 glibc-2.34 floor)
         run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-bin" "$RUNNER_TEMP/el9-target" "$RUNNER_TEMP/el9-cargo"
+          CONTAINER_ENGINE=docker \
+            CADUCEUS_EL9_TARGET_DIR="$RUNNER_TEMP/el9-target" \
+            CADUCEUS_EL9_CARGO_HOME="$RUNNER_TEMP/el9-cargo" \
+            bash packaging/el9/build-binary.sh "$RUNNER_TEMP/release-bin/caduceus"
+          "$RUNNER_TEMP/release-bin/caduceus" --version
+
+      - name: Package tarball
+        run: |
+          set -euo pipefail
           mkdir -p dist
           tar -czf "dist/caduceus-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" \
-            -C target/release caduceus
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+            -C "$RUNNER_TEMP/release-bin" caduceus
+
+      - name: Build and smoke-test Fedora RPM
+        env:
+          TAG_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker pull docker.io/library/fedora:45
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/release-bin:/pkg:ro" \
+            -v "$GITHUB_WORKSPACE/dist:/out" \
+            -e TAG_VERSION="$TAG_VERSION" \
+            -w /src \
+            docker.io/library/fedora:45 \
+            bash -lc '
+              set -euo pipefail
+              dnf -y install rpm-build rpm-sign systemd-rpm-macros binutils git gzip findutils tar gnupg2
+              CADUCEUS_PACKAGE_BINARY=/pkg/caduceus bash scripts/packaging-ci-rpm.sh
+              bash packaging/rpm/build-rpm.sh /pkg/caduceus "$TAG_VERSION" "/out/caduceus-${TAG_VERSION}-1.fc45.x86_64.rpm"
+            '
+
+      - name: Build EL9 RPM
+        env:
+          TAG_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker pull docker.io/rockylinux/rockylinux:9
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/release-bin:/pkg:ro" \
+            -v "$GITHUB_WORKSPACE/dist:/out" \
+            -e TAG_VERSION="$TAG_VERSION" \
+            -w /src \
+            docker.io/rockylinux/rockylinux:9 \
+            bash -lc '
+              set -euo pipefail
+              dnf -y install rpm-build rpm-sign systemd-rpm-macros binutils git gzip findutils tar --allowerasing
+              bash packaging/rpm/build-rpm.sh /pkg/caduceus "$TAG_VERSION" "/out/caduceus-${TAG_VERSION}-1.el9.x86_64.rpm"
+            '
+
+      - name: Build and smoke-test Debian/Ubuntu package
+        env:
+          TAG_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker pull docker.io/library/ubuntu:24.04
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$RUNNER_TEMP/release-bin:/pkg:ro" \
+            -v "$GITHUB_WORKSPACE/dist:/out" \
+            -e TAG_VERSION="$TAG_VERSION" \
+            -w /src \
+            docker.io/library/ubuntu:24.04 \
+            bash -lc '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends dpkg-dev binutils rpm gnupg
+              CADUCEUS_PACKAGE_BINARY=/pkg/caduceus bash scripts/packaging-ci-deb.sh
+              bash packaging/debian/build-deb.sh /pkg/caduceus "$TAG_VERSION" amd64 "/out/caduceus_${TAG_VERSION}_amd64.deb"
+            '
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum caduceus-*.tar.gz caduceus-*.rpm caduceus_*.deb > SHA256SUMS)
           ls -la dist
+          cat dist/SHA256SUMS
 
       - name: Extract changelog section for this version
         run: |

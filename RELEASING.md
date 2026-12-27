@@ -119,14 +119,18 @@ Record all operator-visible changes in
 4. The `release` workflow (`.github/workflows/release.yml`)
    does the rest — note that CI does *not* run for tags, so
    this workflow is the tag's only gate. It verifies the tag
-   matches `Cargo.toml` (a mismatch fails the run — that's
-   the point), runs the gates, builds `--release --locked`,
-   packages `caduceus-<tag>-x86_64-unknown-linux-gnu.tar.gz`
-   plus `SHA256SUMS`, slices the matching `## [X.Y.Z]`
-   section out of `CHANGELOG.md`, and publishes the GitHub
-   release with those notes and artifacts. Mark it as the
-   latest release only when it is the highest supported
-   non-prerelease. The `release-worker-image` workflow
+   matches both `Cargo.toml` and `packaging/rpm/caduceus.spec`
+   `Version:` (a mismatch fails the run — that's the point),
+   runs the gates, builds the glibc-2.34 portable release
+   binary with the pinned EL9 builder, builds and smoke-tests
+   `caduceus-<tag>-x86_64-unknown-linux-gnu.tar.gz`, Fedora
+   and EL9 `.rpm` packages, and the Debian/Ubuntu `.deb`,
+   generates `SHA256SUMS` covering all four artifacts, slices
+   the matching `## [X.Y.Z]` section out of `CHANGELOG.md`,
+   and publishes the GitHub release with those notes and
+   artifacts. Mark it as the latest release only when it is
+   the highest supported non-prerelease. The
+   `release-worker-image` workflow
    (`.github/workflows/release-worker-image.yml`) runs on the
    same tag. Job `publish-worker` publishes the production
    image `ghcr.io/jrpbuilds/caduceus-worker` (`X.Y.Z` and
@@ -168,10 +172,12 @@ maintainer identity, and a weekday that matches the
 calendar date (`date -d YYYY-MM-DD`). `rpmbuild` warns
 when `%changelog` has no entries.
 
-Build the release binary with the pinned EL9 driver so
-the RPM and deb glibc 2.34 floor checks pass, then
-package with the RPM and deb drivers (no manual Source0
-or Source1 copies):
+`.github/workflows/release.yml` automatically builds,
+smoke-tests, and attaches the `.tar.gz`, Fedora/EL9 `.rpm`,
+`.deb`, and `SHA256SUMS` using the pinned EL9 builder on
+tag push. To reproduce or rebuild the packages locally with
+the EL9 driver so the RPM and deb glibc 2.34 floor checks
+pass (no manual Source0 or Source1 copies):
 
 ```bash
 packaging/el9/build-binary.sh ./caduceus
@@ -179,7 +185,7 @@ packaging/rpm/build-rpm.sh ./caduceus X.Y.Z
 packaging/debian/build-deb.sh ./caduceus X.Y.Z
 ```
 
-Smoke-test the packages with the same scripts CI uses,
+To smoke-test locally with the same scripts CI uses, run
 inside ephemeral Fedora and Ubuntu LTS containers as root
 (the scripts mutate container system files). Pass the
 release binary:
@@ -197,12 +203,13 @@ CADUCEUS_PACKAGE_BINARY=/path/to/caduceus \
   bash scripts/packaging-ci-deb.sh
 ```
 
-Sign the RPM, deb, and `SHA256SUMS` with the release key
-before publishing them. `packaging/sign-packages.sh`
-refuses to run when `CADUCEUS_GPG_KEY` is unset or the
-key UID does not match `Jake Paine <jrp.builds@proton.me>`.
-Confirm the signed package versions match `Cargo.toml`
-and the release tag.
+GPG signing remains a maintainer step. Sign the RPM, deb,
+and `SHA256SUMS` with the release key via
+`packaging/sign-packages.sh` before publishing signed
+artifacts; it refuses to run when `CADUCEUS_GPG_KEY` is
+unset or the key UID does not match
+`Jake Paine <jrp.builds@proton.me>`. Confirm the signed
+package versions match `Cargo.toml` and the release tag.
 
 ```bash
 sha256sum caduceus-*.rpm caduceus_X.Y.Z_amd64.deb > SHA256SUMS
