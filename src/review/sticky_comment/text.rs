@@ -3,8 +3,7 @@
 //! rendering, and token figures.
 
 use crate::review::{
-    category_wire_name, find_ascii_case_insensitive, Finding, FindingV1, Review, ReviewV1, RunMeta,
-    Severity,
+    category_wire_name, find_ascii_case_insensitive, Finding, Review, RunMeta, Severity,
 };
 
 use super::marker::REVIEW_MARKER_PREFIX;
@@ -119,13 +118,12 @@ pub(super) fn neutralise_model_text(text: &str) -> String {
     out
 }
 
-/// Details-block text preparation (v3 renderer only — the v1
-/// renderer never calls this): extended credential-pattern
+/// Details-block text preparation: extended credential-pattern
 /// redaction first (mirroring [`escape_table_cell`]'s order),
 /// then marker/HTML neutralisation and fence sanitisation.
-/// The redaction is load-bearing for migrated v1/v2 rows,
-/// whose text was minted under the pre-extension narrow set
-/// and reaches this renderer verbatim via migration (B1).
+/// The redaction is load-bearing for migrated v1 rows, whose
+/// text was minted under the pre-extension narrow set and
+/// reaches this renderer verbatim via migration.
 pub(crate) fn neutralised(text: &str) -> String {
     let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(text);
     crate::worker::prompt::sanitise_fences(&neutralise_model_text(&redacted))
@@ -406,21 +404,6 @@ pub(super) fn render_finding_details(finding: &Finding, link: Option<(&str, &str
     }
     block.push_str("</details>\n\n");
     block
-}
-
-/// Findings in renderer consumption order: Blocking → Warning →
-/// Suggestion, stable within severity (stable sort preserves the
-/// persisted `findings` order, which is load-bearing for byte-identical
-/// re-publication — the check-lane seed renders v1 findings through
-/// this order).
-pub(crate) fn findings_in_severity_order_v1(review: &ReviewV1) -> Vec<&FindingV1> {
-    let mut ordered: Vec<&FindingV1> = review.findings.iter().collect();
-    ordered.sort_by_key(|finding| match finding.severity {
-        Severity::Blocking => 0u8,
-        Severity::Warning => 1,
-        Severity::Suggestion => 2,
-    });
-    ordered
 }
 
 pub(super) fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {

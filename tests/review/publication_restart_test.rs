@@ -17,8 +17,9 @@ use caduceus::review::finalize::{
 };
 use caduceus::review::{
     claim_for_publication, finalize_review, reconcile_interrupted_publications, ExecutionStatus,
-    FinalizeOutcome, FindingV1, PublicationState, RepositoryId, ReviewResultV1, ReviewState,
-    ReviewV1, Severity, Verdict, PUBLISH_ERROR_INTERRUPTED, REVIEW_SCHEMA_VERSION_V1,
+    FinalizeOutcome, FindingV1, PublicationState, RepositoryId, Review, ReviewResult,
+    ReviewResultV1, ReviewState, ReviewV1, RunMeta, Severity, Verdict, PUBLISH_ERROR_INTERRUPTED,
+    REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewPhase, ReviewStore};
 use chrono::{DateTime, TimeZone, Utc};
@@ -654,4 +655,96 @@ async fn stale_signal_keys_on_passed_verdict_and_age() {
         state_for(&store, 45).publication_state,
         PublicationState::FailedRetryable
     );
+}
+
+fn history_row_v3_native(pr: u64, completed_at: DateTime<Utc>) -> ReviewHistoryRow {
+    let result_json = serde_json::to_string(&ReviewResult {
+        schema_version: REVIEW_SCHEMA_VERSION,
+        status: ExecutionStatus::Success,
+        review: Some(Review {
+            verdict: Verdict::Pass,
+            summary: "looks good".to_string(),
+            findings: vec![],
+        }),
+        meta: RunMeta {
+            engine_version: "test-engine".to_string(),
+            finder_model: None,
+            verifier_model: None,
+            synth_model: None,
+            usage: None,
+            tool_calls: 0,
+            started_at: None,
+            finished_at: None,
+            migrated_from_schema_version: None,
+            rubric_version: None,
+            gate_ran: false,
+            lane_failures: Vec::new(),
+            degraded_reason: None,
+            usage_calls_total: 0,
+            usage_prompt_n: 0,
+            usage_completion_n: 0,
+            usage_total_n: 0,
+            usd_ceiling_micro: 0,
+            usd_pooled_micro: 0,
+            usd_upstream_micro: 0,
+            usd_computed_micro: 0,
+            usd_estimated_micro: 0,
+            usd_unavailable_n: 0,
+            billed_equiv_tokens: None,
+            billed_equiv_incomplete_n: 0,
+            counted_face_tokens: None,
+            weighted_charged_tokens: None,
+            cached_read_tokens: 0,
+            cached_read_incomplete_n: 0,
+            leg_weight_stage: String::new(),
+            finder_usage: None,
+            verifier_usage: None,
+            synth_usage: None,
+            finder_usd_micro: None,
+            verifier_usd_micro: None,
+            synth_usd_micro: None,
+            finder_tool_calls: None,
+            verifier_tool_calls: None,
+            synth_tool_calls: None,
+        },
+    })
+    .expect("result serializes");
+    ReviewHistoryRow {
+        review_run_id: format!("run-v3-{pr}").to_string(),
+        repository: repository(),
+        pull_request: pr,
+        head_sha: SHA.to_string(),
+        review_generation: 1,
+        completed_at,
+        result_json,
+    }
+}
+
+#[test]
+fn native_v3_pending_publication_carries_verdict_and_stale_signal() {
+    let dir = tempdir("pub-restart-native-v3");
+    let store = ReviewStore::open(&dir).expect("store opens");
+    let aged = Utc.with_ymd_and_hms(2026, 12, 21, 3, 0, 0).unwrap();
+
+    seeded_pending(
+        &store,
+        48,
+        PublicationState::Pending,
+        0,
+        Some(Verdict::Pass),
+    );
+    store
+        .append_history(history_row_v3_native(48, aged))
+        .expect("seed native v3 history");
+
+    let pending = store.pending_publications().expect("pending scan");
+    let entry = pending
+        .iter()
+        .find(|p| p.state.pull_request == 48)
+        .expect("native v3 row is pending");
+    assert_eq!(entry.verdict, Some(Verdict::Pass));
+
+    let stats = reconcile_interrupted_publications(&store, now()).expect("reconcile succeeds");
+    assert_eq!(stats.stale_pending_warned, 1);
+    assert_eq!(stats.interrupted, 0);
 }

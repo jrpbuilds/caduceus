@@ -34,8 +34,8 @@
 //!    B/C/D and suppression → finalized-without-publication (see
 //!    Terminal classification below).
 //!
-//! Schema refusals (unknown `schema_version` peek or unparseable
-//! blob) ride the retryable path: claim → `FailedRetryable`
+//! Schema refusals (unknown `schema_version` or unparseable blob)
+//! ride the retryable path: claim → `FailedRetryable`
 //! with backoff, no GitHub call; a binary that later knows the
 //! version publishes the row normally (self-heal).
 //!
@@ -96,8 +96,8 @@ use crate::review::check_lane::{
 use crate::review::check_outcome::derive_check_outcome;
 use crate::review::sticky_comment::{publish, RenderInput, StickyOutcome};
 use crate::review::{
-    parse_review_result_any, parse_review_result_v1, PublicationState, RepositoryId, ReviewState,
-    Verdict, MAX_PUBLISH_ERROR_BYTES, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V1,
+    parse_review_result_any, PublicationState, RepositoryId, ReviewState, Verdict,
+    MAX_PUBLISH_ERROR_BYTES,
 };
 use crate::state::review::ReviewStore;
 
@@ -462,17 +462,6 @@ pub fn reconcile_interrupted_publications(
 
 // The FSM step
 
-/// Read `schema_version` from a persisted result document
-/// without full validation (branch peek only; the typed parsers
-/// validate afterwards).
-pub(crate) fn peek_schema_version(result_json: &str) -> Option<u32> {
-    let value: serde_json::Value = serde_json::from_str(result_json).ok()?;
-    value
-        .get("schema_version")?
-        .as_u64()
-        .and_then(|version| u32::try_from(version).ok())
-}
-
 /// Run one publication-finalization step for a due finalization (the
 /// FSM core, plan). Guards run before any write; no GitHub call
 /// happens before the claim succeeds.
@@ -520,170 +509,125 @@ pub async fn finalize_review(
     let Some(row) = rows.last() else {
         return Ok(FinalizeOutcome::NoState);
     };
-    // Branch on the persisted schema version (peek only): v1/v3
-    // rows publish through the canonical v3 renderer (v1 blobs
-    // migrate in memory inside `parse_review_result_any`). Rows
-    // whose peeked version is outside {1,3} (or absent, including
-    // legacy v2 blobs) take the recorded-refusal else
-    // arm below — the canonical path is `publish` via
-    // `parse_review_result_any`.
     let publication_mode = cfg
         .review()
         .map(|ar| ar.publication_mode)
         .unwrap_or(PublicationMode::Update);
-    let (verdict, sticky_result, merge_commit_sha, lane_seed) = if matches!(
-        peek_schema_version(&row.result_json),
-        Some(REVIEW_SCHEMA_VERSION_V1) | Some(REVIEW_SCHEMA_VERSION)
-    ) {
-        // Known-version malformed blobs ride the same recorded
-        // refusal as the else arm:
-        // claim + local mirror + `save_retryable`, never a
-        // pre-claim `?` that spins identically every poll.
-        let result = match parse_review_result_any(&row.result_json) {
-            Ok(result) => result,
-            Err(err) => {
-                if !claim_for_publication(store, &state)? {
-                    return Ok(FinalizeOutcome::SkipConcurrent);
-                }
-                state.publication_state = PublicationState::Publishing;
-                state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
-                state.next_publish_at = None;
-                return save_retryable(store, &mut state, due, &err, now);
+    // Unparseable and unknown-version blobs ride the recorded
+    // refusal (claim + local mirror + `save_retryable`) so a poll
+    // never spins pre-claim on the same row. `claim_for_publication`
+    // mutates only its internal clone, hence the local mirror the
+    // `save_retryable` call below persists.
+    let result = match parse_review_result_any(&row.result_json) {
+        Ok(result) => result,
+        Err(err) => {
+            if !claim_for_publication(store, &state)? {
+                return Ok(FinalizeOutcome::SkipConcurrent);
             }
-        };
-        let Some(review) = &result.review else {
-            // Well-formed no-review row: record check intent in
-            // the same terminal save, then run the lane with an
-            // ExecutionError seed (sticky sentinel unchanged).
-            if lane.gates_enabled() {
-                apply_record_intent(&mut state, &due.head_sha, due.run_generation);
-            }
-            finalize_without_publication(
-                store,
-                &mut state,
-                &row.head_sha,
-                &row.review_run_id,
-                PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
-                now,
-            )?;
-            let seed = LaneSeed::execution_error(result.meta.started_at);
-            run_lane_pass_after_sticky(
-                client,
-                cfg,
-                store,
-                &due.repository,
-                due.pull_request,
-                &due.head_sha,
-                due.run_generation,
-                &seed,
-                lane,
-                now,
-                false,
-            )
-            .await;
-            return Ok(FinalizeOutcome::NoState);
-        };
-        let verdict = review.verdict;
-        // Check-lane intent rides the claim save below (gated on
-        // flag+auth; fork posture is evaluated in the lane pass).
+            state.publication_state = PublicationState::Publishing;
+            state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
+            state.next_publish_at = None;
+            return save_retryable(store, &mut state, due, &err, now);
+        }
+    };
+    let Some(review) = &result.review else {
+        // Well-formed no-review row: record check intent in
+        // the same terminal save, then run the lane with an
+        // ExecutionError seed (sticky sentinel unchanged).
         if lane.gates_enabled() {
             apply_record_intent(&mut state, &due.head_sha, due.run_generation);
         }
-        // Claim (CAS vehicle for the generation guard under races).
-        if !claim_for_publication(store, &state)? {
-            return Ok(FinalizeOutcome::SkipConcurrent);
-        }
-        state.publication_state = PublicationState::Publishing;
-        state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
-        state.next_publish_at = None;
-        emit_publish_started(&repo_full, due.pull_request, &due.head_sha);
-        let pr_state = match poll_pr_merge_status(client, owner, repo_name, due.pull_request).await
-        {
-            Ok(pr_state) => pr_state,
-            Err(err) => {
-                return save_retryable(store, &mut state, due, &err, now);
-            }
-        };
-        let arm_merge_sha = match &pr_state {
-            MergeStatus::Merged { merge_commit_sha } => Some(merge_commit_sha.clone()),
-            _ => None,
-        };
-        // Provenance suffix (info only): a run that executed via
-        // the OCI binary layer stamps `-oci` onto the engine
-        // identifier in the published comment. Render-only — the
-        // stored row and the capture keep the bare engine version,
-        // so history and echo checks stay byte-identical. Scoped
-        // to native v3 rows: migrated v1/v2 labels keep their
-        // honest historical provenance.
-        let mut meta = result.meta.clone();
-        if meta.engine_version == crate::review::engine::synth::ENGINE_VERSION
-            && crate::executor::oci_tail::review_executed_via_oci(cfg)
-            && meta.engine_version.len() + "-oci".len() <= crate::review::MAX_ENGINE_VERSION_BYTES
-        {
-            meta.engine_version.push_str("-oci");
-        }
-        let input = RenderInput {
-            review,
-            meta: Some(&meta),
-            reviewed_head_sha: &due.head_sha,
-            current_head_sha: None,
-            review_generation: due.run_generation,
-            publication_mode,
-            repo_full_name: Some(&repo_full),
-            show_spend: crate::infra::config::show_spend(cfg),
-            min_display_confidence: cfg.review().and_then(|ar| ar.min_display_confidence),
-        };
-        let sticky = publish(
+        finalize_without_publication(
+            store,
+            &mut state,
+            &row.head_sha,
+            &row.review_run_id,
+            PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
+            now,
+        )?;
+        let seed = LaneSeed::execution_error(result.meta.started_at);
+        run_lane_pass_after_sticky(
             client,
             cfg,
-            owner,
-            repo_name,
+            store,
+            &due.repository,
             due.pull_request,
-            &state,
-            &input,
-            pr_state,
+            &due.head_sha,
+            due.run_generation,
+            &seed,
+            lane,
+            now,
+            false,
         )
         .await;
-        let (outcome, has_fail) = derive_check_outcome(result.status, Some(review), &result.meta);
-        let lane_seed = LaneSeed {
-            derived: Some((outcome, has_fail)),
-            started_at: result.meta.started_at,
-            finding_lines: render_finding_lines(review),
-            spend_footer: seed_spend_footer(&meta, input.show_spend),
-        };
-        (verdict, sticky, arm_merge_sha, lane_seed)
-    } else {
-        // Unknown-version / corrupt rows: the peek is outside
-        // {1,2,3} (or absent), so
-        // the version-aware parser refuses the row. Record the
-        // refusal on the retryable path instead of propagating
-        // pre-claim: claim first (attempt advances, backoff
-        // grows), mirror the claim into the local state
-        // (`claim_for_publication` mutates only its internal
-        // clone; `save_retryable` persists the caller's state),
-        // then `save_retryable`. No GitHub call is made; the
-        // entry guard skips later polls until the backoff
-        // instant, and a binary that later knows the version
-        // publishes the row normally (self-heal). A v1-shaped
-        // unknown-version row takes the same recorded refusal.
-        let err = parse_review_result_v1(&row.result_json)
-            .err()
-            .unwrap_or_else(|| {
-                parse_review_result_any(&row.result_json)
-                    .err()
-                    .unwrap_or_else(|| {
-                        CaduceusError::Config(
-                            "review result: unsupported schema version".to_string(),
-                        )
-                    })
-            });
-        if !claim_for_publication(store, &state)? {
-            return Ok(FinalizeOutcome::SkipConcurrent);
+        return Ok(FinalizeOutcome::NoState);
+    };
+    let verdict = review.verdict;
+    // Check-lane intent rides the claim save below (gated on
+    // flag+auth; fork posture is evaluated in the lane pass).
+    if lane.gates_enabled() {
+        apply_record_intent(&mut state, &due.head_sha, due.run_generation);
+    }
+    // Claim (CAS vehicle for the generation guard under races).
+    if !claim_for_publication(store, &state)? {
+        return Ok(FinalizeOutcome::SkipConcurrent);
+    }
+    state.publication_state = PublicationState::Publishing;
+    state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
+    state.next_publish_at = None;
+    emit_publish_started(&repo_full, due.pull_request, &due.head_sha);
+    let pr_state = match poll_pr_merge_status(client, owner, repo_name, due.pull_request).await {
+        Ok(pr_state) => pr_state,
+        Err(err) => {
+            return save_retryable(store, &mut state, due, &err, now);
         }
-        state.publication_state = PublicationState::Publishing;
-        state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
-        state.next_publish_at = None;
-        return save_retryable(store, &mut state, due, &err, now);
+    };
+    let merge_commit_sha = match &pr_state {
+        MergeStatus::Merged { merge_commit_sha } => Some(merge_commit_sha.clone()),
+        _ => None,
+    };
+    // Provenance suffix (info only): a run that executed via
+    // the OCI binary layer stamps `-oci` onto the engine
+    // identifier in the published comment. Render-only — the
+    // stored row and the capture keep the bare engine version,
+    // so history and echo checks stay byte-identical. Scoped
+    // to native rows: migrated labels keep their historical
+    // provenance.
+    let mut meta = result.meta.clone();
+    if meta.engine_version == crate::review::engine::synth::ENGINE_VERSION
+        && crate::executor::oci_tail::review_executed_via_oci(cfg)
+        && meta.engine_version.len() + "-oci".len() <= crate::review::MAX_ENGINE_VERSION_BYTES
+    {
+        meta.engine_version.push_str("-oci");
+    }
+    let input = RenderInput {
+        review,
+        meta: Some(&meta),
+        reviewed_head_sha: &due.head_sha,
+        current_head_sha: None,
+        review_generation: due.run_generation,
+        publication_mode,
+        repo_full_name: Some(&repo_full),
+        show_spend: crate::infra::config::show_spend(cfg),
+        min_display_confidence: cfg.review().and_then(|ar| ar.min_display_confidence),
+    };
+    let sticky_result = publish(
+        client,
+        cfg,
+        owner,
+        repo_name,
+        due.pull_request,
+        &state,
+        &input,
+        pr_state,
+    )
+    .await;
+    let (outcome, has_fail) = derive_check_outcome(result.status, Some(review), &result.meta);
+    let lane_seed = LaneSeed {
+        derived: Some((outcome, has_fail)),
+        started_at: result.meta.started_at,
+        finding_lines: render_finding_lines(review),
+        spend_footer: seed_spend_footer(&meta, input.show_spend),
     };
     let sticky = match sticky_result {
         Ok(sticky) => sticky,

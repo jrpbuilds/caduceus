@@ -101,19 +101,6 @@ impl fmt::Debug for CaduceusError {
                 worktree_path,
                 scrub(detail)
             ),
-            CaduceusError::ReconciliationFailed { stage, details } => format!(
-                "ReconciliationFailed {{ stage: {:?}, details: {} }}",
-                stage,
-                scrub(details)
-            ),
-            CaduceusError::ConflictingMarker {
-                stage,
-                expected,
-                actual,
-            } => format!(
-                "ConflictingMarker {{ stage: {:?}, expected: {:?}, actual: {:?} }}",
-                stage, expected, actual
-            ),
             CaduceusError::LeadershipContended { context, stderr } => format!(
                 "LeadershipContended {{ context: {:?}, stderr: {} }}",
                 context,

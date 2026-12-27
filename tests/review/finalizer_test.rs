@@ -1261,36 +1261,47 @@ async fn forward_v4_row_records_retryable_like_v99() {
     assert_unknown_row_recorded_then_backs_off(
         "fin-v4-recorded",
         result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":4"),
-        "schema",
+        "schema_version 4 is not supported (this daemon accepts 3)",
     )
     .await;
 }
 
 #[tokio::test]
 async fn unknown_version_v1_shaped_row_records_refusal_without_publish() {
-    // P6-1b reroute pin: a v1-shaped document (valid v1 otherwise)
-    // relabelled to an unknown version takes the recorded refusal
-    // (claim + backoff, zero HTTP, blob intact) instead of any
-    // publish. Absent-version rows cannot reach the finalizer
-    // through the store (append validation requires an integer
-    // `schema_version`) and share this arm by construction (peek
-    // `None` falls into the same else branch).
+    // A v1-shaped document (valid v1 otherwise) relabelled to an
+    // unknown version takes the recorded refusal (claim + backoff,
+    // zero HTTP, blob intact) instead of any publish. Absent-version
+    // rows cannot reach the finalizer through the store (append
+    // validation requires an integer `schema_version`).
     assert_unknown_row_recorded_then_backs_off(
         "fin-v1-shaped-unknown",
         result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":99"),
-        "schema",
+        "schema_version 99 is not supported (this daemon accepts 3)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn schema_v2_row_records_typed_refusal() {
+    let migrated =
+        parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
+    let blob_v2 = serde_json::to_string(&migrated).expect("v3 blob serializes");
+    let blob_v2 = blob_v2.replace("\"schema_version\":3", "\"schema_version\":2");
+    assert!(blob_v2.contains("\"meta\""), "v2 blob carries meta");
+    assert_unknown_row_recorded_then_backs_off(
+        "fin-v2-recorded",
+        blob_v2,
+        "schema_version 2 is not supported (this daemon accepts 3)",
     )
     .await;
 }
 
 #[tokio::test]
 async fn relabelled_v3_row_records_retryable_and_genuine_v3_publishes() {
-    // Rollback shape (#515): a genuine v3 document relabelled to
-    // a version this binary does not know takes the same recorded
-    // refusal (the else arm is binary-relative). The genuine v3
-    // blob publishing proves the peek boundary behaviourally —
-    // `peek_schema_version` is private, so no direct unit assert
-    // is available from an integration test.
+    // A genuine v3 document relabelled to a version this binary
+    // does not know takes the same recorded refusal (the refusal
+    // is binary-relative). The genuine v3 blob publishing proves
+    // the version boundary behaviourally.
     let migrated =
         parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
     let blob_v3 = serde_json::to_string(&migrated).expect("v3 blob serializes");
@@ -1334,26 +1345,58 @@ async fn relabelled_v3_row_records_retryable_and_genuine_v3_publishes() {
     assert_unknown_row_recorded_then_backs_off(
         "fin-v3-relabelled",
         blob_v3.replace("\"schema_version\":3", "\"schema_version\":99"),
-        "schema",
+        "schema_version 99 is not supported (this daemon accepts 3)",
     )
     .await;
 }
 
 #[tokio::test]
-async fn corrupt_blob_records_retryable_with_malformed_error() {
-    // P-L6: a corrupt blob is refused by the parse (not the
-    // version check) and the persisted error says so. The store
-    // requires valid JSON with an integer schema_version at
-    // append, so the reachable corrupt shape is a versioned
-    // document strict serde cannot deserialize (unknown field):
-    // peek is unknown-version, the v1 parse fails malformed.
-    // (A legacy None-peek row would take the identical arm.)
-    assert_unknown_row_recorded_then_backs_off(
-        "fin-corrupt-recorded",
-        "{\"schema_version\":99,\"unexpected\":true}".to_string(),
-        "malformed",
+async fn corrupt_current_version_blob_refuses_with_malformed_error() {
+    // A current-version blob corrupted on disk never reaches the
+    // finalizer parse: the store loader validates v3 blobs at read
+    // and refuses the row with a malformed-document error before
+    // any claim is consumed or GitHub call is made.
+    let gh = MockGitHub::start().await;
+    let (client, cfg) = mock_client(&gh);
+    let dir = tempdir("fin-corrupt-recorded");
+    let store = ReviewStore::open(&dir).expect("store opens");
+    let mut state = ReviewState::new(repository(), PR, 1);
+    state.publication_state = PublicationState::Pending;
+    store.save_review_state(&state).expect("seed state");
+    store
+        .append_history(history_row("run-corrupt", 1, Some(sample_review())))
+        .expect("seed valid history");
+
+    let history_path = dir.join("review_history.json");
+    let raw = std::fs::read_to_string(&history_path).expect("read history file");
+    let mut doc: serde_json::Value = serde_json::from_str(&raw).expect("history parses");
+    doc["rows"][0]["result_json"] =
+        serde_json::Value::String("{\"schema_version\":3,\"unexpected\":true}".to_string());
+    std::fs::write(&history_path, doc.to_string()).expect("corrupt history file");
+
+    let err = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
     )
-    .await;
+    .await
+    .expect_err("corrupt current-version blob must surface as an error");
+    assert!(
+        err.to_string().contains("malformed"),
+        "refusal names the malformation: {err}"
+    );
+    assert_eq!(gh.counts().total(), 0, "no HTTP for a refused row");
+
+    let state = load_state(&store);
+    assert_eq!(
+        state.publication_state,
+        PublicationState::Pending,
+        "no claim consumed before the load refusal"
+    );
+    assert_eq!(state.publication_attempt_count, 0);
 }
 
 #[tokio::test]

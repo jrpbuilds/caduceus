@@ -511,6 +511,11 @@ fn seed_prep_bundles_load_and_payload_bytes_bind_labels() {
         // (ReviewTarget/RepositoryId do deny unknown fields).
         let bundle: PrepBundle =
             serde_json::from_value(prep.clone()).expect("live loader accepts prep");
+        assert_eq!(
+            bundle.schema_version,
+            caduceus::review::engine::prep::PREP_BUNDLE_SCHEMA_VERSION,
+            "prep schema_version {id}"
+        );
         assert_eq!(bundle.target.repository.owner, "synthetic-golden-seed");
         assert_eq!(bundle.target.repository.repo, "seed-corpus");
         let changed = prep["changed_files"].as_array().expect("changed_files");

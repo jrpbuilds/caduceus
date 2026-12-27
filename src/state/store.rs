@@ -171,8 +171,9 @@ CREATE INDEX IF NOT EXISTS idx_review_ci_rejections_pr
 /// - Lower than [`SCHEMA_VERSION`] → reject with
 ///   [`CaduceusError::StateCorrupt`]: no migration path exists.
 ///
-/// The connection uses WAL mode for concurrent reads and is created
-/// with `PRAGMA journal_mode=WAL`.
+/// `PRAGMA journal_mode=WAL` is deferred until every refusal check
+/// has passed, so a refused open never mutates the file (a rejected
+/// store keeps its original journal mode and header bytes).
 pub fn open(path: &Path) -> CaduceusResult<Connection> {
     let db_path = path.to_path_buf();
     let conn = Connection::open(path).map_err(|e| CaduceusError::StateCorrupt {
@@ -180,17 +181,17 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
         message: format!("cannot open SQLite store at {}: {e}", path.display()),
     })?;
 
-    // Enable WAL mode for read concurrency. The busy timeout
-    // (5 s) keeps daemon/CLI writer contention on the single
-    // WAL write slot from surfacing as an instant SQLITE_BUSY;
-    // the default timeout is 0.
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-    )
-    .map_err(|e| CaduceusError::StateCorrupt {
-        path: db_path.clone(),
-        message: format!("cannot set pragmas: {e}"),
-    })?;
+    // Deferred-WAL invariant: only non-mutating pragmas run until
+    // the version and legacy-table checks below have passed, so a
+    // refused open leaves the file byte-identical. The busy timeout
+    // (5 s) keeps daemon/CLI writer contention on the single WAL
+    // write slot from surfacing as an instant SQLITE_BUSY; the
+    // default timeout is 0.
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("cannot set pragmas: {e}"),
+        })?;
 
     // Check / initialise schema version.
     let table_count: i64 = conn
@@ -205,6 +206,12 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
         })?;
 
     if table_count == 0 {
+        reject_legacy_tables(&conn, &db_path)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: db_path.clone(),
+                message: format!("cannot set journal mode: {e}"),
+            })?;
         // Fresh database — initialise schema.
         init_schema(&conn, &db_path)?;
     } else {
@@ -245,40 +252,46 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
             });
         }
 
-        // Reject pre-3.0 v1 stores before `apply_schema` mutates them:
-        // any deleted legacy table proves this v1 store predates 3.0.
-        match conn.query_row(
-            "SELECT name FROM sqlite_master \
-             WHERE type = 'table' \
-               AND name IN ('queue_entries', 'claims', 'checkpoints', 'circuit_breakers') \
-             ORDER BY name ASC LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        ) {
-            Ok(table) => {
-                return Err(CaduceusError::StateCorrupt {
-                    path: db_path,
-                    message: format!(
-                        "SQLite store contains pre-3.0 legacy table '{table}'; \
-                         Caduceus 3.0 uses a clean schema v1 and requires a \
-                         fresh state directory"
-                    ),
-                });
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {}
-            Err(e) => {
-                return Err(CaduceusError::StateCorrupt {
-                    path: db_path,
-                    message: format!("cannot inspect sqlite_master for legacy tables: {e}"),
-                });
-            }
-        }
+        reject_legacy_tables(&conn, &db_path)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: db_path.clone(),
+                message: format!("cannot set journal mode: {e}"),
+            })?;
 
         // Ensure missing tables are created (idempotent).
         apply_schema(&conn, &db_path)?;
     }
 
     Ok(conn)
+}
+
+/// Refuse a store carrying a pre-3.0 legacy table: any deleted
+/// table proves this database predates the clean v1 schema, so
+/// opening must fail before WAL is enabled or any schema DDL runs.
+fn reject_legacy_tables(conn: &Connection, db_path: &Path) -> CaduceusResult<()> {
+    match conn.query_row(
+        "SELECT name FROM sqlite_master \
+         WHERE type = 'table' \
+           AND name IN ('queue_entries', 'claims', 'checkpoints', 'circuit_breakers') \
+         ORDER BY name ASC LIMIT 1",
+        [],
+        |row| row.get::<_, String>(0),
+    ) {
+        Ok(table) => Err(CaduceusError::StateCorrupt {
+            path: db_path.to_path_buf(),
+            message: format!(
+                "SQLite store contains pre-3.0 legacy table '{table}'; \
+                 Caduceus 3.0 uses a clean schema v1 and requires a \
+                 fresh state directory"
+            ),
+        }),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(()),
+        Err(e) => Err(CaduceusError::StateCorrupt {
+            path: db_path.to_path_buf(),
+            message: format!("cannot inspect sqlite_master for legacy tables: {e}"),
+        }),
+    }
 }
 
 fn init_schema(conn: &Connection, db_path: &Path) -> CaduceusResult<()> {

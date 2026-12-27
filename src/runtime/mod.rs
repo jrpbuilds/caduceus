@@ -1,5 +1,4 @@
-//! Runtime lifecycle hooks that the daemon invokes at fixed
-//! checkpoints. This module owns the audit hook that enforces
+//! Daemon lifecycle hooks. Owns the audit hook that enforces
 //! the "never auto-merge" contract.
 
 pub mod audit;

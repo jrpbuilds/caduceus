@@ -208,8 +208,6 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         CaduceusError::Queue { .. } => FailureClass::Infrastructure,
         CaduceusError::StateCorrupt { .. } => FailureClass::Infrastructure,
         CaduceusError::StoreVersionUnsupported { .. } => FailureClass::Infrastructure,
-        CaduceusError::ReconciliationFailed { .. } => FailureClass::Infrastructure,
-        CaduceusError::ConflictingMarker { .. } => FailureClass::Worker,
         CaduceusError::Config(_) => FailureClass::Infrastructure,
         CaduceusError::ConfigMissingSection { .. } => FailureClass::Infrastructure,
         CaduceusError::TokenResolution(_) => FailureClass::Infrastructure,

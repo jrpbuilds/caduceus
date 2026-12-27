@@ -19,9 +19,9 @@
 //! their first reader, so there is no legitimate older version — a
 //! parse whose envelope version differs from the module constant in
 //! EITHER direction is [`CaduceusError::StoreVersionUnsupported`].
-//! The review-era activation that makes this module live is the
-//! store-envelope bump v7→v8 plus the `state.json` envelope bump to
-//! `QUEUE_FILE_VERSION = 2` (see [`crate::state::store`]).
+//! The SQLite store envelope is schema v1 (see
+//! [`crate::state::store`]); a mismatched version is refused at
+//! open, never migrated.
 //!
 //! Lock discipline: JSON mutations serialise on an exclusive `flock`
 //! of `<state_dir>/review.lock`, so review and ticket failure
