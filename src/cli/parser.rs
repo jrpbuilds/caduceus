@@ -83,8 +83,8 @@ pub enum Command {
         /// Print machine-readable JSON instead of the human summary.
         #[arg(long)]
         json: bool,
-        /// Preview 3.0 config migration issues without loading the
-        /// daemon config or running readiness checks.
+        /// Validate the config file schema and report LLM advisories
+        /// without loading tokens or running readiness checks.
         #[arg(long, conflicts_with = "skip_canary")]
         config_check: bool,
         /// Config file to check (only with --config-check);

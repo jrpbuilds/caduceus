@@ -251,3 +251,68 @@ fn whitespace_padded_equal_verifier_model_warns() {
         "trimmed equal-model advisory present: {warnings:?}"
     );
 }
+
+#[test]
+fn config_check_exits_zero_on_clean_flat_config() {
+    let out = run_config_check_raw(
+        "watched_repos: []\nreview:\n  engine: in_process\n",
+        Some("gpt-x"),
+        Some("gpt-y"),
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "clean flat 3.0 config must exit 0; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("config-check JSON parses");
+    assert_eq!(doc["findings"], serde_json::json!([]));
+    assert!(doc["config"].is_string());
+    assert!(doc["warnings"].is_array());
+}
+
+#[test]
+fn config_check_rejects_wrapped_caduceus_config() {
+    let out = run_config_check_raw(
+        "caduceus:\n  watched_repos: []\n",
+        Some("gpt-x"),
+        Some("gpt-y"),
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "wrapped caduceus: config must exit 1; stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unknown field") && stderr.contains("caduceus"),
+        "expected serde unknown field error naming caduceus; got: {stderr}"
+    );
+}
+
+#[test]
+fn config_check_rejects_unknown_and_legacy_keys() {
+    for (yaml, expected_key) in [
+        ("unknown_key: 123\n", "unknown_key"),
+        ("worker_command: [\"/bin/true\"]\n", "worker_command"),
+        ("auto_review:\n  engine: oci\n", "auto_review"),
+        ("review:\n  enabled: true\n", "enabled"),
+    ] {
+        let out = run_config_check_raw(yaml, Some("gpt-x"), Some("gpt-y"), None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "config with `{expected_key}` must exit 1; stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown field") && stderr.contains(expected_key),
+            "expected serde unknown field error naming `{expected_key}`; got: {stderr}"
+        );
+    }
+}

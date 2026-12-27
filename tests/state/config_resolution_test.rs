@@ -142,29 +142,44 @@ fn explicit_env_malformed_yaml_is_a_hard_error() {
     );
 }
 
-// Wrapped-file section reads
+// Flat-file section reads
 
 #[test]
-fn read_config_section_unwrapped_file_returns_whole_document() {
-    let root = tempdir("read-config-section-unwrapped");
-    let path = root.join("config.yaml");
-    write(&path, "worker_command: [\"python3\", \"/x.py\"]\n");
-    let section = caduceus::config::load::read_config_section(&path)
-        .expect("unwrapped file yields the whole document");
-    assert_eq!(section["worker_command"][1], "/x.py");
-}
-
-#[test]
-fn read_config_section_wrapped_extracts_section() {
-    let root = tempdir("read-config-section-wrapped");
+fn read_config_section_flat_file_returns_root_mapping() {
+    let root = tempdir("read-config-section-flat");
     let path = root.join("config.yaml");
     write(
         &path,
-        "caduceus:\n  worker_command: [\"python3\", \"/x.py\"]\n",
+        "poll_interval_seconds: 90\nwatched_repos: [\"acme/app\"]\n",
     );
     let section = caduceus::config::load::read_config_section(&path)
-        .expect("wrapped file yields its caduceus section");
-    assert_eq!(section["worker_command"][1], "/x.py");
+        .expect("flat file yields the root mapping");
+    assert_eq!(section["poll_interval_seconds"], 90);
+    assert_eq!(section["watched_repos"][0], "acme/app");
+}
+
+#[test]
+fn read_config_section_does_not_unwrap_caduceus_key() {
+    let root = tempdir("read-config-section-no-unwrap");
+    let path = root.join("config.yaml");
+    write(&path, "caduceus:\n  poll_interval_seconds: 90\n");
+    let section = caduceus::config::load::read_config_section(&path)
+        .expect("root mapping is returned verbatim without unwrapping");
+    assert!(section.get("caduceus").is_some());
+    assert!(section.get("poll_interval_seconds").is_none());
+}
+
+#[test]
+fn read_config_section_rejects_non_mapping_root() {
+    let root = tempdir("read-config-section-non-mapping");
+    let path = root.join("config.yaml");
+    write(&path, "- not\n- a\n- mapping\n");
+    let err =
+        caduceus::config::load::read_config_section(&path).expect_err("non-mapping root must fail");
+    assert!(
+        err.to_string().contains("expected a YAML mapping"),
+        "got: {err}"
+    );
 }
 
 // CADUCEUS_DRY_RUN truth table
@@ -372,8 +387,6 @@ fn load_from_rejects_wrapped_shape() {
     write(
         &cfg_file,
         r#"
-        model:
-          default: test
         caduceus:
           poll_interval_seconds: 444
           sandbox:
@@ -383,7 +396,7 @@ fn load_from_rejects_wrapped_shape() {
     let err = Config::load_from(&cfg_file).expect_err("wrapped shape must hard-fail");
     let msg = format!("{err}");
     assert!(
-        msg.contains("caduceus: removed — the top-level `caduceus:` wrapper"),
+        msg.contains("unknown field") && msg.contains("caduceus"),
         "got: {msg}"
     );
 }

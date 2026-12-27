@@ -3,7 +3,7 @@
 //!
 //! The finalizer owns the publication FSM
 //! `Pending → Publishing → Published | FailedRetryable` for the sticky
-//! PR comment. The canonical [`crate::review::ReviewResultV1`] is durable
+//! PR comment. The canonical [`crate::review::ReviewResult`] is durable
 //! in review history **before any GitHub call**; publication is
 //! presentation only. A restart mid-publish resumes from the persisted
 //! `publication_state` — the model is NEVER re-run because publication

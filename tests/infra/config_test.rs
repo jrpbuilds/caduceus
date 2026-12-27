@@ -62,57 +62,19 @@ fn worktree_gc_explicit_defaults_match_test_defaults() {
 }
 
 #[test]
-fn attic_keys_hard_fail_at_load_with_named_messages() {
-    // P6-2 (#956): presence hard-fails at load (even the old
-    // defaults) with the named migration messages — never a
-    // resolved field, never a generic serde error.
-    let raw = RawConfig {
-        archive_on_retry: Some(Some(false)),
-        attic_retention_days: Some(Some(30)),
-        ..Default::default()
-    };
-    let err = Config::from_raw(raw, &LoadContext::default()).expect_err("removed keys fail");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("archive_on_retry: removed — issue retries are gone"),
-        "unexpected error: {msg}"
-    );
-    assert!(
-        msg.contains("attic_retention_days: removed — the attic is gone"),
-        "unexpected error: {msg}"
-    );
-}
-
-#[test]
-fn removed_key_with_explicit_null_hard_fails_at_load() {
-    // Presence is key presence, not a value: an explicit YAML null
-    // (`archive_on_retry:`) must hard-fail with the named message
-    // exactly like a valued occurrence. Serde parses absent and
-    // explicit-null both to None for a plain Option carrier, so
-    // the carriers are Option<Option<T>> (outer = present).
-    let yaml = "archive_on_retry:\nattic_retention_days: 30\nworker_command: [\"/bin/true\"]\n";
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let err = Config::from_raw(raw, &LoadContext::default())
-        .expect_err("explicit null removed key must fail");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("archive_on_retry: removed — issue retries are gone"),
-        "unexpected error: {msg}"
-    );
-}
-
-#[test]
-fn attic_zero_retention_is_rejected() {
-    let raw = RawConfig {
-        attic_retention_days: Some(Some(0)),
-        ..Default::default()
-    };
-    let err = Config::from_raw(raw, &LoadContext::default()).expect_err("zero must fail");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("attic_retention_days: removed — the attic is gone"),
-        "unexpected error: {msg}"
-    );
+fn removed_attic_keys_rejected_as_unknown_fields() {
+    for (yaml, key) in [
+        ("archive_on_retry: false\n", "archive_on_retry"),
+        ("archive_on_retry:\n", "archive_on_retry"),
+        ("attic_retention_days: 30\n", "attic_retention_days"),
+        ("attic_retention_days: 0\n", "attic_retention_days"),
+    ] {
+        let err = serde_yaml::from_str::<RawConfig>(yaml)
+            .expect_err("removed attic key must fail serde deserialization");
+        let msg = err.to_string();
+        assert!(msg.contains("unknown field"), "got: {msg}");
+        assert!(msg.contains(key), "got: {msg}");
+    }
 }
 
 #[test]
@@ -150,26 +112,17 @@ fn review_history_zero_retention_is_rejected() {
 }
 
 #[test]
-fn git_author_keys_hard_fail_at_load_with_named_messages() {
-    // P6-2 (#956): the daemon commits/pushes nothing as the
-    // operator any more; both keys hard-fail with their named
-    // migration messages.
-    let raw = RawConfig {
-        git_author_name: Some(Some("Ops Bot".to_string())),
-        git_author_email: Some(Some("ops@example.com".to_string())),
-        ..Default::default()
-    };
-
-    let err = Config::from_raw(raw, &LoadContext::default()).expect_err("removed keys fail");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("git_author_name: removed — the review-only daemon commits/pushes nothing"),
-        "unexpected error: {msg}"
-    );
-    assert!(
-        msg.contains("git_author_email: removed — the review-only daemon commits/pushes nothing"),
-        "unexpected error: {msg}"
-    );
+fn removed_git_author_keys_rejected_as_unknown_fields() {
+    for (yaml, key) in [
+        ("git_author_name: Ops Bot\n", "git_author_name"),
+        ("git_author_email: ops@example.com\n", "git_author_email"),
+    ] {
+        let err = serde_yaml::from_str::<RawConfig>(yaml)
+            .expect_err("removed git_author key must fail serde deserialization");
+        let msg = err.to_string();
+        assert!(msg.contains("unknown field"), "got: {msg}");
+        assert!(msg.contains(key), "got: {msg}");
+    }
 }
 
 #[test]

@@ -245,14 +245,15 @@ fn embedded_tilde_is_not_expanded() {
 // Empty / zero rejection
 
 #[test]
-fn empty_worker_command_in_standalone_install_is_rejected() {
+fn removed_worker_command_fails_as_unknown_field() {
     let yaml = r#"
         worker_command: []
         "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let err = Config::from_raw(raw, &ctx_standalone()).expect_err("worker_command key must fail");
-    let msg = format!("{err:?}");
-    assert!(msg.contains("worker_command: removed —"), "got: {msg}");
+    let err = serde_yaml::from_str::<RawConfig>(yaml)
+        .expect_err("worker_command key must fail as unknown field");
+    let msg = err.to_string();
+    assert!(msg.contains("unknown field"), "got: {msg}");
+    assert!(msg.contains("worker_command"), "got: {msg}");
 }
 
 #[test]
@@ -286,34 +287,31 @@ fn zero_durations_and_budgets_are_rejected() {
 }
 
 #[test]
-fn empty_label_is_rejected() {
+fn removed_ticket_label_code_fails_as_unknown_field() {
     let yaml = r#"
         ticket_label_code: ""
         sandbox:
           image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let err = Config::from_raw(raw, &ctx_standalone()).expect_err("empty label must fail");
-    let msg = format!("{err:?}");
-    assert!(msg.contains("ticket_label_code: removed"), "got: {msg}");
+    let err = serde_yaml::from_str::<RawConfig>(yaml)
+        .expect_err("ticket_label_code key must fail as unknown field");
+    let msg = err.to_string();
+    assert!(msg.contains("unknown field"), "got: {msg}");
+    assert!(msg.contains("ticket_label_code"), "got: {msg}");
 }
 
-// Regex compilation
-
 #[test]
-fn removed_comment_ignore_patterns_key_is_rejected_at_config_time() {
+fn removed_comment_ignore_patterns_fails_as_unknown_field() {
     let yaml = r#"
         comment_ignore_patterns: ["("]
         sandbox:
           image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         "#;
-    let raw: RawConfig = serde_yaml::from_str(yaml).expect("yaml parses");
-    let err = Config::from_raw(raw, &ctx_standalone()).expect_err("removed key must fail");
-    let msg = format!("{err:?}");
-    assert!(
-        msg.contains("comment_ignore_patterns: removed"),
-        "got: {msg}"
-    );
+    let err = serde_yaml::from_str::<RawConfig>(yaml)
+        .expect_err("comment_ignore_patterns key must fail as unknown field");
+    let msg = err.to_string();
+    assert!(msg.contains("unknown field"), "got: {msg}");
+    assert!(msg.contains("comment_ignore_patterns"), "got: {msg}");
 }
 
 // Repository slug validation
@@ -435,7 +433,6 @@ fn state_backend_invalid_value_is_rejected() {
 #[test]
 fn removed_investigation_key_fails_at_parse_as_unknown_field() {
     let yaml = r#"
-        ticket_label_code: "autofix"
         ticket_label_investigation: "auto-fix"
         sandbox:
           image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

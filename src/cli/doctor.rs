@@ -12,50 +12,24 @@ use caduceus::readiness::{self, DiagnosticCanary, DiagnosticStatus, ReadinessVer
 
 use super::ThinkingArg;
 
-/// `doctor --config-check`: list 3.0 migration findings without
-/// loading the daemon config, running readiness/canary, or
-/// writing any state. Load now hard-fails the same keys, so this
-/// preview is the operator's checklist for fixing a rejected
-/// file. Exits 1 when findings exist; resolution/read/parse
-/// errors propagate as `CaduceusError` (exit 1 via `main`).
+/// `doctor --config-check`: validate the flat 3.0 YAML config schema
+/// and emit LLM configuration advisories without requiring live GitHub
+/// tokens, state dirs, readiness checks, or canary runs.
+/// Resolution/read/parse/schema errors propagate as `CaduceusError`
+/// (exit 1 via `main`).
 pub(super) fn run_config_check(
     json: bool,
     config: Option<std::path::PathBuf>,
 ) -> CaduceusResult<()> {
-    use caduceus::config::migration_3_0::{
-        format_migration_report, scan_config_migration_3_0, MigrationFinding, MigrationFindingKind,
-        CADUCEUS_WRAPPER_MESSAGE,
-    };
-
-    let (path, section, has_wrapper) = match config {
+    let (path, raw) = match config {
         Some(p) => {
-            let (section, has_wrapper) =
-                caduceus::config::load::read_config_section_with_wrapper(&p)?;
-            (p, section, has_wrapper)
+            let raw = caduceus::config::load::load_raw_from(&p)?;
+            (p, raw)
         }
-        None => caduceus::config::load::load_config_section_from_env_with_wrapper(
-            &caduceus::config::RawEnv::from_process_env(),
-        )?,
+        None => {
+            caduceus::config::load::load_raw_from_env(&caduceus::config::RawEnv::from_process_env())?
+        }
     };
-    // A bare `caduceus:` unwraps to a null section with nothing to
-    // scan; the wrapper finding below is its only finding. Any
-    // other non-mapping section still fails the scan as before.
-    let mut findings = if has_wrapper && section.as_mapping().is_none() {
-        Vec::new()
-    } else {
-        scan_config_migration_3_0(&section)?
-    };
-    // Legacy-section probe: the section reader unwraps a
-    // wrapped file so its contents can be scanned; name the cut
-    // wrapper heading itself as a finding alongside them.
-    if has_wrapper {
-        findings.push(MigrationFinding {
-            key: "caduceus".to_string(),
-            kind: MigrationFindingKind::Removed,
-            message: CADUCEUS_WRAPPER_MESSAGE.to_string(),
-        });
-        findings.sort_by(|a, b| a.key.cmp(&b.key));
-    }
 
     let mut warnings: Vec<String> = Vec::new();
     let model_configured = std::env::var("CADUCEUS_LLM_MODEL")
@@ -68,20 +42,10 @@ pub(super) fn run_config_check(
         );
     }
     // Engine-specific advisory: with `review.engine: in_process`
-    // — the default, so an absent engine key counts — the model
-    // is REQUIRED at engine entry (no silent default) —
-    // say so explicitly instead of leaving the operator to
-    // discover a terminal first review. Advisory only; exit
-    // semantics unchanged. Legacy-section probe: a pre-3.0 file
-    // still names the block `auto_review` (the scan above reports
-    // it as renamed); the advisory follows whichever block the
-    // file carries.
-    let review_block = section.get("review").or_else(|| section.get("auto_review"));
-    let engine_in_process = match review_block {
-        Some(ar) => !matches!(
-            ar.get("engine").and_then(|e| e.as_str()).map(|e| e.trim()),
-            Some("oci")
-        ),
+    // (the default when `engine` is omitted inside `review:`),
+    // `CADUCEUS_LLM_MODEL` is required at engine entry.
+    let engine_in_process = match raw.review.as_ref() {
+        Some(review) => !matches!(review.engine.as_deref().map(str::trim), Some("oci")),
         None => false,
     };
     if engine_in_process && !model_configured {
@@ -91,33 +55,22 @@ pub(super) fn run_config_check(
         );
     }
 
-    // Cleartext-HTTP advisory (adopted spec pin): http base URL
-    // with an API key configured travels unencrypted. Advisory
-    // only — exit semantics unchanged; key presence is boolean,
-    // its value is never read beyond that nor printed.
+    // Cleartext-HTTP advisory: http base URL with an API key configured
+    // travels unencrypted. Key presence is boolean; value is never logged.
     if let Some(advisory) = cleartext_http_advisory() {
         warnings.push(advisory);
     }
 
-    // Egress naming: under the in-process engine
-    // the daemon sends review content to
-    // `CADUCEUS_LLM_BASE_URL` directly — name that destination
-    // whenever it is set (https here; http origins are named
-    // by the cleartext advisory above).
+    // Egress naming: under the in-process engine the daemon sends review
+    // content to `CADUCEUS_LLM_BASE_URL` directly.
     if engine_in_process {
         if let Some(advisory) = base_url_egress_advisory() {
             warnings.push(advisory);
         }
     }
 
-    // Verifier-model advisory: resolved
-    // verifier equals resolved finder — explicitly set equal, or
-    // reached via the verifier→model fallback when the override is unset.
-    // Gated to the in_process engine: these env vars resolve the
-    // verifier only there (the OCI path uses the sandbox stanza),
-    // so under any other engine the advisory would warn about
-    // config nothing resolves. Advisory only; exit semantics and
-    // resolution unchanged.
+    // Verifier-model advisory: warn when resolved verifier equals
+    // resolved finder under `in_process`.
     if engine_in_process {
         if let Some(advisory) = verifier_model_advisory() {
             warnings.push(advisory);
@@ -127,25 +80,15 @@ pub(super) fn run_config_check(
     if json {
         let doc = serde_json::json!({
             "config": path.display().to_string(),
-            "findings": findings
-                .iter()
-                .map(|f| serde_json::json!({
-                    "key": f.key,
-                    "kind": f.kind.as_str(),
-                    "message": f.message,
-                }))
-                .collect::<Vec<_>>(),
+            "findings": serde_json::Value::Array(Vec::new()),
             "warnings": warnings,
         });
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
-        println!("{}", format_migration_report(&findings));
+        println!("config: valid ({})", path.display());
         for warning in &warnings {
             println!("warning: {warning}");
         }
-    }
-    if !findings.is_empty() {
-        std::process::exit(1);
     }
     Ok(())
 }
