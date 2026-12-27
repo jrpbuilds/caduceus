@@ -705,7 +705,7 @@ fn hostile_filesystem_layer_rejects_and_ignores() {
 fn capture_coherence_echo_rejections() {
     let dir = tempdir("oci-tail-coherence");
     // BH-CAP1: stale (one behind current) and future capture
-    // schema stamps reject — E11 retarget at v15.
+    // schema stamps reject.
     let mut stale = envelope_value();
     stale["capture"]["capture_schema_version"] = serde_json::json!(CAPTURE_SCHEMA_VERSION - 1);
     assert_rejected(&dir.join("stale"), &stale);
@@ -1349,9 +1349,9 @@ fn e26_malformed_provenance_shapes_reject_at_intake() {
     }
 }
 
-/// E28a (PR-H5a matrix row 3): a v17-stamped envelope
-/// into the v16 intake gate rejects pre-parse — no
-/// field-level downgrade exists under exact equality.
+/// A future-stamped envelope into the current intake gate
+/// rejects pre-parse — no field-level downgrade exists under
+/// exact equality.
 #[test]
 fn e28a_future_schema_envelope_rejects_at_intake() {
     let mut envelope = envelope_value();
@@ -1359,8 +1359,8 @@ fn e28a_future_schema_envelope_rejects_at_intake() {
     assert_rejected(&tempdir("oci-tail-e28a"), &envelope);
 }
 
-/// E28b (matrix row 4): a v15-stamped envelope into the
-/// v16 gate rejects likewise (mirror direction).
+/// A stale-stamped envelope into the current gate rejects
+/// likewise (mirror direction).
 #[test]
 fn e28b_stale_schema_envelope_rejects_at_intake() {
     let mut envelope = envelope_value();

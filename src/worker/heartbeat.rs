@@ -33,13 +33,12 @@ pub struct Heartbeat {
     pub transcript_path: PathBuf,
 }
 
-/// File-format version the supervisor writes. The second
-/// versioned shape: v1 carried `issue_key: IssueKey`; v2 carries
-/// the target-neutral `target: String`. Older
-/// unversioned timestamp-only heartbeats are not recognised by
-/// `status` and are surfaced as `HeartbeatParseError::Malformed`
-/// so the operator can investigate.
-pub const HEARTBEAT_FILE_VERSION: u32 = 2;
+/// File-format version the supervisor writes: the envelope carries
+/// a target-neutral `target: String`. Older unversioned
+/// timestamp-only heartbeats are not recognised by `status` and
+/// are surfaced as `HeartbeatParseError::Malformed` so the
+/// operator can investigate.
+pub const HEARTBEAT_FILE_VERSION: u32 = 1;
 
 /// Write the heartbeat file atomically. The supervisor
 /// calls this at most once per second while the worker is
@@ -104,7 +103,7 @@ pub fn read_heartbeat_record(path: &Path) -> Option<Heartbeat> {
         return None;
     }
     // Legacy format: a single RFC 3339 line. We synthesise
-    // a v2 envelope so the rest of the status surface can
+    // a current-version envelope so the rest of the status surface can
     // treat heartbeats uniformly. The target is unknown for
     // a legacy file — an empty string is the honest value.
     let updated_at = chrono::DateTime::parse_from_rfc3339(buf.trim())

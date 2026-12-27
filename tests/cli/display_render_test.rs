@@ -31,7 +31,7 @@ const PLAIN: DisplayStyle = DisplayStyle::PLAIN;
 fn sample_report() -> StatusReport {
     let long_error = "worker supervision failure during result: commit_message exceeds limit of 256 bytes (got 425) — the run was discarded and the entry requeued";
     StatusReport {
-        version: "7.11.0".to_string(),
+        version: "1.0.0".to_string(),
         state_dir: PathBuf::from("/state"),
         last_tick_started: Some(Utc::now()),
         last_tick_finished: Some(Utc::now()),

@@ -7,10 +7,6 @@ use caduceus::store;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn fixtures_n_era() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state/n-era")
-}
-
 fn state_dir() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -25,15 +21,21 @@ fn state_dir() -> PathBuf {
     dir
 }
 
+// One queue entry, one state row, and one history row, in the
+// sidecar envelope shapes the JSON backend writes. The history
+// blob is a v1 result (the migrator copies blobs verbatim).
+const REVIEW_QUEUE_JSON: &str = r#"{"version":1,"entries":{"owner/r#7@bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222":{"target":{"repository":{"owner":"owner","repo":"r"},"pull_request":7,"head_sha":"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222","base_sha":"aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111","base_ref":"main","merge_base":"aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"},"phase":"in_progress","attempts":0,"last_error":null,"last_run_id":"01M1WNERA0000000000000000000000","next_attempt_at":null,"queued_at":"2026-09-06T20:45:23.183251174Z","updated_at":"2026-09-06T20:45:23.197982244Z","review_generation":1,"blocked_source":null,"blocked_recovery_hint":null}}}"#;
+const REVIEW_STATE_JSON: &str = r#"{"version":1,"states":{"owner/r#7":{"repository":{"owner":"owner","repo":"r"},"pull_request":7,"last_reviewed_head_sha":"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222","last_verdict":"pass","last_reviewed_at":"2026-09-06T20:45:23.222326356Z","sticky_comment_id":424242,"last_run_id":"01M1WNERA0000000000000000000000","review_generation":1,"publication_state":"published","publication_attempt_count":0,"next_publish_at":null,"last_publish_error":null}}}"#;
+const REVIEW_HISTORY_JSON: &str = r#"{"version":1,"rows":[{"review_run_id":"01M1WNERA0000000000000000000000","repository":{"owner":"owner","repo":"r"},"pull_request":7,"head_sha":"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222","review_generation":1,"completed_at":"2026-09-06T20:45:23.216243359Z","result_json":"{\"review\":{\"findings\":[],\"summary\":\"Clean change; no findings.\",\"verdict\":\"pass\"},\"schema_version\":1,\"status\":\"success\"}"}]}"#;
+
 fn copy_review_sidecars(dest: &Path) {
-    let src = fixtures_n_era();
-    for name in [
-        "review_queue.json",
-        "review_state.json",
-        "review_history.json",
+    for (name, body) in [
+        ("review_queue.json", REVIEW_QUEUE_JSON),
+        ("review_state.json", REVIEW_STATE_JSON),
+        ("review_history.json", REVIEW_HISTORY_JSON),
     ] {
-        fs::copy(src.join(name), dest.join(name)).unwrap_or_else(|e| {
-            panic!("copy {name}: {e}");
+        fs::write(dest.join(name), body).unwrap_or_else(|e| {
+            panic!("write {name}: {e}");
         });
     }
     fs::write(

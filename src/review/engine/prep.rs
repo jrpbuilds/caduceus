@@ -25,12 +25,10 @@ pub const MAX_RAW_CHANGED_FILES: usize = 1000;
 /// Cumulative diff bytes per prep; files beyond are skipped unloaded.
 pub const MAX_TOTAL_DIFF_BYTES: usize = 64 * 1024 * 1024;
 /// Snapshot version of `PrepBundle`: a bundle must replay
-/// identically without a live mirror or GitHub. v2:
-/// `SkippedFile.bytes` is `Option<usize>` (unknown size is
-/// `None`, never a misstating 0); v1 numeric bytes still
-/// decode as `Some(n)`. The worker envelope boundary rejects
-/// any other version.
-pub const PREP_BUNDLE_SCHEMA_VERSION: u32 = 2;
+/// identically without a live mirror or GitHub. `SkippedFile.bytes`
+/// is `Option<usize>` (unknown size is `None`, never a misstating
+/// 0). The worker envelope boundary rejects any other version.
+pub const PREP_BUNDLE_SCHEMA_VERSION: u32 = 1;
 /// Byte cap for the rendered skip manifest, which rides in
 /// every prompt round and must not blow the prompt budget.
 pub const MAX_SKIP_MANIFEST_BYTES: usize = 8 * 1024;

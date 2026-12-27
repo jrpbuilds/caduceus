@@ -37,7 +37,7 @@ use crate::review::{
     parse_review_result, parse_review_result_any, transition, CheckConclusion, CheckEffect,
     CheckEvent, CheckFields, CheckLaneErrorClass, CheckOutcome, ConclusionMap, Finding, FindingV3,
     RepositoryId, Review, ReviewState, ReviewV3, RunMetaV3, REVIEW_SCHEMA_VERSION,
-    REVIEW_SCHEMA_VERSION_V2, REVIEW_SCHEMA_VERSION_V3,
+    REVIEW_SCHEMA_VERSION_V3,
 };
 use crate::state::review::ReviewStore;
 
@@ -2149,9 +2149,7 @@ fn build_seed_from_history(
     };
     if matches!(
         peek_schema_version(&row.result_json),
-        Some(REVIEW_SCHEMA_VERSION)
-            | Some(REVIEW_SCHEMA_VERSION_V2)
-            | Some(REVIEW_SCHEMA_VERSION_V3)
+        Some(REVIEW_SCHEMA_VERSION) | Some(REVIEW_SCHEMA_VERSION_V3)
     ) {
         let parsed = parse_review_result_any(&row.result_json)?;
         return Ok(Some(match &parsed.review {

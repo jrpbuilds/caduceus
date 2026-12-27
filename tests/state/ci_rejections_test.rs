@@ -115,7 +115,7 @@ fn sqlite_keyed_read_isolates_prs() {
 }
 
 #[test]
-fn v9_store_migrates_to_schema_10_with_table() {
+fn v1_store_open_creates_ci_rejections_table() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("state.db");
     {
@@ -123,7 +123,7 @@ fn v9_store_migrates_to_schema_10_with_table() {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              CREATE TABLE schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);
-             INSERT INTO schema_version (version, migrated_at) VALUES (9, '2026-01-01T00:00:00Z');
+             INSERT INTO schema_version (version, migrated_at) VALUES (1, '2026-01-01T00:00:00Z');
              CREATE TABLE review_queue_entries (
                 review_key TEXT PRIMARY KEY, owner TEXT NOT NULL, repo TEXT NOT NULL,
                 pull_request INTEGER NOT NULL, head_sha TEXT NOT NULL, base_sha TEXT NOT NULL,
@@ -150,9 +150,9 @@ fn v9_store_migrates_to_schema_10_with_table() {
                 result_json TEXT NOT NULL
              );",
         )
-        .expect("seed v9");
+        .expect("seed v1 store");
     }
-    let _ = open(&db_path).expect("open migrates");
+    let _ = open(&db_path).expect("open applies missing tables idempotently");
     let conn = Connection::open(&db_path).expect("reopen");
     let version: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))

@@ -211,7 +211,7 @@ struct CapSpec {
 impl CapSpec {
     fn base(run_id: &str) -> Self {
         Self {
-            version: 10,
+            version: u64::from(CAPTURE_SCHEMA_VERSION),
             run_id: run_id.to_string(),
             review_run_id: format!("{run_id}-claim"),
             degraded: false,
@@ -390,10 +390,10 @@ fn select_pairs(
             .get("capture_schema_version")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if version < 8 {
+        if version != u64::from(CAPTURE_SCHEMA_VERSION) {
             excluded.push(Exclusion {
                 run_id,
-                reason: "schema<8".to_string(),
+                reason: "schema!=current".to_string(),
             });
             continue;
         }
@@ -734,13 +734,13 @@ fn findings_of(capture: &CaptureRecord) -> Vec<FindingId> {
 }
 
 /// Typed capture parse at the metrics boundary (box 2):
-/// schema-version gated (8..=current), then strict typed
-/// parse. The selector path deliberately stays on
+/// schema-version gated (exact current version), then strict
+/// typed parse. The selector path deliberately stays on
 /// schema-gated `Value` (file ingestion); metrics consume
 /// only typed records.
 fn parse_capture_typed(v: &Value) -> Option<CaptureRecord> {
     let version = v.get("capture_schema_version").and_then(Value::as_u64)?;
-    if !(8..=u64::from(CAPTURE_SCHEMA_VERSION)).contains(&version) {
+    if version != u64::from(CAPTURE_SCHEMA_VERSION) {
         return None;
     }
     Some(
@@ -1438,7 +1438,7 @@ fn cap_with(run_id: &str, claim: &str, bucket_wall: u64, finished: &str) -> Valu
 
 fn prep_fixture(head: &str) -> Value {
     json!({
-        "schema_version": 2,
+        "schema_version": 1,
         "target": {"head_sha": head},
         "changed_files": [{"path": "src/a.rs", "diff": "@@ -1 +1 @@\n+x\n"}],
     })
@@ -1452,7 +1452,7 @@ fn selector_filters_dedupe_and_mirror() {
     history.insert("c-early".to_string(), hist(3, "head-dupe"));
     history.insert("c-late".to_string(), hist(3, "head-dupe"));
     let mut old = CapSpec::base("r-old");
-    old.version = 7;
+    old.version = 0;
     let mut no_claim = CapSpec::base("r-noclaim");
     no_claim.review_run_id = String::new();
     let captures = vec![
@@ -1474,7 +1474,7 @@ fn selector_filters_dedupe_and_mirror() {
         "2026-12-19T10:00:00Z",
     );
     let reasons: Vec<&str> = report.excluded.iter().map(|e| e.reason.as_str()).collect();
-    assert!(reasons.contains(&"schema<8"), "{reasons:?}");
+    assert!(reasons.contains(&"schema!=current"), "{reasons:?}");
     assert!(reasons.contains(&"no-review-run-id"), "{reasons:?}");
     assert!(reasons.contains(&"no-history"), "{reasons:?}");
     assert!(reasons.contains(&"mirror-unavailable"), "{reasons:?}");

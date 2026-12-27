@@ -121,23 +121,23 @@ pub const MAX_RUN_ID_BYTES: usize = 64;
 /// `ReviewState.last_publish_error` — bounded logging surface;
 /// generous to never reject daemon-authored state.
 pub const MAX_PUBLISH_ERROR_BYTES: usize = 4096;
-/// v2 `FindingV2.id` — daemon fingerprint budget.
+/// `FindingV3.id` — daemon fingerprint budget.
 pub const MAX_FINDING_ID_BYTES: usize = 64;
-/// v2 `FindingV2.source_finder` — finder lane name budget.
+/// `FindingV3.source_finder` — finder lane name budget.
 pub const MAX_SOURCE_FINDER_BYTES: usize = 64;
-/// v2 `FindingV2.symbol` — symbol name budget.
+/// `FindingV3.symbol` — symbol name budget.
 pub const MAX_SYMBOL_BYTES: usize = 256;
-/// v2 evidence citations per finding.
+/// Evidence citations per finding.
 pub const MAX_EVIDENCE_ITEMS: usize = 4;
-/// v2 `Evidence.snippet` — daemon-served excerpt budget.
+/// `Evidence.snippet` — daemon-served excerpt budget.
 pub const MAX_EVIDENCE_SNIPPET_BYTES: usize = 2048;
-/// v2 `Repro.detail` — reproduction instructions budget.
+/// `Repro.detail` — reproduction instructions budget.
 pub const MAX_REPRO_DETAIL_BYTES: usize = 4096;
-/// v2 `VerifierOutcome.rationale` — verifier explanation budget.
+/// `VerifierOutcomeV3.rationale` — verifier explanation budget.
 pub const MAX_RATIONALE_BYTES: usize = 2048;
-/// v2 `RunMeta.engine_version` — engine identifier budget.
+/// `RunMetaV3.engine_version` — engine identifier budget.
 pub const MAX_ENGINE_VERSION_BYTES: usize = 64;
-/// v2 `RunMeta` model names — provider model identifier budget.
+/// `RunMetaV3` model names — provider model identifier budget.
 pub const MAX_MODEL_NAME_BYTES: usize = 128;
 /// v3 `RunMetaV3.lane_failures` — entries per run. Lane/cap tuple
 /// single-sourced here: lane count 3, merged cap 100,
@@ -544,14 +544,9 @@ pub fn parse_review_result(json: &str) -> CaduceusResult<ReviewResult> {
     Ok(result)
 }
 
-/// Schema version of the v2 review document. Additive
-/// alongside v1; [`parse_review_result_any`] bridges.
-pub const REVIEW_SCHEMA_VERSION_V2: u32 = 2;
-
 /// Schema version of the v3 review document: one
 /// bump-or-additive step carrying the verifier-era wire fields.
-/// v2 types stay frozen forever — never edited in place;
-/// [`parse_review_result_any`] migrates v1/v2 blobs forward in
+/// [`parse_review_result_any`] migrates v1 blobs forward in
 /// memory and history blobs are never rewritten.
 pub const REVIEW_SCHEMA_VERSION_V3: u32 = 3;
 
@@ -627,22 +622,11 @@ pub struct Repro {
     pub detail: String,
 }
 
-/// Per-finding verifier outcome.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "snake_case")]
-pub struct VerifierOutcome {
-    pub verdict: Verification,
-    /// 0..=100.
-    pub confidence: u8,
-    pub rationale: String,
-}
-
 /// Per-finding verifier outcome (v3). `category_agrees` is
 /// **required** — `bool` has no neutral value, so a missing field
 /// rejects instead of silently reading as agreement or mismatch.
-/// Migration from v2 sets it `true` (the challenge did not exist
-/// when those rows were persisted).
+/// V1 migration never fabricates a verifier outcome, so migrated
+/// findings carry `verifier: None`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(rename_all = "snake_case")]
@@ -654,41 +638,7 @@ pub struct VerifierOutcomeV3 {
     pub category_agrees: bool,
 }
 
-/// One v2 finding. `id` is a daemon-computed fingerprint (see
-/// [`finding_fingerprint`]); `confidence` is post-gate (0..=100);
-/// `legacy` marks in-memory migrations from v1 blobs and is
-/// the only field with a serde default.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "snake_case")]
-pub struct FindingV2 {
-    pub id: String,
-    pub severity: Severity,
-    pub category: Category,
-    /// Post-gate confidence, 0..=100.
-    pub confidence: u8,
-    pub title: String,
-    pub body: String,
-    /// Repo-relative file path, when the finding is positional.
-    pub path: Option<String>,
-    /// 1-based line within `path`, when positional.
-    pub line: Option<u32>,
-    /// Inclusive end of the cited span; requires `line`.
-    pub line_end: Option<u32>,
-    /// Symbol the finding attaches to, when known.
-    pub symbol: Option<String>,
-    pub evidence: Vec<Evidence>,
-    pub repro: Option<Repro>,
-    pub remediation: Option<String>,
-    /// Finder lane that produced the finding (e.g. `core`).
-    pub source_finder: String,
-    pub verifier: Option<VerifierOutcome>,
-    #[serde(default)]
-    pub legacy: bool,
-}
-
-/// One v3 finding: the frozen v2 field set plus the verifier-era
-/// wire fields. `finder_confidence` is the pre-gate raw confidence
+/// One v3 finding. `finder_confidence` is the pre-gate raw confidence
 /// (`None` on migrated rows — never backfilled from the post-gate
 /// `confidence`); `proposed_severity` is `None` when unchanged
 /// from `severity`; `gate` is the gate stratum (`None` =
@@ -758,7 +708,7 @@ pub struct TokenUsage {
     /// basis under the fairness rule. Decision: the
     /// field is KEPT for that divergence signal and pinned
     /// unread by every judging/pricing path; removal was
-    /// rejected because pre-v13 captures carrying the key must
+    /// rejected because captures carrying the key must
     /// keep deserialising under `deny_unknown_fields`.
     #[serde(default)]
     pub reported_charged_micro_usd: Option<u64>,
@@ -781,7 +731,7 @@ pub struct TokenUsage {
     /// (distinct ids after accumulation). The finder loop
     /// re-stamps it from the consumed response so non-wire
     /// clients (worker/fake) record the same figure. `0` on
-    /// manually constructed rows and pre-v13 payloads. The six
+    /// manually constructed rows and earlier payloads. The six
     /// T5 fields below all skip serialisation at their default
     /// so the v3 review-result wire shape is unchanged for
     /// older readers (defaults restore them on read).
@@ -812,7 +762,7 @@ pub struct TokenUsage {
     /// served-size proxy (content/tool-call bytes, plus any
     /// preserved extra fields), not token counts. `None`
     /// outside the tool loop (verifier/synth/single-pass) and
-    /// on pre-v13 payloads.
+    /// on earlier payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_prime_bytes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -955,24 +905,6 @@ pub fn legs_incomplete_reason(usage: &TokenUsage) -> Option<LegsIncompleteReason
     }
 }
 
-/// Run provenance: engine/models that ran, provider-reported
-/// usage, wall-clock span, and migration provenance for documents
-/// produced by [`migrate_v1_to_v2`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "snake_case")]
-pub struct RunMeta {
-    pub engine_version: String,
-    pub finder_model: Option<String>,
-    pub verifier_model: Option<String>,
-    pub synth_model: Option<String>,
-    pub usage: Option<TokenUsage>,
-    pub tool_calls: u32,
-    pub started_at: Option<DateTime<Utc>>,
-    pub finished_at: Option<DateTime<Utc>>,
-    pub migrated_from_schema_version: Option<u32>,
-}
-
 /// One isolated lane failure (v3): bounded lane id, a short
 /// failure-class discriminant (writers emit only
 /// `terminal`/`infrastructure`/`worker`; the validator accepts
@@ -987,9 +919,9 @@ pub struct LaneFailureRecord {
     pub message: String,
 }
 
-/// Run provenance (v3): the frozen v2 fields plus rubric/gate
-/// provenance, lane failures, the machine-readable degraded
-/// reason, and per-field usage denominators. The four usage
+/// Run provenance (v3): rubric/gate provenance, lane failures,
+/// the machine-readable degraded reason, and per-field usage
+/// denominators. The four usage
 /// counts share one unit — `complete()` responses received:
 /// `usage_calls_total` counts every response (including the
 /// blind, usage-less ones); each `usage_*_n` counts the subset
@@ -1118,29 +1050,6 @@ pub struct RunMetaV3 {
     pub synth_tool_calls: Option<u64>,
 }
 
-/// v2 review payload. `verdict` is the wire copy of
-/// [`derive_verdict`]; the validator rejects any document where
-/// the two disagree.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "snake_case")]
-pub struct ReviewV2 {
-    pub verdict: Verdict,
-    pub summary: String,
-    pub findings: Vec<FindingV2>,
-}
-
-/// Per-run v2 result document.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "snake_case")]
-pub struct ReviewResultV2 {
-    pub schema_version: u32,
-    pub status: ExecutionStatus,
-    pub review: Option<ReviewV2>,
-    pub meta: RunMeta,
-}
-
 /// v3 review payload. `verdict` stays the wire copy of
 /// [`derive_verdict_v3`]; the validator rejects disagreement.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1164,21 +1073,10 @@ pub struct ReviewResultV3 {
     pub meta: RunMetaV3,
 }
 
-/// Derive the publication verdict from v2 findings: `Fail` iff
-/// any finding is blocking. Pure severity rule — confidence,
-/// verifier outcomes, and legacy provenance never participate;
-/// gates upstream decide which findings persist at all.
-pub fn derive_verdict(findings: &[FindingV2]) -> Verdict {
-    if findings.iter().any(|f| f.severity == Severity::Blocking) {
-        Verdict::Fail
-    } else {
-        Verdict::Pass
-    }
-}
-
-/// v3 twin of [`derive_verdict`]: identical pure-severity rule
-/// over v3 findings. The v2 function stays frozen for the v2
-/// validator and migration path.
+/// Derive the publication verdict from v3 findings: pure
+/// severity rule — confidence, verifier outcomes, and legacy
+/// provenance never participate; gates upstream decide which
+/// findings persist at all.
 pub fn derive_verdict_v3(findings: &[FindingV3]) -> Verdict {
     if findings.iter().any(|f| f.severity == Severity::Blocking) {
         Verdict::Fail
@@ -1293,13 +1191,15 @@ pub fn finding_fingerprint(
     format!("f_{}", &hex[..32])
 }
 
-/// Migrate a v1 result to v2 in memory: category `Other`,
-/// confidence 70, `legacy: true`, `source_finder` `legacy-v1`,
-/// fingerprint ids over the title, no verifier/evidence/repro.
-/// Nothing is written back; history blobs stay v1.
-pub fn migrate_v1_to_v2(v1: ReviewResult) -> ReviewResultV2 {
+/// Migrate a v1 result straight to canonical v3 in memory:
+/// category `Other`, confidence 70, `legacy: true`,
+/// `source_finder` `legacy-v1`, fingerprint ids over the title,
+/// no verifier/evidence/repro, and
+/// `migrated_from_schema_version` `Some(1)` (the original blob
+/// version). Nothing is written back; history blobs stay v1.
+pub fn migrate_v1_to_v3(v1: ReviewResult) -> ReviewResultV3 {
     let review = v1.review.map(|review| {
-        let findings: Vec<FindingV2> = review
+        let findings: Vec<FindingV3> = review
             .findings
             .into_iter()
             .map(|finding| {
@@ -1310,7 +1210,7 @@ pub fn migrate_v1_to_v2(v1: ReviewResult) -> ReviewResultV2 {
                     None,
                     &finding.title,
                 );
-                FindingV2 {
+                FindingV3 {
                     id,
                     severity: finding.severity,
                     category: Category::Other,
@@ -1327,21 +1227,24 @@ pub fn migrate_v1_to_v2(v1: ReviewResult) -> ReviewResultV2 {
                     source_finder: "legacy-v1".to_string(),
                     verifier: None,
                     legacy: true,
+                    finder_confidence: None,
+                    proposed_severity: None,
+                    gate: None,
                 }
             })
             .collect();
-        let verdict = derive_verdict(&findings);
-        ReviewV2 {
+        let verdict = derive_verdict_v3(&findings);
+        ReviewV3 {
             verdict,
             summary: review.summary,
             findings,
         }
     });
-    ReviewResultV2 {
-        schema_version: REVIEW_SCHEMA_VERSION_V2,
+    ReviewResultV3 {
+        schema_version: REVIEW_SCHEMA_VERSION_V3,
         status: v1.status,
         review,
-        meta: RunMeta {
+        meta: RunMetaV3 {
             engine_version: "legacy-v1-migration".to_string(),
             finder_model: None,
             verifier_model: None,
@@ -1351,72 +1254,6 @@ pub fn migrate_v1_to_v2(v1: ReviewResult) -> ReviewResultV2 {
             started_at: None,
             finished_at: None,
             migrated_from_schema_version: Some(REVIEW_SCHEMA_VERSION),
-        },
-    }
-}
-
-/// Migrate a validated v2 result to v3 in memory. Every
-/// pre-existing field is preserved verbatim; persisted verifier
-/// outcomes gain `category_agrees: true` (the challenge did not
-/// exist when those rows were written — `false` would fabricate
-/// a mismatch that never occurred). New wire fields take their
-/// defaults (`None`/`false`/`[]`/`0`) and
-/// `migrated_from_schema_version` is preserved untouched, so a
-/// v1-origin blob chained through here still reads `Some(1)`.
-/// `finder_confidence` is deliberately NOT backfilled from the
-/// post-gate `confidence`.
-pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
-    let review = v2.review.map(|review| {
-        let findings: Vec<FindingV3> = review
-            .findings
-            .into_iter()
-            .map(|finding| FindingV3 {
-                id: finding.id,
-                severity: finding.severity,
-                category: finding.category,
-                confidence: finding.confidence,
-                title: finding.title,
-                body: finding.body,
-                path: finding.path,
-                line: finding.line,
-                line_end: finding.line_end,
-                symbol: finding.symbol,
-                evidence: finding.evidence,
-                repro: finding.repro,
-                remediation: finding.remediation,
-                source_finder: finding.source_finder,
-                verifier: finding.verifier.map(|verifier| VerifierOutcomeV3 {
-                    verdict: verifier.verdict,
-                    confidence: verifier.confidence,
-                    rationale: verifier.rationale,
-                    category_agrees: true,
-                }),
-                legacy: finding.legacy,
-                finder_confidence: None,
-                proposed_severity: None,
-                gate: None,
-            })
-            .collect();
-        ReviewV3 {
-            verdict: review.verdict,
-            summary: review.summary,
-            findings,
-        }
-    });
-    ReviewResultV3 {
-        schema_version: REVIEW_SCHEMA_VERSION_V3,
-        status: v2.status,
-        review,
-        meta: RunMetaV3 {
-            engine_version: v2.meta.engine_version,
-            finder_model: v2.meta.finder_model,
-            verifier_model: v2.meta.verifier_model,
-            synth_model: v2.meta.synth_model,
-            usage: v2.meta.usage,
-            tool_calls: v2.meta.tool_calls,
-            started_at: v2.meta.started_at,
-            finished_at: v2.meta.finished_at,
-            migrated_from_schema_version: v2.meta.migrated_from_schema_version,
             rubric_version: None,
             gate_ran: false,
             lane_failures: Vec::new(),
@@ -1451,19 +1288,6 @@ pub fn migrate_v2_to_v3(v2: ReviewResultV2) -> ReviewResultV3 {
     }
 }
 
-/// Migrate a v1 result straight to canonical v3 by chaining the
-/// frozen v1→v2 step and [`migrate_v2_to_v3`]; the
-/// `migrated_from_schema_version` stays `Some(1)` (the original
-/// blob version), never overwritten to `Some(2)`.
-pub fn migrate_v1_to_v3(v1: ReviewResult) -> ReviewResultV3 {
-    migrate_v2_to_v3(migrate_v1_to_v2(v1))
-}
-
-/// Full validation for a v2 result: schema version, meta caps and
-/// timestamp ordering, the status↔review presence rule, verdict
-/// consistency against [`derive_verdict`], per-finding caps, and
-/// evidence/repro/verifier shape. Called by
-/// [`parse_review_result_any`].
 /// Canonical finding-id shape: `f_` plus the first 32 lowercase
 /// hex chars of the SHA-256 fingerprint (see
 /// [`finding_fingerprint`]).
@@ -1477,207 +1301,12 @@ fn valid_finding_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub fn validate_review_result_v2(result: &ReviewResultV2) -> CaduceusResult<()> {
-    if result.schema_version != REVIEW_SCHEMA_VERSION_V2 {
-        return Err(CaduceusError::Config(format!(
-            "review result v2: schema_version must be {REVIEW_SCHEMA_VERSION_V2} (got {})",
-            result.schema_version
-        )));
-    }
-    required_string(
-        "review result v2",
-        "meta.engine_version",
-        &result.meta.engine_version,
-        MAX_ENGINE_VERSION_BYTES,
-    )?;
-    optional_string(
-        "review result v2",
-        "meta.finder_model",
-        &result.meta.finder_model,
-        MAX_MODEL_NAME_BYTES,
-    )?;
-    optional_string(
-        "review result v2",
-        "meta.verifier_model",
-        &result.meta.verifier_model,
-        MAX_MODEL_NAME_BYTES,
-    )?;
-    optional_string(
-        "review result v2",
-        "meta.synth_model",
-        &result.meta.synth_model,
-        MAX_MODEL_NAME_BYTES,
-    )?;
-    if let (Some(started), Some(finished)) = (result.meta.started_at, result.meta.finished_at) {
-        if finished < started {
-            return Err(CaduceusError::Config(
-                "review result v2: meta.finished_at precedes meta.started_at".to_string(),
-            ));
-        }
-    }
-    match (result.status, &result.review) {
-        (ExecutionStatus::Success, None) => {
-            return Err(CaduceusError::Config(
-                "review result v2: review must be present when status is success".to_string(),
-            ));
-        }
-        (ExecutionStatus::Failure, Some(_)) => {
-            return Err(CaduceusError::Config(
-                "review result v2: review must be absent when status is failure".to_string(),
-            ));
-        }
-        _ => {}
-    }
-    let Some(review) = &result.review else {
-        return Ok(());
-    };
-    required_string(
-        "review result v2",
-        "summary",
-        &review.summary,
-        MAX_REVIEW_SUMMARY_BYTES,
-    )?;
-    if review.findings.len() > MAX_FINDINGS {
-        return Err(CaduceusError::Config(format!(
-            "review result v2: findings exceed limit of {MAX_FINDINGS} entries (got {})",
-            review.findings.len()
-        )));
-    }
-    for (idx, finding) in review.findings.iter().enumerate() {
-        let scope = format!("review result v2: finding[{idx}]");
-        required_string(&scope, "id", &finding.id, MAX_FINDING_ID_BYTES)?;
-        if !valid_finding_id(&finding.id) {
-            return Err(CaduceusError::Config(format!(
-                "{scope}: id must be f_ plus 32 lowercase hex chars (got {:?})",
-                finding.id
-            )));
-        }
-        required_string(&scope, "title", &finding.title, MAX_FINDING_TITLE_BYTES)?;
-        required_string(&scope, "body", &finding.body, MAX_FINDING_BODY_BYTES)?;
-        if finding.confidence > 100 {
-            return Err(CaduceusError::Config(format!(
-                "{scope}: confidence must be <= 100 (got {})",
-                finding.confidence
-            )));
-        }
-        optional_string(&scope, "path", &finding.path, MAX_FINDING_PATH_BYTES)?;
-        if let Some(path) = &finding.path {
-            if let Some(reason) = path_rejection_reason(path) {
-                return Err(CaduceusError::Config(format!("{scope}: {reason}")));
-            }
-        }
-        if finding.line == Some(0) {
-            return Err(CaduceusError::Config(format!(
-                "{scope}: line must be 1-based (got 0)"
-            )));
-        }
-        if finding.line.is_some() && finding.path.is_none() {
-            return Err(CaduceusError::Config(format!(
-                "{scope}: line requires a path"
-            )));
-        }
-        if let Some(line_end) = finding.line_end {
-            let Some(line) = finding.line else {
-                return Err(CaduceusError::Config(format!(
-                    "{scope}: line_end requires a line"
-                )));
-            };
-            if line_end < line {
-                return Err(CaduceusError::Config(format!(
-                    "{scope}: line_end ({line_end}) must be >= line ({line})"
-                )));
-            }
-        }
-        optional_string(&scope, "symbol", &finding.symbol, MAX_SYMBOL_BYTES)?;
-        if finding.evidence.len() > MAX_EVIDENCE_ITEMS {
-            return Err(CaduceusError::Config(format!(
-                "{scope}: evidence exceeds limit of {MAX_EVIDENCE_ITEMS} entries (got {})",
-                finding.evidence.len()
-            )));
-        }
-        for (ev_idx, evidence) in finding.evidence.iter().enumerate() {
-            let ev_scope = format!("{scope}: evidence[{ev_idx}]");
-            required_string(&ev_scope, "path", &evidence.path, MAX_FINDING_PATH_BYTES)?;
-            if let Some(reason) = path_rejection_reason(&evidence.path) {
-                return Err(CaduceusError::Config(format!("{ev_scope}: {reason}")));
-            }
-            if evidence.line_start == 0 || evidence.line_end < evidence.line_start {
-                return Err(CaduceusError::Config(format!(
-                    "{ev_scope}: line span must satisfy 1 <= line_start <= line_end (got {}..={})",
-                    evidence.line_start, evidence.line_end
-                )));
-            }
-            required_string(
-                &ev_scope,
-                "snippet",
-                &evidence.snippet,
-                MAX_EVIDENCE_SNIPPET_BYTES,
-            )?;
-        }
-        if let Some(repro) = &finding.repro {
-            if repro.detail.len() > MAX_REPRO_DETAIL_BYTES {
-                return Err(CaduceusError::Config(format!(
-                    "{scope}: repro.detail exceeds limit of {MAX_REPRO_DETAIL_BYTES} bytes (got {})",
-                    repro.detail.len()
-                )));
-            }
-            if repro.kind != ReproKind::None && repro.detail.is_empty() {
-                return Err(CaduceusError::Config(format!(
-                    "{scope}: repro.detail must not be empty unless kind is none"
-                )));
-            }
-        }
-        optional_string(
-            &scope,
-            "remediation",
-            &finding.remediation,
-            MAX_FINDING_REMEDIATION_BYTES,
-        )?;
-        required_string(
-            &scope,
-            "source_finder",
-            &finding.source_finder,
-            MAX_SOURCE_FINDER_BYTES,
-        )?;
-        if let Some(verifier) = &finding.verifier {
-            if verifier.confidence > 100 {
-                return Err(CaduceusError::Config(format!(
-                    "{scope}: verifier confidence must be <= 100 (got {})",
-                    verifier.confidence
-                )));
-            }
-            required_string(
-                &scope,
-                "verifier.rationale",
-                &verifier.rationale,
-                MAX_RATIONALE_BYTES,
-            )?;
-        }
-    }
-    // Verdict consistency, checked after per-finding validity so
-    // the first reported failure is the most specific (mirrors v1).
-    match (review.verdict, derive_verdict(&review.findings)) {
-        (Verdict::Fail, Verdict::Pass) => {
-            return Err(CaduceusError::Config(
-                "review result v2: verdict fail requires at least one blocking finding".to_string(),
-            ));
-        }
-        (Verdict::Pass, Verdict::Fail) => {
-            return Err(CaduceusError::Config(
-                "review result v2: verdict pass must not carry blocking findings".to_string(),
-            ));
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Full validation for a v3 result: the v2 rule set (schema
-/// version, meta caps, timestamp ordering, status↔review
-/// presence, verdict consistency against [`derive_verdict_v3`],
-/// per-finding/evidence/repro/verifier caps) plus the v3 wire
-/// rules — rubric version shape, per-field usage denominators,
-/// lane-failure caps, and gate-stratum coherence (only when
+/// Full validation for a v3 result: schema version, meta caps,
+/// timestamp ordering, status↔review presence, verdict
+/// consistency against [`derive_verdict_v3`],
+/// per-finding/evidence/repro/verifier caps, rubric version
+/// shape, per-field usage denominators, lane-failure caps, and
+/// gate-stratum coherence (only when
 /// `gate` is `Some`; `None` is the migrated/pre-gate tolerance).
 pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> {
     if result.schema_version != REVIEW_SCHEMA_VERSION_V3 {
@@ -1763,7 +1392,7 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
     // the aggregation invariant: usage_calls_total may still
     // be > 0 on a blind gateway — only the three *_n must be
     // zero). The converse (usage Some ⇒ total > 0) is
-    // deliberately NOT enforced: migrated v2 rows carry usage
+    // deliberately NOT enforced: migrated v1 rows carry usage
     // with all counts zero and no field distinguishes them
     // from a forged native row, so enforcing it would corrupt
     // migrated history at load. The native writer invariant
@@ -2010,7 +1639,7 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
         }
     }
     // Verdict consistency, checked after per-finding validity so
-    // the first reported failure is the most specific (mirrors v2).
+    // the first reported failure is the most specific (mirrors v1).
     match (review.verdict, derive_verdict_v3(&review.findings)) {
         (Verdict::Fail, Verdict::Pass) => {
             return Err(CaduceusError::Config(
@@ -2027,13 +1656,13 @@ pub fn validate_review_result_v3(result: &ReviewResultV3) -> CaduceusResult<()> 
     Ok(())
 }
 
-/// Parse a v1, v2, or v3 review document into the canonical v3
-/// shape. v1/v2 documents are validated under their frozen
-/// contracts first, then migrated in memory (see
-/// [`migrate_v1_to_v3`] / [`migrate_v2_to_v3`]); other versions
-/// are rejected with [`REVIEW_SCHEMA_VERSION_V3`] as the
-/// supported version, and a document without an integer
-/// `schema_version` is a config error.
+/// Parse a v1 or v3 review document into the canonical v3
+/// shape. v1 documents are validated under the v1 contract
+/// first, then migrated in memory (see [`migrate_v1_to_v3`]);
+/// other versions (including v2) are rejected with
+/// [`REVIEW_SCHEMA_VERSION_V3`] as the supported version, and a
+/// document without an integer `schema_version` is a config
+/// error.
 pub fn parse_review_result_any(json: &str) -> CaduceusResult<ReviewResultV3> {
     let peek: serde_json::Value = serde_json::from_str(json).map_err(|err| {
         CaduceusError::Config(format!("review result: malformed document: {err}"))
@@ -2050,13 +1679,6 @@ pub fn parse_review_result_any(json: &str) -> CaduceusResult<ReviewResultV3> {
         v if v == u64::from(REVIEW_SCHEMA_VERSION) => {
             let v1 = parse_review_result(json)?;
             Ok(migrate_v1_to_v3(v1))
-        }
-        v if v == u64::from(REVIEW_SCHEMA_VERSION_V2) => {
-            let result: ReviewResultV2 = serde_json::from_str(json).map_err(|err| {
-                CaduceusError::Config(format!("review result v2: malformed document: {err}"))
-            })?;
-            validate_review_result_v2(&result)?;
-            Ok(migrate_v2_to_v3(result))
         }
         v if v == u64::from(REVIEW_SCHEMA_VERSION_V3) => {
             let result: ReviewResultV3 = serde_json::from_str(json).map_err(|err| {

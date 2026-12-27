@@ -13,12 +13,8 @@ use super::matchers::{display_key, short_sha};
 use super::rows::{HistorySummary, ReviewRow};
 
 /// Schema version of the `review` JSON envelope emitted by
-/// `review list|show|reset|reprocess|remove --json`. Bumped to
-/// `review/1.1` when list folded status counts and mutation outcomes
-/// joined the envelope family; to `review/1.2` when every mutation
-/// payload gained the uniform `action` + `dry_run` wrapper
-/// (additive fields only).
-const REVIEW_CLI_SCHEMA_VERSION: &str = "review/1.2";
+/// `review list|show|reset|reprocess|remove --json`.
+const REVIEW_CLI_SCHEMA_VERSION: &str = "review/1.0";
 
 /// Human list renderer: aggregate phase counts (folded from the former
 /// `review status` header) above the table. Tab-separated in plain
@@ -278,7 +274,7 @@ fn verdict_color_for(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Uniform mutation envelope (`review/1.2`): merge
+/// Uniform mutation envelope (`review/1.0`): merge
 /// `action` + `dry_run` into the outcome object so every
 /// `reset` / `reprocess` / `remove` `--json` payload — dry-run
 /// or live — shares one keyable shape. Wrapper keys are

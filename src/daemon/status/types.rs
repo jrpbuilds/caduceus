@@ -118,7 +118,7 @@ pub struct LiveWorker {
 /// `processor_log_degraded`; `review_phases` surfaces
 /// zero-filled auto-review queue counts so status shows
 /// activity without a second subprocess.
-pub const STATUS_SCHEMA_VERSION: &str = "7.11.0";
+pub const STATUS_SCHEMA_VERSION: &str = "1.0.0";
 
 /// Staleness threshold for live workers. A heartbeat
 /// older than this is reported as `stale` rather than

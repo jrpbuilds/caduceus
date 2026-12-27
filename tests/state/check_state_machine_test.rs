@@ -2,8 +2,8 @@
 //!
 //! Pure FSM transitions (conclusion rows, retry budget, adopt
 //! recovery, orphan sweep), JSON serde-default persistence
-//! (envelope stays v1), SQLite v11→v12 conditional migration, and
-//! backend parity. Outcome derivation belongs to the wiring layer;
+//! (envelope stays v1), the SQLite v1 store shape, and backend
+//! parity. Outcome derivation belongs to the wiring layer;
 //! these pins take constructed outcomes as given.
 
 use caduceus::error::CaduceusError;
@@ -17,9 +17,7 @@ use caduceus::state::review::{
     parse_review_state_map, review_state_key, serialize_review_state_map, EnqueueReason,
     ReviewStateMap, ReviewStore,
 };
-use caduceus::store::{
-    assert_registry_wellformed, open, open_in, sqlite_migration_chain, SCHEMA_VERSION,
-};
+use caduceus::store::{open, open_in, SCHEMA_VERSION};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
@@ -1279,19 +1277,19 @@ fn sqlite_version(path: &Path) -> i64 {
 }
 
 #[test]
-fn sqlite_fresh_db_is_v13_with_columns() {
-    assert_eq!(SCHEMA_VERSION, 13);
-    let dir = temp_dir("fresh-v13");
+fn sqlite_fresh_db_is_v1_with_columns() {
+    assert_eq!(SCHEMA_VERSION, 1);
+    let dir = temp_dir("fresh-v1");
     let path = dir.join("state.db");
     let conn = open(&path).expect("open fresh db");
     drop(conn);
-    assert_eq!(sqlite_version(&path), 13);
+    assert_eq!(sqlite_version(&path), 1);
     assert_check_columns(&pragma_columns(&path, "review_state"));
 }
 
 #[test]
-fn sqlite_v11_row_migrates_with_defaults() {
-    let dir = temp_dir("v11-to-v12");
+fn legacy_v11_store_is_refused_without_mutation() {
+    let dir = temp_dir("v11-refused");
     let path = raw_db_at_version(&dir, 11);
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(V11_REVIEW_STATE_DDL).unwrap();
@@ -1303,70 +1301,30 @@ fn sqlite_v11_row_migrates_with_defaults() {
     .unwrap();
     drop(conn);
 
-    let conn = open(&path).expect("v11 store must migrate to current");
-    drop(conn);
-    assert_eq!(sqlite_version(&path), SCHEMA_VERSION);
+    let err = open(&path).expect_err("legacy v11 store must be refused");
+    match err {
+        CaduceusError::StoreVersionUnsupported {
+            found, supported, ..
+        } => {
+            assert_eq!(found, 11);
+            assert_eq!(supported, SCHEMA_VERSION);
+        }
+        other => panic!("expected StoreVersionUnsupported, got: {other:?}"),
+    }
+    assert_eq!(
+        sqlite_version(&path),
+        11,
+        "refusal must not stamp a version"
+    );
     let conn = Connection::open(&path).unwrap();
-    let (generation, check_state, attempt, run_id): (i64, String, i64, Option<i64>) = conn
+    let generation: i64 = conn
         .query_row(
-            "SELECT review_generation, check_state, check_attempt_count, check_run_id
-             FROM review_state WHERE pull_request = 42",
+            "SELECT review_generation FROM review_state WHERE pull_request = 42",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| r.get(0),
         )
-        .expect("row survives migration");
-    assert_eq!(generation, 3, "pre-existing columns preserved");
-    assert_eq!(check_state, "never_started");
-    assert_eq!(attempt, 0);
-    assert_eq!(run_id, None);
-}
-
-#[test]
-fn sqlite_v7_store_chains_to_current() {
-    let dir = temp_dir("v7-to-current");
-    let path = raw_db_at_version(&dir, 7);
-    // v7-era shape: no review_state (lands at v8 via apply_schema).
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE queue_entries (issue_key TEXT PRIMARY KEY, phase TEXT NOT NULL);",
-    )
-    .unwrap();
-    drop(conn);
-
-    let conn = open(&path).expect("v7 store must chain to current");
-    drop(conn);
-    assert_eq!(sqlite_version(&path), SCHEMA_VERSION);
-    assert_check_columns(&pragma_columns(&path, "review_state"));
-}
-
-#[test]
-fn sqlite_partial_v12_columns_idempotent() {
-    let dir = temp_dir("partial-v12");
-    let path = raw_db_at_version(&dir, 11);
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE review_state (
-            owner TEXT NOT NULL, repo TEXT NOT NULL, pull_request INTEGER NOT NULL,
-            last_reviewed_head_sha TEXT, last_verdict TEXT, last_published_verdict TEXT,
-            last_reviewed_at TEXT, sticky_comment_id INTEGER, last_run_id TEXT,
-            review_generation INTEGER NOT NULL DEFAULT 1,
-            publication_state TEXT NOT NULL DEFAULT 'pending',
-            publication_attempt_count INTEGER NOT NULL DEFAULT 0,
-            next_publish_at TEXT, last_publish_error TEXT,
-            check_state TEXT NOT NULL DEFAULT 'never_started',
-            check_run_id INTEGER,
-            check_attempt_count INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (owner, repo, pull_request));",
-    )
-    .unwrap();
-    drop(conn);
-
-    let conn = open(&path).expect("partial pre-seed must migrate cleanly");
-    drop(conn);
-    let conn = open(&path).expect("second open is a no-op");
-    drop(conn);
-    assert_eq!(sqlite_version(&path), SCHEMA_VERSION);
-    assert_check_columns(&pragma_columns(&path, "review_state"));
+        .expect("row survives refusal untouched");
+    assert_eq!(generation, 3);
 }
 
 #[test]
@@ -1382,14 +1340,6 @@ fn sqlite_future_version_rejected_explicitly() {
         }
         other => panic!("expected StoreVersionUnsupported, got: {other:?}"),
     }
-}
-
-#[test]
-fn migration_chain_ends_at_v13() {
-    assert_registry_wellformed().expect("registry must stay well-formed");
-    let chain = sqlite_migration_chain();
-    let (from, to, _) = chain.last().expect("non-empty chain");
-    assert_eq!((*from, *to), (12, 13));
 }
 
 // Parity, hybrid shape, enqueue reset, keying, titles, import
@@ -1447,7 +1397,7 @@ fn hybrid_empty_sqlite_review_tables() {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO schema_version (version, migrated_at) VALUES (11, '2026-01-01T00:00:00Z')",
+            "INSERT INTO schema_version (version, migrated_at) VALUES (1, '2026-01-01T00:00:00Z')",
             [],
         )
         .unwrap();
@@ -1468,9 +1418,9 @@ fn hybrid_empty_sqlite_review_tables() {
     )
     .unwrap();
 
-    // Opening the SQLite DB (leases/tick path) migrates it to the
+    // Opening the SQLite DB (leases/tick path) opens it at the
     // current version even though review state is JSON-owned.
-    let conn = open_in(&dir).expect("open_in migrates hybrid db");
+    let conn = open_in(&dir).expect("open_in opens hybrid db");
     drop(conn);
     assert_eq!(sqlite_version(&db_path), SCHEMA_VERSION);
     let conn = Connection::open(&db_path).unwrap();

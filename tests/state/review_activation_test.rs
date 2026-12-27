@@ -1,17 +1,10 @@
-//! Review-era activation tests (AC2): the envelope bump
-//! is atomic with the review structures, earlier binaries are
-//! structurally locked out, and v8 == exactly the schema this change
-//! implements.
-//!
-//! The rejection contract cannot ship an actual earlier binary in a
-//! test, so it is pinned structurally: the same code path an earlier
-//! binary takes on legacy state (newer-version gate) is exercised
-//! with a further-future version (SQLite v99). An earlier binary
-//! has `SCHEMA_VERSION = 7`, so a current store hits exactly that
-//! branch. (The JSON queue backend and its version gate were
-//! deleted in P6-3b, #958.)
+//! Review-era schema pins at the clean-slate v1: a fresh store
+//! carries exactly the v1 tables (review-era tables included, no
+//! `checkpoints`, no issue-queue tables), and any other schema
+//! version — legacy pre-3.0 or future — is refused without
+//! mutation.
 
-use caduceus::store::{open, sqlite_migration_chain, SCHEMA_VERSION};
+use caduceus::store::{open, SCHEMA_VERSION};
 use rusqlite::Connection;
 use std::fs;
 use std::path::PathBuf;
@@ -29,76 +22,70 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// The real earlier v7-era DDL (v6 tables + `oci_runs`, no review
-/// tables) — the era shape `migration_framework_test`'s harness also
-/// encodes.
-const V7_ERA_DDL: &str = "
-CREATE TABLE queue_entries (issue_key TEXT PRIMARY KEY, phase TEXT NOT NULL, ticket_type TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_run_id TEXT, next_attempt_at TEXT, finalization TEXT, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, blocked_source TEXT, blocked_recovery_hint TEXT);
-CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE claims (claim_id TEXT PRIMARY KEY, issue_key TEXT NOT NULL, worker_pid INTEGER, token TEXT NOT NULL, claimed_at TEXT NOT NULL, expires_at TEXT NOT NULL);
-CREATE TABLE checkpoints (run_id TEXT NOT NULL, stage TEXT NOT NULL, checkpoint_data TEXT, created_at TEXT NOT NULL, operation_id TEXT, remote_marker TEXT, PRIMARY KEY (run_id, stage));
-CREATE TABLE circuit_state (scope TEXT NOT NULL, scope_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'closed', consecutive_failures INTEGER NOT NULL DEFAULT 0, last_failure_at INTEGER, opened_at INTEGER, last_probe_at INTEGER, PRIMARY KEY (scope, scope_id));
-CREATE TABLE leases (issue_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fencing_token INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('held', 'released', 'expired')));
-CREATE TABLE oci_runs (run_id TEXT PRIMARY KEY, container_id TEXT, state TEXT NOT NULL, engine TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, daemon_id TEXT NOT NULL, issue_id TEXT NOT NULL, worker_command_sha256 TEXT NOT NULL);
-";
+fn table_count(conn: &Connection, table: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
 
 #[test]
-fn pre_295_sqlite_v7_opens_and_migrates_to_v8() {
+fn legacy_v7_store_is_refused_without_mutation() {
     let dir = temp_dir("sqlite-v7");
     let db_path = dir.join("state.db");
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);
-             INSERT INTO schema_version (version, migrated_at) VALUES (7, '2026-01-01T00:00:00Z');",
+             INSERT INTO schema_version (version, migrated_at) VALUES (7, '2026-01-01T00:00:00Z');
+             CREATE TABLE queue_entries (issue_key TEXT PRIMARY KEY, phase TEXT NOT NULL);",
         )
         .unwrap();
-        conn.execute_batch(V7_ERA_DDL).unwrap();
         conn.execute(
-            "INSERT INTO queue_entries (issue_key, phase, ticket_type, attempts, queued_at, updated_at, generation)
-             VALUES ('owner/repo#1', 'queued', 'code', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)",
+            "INSERT INTO queue_entries (issue_key, phase) VALUES ('owner/repo#1', 'queued')",
             [],
         )
         .unwrap();
         drop(conn);
     }
 
-    // A plain `open` runs the full chain to the current version
-    // (v13): review tables created, issue tables dropped (P6-3b).
-    let conn = open(&db_path).expect("open v7 store");
-    drop(conn);
+    let err = open(&db_path).expect_err("legacy v7 store must be refused");
+    match err {
+        caduceus::error::CaduceusError::StoreVersionUnsupported {
+            backend,
+            found,
+            supported,
+            guidance,
+            ..
+        } => {
+            assert_eq!(backend, "sqlite");
+            assert_eq!(found, 7);
+            assert_eq!(supported, SCHEMA_VERSION);
+            assert!(
+                guidance.contains("fresh state directory"),
+                "guidance: {guidance}"
+            );
+        }
+        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
+    }
 
     let conn = Connection::open(&db_path).unwrap();
     let version: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(version, 7, "refusal must not stamp a new version");
+    assert_eq!(table_count(&conn, "queue_entries"), 1, "seed table intact");
     for table in ["review_queue_entries", "review_state", "review_history"] {
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                [table],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1, "review table {table} exists after migration");
+        assert_eq!(table_count(&conn, table), 0, "{table} must not appear");
     }
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='queue_entries'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 0, "issue queue tables dropped at v13 (P6-3b)");
     drop(conn);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn pre_295_binary_rejection_is_structural() {
-    // SQLite: a version-99 db hits the same gate an earlier binary
-    // (SCHEMA_VERSION = 7) would hit on a current db.
+fn future_version_is_refused_structurally() {
     let dir = temp_dir("sqlite-future");
     let db_path = dir.join("state.db");
     {
@@ -128,15 +115,11 @@ fn pre_295_binary_rejection_is_structural() {
 }
 
 #[test]
-fn v8_is_exactly_the_review_schema() {
-    // "v8 == implemented schema": a fresh current store contains
-    // exactly the earlier table set PLUS the review-era tables (and
-    // no other additions). (v9) only adds COLUMNS to
-    // review_queue_entries; (v10) adds `review_ci_rejections`;
-    // (v13, P6-3b) drops `queue_entries`/`claims`.
-    let dir = temp_dir("v8-exact");
+fn fresh_store_has_exactly_the_v1_schema() {
+    assert_eq!(SCHEMA_VERSION, 1);
+    let dir = temp_dir("v1-exact");
     let db_path = dir.join("state.db");
-    let conn = open(&db_path).expect("open fresh review-schema store");
+    let conn = open(&db_path).expect("open fresh v1 store");
     drop(conn);
 
     let conn = Connection::open(&db_path).unwrap();
@@ -151,14 +134,11 @@ fn v8_is_exactly_the_review_schema() {
     drop(conn);
 
     let mut expected: Vec<String> = [
-        // Pre-change (v7) tables, verbatim, minus the v13 drops.
         "schema_version",
         "state_meta",
-        "checkpoints",
         "circuit_state",
         "leases",
         "oci_runs",
-        // The v8 additions plus v10 CI-rejection set.
         "review_queue_entries",
         "review_state",
         "review_history",
@@ -170,25 +150,7 @@ fn v8_is_exactly_the_review_schema() {
     expected.sort();
     assert_eq!(
         tables, expected,
-        "the review schema adds the review-era tables plus CI rejections"
+        "fresh store carries exactly the v1 tables"
     );
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn registry_last_step_reaches_current_and_review_activation_exists() {
-    let chain = sqlite_migration_chain();
-    // The v7→v8 review activation step stays in the registry.
-    assert!(
-        chain
-            .iter()
-            .any(|&(from, to, label)| from == 7 && to == 8 && label == "review-era structures"),
-        "the v7→v8 review-era step (#295) must exist in the registry"
-    );
-    // The chain's last step reaches SCHEMA_VERSION (12→13).
-    let (last_from, last_to, last_label) = *chain.last().unwrap();
-    assert_eq!(last_from, 12);
-    assert_eq!(last_to, 13);
-    assert_eq!(last_label, "drop issue queue tables (P6-3b)");
-    assert_eq!(last_to, SCHEMA_VERSION);
 }

@@ -377,15 +377,10 @@ fn raw_env_from_process_env_handles_unset_vars() {
 // StatusReport: schema version bump
 
 #[test]
-fn status_schema_version_bumped_to_7_11_0() {
-    // 7.11.0 (P6-3b, #958) removes the issue-queue sections
-    // (phases / next head / blocked issues) from
-    // `caduceus status` output as the queue store is deleted.
-    // (7.10.0 retired the readiness `bridge`/`harness` keys in
-    // favour of `worker` for `caduceus status --json` consumers.)
+fn status_schema_version_is_1_0_0() {
     assert_eq!(
         caduceus::status::STATUS_SCHEMA_VERSION,
-        "7.11.0",
-        "schema version should be 7.11.0 without the queue sections"
+        "1.0.0",
+        "clean-slate status schema is 1.0.0"
     );
 }

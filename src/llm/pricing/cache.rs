@@ -17,9 +17,10 @@ pub const PRICING_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 /// Schema version: absent (pre-versioning files) reads as 0. A
 /// future version reads as absent, never salvaged: its leg meanings
 /// are unknown here, and salvaged rates would feed ceiling
-/// enforcement unchecked. V2 carries per-card `context_tiers`, so
-/// pre-tier binaries refuse tiered files instead of dropping tiers.
-pub const PRICING_CACHE_SCHEMA_VERSION: u32 = 2;
+/// enforcement unchecked. V1 carries per-card `context_tiers`, so
+/// a binary that cannot read tiers refuses tiered files instead
+/// of dropping tiers.
+pub const PRICING_CACHE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedPricing {

@@ -1200,25 +1200,17 @@ fn sqlite_corrupt_row_rejected_on_load() {
 }
 
 #[test]
-fn sqlite_unknown_version_rejected_and_v7_migrates() {
-    let dir = tempdir("rv-sq-migrate");
-    // Build a real v7-era store: the current daemon minus the review
-    // tables — construct via the era DDL shape used by
-    // migration_framework_test (v7 = v6 tables + oci_runs, no review
-    // tables).
+fn sqlite_legacy_and_future_versions_fail_closed() {
+    // A pre-3.0 (v7) store is refused without mutation: no version
+    // stamp, no review tables created.
+    let dir = tempdir("rv-sq-legacy");
     let db_path = dir.join("state.db");
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);
              INSERT INTO schema_version (version, migrated_at) VALUES (7, '2026-01-01T00:00:00Z');
-             CREATE TABLE queue_entries (issue_key TEXT PRIMARY KEY, phase TEXT NOT NULL, ticket_type TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_run_id TEXT, next_attempt_at TEXT, finalization TEXT, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, blocked_source TEXT, blocked_recovery_hint TEXT);
-             CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE claims (claim_id TEXT PRIMARY KEY, issue_key TEXT NOT NULL, worker_pid INTEGER, token TEXT NOT NULL, claimed_at TEXT NOT NULL, expires_at TEXT NOT NULL);
-             CREATE TABLE checkpoints (run_id TEXT NOT NULL, stage TEXT NOT NULL, checkpoint_data TEXT, created_at TEXT NOT NULL, operation_id TEXT, remote_marker TEXT, PRIMARY KEY (run_id, stage));
-             CREATE TABLE circuit_state (scope TEXT NOT NULL, scope_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'closed', consecutive_failures INTEGER NOT NULL DEFAULT 0, last_failure_at INTEGER, opened_at INTEGER, last_probe_at INTEGER, PRIMARY KEY (scope, scope_id));
-             CREATE TABLE leases (issue_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fencing_token INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('held', 'released', 'expired')));
-             CREATE TABLE oci_runs (run_id TEXT PRIMARY KEY, container_id TEXT, state TEXT NOT NULL, engine TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, daemon_id TEXT NOT NULL, issue_id TEXT NOT NULL, worker_command_sha256 TEXT NOT NULL);",
+             CREATE TABLE queue_entries (issue_key TEXT PRIMARY KEY, phase TEXT NOT NULL, ticket_type TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_run_id TEXT, next_attempt_at TEXT, finalization TEXT, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, blocked_source TEXT, blocked_recovery_hint TEXT);",
         )
         .unwrap();
         conn.execute(
@@ -1230,36 +1222,47 @@ fn sqlite_unknown_version_rejected_and_v7_migrates() {
         drop(conn);
     }
 
-    // ReviewStore::open_sqlite migrates v7 → current and opens cleanly.
-    {
-        let store = ReviewStore::open_sqlite(&dir).unwrap();
-        store.enqueue_review(&sample_target()).unwrap();
+    let err = ReviewStore::open_sqlite(&dir).unwrap_err();
+    match err {
+        caduceus::error::CaduceusError::StoreVersionUnsupported {
+            backend,
+            found,
+            supported,
+            ..
+        } => {
+            assert_eq!(backend, "sqlite");
+            assert_eq!(found, 7);
+            assert_eq!(supported, caduceus::store::SCHEMA_VERSION);
+        }
+        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
     }
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(
-            version,
-            caduceus::store::SCHEMA_VERSION,
-            "v7 migrated to current"
-        );
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='queue_entries'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 0, "issue tables dropped at v13 (P6-3b)");
+        assert_eq!(version, 7, "refusal must not mutate the legacy store");
         drop(conn);
     }
-    // Re-open: the review data survived.
-    let store = ReviewStore::open_sqlite(&dir).unwrap();
-    assert_eq!(store.review_queue_snapshot().unwrap().entries.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
 
-    // Future version → rejected.
+    // A fresh v1 store opens and serves; a future version row is
+    // then rejected.
+    let dir = tempdir("rv-sq-future");
+    let db_path = dir.join("state.db");
+    {
+        let store = ReviewStore::open_sqlite(&dir).unwrap();
+        store.enqueue_review(&sample_target()).unwrap();
+    }
+    assert_eq!(
+        ReviewStore::open_sqlite(&dir)
+            .unwrap()
+            .review_queue_snapshot()
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute(

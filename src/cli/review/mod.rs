@@ -7,7 +7,7 @@
 //! live mutations take `daemon.lock` (except `reprocess`, which
 //! mirrors queue and uses only the review exclusive lock).
 //!
-//! Envelope: `review/1.2` (list folds former `status` counts into the
+//! Envelope: `review/1.0` (list folds former `status` counts into the
 //! payload; mutation outcomes join the family and carry a uniform
 //! `action` + `dry_run` wrapper in both dry-run and live modes).
 //!
