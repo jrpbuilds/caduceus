@@ -123,6 +123,16 @@ fn empty_held() -> HeldShas {
     HeldShas {
         active: Vec::new(),
         last_reviewed: None,
+        terminal: Vec::new(),
+        ci_rejected: Vec::new(),
+    }
+}
+
+fn held_with(active: &[&str], last_reviewed: Option<&str>, terminal: &[&str]) -> HeldShas {
+    HeldShas {
+        active: active.iter().map(|s| s.to_string()).collect(),
+        last_reviewed: last_reviewed.map(str::to_string),
+        terminal: terminal.iter().map(|s| s.to_string()).collect(),
         ci_rejected: Vec::new(),
     }
 }
@@ -163,6 +173,56 @@ fn allowed_fork_row_routes_to_admit_fork() {
         },
         "the watched repo's slug opts its forks INTO quarantine admission"
     );
+}
+
+#[test]
+fn held_fork_head_skips_already_complete() {
+    // Dedup is evaluated before the fork gate: a fork head that is
+    // already active, reviewed, or terminal skips instead of
+    // re-entering quarantine admission on every poll.
+    let row = pr_row(Some("forkuser/r"), Some("owner/r"));
+    let row: caduceus::github::pr::PullRequestDetail =
+        serde_json::from_value(row).expect("row parses");
+    for held in [
+        held_with(&["bbbb"], None, &[]),
+        held_with(&[], Some("bbbb"), &[]),
+        held_with(&[], None, &["bbbb"]),
+    ] {
+        let decision = classify_discovery_row_for_tests(&row, &ar_config(&["owner/r"]), &held);
+        assert_eq!(
+            decision.action,
+            RowAction::SkipAlreadyComplete,
+            "held fork head must dedup, held={held:?}"
+        );
+    }
+}
+
+#[test]
+fn unseen_fork_head_carries_stale_observation() {
+    // A genuinely new fork head admits through quarantine and
+    // carries the previous held SHA as its stale observation.
+    let mut row = pr_row(Some("forkuser/r"), Some("owner/r"));
+    row["head"]["sha"] = serde_json::json!("cccc");
+    let row: caduceus::github::pr::PullRequestDetail =
+        serde_json::from_value(row).expect("row parses");
+    for held in [
+        held_with(&[], Some("bbbb"), &[]),
+        held_with(&[], None, &["bbbb"]),
+    ] {
+        let decision = classify_discovery_row_for_tests(&row, &ar_config(&["owner/r"]), &held);
+        assert_eq!(
+            decision.action,
+            RowAction::AdmitFork {
+                head_repo: "forkuser/r".to_string(),
+            },
+            "unseen fork head admits, held={held:?}"
+        );
+        assert_eq!(
+            decision.stale,
+            Some(("bbbb".to_string(), "cccc".to_string())),
+            "fork admission carries the stale observation, held={held:?}"
+        );
+    }
 }
 
 #[test]

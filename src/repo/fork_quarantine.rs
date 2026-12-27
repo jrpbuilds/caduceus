@@ -53,6 +53,11 @@ pub const QUARANTINE_MARKER_FILENAME: &str = "QUARANTINE_MARKER";
 pub const REMOVED_DIRNAME: &str = ".removed";
 /// Schema version of the quarantine marker.
 pub const QUARANTINE_MARKER_SCHEMA_VERSION: u32 = 1;
+/// Orphan-sweep grace window (seconds): a clone whose marker
+/// `created_at` is younger than this is left for a later sweep, so
+/// an admission still in flight (clone created, entry not yet
+/// enqueued) cannot lose its clone to a concurrent sweep.
+pub const FORK_QUARANTINE_SWEEP_GRACE_SECONDS: i64 = 600;
 
 /// Resolve the quarantine root: `<state_dir>/fork-quarantine`.
 pub fn fork_quarantine_root(state_dir: &Path) -> PathBuf {
@@ -285,6 +290,48 @@ impl ForkQuarantine {
         Ok(())
     }
 
+    /// Refresh the base SHA into an adopted quarantine clone:
+    /// `git fetch <base_url> <base_sha>` from the TRUSTED base
+    /// repo. An adopted clone was cloned earlier, so a base that
+    /// moved since may be missing locally and `merge_base` would
+    /// fail on absent objects; fetching first keeps admission a
+    /// pure re-check. Reject-on-unavailable mirrors
+    /// [`Self::fetch_fork_sha`]: a missing SHA surfaces as
+    /// [`CaduceusError::HeadShaUnavailable`].
+    pub async fn fetch_base_sha(
+        &self,
+        runner: &GitRunner,
+        base_url: &str,
+        base_sha: &str,
+        base_identity: &RepositoryId,
+    ) -> CaduceusResult<()> {
+        let output = runner
+            .run_args_with_repo_credential(
+                "fork-quarantine-fetch-base",
+                [
+                    "-C",
+                    &self.path.to_string_lossy(),
+                    "fetch",
+                    base_url,
+                    base_sha,
+                ],
+                base_identity,
+            )
+            .await?;
+        if output.cancelled {
+            return Err(CaduceusError::Cancelled);
+        }
+        if output.timed_out || output.status != Some(0) {
+            if self.sha_present(runner, base_sha).await? {
+                return Ok(());
+            }
+            return Err(CaduceusError::HeadShaUnavailable {
+                sha: base_sha.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Compute the merge base INSIDE the quarantine clone:
     /// `git merge-base <base_sha> <head_sha>`. Unrelated histories
     /// fail as [`CaduceusError::Git`] (same contract as
@@ -328,6 +375,24 @@ impl ForkQuarantine {
     /// The quarantine directory path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether a quarantine clone already exists for this leaf
+    /// (pre-admission probe: an existing clone is adopted, never
+    /// freshly created by that call).
+    pub fn clone_exists(
+        state_dir: &Path,
+        owner: &str,
+        repo: &str,
+        pull_request: u64,
+        head_sha: &str,
+    ) -> bool {
+        fork_quarantine_root(state_dir)
+            .join(owner)
+            .join(repo)
+            .join(quarantine_leaf(pull_request, head_sha))
+            .join("HEAD")
+            .exists()
     }
 
     /// Find the quarantine for a review target, if one exists. The
@@ -389,7 +454,11 @@ impl ForkQuarantine {
     /// `active_keys` (the union of queued + in-progress review
     /// entries), with a forensic removal marker. Returns the number
     /// removed. Best-effort per clone: a removal failure is logged
-    /// and does not abort the sweep.
+    /// and does not abort the sweep. Clones younger than
+    /// [`FORK_QUARANTINE_SWEEP_GRACE_SECONDS`] (by marker
+    /// `created_at`) are skipped — an in-flight admission has no
+    /// queue entry yet, so absence from `active_keys` alone does
+    /// not prove orphanhood.
     pub async fn sweep(
         state_dir: &Path,
         runner: &GitRunner,
@@ -445,6 +514,19 @@ impl ForkQuarantine {
                         quarantine_root: root.clone(),
                         marker: Self::load_marker(&clone_path).ok(),
                     };
+                    // Grace window: a fresh clone may belong to an
+                    // admission that has not enqueued yet. Only a
+                    // readable marker can prove freshness; a
+                    // missing one sweeps.
+                    let fresh = quarantine.marker.as_ref().is_some_and(|marker| {
+                        Utc::now()
+                            .signed_duration_since(marker.created_at)
+                            .num_seconds()
+                            < FORK_QUARANTINE_SWEEP_GRACE_SECONDS
+                    });
+                    if fresh {
+                        continue;
+                    }
                     match quarantine.remove(runner).await {
                         Ok(()) => removed += 1,
                         Err(err) => {

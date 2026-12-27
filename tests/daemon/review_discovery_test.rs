@@ -184,6 +184,7 @@ fn held_none() -> caduceus::daemon::tick::review_discovery::HeldShas {
     caduceus::daemon::tick::review_discovery::HeldShas {
         active: Vec::new(),
         last_reviewed: None,
+        terminal: Vec::new(),
         ci_rejected: Vec::new(),
     }
 }
@@ -195,6 +196,20 @@ fn held(
     caduceus::daemon::tick::review_discovery::HeldShas {
         active: active.iter().map(|s| s.to_string()).collect(),
         last_reviewed: last_reviewed.map(|s| s.to_string()),
+        terminal: Vec::new(),
+        ci_rejected: Vec::new(),
+    }
+}
+
+fn held_with_terminal(
+    active: &[&str],
+    last_reviewed: Option<&str>,
+    terminal: &[&str],
+) -> caduceus::daemon::tick::review_discovery::HeldShas {
+    caduceus::daemon::tick::review_discovery::HeldShas {
+        active: active.iter().map(|s| s.to_string()).collect(),
+        last_reviewed: last_reviewed.map(|s| s.to_string()),
+        terminal: terminal.iter().map(|s| s.to_string()).collect(),
         ci_rejected: Vec::new(),
     }
 }
@@ -642,6 +657,62 @@ fn moved_head_reports_stale_and_admits() {
     assert_eq!(
         decision.stale,
         Some(("bbbb".to_string(), "cccc".to_string()))
+    );
+}
+
+#[test]
+fn terminal_same_sha_skips() {
+    // A Failed/NeedsAttention terminal entry for the exact head
+    // dedups like an active/reviewed one: polling must not
+    // re-admit (and thereby reset) the same SHA every tick.
+    let row = decode(pr_row(Some("owner/r"), Some("owner/r")));
+    let held = held_with_terminal(&[], None, &["bbbb"]);
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held);
+    assert_eq!(decision.action, RowAction::SkipAlreadyComplete);
+    assert_eq!(decision.stale, None);
+}
+
+#[test]
+fn new_head_after_terminal_admits_with_stale() {
+    let row = decode(with_head_sha(
+        pr_row(Some("owner/r"), Some("owner/r")),
+        "cccc",
+    ));
+    let held = held_with_terminal(&[], None, &["bbbb"]);
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held);
+    assert_eq!(decision.action, RowAction::Admit);
+    assert_eq!(
+        decision.stale,
+        Some(("bbbb".to_string(), "cccc".to_string()))
+    );
+}
+
+#[test]
+fn stale_falls_back_active_then_last_reviewed_then_terminal() {
+    let row = decode(with_head_sha(
+        pr_row(Some("owner/r"), Some("owner/r")),
+        "cccc",
+    ));
+    // Active wins over the reviewed pointer and terminal entries.
+    let held = held_with_terminal(&["dddd"], Some("eeee"), &["ffff"]);
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held);
+    assert_eq!(
+        decision.stale,
+        Some(("dddd".to_string(), "cccc".to_string()))
+    );
+    // No active entry: the reviewed pointer wins over terminal.
+    let held = held_with_terminal(&[], Some("eeee"), &["ffff"]);
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held);
+    assert_eq!(
+        decision.stale,
+        Some(("eeee".to_string(), "cccc".to_string()))
+    );
+    // Neither active nor reviewed: the terminal SHA is observed.
+    let held = held_with_terminal(&[], None, &["ffff"]);
+    let decision = classify_discovery_row_for_tests(&row, &ar_config(), &held);
+    assert_eq!(
+        decision.stale,
+        Some(("ffff".to_string(), "cccc".to_string()))
     );
 }
 
@@ -1696,6 +1767,88 @@ fn finish_tick_outcome_persists_rate_limit_from_last_error() {
 // ---------------------------------------------------------------------------
 // #874 — CI-rejected heads route to gate recheck, not dedup
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Terminal same-SHA dedup across polls
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn poll_two_after_terminal_failure_does_not_readmit() {
+    let h = StepHarness::start("poll2-terminal-dedup").await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([h.row("r", 7, &h.tip_sha)])),
+        )
+        .mount(&h.server)
+        .await;
+
+    let remote_url = h.remote_url();
+    let stats1 = poll_review_step_for_tests(
+        &["owner/r".to_string()],
+        &h.client(),
+        &h.cfg,
+        &h.store,
+        &GitRunner::new(&h.cfg),
+        &move |owner: &str, repo: &str| {
+            let _ = (owner, repo);
+            Ok(remote_url.clone())
+        },
+        &|_repository: &caduceus::review::RepositoryId, _head_repo: &str| {
+            Box::pin(async { None })
+                as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+        },
+    )
+    .await
+    .expect("first poll succeeds");
+    assert_eq!(stats1.admitted, 1, "first poll admits the PR");
+
+    // The admitted review runs and fails terminally (budget spent).
+    let claimed = h
+        .store
+        .acquire_next_review("run-poll2", 4242, Utc::now())
+        .expect("claim succeeds")
+        .expect("entry claimable");
+    let phase = h
+        .store
+        .retry_or_fail_review(claimed.claim, "boom", 1)
+        .expect("retry-or-fail succeeds");
+    assert_eq!(phase, ReviewPhase::Failed);
+
+    // Second poll over the same head: terminal dedup skips without
+    // re-admitting or resetting the failed entry.
+    let remote_url = h.remote_url();
+    let stats2 = poll_review_step_for_tests(
+        &["owner/r".to_string()],
+        &h.client(),
+        &h.cfg,
+        &h.store,
+        &GitRunner::new(&h.cfg),
+        &move |owner: &str, repo: &str| {
+            let _ = (owner, repo);
+            Ok(remote_url.clone())
+        },
+        &|_repository: &caduceus::review::RepositoryId, _head_repo: &str| {
+            Box::pin(async { None })
+                as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+        },
+    )
+    .await
+    .expect("second poll succeeds");
+    assert_eq!(stats2.admitted, 0, "second poll must not re-admit");
+    assert_eq!(
+        stats2.skipped_already_complete, 1,
+        "second poll dedups the terminal head"
+    );
+
+    let queue = h.store.review_queue_snapshot().expect("snapshot");
+    assert_eq!(queue.entries.len(), 1, "still exactly one entry");
+    let entry = queue.entries.values().next().expect("entry");
+    assert_eq!(entry.phase, ReviewPhase::Failed);
+    assert_eq!(entry.attempts, 1, "attempts are not reset by polling");
+    assert_eq!(entry.review_generation, 1, "generation is not bumped");
+}
 
 #[test]
 fn ci_rejected_head_routes_to_recheck_not_dedup() {

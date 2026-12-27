@@ -167,6 +167,19 @@ async fn fork_review_lifecycle_end_to_end() {
     harness::assert_history(&h.store, &repo, &[("run-1", 1, &h.tip_sha, "pass")]);
     assert_entry_phase(&h, &h.tip_sha, ReviewPhase::Done, 0);
 
+    // Second discovery poll over the same fork head: dedup skips
+    // (no quarantine re-admission, generation stays 1), and the
+    // finalization below is unaffected.
+    let stats2 = h.drive_discovery_fork().await;
+    assert_eq!(
+        stats2.skipped_already_complete, 1,
+        "second poll dedups the completed fork head"
+    );
+    assert_eq!(stats2.admitted, 0, "second poll must not re-admit");
+    let entry2 = queue_entry(&h, &h.tip_sha);
+    assert_eq!(entry2.phase, ReviewPhase::Done);
+    assert_eq!(entry2.review_generation, 1, "generation stays 1");
+
     let events = std::fs::read_to_string(&capture).expect("read capture");
     assert!(
         events.contains("fork_quarantine_removed"),

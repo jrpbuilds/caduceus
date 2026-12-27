@@ -516,8 +516,11 @@ impl ReviewStore {
     ///
     /// For `EnqueueReason::AutoDiscovery` the behaviour is exactly the
     /// legacy `enqueue_review`: returns
-    /// [`ReviewEnqueueOutcome::AlreadyPresent`] when an ACTIVE entry
-    /// already exists for the same canonical review key.
+    /// [`ReviewEnqueueOutcome::AlreadyPresent`] when an ACTIVE,
+    /// `Done`, or terminal entry already exists for the same
+    /// canonical review key — polling never resurrects a finished
+    /// or failed entry in place (generation bump + `attempts: 0`
+    /// reset); recovery is reset / reprocess / explicit request.
     ///
     /// The queue entry and the state row always carry the SAME
     /// `review_generation`: both writes happen inside one exclusive
@@ -552,16 +555,23 @@ impl ReviewStore {
                 }
             }
 
-            // Active-entry dedup (pointer + active-only
-            // dedup). `ExplicitUserRequest` deliberately bypasses it
-            // for Queued entries: the existing entry is REPLACED below
+            // Same-key dedup for auto-discovery: active, `Done`,
+            // and terminal entries all block. Without the terminal
+            // arm, every poll after a failure would replace the
+            // entry in place (generation bump + `attempts: 0`),
+            // resurrecting a finished review forever.
+            // `ExplicitUserRequest` deliberately bypasses this for
+            // Queued entries: the existing entry is REPLACED below
             // (same key, new generation) instead of returning
             // `AlreadyPresent`. The auto path always sets
             // `AutoDiscovery` and always hits this check (AC2: polling
             // never triggers same-SHA re-review).
             if reason == EnqueueReason::AutoDiscovery {
                 if let Some(existing) = queue.entries.get(&key) {
-                    if existing.phase.is_active() {
+                    if existing.phase.is_active()
+                        || existing.phase.is_terminal()
+                        || existing.phase == ReviewPhase::Done
+                    {
                         return Ok(ReviewEnqueueOutcome::AlreadyPresent);
                     }
                 }
@@ -1119,17 +1129,21 @@ impl ReviewStore {
     // same-SHA dedup (AC5)
 
     /// True when the exact `(repo, pr, head_sha)` is already
-    /// completed (`ReviewState.last_reviewed_head_sha == Some(sha)`)
-    /// OR active (`Queued`/`InProgress`) in the review queue. A
-    /// read path over the existing stores — NOT a uniqueness
-    /// constraint anywhere; history is never consulted.
+    /// completed (`ReviewState.last_reviewed_head_sha == Some(sha)`),
+    /// active (`Queued`/`InProgress`) in the review queue, or
+    /// `Done` / terminal (`Failed`/`NeedsAttention`/`Skipped`)
+    /// there. A read path over the existing stores — NOT a
+    /// uniqueness constraint anywhere; history is never consulted.
     pub fn is_active_or_reviewed(&self, target: &ReviewTarget) -> CaduceusResult<bool> {
         crate::review::validate_review_target(target)?;
         self.with_shared(|store, conn| {
             let key = review_queue_key(target);
             let queue = store.load_queue(conn)?;
             if let Some(entry) = queue.entries.get(&key) {
-                if entry.phase.is_active() {
+                if entry.phase.is_active()
+                    || entry.phase.is_terminal()
+                    || entry.phase == ReviewPhase::Done
+                {
                     return Ok(true);
                 }
             }

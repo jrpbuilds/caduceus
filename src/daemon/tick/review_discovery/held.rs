@@ -8,8 +8,8 @@ use super::types::HeldShas;
 
 /// Read the held SHAs for one `(repo, pr)`: active queue
 /// entries' head SHAs + `ReviewState.last_reviewed_head_sha` +
-/// (when `require_ci_pass`) CI-rejected SHAs. Store-read errors
-/// propagate as step-level.
+/// terminal queue entries' head SHAs + (when `require_ci_pass`)
+/// CI-rejected SHAs. Store-read errors propagate as step-level.
 pub(super) fn read_held_shas(
     review_store: &ReviewStore,
     owner: &str,
@@ -22,15 +22,21 @@ pub(super) fn read_held_shas(
         repo: name.to_string(),
     };
     let snapshot = review_store.review_queue_snapshot()?;
+    let same_pr = |entry: &crate::state::review::ReviewQueueEntry| {
+        entry.target.repository.owner == repository.owner
+            && entry.target.repository.repo == repository.repo
+            && entry.target.pull_request == pr_number
+    };
     let active: Vec<String> = snapshot
         .entries
         .values()
-        .filter(|entry| {
-            entry.phase.is_active()
-                && entry.target.repository.owner == repository.owner
-                && entry.target.repository.repo == repository.repo
-                && entry.target.pull_request == pr_number
-        })
+        .filter(|entry| entry.phase.is_active() && same_pr(entry))
+        .map(|entry| entry.target.head_sha.clone())
+        .collect();
+    let terminal: Vec<String> = snapshot
+        .entries
+        .values()
+        .filter(|entry| entry.phase.is_terminal() && same_pr(entry))
         .map(|entry| entry.target.head_sha.clone())
         .collect();
     let state = review_store.review_state(&repository, pr_number)?;
@@ -43,6 +49,7 @@ pub(super) fn read_held_shas(
     Ok(HeldShas {
         active,
         last_reviewed,
+        terminal,
         ci_rejected,
     })
 }

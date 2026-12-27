@@ -20,7 +20,7 @@ use super::events::{
 use super::poll::poll_review_step;
 use super::types::{HeldShas, ReviewDiscoveryStats, RowDecision};
 use super::ForkRemoteResolver;
-use super::{admit_target, classify_discovery_row};
+use super::{admit_fork_target, admit_target, classify_discovery_row};
 
 /// Public test seam for the review step. Same body as
 /// `poll_review_step` with the circuit disabled (`None`) and a
@@ -150,6 +150,36 @@ pub async fn admit_target_for_tests(
         head_sha,
         base_sha,
         base_ref,
+    )
+    .await
+}
+
+/// Public test seam: one quarantine fork admission. Same body as
+/// `admit_fork_target`.
+#[allow(clippy::too_many_arguments)]
+pub async fn admit_fork_target_for_tests(
+    runner: &GitRunner,
+    review_store: &ReviewStore,
+    repository: &RepositoryId,
+    pull_request: u64,
+    head_sha: &str,
+    base_sha: &str,
+    base_ref: &str,
+    head_repo: &str,
+    fork_url: &str,
+    base_url: &str,
+) -> CaduceusResult<bool> {
+    admit_fork_target(
+        runner,
+        review_store,
+        repository,
+        pull_request,
+        head_sha,
+        base_sha,
+        base_ref,
+        head_repo,
+        fork_url,
+        base_url,
     )
     .await
 }

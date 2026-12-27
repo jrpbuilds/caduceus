@@ -3,8 +3,9 @@
 // Core types (contract)
 
 /// What discovery holds for one `(repo, pr)`: the head SHAs of
-/// ACTIVE queue entries, the completed-review pointer, and (when the
-/// CI gate is on) SHAs already rejected for red CI.
+/// ACTIVE queue entries, the completed-review pointer, terminal
+/// queue entries' head SHAs, and (when the CI gate is on) SHAs
+/// already rejected for red CI.
 ///
 /// Public so integration tests can build the dedup fixtures
 /// (`classify_discovery_row_for_tests`); no behaviour surface.
@@ -14,6 +15,10 @@ pub struct HeldShas {
     pub active: Vec<String>,
     /// `ReviewState.last_reviewed_head_sha` of the completed review.
     pub last_reviewed: Option<String>,
+    /// Terminal (`Failed`/`NeedsAttention`/`Skipped`) queue
+    /// entries' head SHAs: same-SHA rows dedup, a moved head
+    /// admits with the terminal SHA as the stale observation.
+    pub terminal: Vec<String>,
     /// Head SHAs recorded in `review_ci_rejections`.
     /// Empty when `require_ci_pass` is false.
     pub ci_rejected: Vec<String>,

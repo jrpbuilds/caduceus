@@ -17,10 +17,14 @@ use caduceus::config::{
 };
 use caduceus::github::{Client, HttpCache};
 use caduceus::orchestration::SystemClock;
-use caduceus::repo::fork_quarantine::{quarantine_queue_key, ForkQuarantine, REMOVED_DIRNAME};
+use caduceus::repo::fork_quarantine::{
+    quarantine_queue_key, ForkQuarantine, QuarantineMarker, QUARANTINE_MARKER_FILENAME,
+    REMOVED_DIRNAME,
+};
 use caduceus::scheduler::{DrainConfig, Pool};
 use caduceus::state::review::ReviewStore;
 use caduceus::worktree::GitRunner;
+use chrono::{Duration, Utc};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -169,6 +173,20 @@ async fn run_tick(cfg: Config, server: &MockServer) -> caduceus::error::Caduceus
     Ok(())
 }
 
+/// Age a quarantine clone past the sweep grace window by
+/// rewriting its marker `created_at` into the past.
+fn backdate_marker(quarantine_path: &Path) {
+    let marker_path = quarantine_path.join(QUARANTINE_MARKER_FILENAME);
+    let raw = std::fs::read_to_string(&marker_path).expect("marker readable");
+    let mut marker: QuarantineMarker = serde_json::from_str(&raw).expect("marker parses");
+    marker.created_at = Utc::now() - Duration::hours(2);
+    std::fs::write(
+        &marker_path,
+        serde_json::to_vec_pretty(&marker).expect("marker serializes"),
+    )
+    .expect("marker rewritable");
+}
+
 /// The removal-marker file name for one quarantine clone.
 fn removal_marker_path(state_dir: &Path, key: &str) -> PathBuf {
     // `write_removal_marker` names files `<timestamp>-<leaf>.removed`
@@ -221,6 +239,9 @@ async fn sweep_removes_orphan_and_writes_removal_marker() {
         REPO,
         &format!("{}@{}", 7, "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"),
     );
+    // Age the clone past the sweep grace window (fresh clones are
+    // kept; see `sweep_keeps_clone_inside_grace_window`).
+    backdate_marker(&quarantine.path);
 
     // The key is NOT active → swept.
     let removed = ForkQuarantine::sweep(&state_dir, &runner, &[])
@@ -309,6 +330,9 @@ async fn tick_sweeps_orphaned_quarantine_clones() {
     .await
     .expect("quarantine creates");
     assert!(quarantine.path.exists(), "orphan clone seeded");
+    // Age past the sweep grace window: a just-crashed admission's
+    // clone is kept for one grace period before reclamation.
+    backdate_marker(&quarantine.path);
 
     // Sanity: no review entry exists, so the key is not active.
     let store = ReviewStore::open(&state_dir).expect("review store opens");
@@ -353,6 +377,7 @@ async fn snapshot_failure_skips_sweep_and_keeps_live_clones() {
     .await
     .expect("quarantine creates");
     assert!(quarantine.path.exists(), "clone exists before sweep");
+    backdate_marker(&quarantine.path);
 
     // Injected snapshot failure: the sweep must not run at all, so
     // the live clone survives (an assumed-empty active set would
@@ -380,4 +405,44 @@ async fn snapshot_failure_skips_sweep_and_keeps_live_clones() {
     .await;
     assert_eq!(removed, 1, "Ok empty snapshot sweeps the orphan");
     assert!(!quarantine.path.exists(), "clone removed by control sweep");
+}
+
+#[tokio::test]
+async fn sweep_keeps_clone_inside_grace_window() {
+    let root = tempdir("sweep-grace");
+    let (remote, base_sha) = base_remote(&root);
+    let remote_url = format!("file://{}", remote.display());
+    let runner = GitRunner::new(&Config::test_defaults(&root));
+    let state_dir = root.join("state");
+
+    // A fresh orphan (marker created_at = now) models an admission
+    // still in flight: no queue entry exists yet, but the sweep
+    // must not delete the clone out from under it.
+    let quarantine = ForkQuarantine::create(
+        &runner,
+        &state_dir,
+        OWNER,
+        REPO,
+        7,
+        "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+        &base_sha,
+        &remote_url,
+        "forkuser/r",
+    )
+    .await
+    .expect("quarantine creates");
+
+    let removed = ForkQuarantine::sweep(&state_dir, &runner, &[])
+        .await
+        .expect("sweep");
+    assert_eq!(removed, 0, "a fresh clone is inside the grace window");
+    assert!(quarantine.path.exists(), "fresh clone survives the sweep");
+
+    // Past the grace window the same orphan sweeps normally.
+    backdate_marker(&quarantine.path);
+    let removed = ForkQuarantine::sweep(&state_dir, &runner, &[])
+        .await
+        .expect("sweep");
+    assert_eq!(removed, 1, "an aged orphan is swept");
+    assert!(!quarantine.path.exists(), "aged clone removed");
 }

@@ -267,12 +267,15 @@ async fn build_verifier_messages(
     )
 }
 
+// No minimum/maximum anywhere: Anthropic strict schemas reject
+// numeric bounds on integer types (HTTP 400); the 0..=100
+// confidence range is enforced by Rust validation at decode.
 fn verifier_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
             "verdict": {"type": "string", "enum": ["confirmed", "refuted", "uncertain"]},
-            "confidence": {"type": "integer", "minimum": 0, "maximum": 100},
+            "confidence": {"type": "integer"},
             "rationale": {"type": "string"},
             "category_agrees": {"type": "boolean"}
         },
@@ -280,6 +283,10 @@ fn verifier_schema() -> serde_json::Value {
         "additionalProperties": false
     })
 }
+
+#[cfg(test)]
+#[path = "../../../tests/review/verifier_schema_test.rs"]
+mod tests;
 
 fn verifier_response_format() -> ResponseFormat {
     ResponseFormat::JsonSchemaStrict {

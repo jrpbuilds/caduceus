@@ -85,6 +85,13 @@ impl ReviewPhase {
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Queued | Self::InProgress)
     }
+
+    /// Terminal phases that ended without a completed review:
+    /// auto-discovery must not re-admit the same head SHA (the
+    /// operator escapes are reset / reprocess / explicit request).
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Failed | Self::NeedsAttention | Self::Skipped)
+    }
 }
 
 /// One review queue entry, keyed by the canonical
