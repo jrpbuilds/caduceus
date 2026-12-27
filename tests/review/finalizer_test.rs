@@ -2636,3 +2636,173 @@ async fn show_spend_flip_does_not_change_persisted_spend() {
         bodies[1]
     );
 }
+
+#[tokio::test]
+async fn same_generation_racing_publication_claims_serialize_via_cas() {
+    for use_sqlite in [false, true] {
+        let gh = MockGitHub::start().await;
+        mount_publish_open(&gh, 882).await;
+        let (client, cfg) = mock_client(&gh);
+        let dir = tempdir(if use_sqlite {
+            "fin-cas-race-sqlite"
+        } else {
+            "fin-cas-race-json"
+        });
+        let store = if use_sqlite {
+            ReviewStore::open_sqlite(&dir).expect("sqlite store opens")
+        } else {
+            ReviewStore::open(&dir).expect("json store opens")
+        };
+
+        let mut initial = ReviewState::new(repository(), PR, 1);
+        initial.publication_state = PublicationState::Pending;
+        store.save_review_state(&initial).expect("seed state");
+        store
+            .append_history(history_row("run-cas-race", 1, Some(sample_review())))
+            .expect("seed history");
+
+        // Two callers snapshot the same generation in Pending (attempt 0).
+        let snap_a = load_state(&store);
+        let snap_b = load_state(&store);
+        assert!(
+            claim_for_publication(&store, &snap_a).expect("first claim I/O"),
+            "first racing claim on generation 1 must win the CAS"
+        );
+        assert!(
+            !claim_for_publication(&store, &snap_b).expect("second claim I/O"),
+            "second racing claim from stale Pending snapshot must lose the CAS"
+        );
+
+        let after_race = load_state(&store);
+        assert_eq!(after_race.publication_state, PublicationState::Publishing);
+        assert_eq!(after_race.publication_attempt_count, 1);
+
+        // Stale attempt count on a Publishing snapshot also loses the CAS.
+        let mut stale_attempt = after_race.clone();
+        stale_attempt.publication_attempt_count = 0;
+        assert!(
+            !claim_for_publication(&store, &stale_attempt).expect("stale attempt CAS"),
+            "mismatched attempt count must lose the CAS"
+        );
+
+        // Drive the row to Published; afterwards even a Published expected
+        // snapshot cannot re-claim, and a second finalize_review skips cleanly
+        // with zero duplicate POST.
+        let outcome = finalize_review(
+            &client,
+            &cfg,
+            &store,
+            &due(1),
+            now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("finalize succeeds");
+        assert_eq!(outcome, FinalizeOutcome::Published);
+        assert_eq!(gh.counts().post, 1, "exactly one sticky POST");
+
+        let published = load_state(&store);
+        assert_eq!(published.publication_state, PublicationState::Published);
+        assert!(
+            !claim_for_publication(&store, &published).expect("published CAS"),
+            "Published row must never be re-claimed"
+        );
+        let second = finalize_review(
+            &client,
+            &cfg,
+            &store,
+            &due(1),
+            now(),
+            &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+        )
+        .await
+        .expect("second finalize skips");
+        assert_eq!(second, FinalizeOutcome::AlreadyFinal);
+        assert_eq!(gh.counts().post, 1, "zero duplicate POST");
+    }
+}
+
+#[tokio::test]
+async fn publish_lock_skips_poll_without_flipping_live_publishing_row() {
+    for use_sqlite in [false, true] {
+        let gh = MockGitHub::start().await;
+        mount_publish_open(&gh, 881).await;
+        let (client, cfg) = mock_client(&gh);
+        let dir = tempdir(if use_sqlite {
+            "fin-publock-sqlite"
+        } else {
+            "fin-publock-json"
+        });
+        let store = if use_sqlite {
+            ReviewStore::open_sqlite(&dir).expect("sqlite store opens")
+        } else {
+            ReviewStore::open(&dir).expect("json store opens")
+        };
+
+        let mut initial = ReviewState::new(repository(), PR, 1);
+        initial.publication_state = PublicationState::Pending;
+        store.save_review_state(&initial).expect("seed state");
+        store
+            .append_history(history_row("run-publock", 1, Some(sample_review())))
+            .expect("seed history");
+        assert!(
+            claim_for_publication(&store, &initial).expect("live claim"),
+            "simulate peer holding a live Publishing row"
+        );
+
+        let peer_lock = caduceus::state::PublishLock::try_acquire(&dir)
+            .expect("publish lock I/O")
+            .expect("peer acquires publish.lock");
+        assert!(
+            dir.join(caduceus::state::daemon_lock::PUBLISH_LOCK_FILENAME)
+                .is_file(),
+            "publish.lock file created under state_dir"
+        );
+
+        let contended =
+            caduceus::daemon::tick::review_finalize_step::poll_publication_step_for_tests(
+                &client, &cfg, &store,
+            )
+            .await
+            .expect("contended poll skips cleanly");
+        assert_eq!(
+            contended,
+            caduceus::daemon::tick::review_finalize_step::PublicationStats::default(),
+            "contended poll must skip without reconciling or finalizing"
+        );
+        assert_eq!(
+            gh.counts().total(),
+            0,
+            "contended poll makes zero HTTP calls"
+        );
+
+        let still_live = load_state(&store);
+        assert_eq!(
+            still_live.publication_state,
+            PublicationState::Publishing,
+            "live Publishing row must not be flipped while peer holds publish.lock"
+        );
+        assert_eq!(still_live.publication_attempt_count, 1);
+        assert_eq!(still_live.next_publish_at, None);
+        assert_eq!(still_live.last_publish_error, None);
+
+        // Once the peer releases publish.lock (normal exit or OS reap on crash),
+        // the next poll reconciles the stranded Publishing row and publishes it.
+        drop(peer_lock);
+        let recovered =
+            caduceus::daemon::tick::review_finalize_step::poll_publication_step_for_tests(
+                &client, &cfg, &store,
+            )
+            .await
+            .expect("uncontended poll recovers strand");
+        assert_eq!(recovered.reconciled_interrupted, 1);
+        assert_eq!(recovered.published, 1);
+        assert_eq!(recovered.errors, 0);
+        assert_eq!(gh.counts().post, 1, "exactly one sticky POST after release");
+
+        let final_state = load_state(&store);
+        assert_eq!(final_state.publication_state, PublicationState::Published);
+        assert_eq!(final_state.sticky_comment_id, Some(881));
+        assert_eq!(final_state.publication_attempt_count, 2);
+    }
+}

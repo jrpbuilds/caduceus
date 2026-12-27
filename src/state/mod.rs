@@ -7,7 +7,7 @@
 //!
 //! Module shape:
 //!
-//! - [`daemon_lock`] — the tick-wide `daemon.lock` flock.
+//! - [`daemon_lock`] — `daemon.lock` (reap/GC/vacuum) and `publish.lock` flocks.
 //! - [`identity`] — portable process-identity helpers for claims.
 //! - [`meta`] — `MetaStore`, `CadenceGate`, and the rate-limit observer.
 //! - [`store`] — the v1.0 SQLite store.
@@ -27,7 +27,7 @@ pub mod store;
 
 // The daemon lock is reached through the crate root
 // (`caduceus::DaemonLock`) by the CLI and the lock helper binary.
-pub use daemon_lock::DaemonLock;
+pub use daemon_lock::{DaemonLock, PublishLock};
 
 // Explicit re-exports of the review stores' canonical surface.
 pub use crate::state::review::{

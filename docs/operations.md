@@ -15,12 +15,17 @@ is no webhook or HTTP surface.
 
 Exit contract: `0` for processed, idle, concurrent, cadence-gated,
 rate-limited, or cancelled ticks; `1` for configuration, corruption, or
-unrecovered pipeline failures. Overlapping schedules are safe — there is
-no whole-tick lock: `scheduler.lock` guards only short state-mutation
-transactions (a contended tick exits `0` as concurrent), `daemon.lock`
-guards brief recovery/GC/vacuum passes, and host-wide review leases
-(`worker_lease_ttl_seconds`) plus the cadence gate keep overlapping
-ticks from duplicating work. SIGINT/SIGTERM drain in-flight reviews
+unrecovered pipeline failures. Overlapping schedules do not duplicate
+work — there is no whole-tick lock: `scheduler.lock` guards short
+state-mutation transactions (a contended tick exits `0` as concurrent),
+`daemon.lock` guards brief recovery/GC/vacuum passes, `publish.lock` plus
+an atomic publication CAS serialize sticky-comment finalization, per-run
+`lifecycle.lock` flocks protect active OCI containers from peer startup
+reconciliation, and per-target leases (`worker_lease_ttl_seconds`) prevent
+duplicate review runs. `CadenceGate` paces ticks from `last_tick_finished`,
+so overlapping cron ticks can still run concurrently until an earlier tick
+finishes; prefer `caduceus run --loop` (or wrap cron in `flock -n`) for
+strict single-process pacing. SIGINT/SIGTERM drain in-flight reviews
 (`drain_timeout_seconds`, default 30) and exit `0`. A crash mid-tick leaves
 no orphan: stale claims are reaped (`stale_run_hours`) and OCI containers
 reconciled on later ticks.
@@ -40,9 +45,11 @@ journalctl -u caduceus -f               # or: journalctl --user -u caduceus -f
 `--loop` keeps one process and carries in-flight reviews across iterations,
 paced by `poll_interval_seconds`; transient tick failures warn and
 continue, while terminal errors or a 60-minute streak of failed ticks exit
-non-zero for the supervisor. Without systemd, run `caduceus run --loop`
-under any supervisor, or schedule bare `caduceus run` from cron — the
-scheduler lock and cadence gate make overlapping schedules safe.
+non-zero for the supervisor. Without systemd, prefer `caduceus run --loop`
+under a supervisor (or wrap cron `caduceus run` with `flock -n`) for strict
+single-process pacing; bare overlapping cron ticks remain duplicate-safe via
+per-target leases, `publish.lock` + CAS, per-run `lifecycle.lock`, and
+`CadenceGate`.
 
 ## Observe
 

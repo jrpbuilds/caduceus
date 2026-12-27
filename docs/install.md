@@ -119,9 +119,9 @@ There is no timer unit; `--loop` is the primary mode.
   Start with `systemctl --user enable --now caduceus`; read with
   `journalctl --user -u caduceus -f`.
 
-Without systemd, run `caduceus run --loop` under any supervisor, or schedule
-bare `caduceus run` from cron — overlapping schedules are safe: a
-contended tick exits `0` and the cadence gate paces the rest.
+Without systemd, prefer `caduceus run --loop` under a supervisor (or wrap cron with `flock -n`)
+for strict single-process pacing; overlapping cron ticks stay duplicate-safe via per-target
+leases, `publish.lock` + CAS, per-run `lifecycle.lock`, and `CadenceGate` (`last_tick_finished`).
 
 ## RPM and deb
 

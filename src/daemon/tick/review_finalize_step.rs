@@ -25,6 +25,7 @@ use crate::review::check_lane::{
 };
 use crate::review::{finalize_review, reconcile_interrupted_publications, FinalizeOutcome};
 use crate::state::review::ReviewStore;
+use crate::state::PublishLock;
 
 /// Tick-wide finalizer counters (logged at step end).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -86,6 +87,17 @@ async fn poll_publication_with_ctx(
     ctx: &LaneContext,
     seam: bool,
 ) -> CaduceusResult<PublicationStats> {
+    let _publish_lock = match PublishLock::try_acquire(&review_store.state_dir())? {
+        Some(lock) => lock,
+        None => {
+            info!(
+                target: "caduceus",
+                event = "review_publish_poll_skipped_concurrent",
+                "publication lock contended; peer process is draining due publications"
+            );
+            return Ok(PublicationStats::default());
+        }
+    };
     if !STARTUP_SWEEP_DONE.swap(true, Ordering::SeqCst) {
         let sweep = run_startup_check_sweep(client, cfg, review_store, ctx).await;
         info!(
