@@ -15,8 +15,8 @@
 //!   rejected safely on both backends.
 
 use caduceus::review::{
-    ExecutionStatus, PublicationState, RepositoryId, Review, ReviewResult, ReviewState,
-    ReviewTarget, Verdict, REVIEW_SCHEMA_VERSION,
+    ExecutionStatus, PublicationState, RepositoryId, ReviewResultV1, ReviewState, ReviewTarget,
+    ReviewV1, Verdict, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{
     parse_review_history, parse_review_queue_state, parse_review_state_map, review_queue_key,
@@ -66,11 +66,11 @@ fn sample_target() -> ReviewTarget {
 }
 
 fn valid_result_json(status: ExecutionStatus) -> String {
-    serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status,
         review: match status {
-            ExecutionStatus::Success => Some(Review {
+            ExecutionStatus::Success => Some(ReviewV1 {
                 verdict: Verdict::Pass,
                 summary: "ok".to_string(),
                 findings: vec![],

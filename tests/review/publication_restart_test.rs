@@ -17,8 +17,8 @@ use caduceus::review::finalize::{
 };
 use caduceus::review::{
     claim_for_publication, finalize_review, reconcile_interrupted_publications, ExecutionStatus,
-    FinalizeOutcome, Finding, PublicationState, RepositoryId, Review, ReviewResult, ReviewState,
-    Severity, Verdict, PUBLISH_ERROR_INTERRUPTED, REVIEW_SCHEMA_VERSION,
+    FinalizeOutcome, FindingV1, PublicationState, RepositoryId, ReviewResultV1, ReviewState,
+    ReviewV1, Severity, Verdict, PUBLISH_ERROR_INTERRUPTED, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewPhase, ReviewStore};
 use chrono::{DateTime, TimeZone, Utc};
@@ -54,10 +54,10 @@ fn mock_client(gh: &MockGitHub) -> (Client, Config) {
 }
 
 fn history_row() -> ReviewHistoryRow {
-    let result_json = serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    let result_json = serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Success,
-        review: Some(Review {
+        review: Some(ReviewV1 {
             verdict: Verdict::Pass,
             summary: "looks good".to_string(),
             findings: vec![],
@@ -403,7 +403,7 @@ async fn interrupted_claim_publishes_on_next_real_tick() {
 
 fn history_row_for(pr: u64, verdict: Verdict, completed_at: DateTime<Utc>) -> ReviewHistoryRow {
     let findings = match verdict {
-        Verdict::Fail => vec![Finding {
+        Verdict::Fail => vec![FindingV1 {
             severity: Severity::Blocking,
             title: "blocking".to_string(),
             body: "blocking finding".to_string(),
@@ -413,10 +413,10 @@ fn history_row_for(pr: u64, verdict: Verdict, completed_at: DateTime<Utc>) -> Re
         }],
         _ => vec![],
     };
-    let result_json = serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    let result_json = serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Success,
-        review: Some(Review {
+        review: Some(ReviewV1 {
             verdict,
             summary: "looks good".to_string(),
             findings,

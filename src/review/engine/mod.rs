@@ -28,8 +28,8 @@ use crate::review::gate::{
     GateReason, PreGate, VerifierHalf,
 };
 use crate::review::{
-    derive_verdict_v3, is_provisional, validate_review_result_v3, ExecutionStatus, FindingV3,
-    ReviewResultV3, ReviewV3, TokenUsage, Verification, REVIEW_SCHEMA_VERSION_V3,
+    derive_verdict, is_provisional, validate_review_result, ExecutionStatus, Finding, Review,
+    ReviewResult, TokenUsage, Verification, REVIEW_SCHEMA_VERSION,
 };
 use futures_util::FutureExt;
 use tokio_util::sync::CancellationToken;
@@ -81,7 +81,7 @@ impl std::fmt::Debug for EngineInputs<'_> {
 /// then falls back to `(id, source_finder)` only.
 pub(crate) fn join_representative_capture<'a>(
     captures: &'a [finder::CandidateCapture],
-    rep: &FindingV3,
+    rep: &Finding,
 ) -> Option<&'a finder::CandidateCapture> {
     captures
         .iter()
@@ -251,7 +251,7 @@ pub async fn run_engine<C: ChatClient>(
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &EngineInputs<'_>,
-) -> CaduceusResult<(ReviewResultV3, capture::CaptureRecord)> {
+) -> CaduceusResult<(ReviewResult, capture::CaptureRecord)> {
     // Parallel lane fan-out: one finder future per lane over the
     // same prep, collected in lane-definition order. The fresh
     // per-run semaphore is non-binding at 3 lanes/3 permits; lanes
@@ -726,7 +726,7 @@ pub async fn run_engine<C: ChatClient>(
 
     // Verifier runs only over verifiable clusters, mapped back by
     // cluster index. A terminal error propagates before assembly.
-    let verifiable_reps: Vec<FindingV3> = clusters
+    let verifiable_reps: Vec<Finding> = clusters
         .iter()
         .zip(pres.iter())
         .filter(|(_, pre)| **pre == PreGate::Verifiable)
@@ -789,7 +789,7 @@ pub async fn run_engine<C: ChatClient>(
     // Gate + apply per cluster; drops omit the row. Gate inputs join
     // the finder capture by representative identity.
     let mut decisions: Vec<GateDecision> = Vec::with_capacity(clusters.len());
-    let mut findings: Vec<FindingV3> = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
     for (cluster, (pre, verified)) in clusters.iter().zip(pres.iter().zip(verified_all.iter())) {
         let rep = &cluster.representative;
         let joined = join_representative_capture(&outcome.captures, rep);
@@ -842,7 +842,7 @@ pub async fn run_engine<C: ChatClient>(
         "decision rows align with clusters"
     );
 
-    let verdict = derive_verdict_v3(&findings);
+    let verdict = derive_verdict(&findings);
 
     // Synth stage: F5/F6 pre-launch short-circuits live here; call and
     // acceptance hygiene live in `synth`. Pooled finder+verifier sum
@@ -1238,10 +1238,10 @@ pub async fn run_engine<C: ChatClient>(
             }
         }
     };
-    let result = ReviewResultV3 {
-        schema_version: REVIEW_SCHEMA_VERSION_V3,
+    let result = ReviewResult {
+        schema_version: REVIEW_SCHEMA_VERSION,
         status: ExecutionStatus::Success,
-        review: Some(ReviewV3 {
+        review: Some(Review {
             verdict,
             summary,
             findings,
@@ -1308,7 +1308,7 @@ pub async fn run_engine<C: ChatClient>(
         route_class: crate::llm::client::route_class(inputs.voice_cfg.llm.base_url.as_deref()),
     });
 
-    validate_review_result_v3(&result).map_err(|e| {
+    validate_review_result(&result).map_err(|e| {
         crate::infra::error::CaduceusError::Other(format!(
             "engine produced an invalid v3 result: {e}"
         ))

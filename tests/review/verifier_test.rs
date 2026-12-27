@@ -18,8 +18,7 @@ use caduceus::review::engine::verifier::{
 use caduceus::review::gate::{GateErrorClass, VerifierHalf};
 use caduceus::review::packs::CORE_PACK;
 use caduceus::review::{
-    Category, Evidence, FindingV3, RepositoryId, Repro, ReproKind, ReviewTarget, Severity,
-    TokenUsage,
+    Category, Evidence, Finding, RepositoryId, Repro, ReproKind, ReviewTarget, Severity, TokenUsage,
 };
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
@@ -209,8 +208,8 @@ fn inputs<'a>(cfg: &'a Config, secret: Option<&str>) -> VerifierInputs<'a> {
 
 /// Deduped cluster representative fixture: positional, one
 /// stored evidence, cites src/main.rs lines 15-16.
-fn rep() -> FindingV3 {
-    FindingV3 {
+fn rep() -> Finding {
+    Finding {
         id: "f-verifier-1".to_string(),
         severity: Severity::Blocking,
         category: Category::Correctness,

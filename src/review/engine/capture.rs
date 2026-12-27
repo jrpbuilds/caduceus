@@ -23,7 +23,7 @@ use crate::infra::install::atomic_write_0600;
 use crate::llm::types::ReasoningEffort;
 use crate::review::gate::{GateAction, GateDecision, GateErrorClass, VerifierHalf};
 use crate::review::{
-    category_wire_name, Evidence, GateStratum, LaneFailureRecord, RunMetaV3, Severity, TokenUsage,
+    category_wire_name, Evidence, GateStratum, LaneFailureRecord, RunMeta, Severity, TokenUsage,
     Verification,
 };
 
@@ -618,7 +618,7 @@ pub fn examined_priority_count(
 pub struct CaptureAssembly<'a> {
     pub run_id: String,
     /// Stamp echo source (versions, gate flag, timestamps).
-    pub meta_stamp: &'a RunMetaV3,
+    pub meta_stamp: &'a RunMeta,
     pub degraded: bool,
     pub degraded_reason: Option<String>,
     pub finder_outcome: &'a FinderOutcome,

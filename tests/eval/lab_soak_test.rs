@@ -61,7 +61,7 @@ use caduceus::review::engine::prep::{build_prep, ChangedFile, PrepBundle, PrepIn
 use caduceus::review::engine::r#loop::{coverage_nudge_should_fire, LoopBudgets};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
-use caduceus::review::{Category, FindingV3, RepositoryId, ReviewTarget, Severity, TokenUsage};
+use caduceus::review::{Category, Finding, RepositoryId, ReviewTarget, Severity, TokenUsage};
 use caduceus::worktree::GitRunner;
 use std::future::Future;
 use std::pin::Pin;
@@ -576,7 +576,7 @@ struct DefectRow {
 /// category and path within |delta line| <= 5. Severity
 /// disagreement on a matched finding is a severity miss,
 /// tallied separately by the aggregator.
-fn score_case(case: &LabCase, findings: &[FindingV3]) -> Vec<DefectRow> {
+fn score_case(case: &LabCase, findings: &[Finding]) -> Vec<DefectRow> {
     case.expected
         .findings
         .iter()
@@ -1170,8 +1170,8 @@ fn arm_control_restores_path_order() {
     assert!(!coverage_nudge_for(Arm::Control));
 }
 
-fn finding_literal(category: Category, severity: Severity, path: &str, line: u32) -> FindingV3 {
-    FindingV3 {
+fn finding_literal(category: Category, severity: Severity, path: &str, line: u32) -> Finding {
+    Finding {
         id: "pin".to_string(),
         severity,
         category,
@@ -1224,7 +1224,7 @@ fn matcher_rules_pin() {
             discussion: String::new(),
         },
     };
-    let score = |findings: &[FindingV3]| score_case(&case, findings)[0].clone();
+    let score = |findings: &[Finding]| score_case(&case, findings)[0].clone();
     let hit = finding_literal(Category::Security, Severity::Blocking, "src/a.rs", 25);
     let row = score(&[hit]);
     assert!(row.found && !row.severity_miss, "line +5 still matches");

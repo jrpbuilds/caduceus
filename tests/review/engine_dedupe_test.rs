@@ -4,7 +4,7 @@
 
 use caduceus::review::engine::dedupe::{dedupe_findings, StaticTier};
 use caduceus::review::{
-    finding_fingerprint, Category, Evidence, FindingV3, GateStratum, Repro, ReproKind, Severity,
+    finding_fingerprint, Category, Evidence, Finding, GateStratum, Repro, ReproKind, Severity,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -17,8 +17,8 @@ fn finding(
     path: Option<&str>,
     line: Option<u32>,
     source_finder: &str,
-) -> FindingV3 {
-    FindingV3 {
+) -> Finding {
+    Finding {
         id: id.to_string(),
         severity,
         category,
@@ -398,7 +398,7 @@ fn shuffled_input_yields_identical_output() {
 
 #[test]
 fn run_cap_applies_after_severity_sort() {
-    let mut input: Vec<FindingV3> = Vec::new();
+    let mut input: Vec<Finding> = Vec::new();
     for i in 0..100u32 {
         // Distinct paths so nothing clusters; suggestions only,
         // except one blocking buried at the end.
@@ -498,7 +498,7 @@ fn rotations_and_shuffles_yield_identical_output() {
         rotated.rotate_left(shift);
         assert_eq!(dedupe_findings(rotated), want, "rotation by {shift}");
     }
-    let mut evens_odds: Vec<FindingV3> = base.iter().step_by(2).cloned().collect();
+    let mut evens_odds: Vec<Finding> = base.iter().step_by(2).cloned().collect();
     evens_odds.extend(base.iter().skip(1).step_by(2).cloned());
     let mut reversed_evens = evens_odds.clone();
     reversed_evens.reverse();
@@ -876,8 +876,8 @@ fn cluster_return_shape_carries_members_and_tier() {
 /// untruncated with count 0.
 #[test]
 fn truncate_cap_100_reason_and_boundary() {
-    let make = |n: u32| -> Vec<FindingV3> {
-        let mut input: Vec<FindingV3> = (0..n)
+    let make = |n: u32| -> Vec<Finding> {
+        let mut input: Vec<Finding> = (0..n)
             .map(|i| {
                 finding(
                     &format!("f_{i:03}"),

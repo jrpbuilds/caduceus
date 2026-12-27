@@ -18,12 +18,10 @@ use caduceus::config::{Config, PublicationMode};
 use caduceus::github::merge_detect::MergeStatus;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::sticky_comment::{
-    find_sticky_comment_by_marker, marker_for_generation, publish_v3, render_sticky_comment_v3,
-    MarkerTarget, RenderInputV3, StickyOutcome, REVIEW_MARKER, STICKY_MARKER_SEARCH_MAX_PAGES,
+    find_sticky_comment_by_marker, marker_for_generation, publish, render_sticky_comment,
+    MarkerTarget, RenderInput, StickyOutcome, REVIEW_MARKER, STICKY_MARKER_SEARCH_MAX_PAGES,
 };
-use caduceus::review::{
-    Category, FindingV3, RepositoryId, ReviewState, ReviewV3, Severity, Verdict,
-};
+use caduceus::review::{Category, Finding, RepositoryId, Review, ReviewState, Severity, Verdict};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
@@ -57,11 +55,11 @@ fn review_state(sticky_comment_id: Option<u64>) -> ReviewState {
     state
 }
 
-fn review() -> ReviewV3 {
-    ReviewV3 {
+fn review() -> Review {
+    Review {
         verdict: Verdict::Fail,
         summary: "found problems".to_string(),
-        findings: vec![FindingV3 {
+        findings: vec![Finding {
             id: "f_0123456789abcdef0123456789abcdef".to_string(),
             severity: Severity::Blocking,
             category: Category::Correctness,
@@ -85,8 +83,8 @@ fn review() -> ReviewV3 {
     }
 }
 
-fn render_input<'a>(r: &'a ReviewV3) -> RenderInputV3<'a> {
-    RenderInputV3 {
+fn render_input<'a>(r: &'a Review) -> RenderInput<'a> {
+    RenderInput {
         review: r,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -100,8 +98,8 @@ fn render_input<'a>(r: &'a ReviewV3) -> RenderInputV3<'a> {
 }
 
 /// Update-mode render at an arbitrary generation (mode-flip tests).
-fn render_input_gen<'a>(r: &'a ReviewV3, generation: u64) -> RenderInputV3<'a> {
-    RenderInputV3 {
+fn render_input_gen<'a>(r: &'a Review, generation: u64) -> RenderInput<'a> {
+    RenderInput {
         review: r,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -115,8 +113,8 @@ fn render_input_gen<'a>(r: &'a ReviewV3, generation: u64) -> RenderInputV3<'a> {
 }
 
 /// New-comment-mode render at an arbitrary generation.
-fn nc_render_input<'a>(r: &'a ReviewV3, generation: u64) -> RenderInputV3<'a> {
-    RenderInputV3 {
+fn nc_render_input<'a>(r: &'a Review, generation: u64) -> RenderInput<'a> {
+    RenderInput {
         review: r,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -583,7 +581,7 @@ async fn first_publish_creates_comment() {
 
     let (client, cfg) = mock_client(&gh);
     let r = review();
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -606,7 +604,7 @@ async fn first_publish_creates_comment() {
 async fn update_by_id_patches_when_body_differs() {
     let gh = MockGitHub::start().await;
     let r = review();
-    let new_body = render_sticky_comment_v3(&render_input(&r));
+    let new_body = render_sticky_comment(&render_input(&r));
     gh.mount_status(
         "GET",
         "/repos/octocat/hello-world/issues/comments/42",
@@ -623,7 +621,7 @@ async fn update_by_id_patches_when_body_differs() {
     .await;
 
     let (client, cfg) = mock_client(&gh);
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -648,7 +646,7 @@ async fn update_by_id_patches_when_body_differs() {
 async fn identical_body_is_unchanged_without_patch() {
     let gh = MockGitHub::start().await;
     let r = review();
-    let body = render_sticky_comment_v3(&render_input(&r));
+    let body = render_sticky_comment(&render_input(&r));
     gh.mount_status(
         "GET",
         "/repos/octocat/hello-world/issues/comments/42",
@@ -658,7 +656,7 @@ async fn identical_body_is_unchanged_without_patch() {
     .await;
 
     let (client, cfg) = mock_client(&gh);
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -690,7 +688,7 @@ async fn stale_id_404_recreates_via_marker() {
     // finds comment 99 → adopt via PATCH (no duplicate create).
     let gh = MockGitHub::start().await;
     let r = review();
-    let body = render_sticky_comment_v3(&render_input(&r));
+    let body = render_sticky_comment(&render_input(&r));
     gh.mount_status(
         "GET",
         "/repos/octocat/hello-world/issues/comments/42",
@@ -715,7 +713,7 @@ async fn stale_id_404_recreates_via_marker() {
     .await;
 
     let (client, cfg) = mock_client(&gh);
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -762,7 +760,7 @@ async fn stale_id_404_creates_new_when_marker_absent() {
     .await;
 
     let (client, cfg) = mock_client(&gh);
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -790,7 +788,7 @@ async fn crash_heal_adopts_orphaned_marker_comment() {
     // (PATCH) and NOT create a duplicate.
     let gh = MockGitHub::start().await;
     let r = review();
-    let body = render_sticky_comment_v3(&render_input(&r));
+    let body = render_sticky_comment(&render_input(&r));
     gh.mount_paged(
         "/repos/octocat/hello-world/issues/42/comments",
         vec![serde_json::json!([comment_json(
@@ -815,7 +813,7 @@ async fn crash_heal_adopts_orphaned_marker_comment() {
     .await;
 
     let (client, cfg) = mock_client(&gh);
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -843,7 +841,7 @@ async fn crash_heal_identical_body_is_unchanged() {
     // body: adoption returns Unchanged, no mutation at all.
     let gh = MockGitHub::start().await;
     let r = review();
-    let body = render_sticky_comment_v3(&render_input(&r));
+    let body = render_sticky_comment(&render_input(&r));
     gh.mount_status(
         "GET",
         "/repos/octocat/hello-world/issues/comments/99",
@@ -861,7 +859,7 @@ async fn crash_heal_identical_body_is_unchanged() {
     .await;
 
     let (client, cfg) = mock_client(&gh);
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -887,7 +885,7 @@ async fn pr_not_found_is_quiet_skip_with_no_http() {
     let gh = MockGitHub::start().await;
     let (client, cfg) = mock_client(&gh);
     let r = review();
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -909,7 +907,7 @@ async fn pr_closed_unmerged_is_quiet_skip_with_no_http() {
     let gh = MockGitHub::start().await;
     let (client, cfg) = mock_client(&gh);
     let r = review();
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -931,7 +929,7 @@ async fn pr_merged_is_quiet_skip_with_no_http() {
     let gh = MockGitHub::start().await;
     let (client, cfg) = mock_client(&gh);
     let r = review();
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -995,7 +993,7 @@ async fn pr_merged_publishes_when_cancel_disabled() {
         usd_rate_sources: Default::default(),
     });
     let r = review();
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -1032,12 +1030,12 @@ async fn voice_gate_blocks_publish_before_http() {
     let client = Client::with_cache(&cfg, cache).expect("client builds");
 
     // A review whose rendered body contains the forbidden term.
-    let r = ReviewV3 {
+    let r = Review {
         verdict: Verdict::Pass,
         summary: "the secret is out".to_string(),
         findings: vec![],
     };
-    let err = publish_v3(
+    let err = publish(
         &client,
         &cfg,
         "octocat",
@@ -1062,8 +1060,8 @@ async fn voice_gate_blocks_publish_before_http() {
 async fn new_comment_gen2_creates_second_comment_without_patching_history() {
     let gh = MockGitHub::start().await;
     let r = review();
-    let gen1_body = render_sticky_comment_v3(&nc_render_input(&r, 1));
-    let _gen2_body = render_sticky_comment_v3(&nc_render_input(&r, 2));
+    let gen1_body = render_sticky_comment(&nc_render_input(&r, 1));
+    let _gen2_body = render_sticky_comment(&nc_render_input(&r, 2));
     // Comment list: gen-1 comment still on the wire.
     gh.mount_paged(
         "/repos/octocat/hello-world/issues/42/comments",
@@ -1080,7 +1078,7 @@ async fn new_comment_gen2_creates_second_comment_without_patching_history() {
     let (client, cfg) = mock_client(&gh);
     let mut state = review_state(Some(50)); // points at gen-1 comment
     state.review_generation = 2;
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -1105,11 +1103,11 @@ async fn new_comment_gen2_creates_second_comment_without_patching_history() {
 async fn new_comment_byte_identical_republish_is_unchanged() {
     let gh = MockGitHub::start().await;
     let r = review();
-    let gen2_body = render_sticky_comment_v3(&nc_render_input(&r, 2));
+    let gen2_body = render_sticky_comment(&nc_render_input(&r, 2));
     gh.mount_paged(
         "/repos/octocat/hello-world/issues/42/comments",
         vec![serde_json::json!([
-            comment_json(50, &render_sticky_comment_v3(&nc_render_input(&r, 1))),
+            comment_json(50, &render_sticky_comment(&nc_render_input(&r, 1))),
             comment_json(51, &gen2_body),
         ])],
     )
@@ -1124,7 +1122,7 @@ async fn new_comment_byte_identical_republish_is_unchanged() {
     let (client, cfg) = mock_client(&gh);
     let mut state = review_state(Some(51));
     state.review_generation = 2;
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -1149,11 +1147,11 @@ async fn new_comment_crash_heal_adopts_gen_comment_via_marker() {
     // the gen-2 comment — no duplicate, no history PATCH.
     let gh = MockGitHub::start().await;
     let r = review();
-    let gen2_body = render_sticky_comment_v3(&nc_render_input(&r, 2));
+    let gen2_body = render_sticky_comment(&nc_render_input(&r, 2));
     gh.mount_paged(
         "/repos/octocat/hello-world/issues/42/comments",
         vec![serde_json::json!([
-            comment_json(50, &render_sticky_comment_v3(&nc_render_input(&r, 1))),
+            comment_json(50, &render_sticky_comment(&nc_render_input(&r, 1))),
             comment_json(51, &gen2_body),
         ])],
     )
@@ -1168,7 +1166,7 @@ async fn new_comment_crash_heal_adopts_gen_comment_via_marker() {
     let (client, cfg) = mock_client(&gh);
     let mut state = review_state(Some(50)); // stale: gen-1 id
     state.review_generation = 2;
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -1196,7 +1194,7 @@ async fn new_comment_deleted_latest_gen_recreates_historical_left_alone() {
         "/repos/octocat/hello-world/issues/42/comments",
         vec![serde_json::json!([comment_json(
             50,
-            &render_sticky_comment_v3(&nc_render_input(&r, 1)),
+            &render_sticky_comment(&nc_render_input(&r, 1)),
         )])],
     )
     .await;
@@ -1210,7 +1208,7 @@ async fn new_comment_deleted_latest_gen_recreates_historical_left_alone() {
     let (client, cfg) = mock_client(&gh);
     let mut state = review_state(Some(51)); // deleted gen-2 id
     state.review_generation = 2;
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -1250,7 +1248,7 @@ async fn update_flip_adopts_latest_gen_when_id_lost() {
         ])],
     )
     .await;
-    let gen4_body = render_sticky_comment_v3(&render_input_gen(&r, 4)); // update mode
+    let gen4_body = render_sticky_comment(&render_input_gen(&r, 4)); // update mode
     gh.mount_status(
         "GET",
         "/repos/octocat/hello-world/issues/comments/52",
@@ -1268,7 +1266,7 @@ async fn update_flip_adopts_latest_gen_when_id_lost() {
     let (client, cfg) = mock_client(&gh);
     let mut state = review_state(None); // id lost
     state.review_generation = 4;
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",

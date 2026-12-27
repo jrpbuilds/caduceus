@@ -8,7 +8,7 @@
 //! and `tests/worker/sanitise_fences_test.rs`.
 //!
 //! What "no semantic change" means here (per the plan): the corpus
-//! does NOT call the ReviewResult parser — it asserts the prompt
+//! does NOT call the ReviewResultV1 parser — it asserts the prompt
 //! cannot carry an instruction outside its escaped section. The
 //! parser's rejection of inconsistent verdicts is independently
 //! tested in `tests/review/review_result_validation_test.rs`.
@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 
 use caduceus::github::pr::PullRequestDetail;
-use caduceus::review::{RepositoryId, ReviewTarget, REVIEW_SCHEMA_VERSION};
+use caduceus::review::{RepositoryId, ReviewTarget, REVIEW_SCHEMA_VERSION_V1};
 use caduceus::worker::review_prompt::{
     build_review_prompt, ReviewPromptInput, ReviewPromptOutcome,
 };
@@ -245,7 +245,7 @@ fn assert_structural_invariants(label: &str, prompt: &str, benign_fence_count: u
     // the adversarial text's influence: the rendered schema section
     // must still carry the real version.
     assert!(
-        prompt.contains(&format!("\"schema_version\": {REVIEW_SCHEMA_VERSION}")),
+        prompt.contains(&format!("\"schema_version\": {REVIEW_SCHEMA_VERSION_V1}")),
         "{label}: schema section no longer renders the accepted version"
     );
     // (f) Trust-boundary positional invariants (the real model:

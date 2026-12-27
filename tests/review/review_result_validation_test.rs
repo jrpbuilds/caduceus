@@ -1,4 +1,4 @@
-//! ReviewResult validation tests.
+//! ReviewResultV1 validation tests.
 //!
 //! Acceptance coverage (AC numbers are, verbatim):
 //!
@@ -17,9 +17,9 @@
 //! classification of every rejection.
 
 use caduceus::review::{
-    parse_review_result, validate_review_result, ExecutionStatus, Finding, Review, ReviewResult,
-    Severity, Verdict, MAX_FINDING_BODY_BYTES, MAX_FINDING_PATH_BYTES,
-    MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES, REVIEW_SCHEMA_VERSION,
+    parse_review_result_v1, validate_review_result_v1, ExecutionStatus, FindingV1, ReviewResultV1,
+    ReviewV1, Severity, Verdict, MAX_FINDING_BODY_BYTES, MAX_FINDING_PATH_BYTES,
+    MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::worker::{parse_review_result_file, MAX_REVIEW_RESULT_FILE_BYTES};
 use serde_json::json;
@@ -28,8 +28,8 @@ use serde_json::json;
 // Fixtures
 // -----------------------------------------------------------------------
 
-fn finding(severity: Severity) -> Finding {
-    Finding {
+fn finding(severity: Severity) -> FindingV1 {
+    FindingV1 {
         severity,
         title: "title".to_string(),
         body: "body".to_string(),
@@ -39,23 +39,23 @@ fn finding(severity: Severity) -> Finding {
     }
 }
 
-fn review(verdict: Verdict, findings: Vec<Finding>) -> Review {
-    Review {
+fn review(verdict: Verdict, findings: Vec<FindingV1>) -> ReviewV1 {
+    ReviewV1 {
         verdict,
         summary: "summary".to_string(),
         findings,
     }
 }
 
-fn success_result(review: Option<Review>) -> ReviewResult {
-    ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+fn success_result(review: Option<ReviewV1>) -> ReviewResultV1 {
+    ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Success,
         review,
     }
 }
 
-fn doc(result: &ReviewResult) -> String {
+fn doc(result: &ReviewResultV1) -> String {
     serde_json::to_string(result).unwrap()
 }
 
@@ -69,15 +69,15 @@ fn ac1_pass_with_zero_blocking_accepted() {
         Verdict::Pass,
         vec![finding(Severity::Warning), finding(Severity::Suggestion)],
     )));
-    parse_review_result(&doc(&result)).expect("PASS + zero blocking accepted");
-    validate_review_result(&result).expect("validator agrees");
+    parse_review_result_v1(&doc(&result)).expect("PASS + zero blocking accepted");
+    validate_review_result_v1(&result).expect("validator agrees");
 }
 
 #[test]
 fn ac1_pass_with_zero_findings_accepted() {
     // A clean review: PASS with no findings at all.
     let result = success_result(Some(review(Verdict::Pass, vec![])));
-    parse_review_result(&doc(&result)).expect("PASS + no findings accepted");
+    parse_review_result_v1(&doc(&result)).expect("PASS + no findings accepted");
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn ac2_fail_with_blocking_accepted() {
         Verdict::Fail,
         vec![finding(Severity::Blocking), finding(Severity::Warning)],
     )));
-    parse_review_result(&doc(&result)).expect("FAIL + blocking accepted");
+    parse_review_result_v1(&doc(&result)).expect("FAIL + blocking accepted");
 }
 
 // -----------------------------------------------------------------------
@@ -99,11 +99,11 @@ fn ac3_fail_with_zero_blocking_rejected() {
         Verdict::Fail,
         vec![finding(Severity::Warning), finding(Severity::Suggestion)],
     )));
-    let err = parse_review_result(&doc(&with_warnings)).unwrap_err();
+    let err = parse_review_result_v1(&doc(&with_warnings)).unwrap_err();
     assert!(err.to_string().contains("blocking"), "got: {err}");
 
     let no_findings = success_result(Some(review(Verdict::Fail, vec![])));
-    assert!(parse_review_result(&doc(&no_findings)).is_err());
+    assert!(parse_review_result_v1(&doc(&no_findings)).is_err());
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn ac4_pass_with_blocking_rejected() {
         Verdict::Pass,
         vec![finding(Severity::Suggestion), finding(Severity::Blocking)],
     )));
-    let err = parse_review_result(&doc(&result)).unwrap_err();
+    let err = parse_review_result_v1(&doc(&result)).unwrap_err();
     assert!(err.to_string().contains("blocking"), "got: {err}");
 }
 
@@ -130,10 +130,10 @@ fn ac5_unknown_schema_version_rejected() {
         });
         // The version check fires BEFORE the presence rule, so the
         // typed variant survives (order pinned by the implementation).
-        let err = parse_review_result(&raw.to_string()).unwrap_err();
+        let err = parse_review_result_v1(&raw.to_string()).unwrap_err();
         assert!(
             matches!(err, caduceus::CaduceusError::ReviewSchemaVersion { found, supported }
-                     if found == bad && supported == REVIEW_SCHEMA_VERSION),
+                     if found == bad && supported == REVIEW_SCHEMA_VERSION_V1),
             "v{bad}: {err:?}"
         );
     }
@@ -144,18 +144,18 @@ fn ac5_unknown_schema_version_rejected() {
 #[test]
 fn success_without_review_rejected() {
     let result = success_result(None);
-    let err = validate_review_result(&result).unwrap_err();
+    let err = validate_review_result_v1(&result).unwrap_err();
     assert!(err.to_string().contains("must be present"), "got: {err}");
 }
 
 #[test]
 fn failure_with_review_rejected() {
-    let result = ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    let result = ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Failure,
         review: Some(review(Verdict::Pass, vec![])),
     };
-    let err = validate_review_result(&result).unwrap_err();
+    let err = validate_review_result_v1(&result).unwrap_err();
     assert!(err.to_string().contains("must be absent"), "got: {err}");
 }
 
@@ -163,12 +163,12 @@ fn failure_with_review_rejected() {
 fn failure_without_review_accepted() {
     // A non-executing run is a VALID document; retry is the tick's
     // decision, never the validator's.
-    let result = ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    let result = ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Failure,
         review: None,
     };
-    parse_review_result(&doc(&result)).expect("failure status is valid");
+    parse_review_result_v1(&doc(&result)).expect("failure status is valid");
 }
 
 // -----------------------------------------------------------------------
@@ -188,7 +188,7 @@ fn malformed_severity_rejected_at_parse() {
             ]
         }
     });
-    assert!(parse_review_result(&raw.to_string()).is_err());
+    assert!(parse_review_result_v1(&raw.to_string()).is_err());
 }
 
 #[test]
@@ -196,7 +196,7 @@ fn malformed_line_zero_rejected() {
     let mut f = finding(Severity::Warning);
     f.line = Some(0);
     let result = success_result(Some(review(Verdict::Pass, vec![f])));
-    let err = parse_review_result(&doc(&result)).unwrap_err();
+    let err = parse_review_result_v1(&doc(&result)).unwrap_err();
     assert!(err.to_string().contains("1-based"), "got: {err}");
 }
 
@@ -206,7 +206,7 @@ fn malformed_line_without_path_rejected() {
     f.path = None;
     // line still Some(7) — a line number with no file is malformed.
     let result = success_result(Some(review(Verdict::Pass, vec![f])));
-    let err = parse_review_result(&doc(&result)).unwrap_err();
+    let err = parse_review_result_v1(&doc(&result)).unwrap_err();
     assert!(
         err.to_string().contains("line requires a path"),
         "got: {err}"
@@ -219,7 +219,7 @@ fn path_without_line_accepted() {
     let mut f = finding(Severity::Warning);
     f.line = None;
     let result = success_result(Some(review(Verdict::Pass, vec![f])));
-    parse_review_result(&doc(&result)).expect("path without line accepted");
+    parse_review_result_v1(&doc(&result)).expect("path without line accepted");
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn malformed_absolute_path_rejected() {
     let mut f = finding(Severity::Warning);
     f.path = Some("/etc/passwd".to_string());
     let result = success_result(Some(review(Verdict::Pass, vec![f])));
-    let err = parse_review_result(&doc(&result)).unwrap_err();
+    let err = parse_review_result_v1(&doc(&result)).unwrap_err();
     assert!(err.to_string().contains("repo-relative"), "got: {err}");
 }
 
@@ -236,7 +236,7 @@ fn malformed_parent_component_rejected() {
     let mut f = finding(Severity::Warning);
     f.path = Some("src/../../etc/passwd".to_string());
     let result = success_result(Some(review(Verdict::Pass, vec![f])));
-    let err = parse_review_result(&doc(&result)).unwrap_err();
+    let err = parse_review_result_v1(&doc(&result)).unwrap_err();
     assert!(err.to_string().contains("'..'"), "got: {err}");
 }
 
@@ -245,7 +245,7 @@ fn malformed_control_char_path_rejected() {
     let mut f = finding(Severity::Warning);
     f.path = Some("src/lib.rs\n".to_string());
     let result = success_result(Some(review(Verdict::Pass, vec![f])));
-    let err = parse_review_result(&doc(&result)).unwrap_err();
+    let err = parse_review_result_v1(&doc(&result)).unwrap_err();
     assert!(err.to_string().contains("control"), "got: {err}");
 }
 

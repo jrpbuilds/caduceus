@@ -8,7 +8,7 @@
 //! conversion acts, never banding acts. Decision rows are
 //! first-match, rows 1–11 per the slice-0 spec.
 
-use crate::review::{Category, FindingV3, GateStratum, Severity, Verification, VerifierOutcomeV3};
+use crate::review::{Category, Finding, GateStratum, Severity, Verification, VerifierOutcome};
 
 /// Production high-band minimum confidence (inclusive).
 pub const GATE_HIGH_MIN: u8 = 70;
@@ -357,10 +357,10 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
 /// carries no recorded proposal, the pre-gate severity is
 /// recorded as the proposal; an existing proposal is kept.
 pub fn apply_decision(
-    finding: &FindingV3,
-    verifier: Option<&VerifierOutcomeV3>,
+    finding: &Finding,
+    verifier: Option<&VerifierOutcome>,
     decision: &GateDecision,
-) -> Option<FindingV3> {
+) -> Option<Finding> {
     if decision.action == GateAction::Drop {
         return None;
     }

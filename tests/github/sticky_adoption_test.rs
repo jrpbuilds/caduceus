@@ -30,12 +30,10 @@ use caduceus::github::merge_detect::MergeStatus;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::sticky_comment::{
     find_sticky_comment_by_marker, find_sticky_comment_by_marker_for_identity,
-    marker_for_generation, publish_v3, resolve_adoption_identity, AdoptionIdentity, MarkerTarget,
-    RenderInputV3, StickyOutcome,
+    marker_for_generation, publish, resolve_adoption_identity, AdoptionIdentity, MarkerTarget,
+    RenderInput, StickyOutcome,
 };
-use caduceus::review::{
-    Category, FindingV3, RepositoryId, ReviewState, ReviewV3, Severity, Verdict,
-};
+use caduceus::review::{Category, Finding, RepositoryId, Review, ReviewState, Severity, Verdict};
 use caduceus::CaduceusError;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -398,7 +396,7 @@ async fn pat_publish_ignores_forged_comment_and_creates_own_sticky() {
     let (client, cfg) = pat_client(&server.uri(), &state_dir);
     let state = ReviewState::new(sample_repo(), 42, 7);
     let review = review();
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -409,7 +407,7 @@ async fn pat_publish_ignores_forged_comment_and_creates_own_sticky() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -472,7 +470,7 @@ async fn pat_publish_updates_own_comment_ignoring_forged_higher_gen() {
     let (client, cfg) = pat_client(&server.uri(), &state_dir);
     let state = ReviewState::new(sample_repo(), 42, 7);
     let review = review();
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -483,7 +481,7 @@ async fn pat_publish_updates_own_comment_ignoring_forged_higher_gen() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -539,7 +537,7 @@ async fn pat_publish_ignores_forged_authoritative_comment_id() {
     let mut state = ReviewState::new(sample_repo(), 42, 7);
     state.sticky_comment_id = Some(50);
     let review = review();
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -550,7 +548,7 @@ async fn pat_publish_ignores_forged_authoritative_comment_id() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -616,7 +614,7 @@ async fn patch_403_falls_back_to_creating_new_comment() {
     let (client, cfg) = pat_client(&server.uri(), &state_dir);
     let state = ReviewState::new(sample_repo(), 42, 7);
     let review = review();
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -627,7 +625,7 @@ async fn patch_403_falls_back_to_creating_new_comment() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -678,7 +676,7 @@ async fn patch_rate_limit_403_propagates_without_creating_duplicate() {
     let mut state = ReviewState::new(sample_repo(), 42, 7);
     state.sticky_comment_id = Some(10);
     let review = review();
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -689,7 +687,7 @@ async fn patch_rate_limit_403_propagates_without_creating_duplicate() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let err = publish_v3(
+    let err = publish(
         &client,
         &cfg,
         "octocat",
@@ -725,7 +723,7 @@ async fn pat_user_lookup_500_fails_publish_closed() {
     let (client, cfg) = pat_client(&server.uri(), &state_dir);
     let state = ReviewState::new(sample_repo(), 42, 7);
     let review = review();
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -736,7 +734,7 @@ async fn pat_user_lookup_500_fails_publish_closed() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let err = publish_v3(
+    let err = publish(
         &client,
         &cfg,
         "octocat",
@@ -816,11 +814,11 @@ fn sample_repo() -> RepositoryId {
     }
 }
 
-fn review() -> ReviewV3 {
-    ReviewV3 {
+fn review() -> Review {
+    Review {
         verdict: Verdict::Fail,
         summary: "found problems".to_string(),
-        findings: vec![FindingV3 {
+        findings: vec![Finding {
             id: "f_0123456789abcdef0123456789abcdef".to_string(),
             severity: Severity::Blocking,
             category: Category::Correctness,
@@ -887,7 +885,7 @@ async fn publish_supersedes_pat_sticky_without_patch() {
     let mut state = ReviewState::new(sample_repo(), 42, 7);
     state.sticky_comment_id = Some(10);
     let review = review();
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -898,7 +896,7 @@ async fn publish_supersedes_pat_sticky_without_patch() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -953,7 +951,7 @@ async fn derivation_http_500_fails_publish_closed() {
     let mut state = ReviewState::new(sample_repo(), 42, 7);
     state.sticky_comment_id = Some(10);
     let review = review();
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -964,7 +962,7 @@ async fn derivation_http_500_fails_publish_closed() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let err = publish_v3(
+    let err = publish(
         &client,
         &cfg,
         "octocat",

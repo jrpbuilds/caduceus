@@ -22,7 +22,7 @@ use crate::llm::client::{redact_secret_value, ChatClient};
 use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ResponseFormat};
 use crate::review::packs::CORE_PACK;
 use crate::review::{
-    finding_fingerprint, Category, Evidence, FindingV3, Repro, ReproKind, Severity,
+    finding_fingerprint, Category, Evidence, Finding, Repro, ReproKind, Severity,
     MAX_FINDING_BODY_BYTES, MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES,
     MAX_MODEL_NAME_BYTES, MAX_REPRO_DETAIL_BYTES, MAX_SYMBOL_BYTES,
 };
@@ -81,7 +81,7 @@ pub struct CapturedDrop {
 /// A validated candidate as captured pre-gate: finding plus derivation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateCapture {
-    pub finding: FindingV3,
+    pub finding: Finding,
     pub proposed_severity: Severity,
     pub finder_confidence: u8,
     pub evidence_resolved: bool,
@@ -223,7 +223,7 @@ impl FinderOutcome {
         counts
     }
 
-    pub fn findings(&self) -> Vec<FindingV3> {
+    pub fn findings(&self) -> Vec<Finding> {
         self.captures.iter().map(|c| c.finding.clone()).collect()
     }
 }
@@ -1230,7 +1230,7 @@ pub(crate) async fn resolve_candidates(
             &head,
         );
         captures.push(CandidateCapture {
-            finding: FindingV3 {
+            finding: Finding {
                 id,
                 severity,
                 category: cand.category,

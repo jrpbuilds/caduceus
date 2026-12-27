@@ -194,7 +194,7 @@ pub fn parse_result_file(path: &Path, issue: &IssueKey) -> CaduceusResult<Worker
 }
 
 /// Same read-side invariants as [`parse_result_file`], then strict
-/// validation via [`crate::review::parse_review_result`]
+/// validation via [`crate::review::parse_review_result_v1`]
 /// (`schema_version`, presence, verdict consistency, caps, path/line).
 ///
 /// Every rejection is an execution failure: read, non-UTF-8, JSON,
@@ -207,7 +207,7 @@ pub fn parse_result_file(path: &Path, issue: &IssueKey) -> CaduceusResult<Worker
 /// run did not execute; the tick owns the retry call), and a
 /// `verdict: "fail"` review is a successful execution, never encoded
 /// as `status: "failure"`.
-pub fn parse_review_result_file(path: &Path) -> CaduceusResult<crate::review::ReviewResult> {
+pub fn parse_review_result_file(path: &Path) -> CaduceusResult<crate::review::ReviewResultV1> {
     let bytes = read_capped_file(path, MAX_REVIEW_RESULT_FILE_BYTES).map_err(|err| {
         CaduceusError::Worker {
             context: "read",
@@ -218,7 +218,7 @@ pub fn parse_review_result_file(path: &Path) -> CaduceusResult<crate::review::Re
         context: "parse",
         stderr: format!("{}: {err}", path.display()),
     })?;
-    crate::review::parse_review_result(text).map_err(|err| match err {
+    crate::review::parse_review_result_v1(text).map_err(|err| match err {
         CaduceusError::ReviewSchemaVersion { .. } => err,
         other => CaduceusError::Worker {
             context: "validate",

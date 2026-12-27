@@ -405,7 +405,7 @@ async fn run_case(
     finder: Vec<ChatResponse>,
     synth: Vec<SynthStep>,
     budgets: LoopBudgets,
-) -> (caduceus::review::ReviewResultV3, StageClient) {
+) -> (caduceus::review::ReviewResult, StageClient) {
     let h = harness(root).await;
     let prep = prep_for(&h).await;
     let client = StageClient::new(finder, synth);

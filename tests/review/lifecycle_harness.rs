@@ -790,7 +790,7 @@ pub fn assert_history(
     }
 }
 
-/// A validator-correct fabricated `ReviewResult` document for the
+/// A validator-correct fabricated `ReviewResultV1` document for the
 /// given verdict (the finalizer is history-driven; the row is the
 /// durable result).
 pub fn fabricated_row(
@@ -806,7 +806,7 @@ pub fn fabricated_row(
         caduceus::review::Verdict::Pass
     };
     let findings = match verdict_enum {
-        caduceus::review::Verdict::Fail => vec![caduceus::review::Finding {
+        caduceus::review::Verdict::Fail => vec![caduceus::review::FindingV1 {
             severity: caduceus::review::Severity::Blocking,
             title: "Blocking finding".to_string(),
             body: "Deterministic FAIL finding.".to_string(),
@@ -816,10 +816,10 @@ pub fn fabricated_row(
         }],
         caduceus::review::Verdict::Pass => vec![],
     };
-    let result = caduceus::review::ReviewResult {
-        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION,
+    let result = caduceus::review::ReviewResultV1 {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V1,
         status: caduceus::review::ExecutionStatus::Success,
-        review: Some(caduceus::review::Review {
+        review: Some(caduceus::review::ReviewV1 {
             verdict: verdict_enum,
             summary: format!("Scripted {verdict} summary."),
             findings,

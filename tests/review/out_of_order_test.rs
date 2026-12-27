@@ -16,7 +16,7 @@ use caduceus::github::{Client, HttpCache};
 use caduceus::infra::logging::build_test_subscriber;
 use caduceus::review::{
     finalize_review, DueFinalization, ExecutionStatus, FinalizeOutcome, PublicationState,
-    RepositoryId, Review, ReviewResult, ReviewTarget, Verdict, REVIEW_SCHEMA_VERSION,
+    RepositoryId, ReviewResultV1, ReviewTarget, ReviewV1, Verdict, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 
@@ -49,8 +49,8 @@ fn target(sha: &str) -> ReviewTarget {
     }
 }
 
-fn sample_review() -> Review {
-    Review {
+fn sample_review() -> ReviewV1 {
+    ReviewV1 {
         verdict: Verdict::Pass,
         summary: "looks good".to_string(),
         findings: vec![],
@@ -65,8 +65,8 @@ fn history_row(run_id: &str, generation: u64, head_sha: &str) -> ReviewHistoryRo
         head_sha: head_sha.to_string(),
         review_generation: generation,
         completed_at: chrono::Utc::now(),
-        result_json: serde_json::to_string(&ReviewResult {
-            schema_version: REVIEW_SCHEMA_VERSION,
+        result_json: serde_json::to_string(&ReviewResultV1 {
+            schema_version: REVIEW_SCHEMA_VERSION_V1,
             status: ExecutionStatus::Success,
             review: Some(sample_review()),
         })

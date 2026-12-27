@@ -12,11 +12,11 @@ use caduceus::infra::error::CaduceusError;
 use caduceus::review::engine::prep::prior_findings_from;
 use caduceus::review::engine::synth::{aggregate_usage_and_counts, scrub_blob_field};
 use caduceus::review::{
-    derive_verdict_v3, finding_fingerprint, parse_review_result, parse_review_result_any,
-    rubric_stratum, validate_review_result_v3, Category, Evidence, ExecutionStatus, Finding,
-    FindingV3, GateStratum, LaneFailureRecord, Repro, ReproKind, Review, ReviewResult,
-    ReviewResultV3, ReviewV3, RubricStratum, RunMetaV3, Severity, TokenUsage, Verdict,
-    Verification, VerifierOutcomeV3, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V3,
+    derive_verdict, finding_fingerprint, parse_review_result_any, parse_review_result_v1,
+    rubric_stratum, validate_review_result, Category, Evidence, ExecutionStatus, Finding,
+    FindingV1, GateStratum, LaneFailureRecord, Repro, ReproKind, Review, ReviewResult,
+    ReviewResultV1, ReviewV1, RubricStratum, RunMeta, Severity, TokenUsage, Verdict, Verification,
+    VerifierOutcome, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{
     parse_review_history, serialize_review_history, ReviewHistoryFile, ReviewHistoryRow,
@@ -32,8 +32,8 @@ fn expect_config_contains(err: &CaduceusError, needle: &str) {
     }
 }
 
-fn v1_finding(severity: Severity, title: &str) -> Finding {
-    Finding {
+fn v1_finding(severity: Severity, title: &str) -> FindingV1 {
+    FindingV1 {
         severity,
         title: title.to_string(),
         body: "body".to_string(),
@@ -43,11 +43,11 @@ fn v1_finding(severity: Severity, title: &str) -> Finding {
     }
 }
 
-fn v1_doc(verdict: Verdict, findings: Vec<Finding>) -> String {
-    serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+fn v1_doc(verdict: Verdict, findings: Vec<FindingV1>) -> String {
+    serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Success,
-        review: Some(Review {
+        review: Some(ReviewV1 {
             verdict,
             summary: "s".to_string(),
             findings,
@@ -60,14 +60,14 @@ fn migrated_id(title: &str) -> String {
     finding_fingerprint(Category::Other, Some("src/main.rs"), Some(12), None, title)
 }
 
-fn native_v3() -> ReviewResultV3 {
-    ReviewResultV3 {
-        schema_version: REVIEW_SCHEMA_VERSION_V3,
+fn native_v3() -> ReviewResult {
+    ReviewResult {
+        schema_version: REVIEW_SCHEMA_VERSION,
         status: ExecutionStatus::Success,
-        review: Some(ReviewV3 {
+        review: Some(Review {
             verdict: Verdict::Pass,
             summary: "looks fine".to_string(),
-            findings: vec![FindingV3 {
+            findings: vec![Finding {
                 id: migrated_id("off-by-one"),
                 severity: Severity::Warning,
                 category: Category::Other,
@@ -90,7 +90,7 @@ fn native_v3() -> ReviewResultV3 {
                 }),
                 remediation: Some("use 0..n".to_string()),
                 source_finder: "core".to_string(),
-                verifier: Some(VerifierOutcomeV3 {
+                verifier: Some(VerifierOutcome {
                     verdict: Verification::Confirmed,
                     confidence: 90,
                     rationale: "re-read the loop".to_string(),
@@ -102,7 +102,7 @@ fn native_v3() -> ReviewResultV3 {
                 gate: Some(GateStratum::Gated),
             }],
         }),
-        meta: RunMetaV3 {
+        meta: RunMeta {
             engine_version: "caduceus-engine-3".to_string(),
             finder_model: Some("finder-x".to_string()),
             verifier_model: Some("verifier-x".to_string()),
@@ -171,7 +171,7 @@ fn t1_v1_blob_canonicalises_to_v3() {
         vec![v1_finding(Severity::Warning, "heads up")],
     );
     let canon = parse_review_result_any(&doc).expect("v1 migrates");
-    assert_eq!(canon.schema_version, REVIEW_SCHEMA_VERSION_V3);
+    assert_eq!(canon.schema_version, REVIEW_SCHEMA_VERSION);
     let review = canon.review.as_ref().expect("review present");
     assert_eq!(review.verdict, Verdict::Pass);
     let f = &review.findings[0];
@@ -198,7 +198,7 @@ fn t1_v1_blob_canonicalises_to_v3() {
     assert_eq!(canon.meta.usage_prompt_n, 0);
     assert_eq!(canon.meta.usage_completion_n, 0);
     assert_eq!(canon.meta.usage_total_n, 0);
-    validate_review_result_v3(&canon).expect("canonical v3 validates");
+    validate_review_result(&canon).expect("canonical v3 validates");
 
     // Blocking v1 finding derives Fail through the v3 rule.
     let doc = v1_doc(Verdict::Fail, vec![v1_finding(Severity::Blocking, "boom")]);
@@ -208,8 +208,8 @@ fn t1_v1_blob_canonicalises_to_v3() {
 
 #[test]
 fn t1_v1_failure_blob_keeps_meta_without_review() {
-    let v1 = ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    let v1 = ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Failure,
         review: None,
     };
@@ -218,7 +218,7 @@ fn t1_v1_failure_blob_keeps_meta_without_review() {
     assert_eq!(canon.status, ExecutionStatus::Failure);
     assert_eq!(canon.review, None);
     assert_eq!(canon.meta.migrated_from_schema_version, Some(1));
-    validate_review_result_v3(&canon).expect("validates");
+    validate_review_result(&canon).expect("validates");
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +234,7 @@ fn v2_blob_is_rejected_as_unsupported() {
             err,
             CaduceusError::ReviewSchemaVersion {
                 found: 2,
-                supported: REVIEW_SCHEMA_VERSION_V3
+                supported: REVIEW_SCHEMA_VERSION
             }
         ),
         "got: {err:?}"
@@ -248,7 +248,7 @@ fn v2_blob_is_rejected_as_unsupported() {
 #[test]
 fn t4_native_v3_round_trips_and_carries_wire_fields() {
     let doc = native_v3();
-    validate_review_result_v3(&doc).expect("fixture valid");
+    validate_review_result(&doc).expect("fixture valid");
     let json = serde_json::to_string(&doc).expect("serializes");
     for needle in [
         "\"schema_version\":3",
@@ -307,8 +307,8 @@ fn t5_v1_parser_rejects_v3_blobs() {
     // v1 parser rejects: the full v3 document never deserializes
     // as v1 (deny_unknown_fields on `meta`), and a v1-shaped
     // document tagged 3 hits the typed version rejection.
-    assert!(parse_review_result(&json).is_err());
-    let err = parse_review_result(r#"{"schema_version":3,"status":"success","review":null}"#)
+    assert!(parse_review_result_v1(&json).is_err());
+    let err = parse_review_result_v1(r#"{"schema_version":3,"status":"success","review":null}"#)
         .expect_err("v1 parser rejects version 3");
     assert!(matches!(
         err,
@@ -329,7 +329,7 @@ fn t6_parse_any_never_rewrites_source_blobs() {
     let before = v1_json.clone();
     parse_review_result_any(&v1_json).expect("v1 migrates");
     assert_eq!(v1_json, before, "v1 text untouched");
-    parse_review_result(&v1_json).expect("still parses as v1");
+    parse_review_result_v1(&v1_json).expect("still parses as v1");
 
     let v3_json = serde_json::to_string(&native_v3()).unwrap();
     let before = v3_json.clone();
@@ -388,10 +388,7 @@ fn t7_history_loads_mixed_versions_and_rejects_invalid_v3() {
         matches!(err, CaduceusError::StateCorrupt { .. }),
         "got: {err:?}"
     );
-    assert!(
-        format!("{err:?}").contains("ReviewResultV3"),
-        "got: {err:?}"
-    );
+    assert!(format!("{err:?}").contains("ReviewResult"), "got: {err:?}");
 
     // Cap violation in history (A3 m4): finder_confidence 101
     // rejects through the same branch end-to-end.
@@ -437,26 +434,26 @@ fn t8_dispatch_rejections() {
 
 #[test]
 fn t9_v3_validator_rejections() {
-    validate_review_result_v3(&native_v3()).expect("base valid");
+    validate_review_result(&native_v3()).expect("base valid");
 
     let mut doc = native_v3();
     doc.review.as_mut().unwrap().findings[0].finder_confidence = Some(101);
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("finder_confidence 101"),
+        &validate_review_result(&doc).expect_err("finder_confidence 101"),
         "finder_confidence must be <= 100",
     );
 
     let mut doc = native_v3();
     doc.meta.usage_prompt_n = 3; // total is 2
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("n > total"),
+        &validate_review_result(&doc).expect_err("n > total"),
         "must not exceed usage_calls_total",
     );
 
     let mut doc = native_v3();
     doc.meta.rubric_version = Some(0);
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("rubric 0"),
+        &validate_review_result(&doc).expect_err("rubric 0"),
         "rubric_version must be >= 1",
     );
 
@@ -467,7 +464,7 @@ fn t9_v3_validator_rejections() {
         .unwrap()
         .confidence = 101;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("verifier conf 101"),
+        &validate_review_result(&doc).expect_err("verifier conf 101"),
         "verifier confidence must be <= 100",
     );
 
@@ -496,21 +493,21 @@ fn t10_wire_verdict_is_checked_against_derivation() {
     let mut doc = native_v3();
     doc.review.as_mut().unwrap().verdict = Verdict::Fail;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("fail without blocking"),
+        &validate_review_result(&doc).expect_err("fail without blocking"),
         "requires at least one blocking",
     );
     let mut doc = native_v3();
     doc.review.as_mut().unwrap().findings[0].severity = Severity::Blocking;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("pass with blocking"),
+        &validate_review_result(&doc).expect_err("pass with blocking"),
         "must not carry blocking",
     );
     // Pure-severity derivation pin (v3 twin of the v2 pin).
-    assert_eq!(derive_verdict_v3(&[]), Verdict::Pass);
+    assert_eq!(derive_verdict(&[]), Verdict::Pass);
     let mut findings = native_v3().review.unwrap().findings;
     findings[0].severity = Severity::Blocking;
     findings[0].confidence = 0;
-    assert_eq!(derive_verdict_v3(&findings), Verdict::Fail);
+    assert_eq!(derive_verdict(&findings), Verdict::Fail);
 }
 
 // ---------------------------------------------------------------------------
@@ -536,7 +533,7 @@ fn t11_prior_findings_identical_across_versions() {
 // T19 (WA-6): gate coherence matrix
 // ---------------------------------------------------------------------------
 
-fn finding_mut(doc: &mut ReviewResultV3) -> &mut FindingV3 {
+fn finding_mut(doc: &mut ReviewResult) -> &mut Finding {
     &mut doc.review.as_mut().unwrap().findings[0]
 }
 
@@ -544,33 +541,33 @@ fn finding_mut(doc: &mut ReviewResultV3) -> &mut FindingV3 {
 fn t19_gate_coherence_rules() {
     // Base gated fixture is valid (native_v3: Gated + Confirmed
     // agrees + conf 85).
-    validate_review_result_v3(&native_v3()).expect("gated base valid");
+    validate_review_result(&native_v3()).expect("gated base valid");
 
     let mut doc = native_v3();
     finding_mut(&mut doc).verifier = None;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("gated without verifier"),
+        &validate_review_result(&doc).expect_err("gated without verifier"),
         "gated requires a verifier outcome",
     );
 
     let mut doc = native_v3();
     finding_mut(&mut doc).verifier.as_mut().unwrap().verdict = Verification::Refuted;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("gated refuted"),
+        &validate_review_result(&doc).expect_err("gated refuted"),
         "must not persist a refuted",
     );
 
     let mut doc = native_v3();
     finding_mut(&mut doc).confidence = 39;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("gated below drop band"),
+        &validate_review_result(&doc).expect_err("gated below drop band"),
         "confidence >= 40",
     );
 
     let mut doc = native_v3();
     finding_mut(&mut doc).gate = Some(GateStratum::GateOff);
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("gate_off with verifier"),
+        &validate_review_result(&doc).expect_err("gate_off with verifier"),
         "gate_off must not carry",
     );
 
@@ -582,7 +579,7 @@ fn t19_gate_coherence_rules() {
         // source_finder is "core" — not static:.
     }
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("static_exempt non-static"),
+        &validate_review_result(&doc).expect_err("static_exempt non-static"),
         "requires a static: source_finder",
     );
 
@@ -596,14 +593,14 @@ fn t19_gate_coherence_rules() {
         // verifier stays Some from the fixture.
     }
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("static_exempt with verifier"),
+        &validate_review_result(&doc).expect_err("static_exempt with verifier"),
         "static_exempt must not carry a verifier outcome",
     );
 
     let mut doc = native_v3();
     finding_mut(&mut doc).gate = Some(GateStratum::VerifierError);
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("verifier_error with verifier"),
+        &validate_review_result(&doc).expect_err("verifier_error with verifier"),
         "verifier_error must not carry",
     );
 
@@ -616,7 +613,7 @@ fn t19_gate_coherence_rules() {
     }
     doc.review.as_mut().unwrap().verdict = Verdict::Fail;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("verifier_error blocking"),
+        &validate_review_result(&doc).expect_err("verifier_error blocking"),
         "requires severity below blocking",
     );
 
@@ -627,7 +624,7 @@ fn t19_gate_coherence_rules() {
         f.gate = Some(GateStratum::GateOff);
         f.verifier = None;
     }
-    validate_review_result_v3(&doc).expect("gate_off clean validates");
+    validate_review_result(&doc).expect("gate_off clean validates");
 
     let mut doc = native_v3();
     {
@@ -636,7 +633,7 @@ fn t19_gate_coherence_rules() {
         f.verifier = None;
         f.source_finder = "static:core/merge-conflict-marker".to_string();
     }
-    validate_review_result_v3(&doc).expect("static_exempt clean validates");
+    validate_review_result(&doc).expect("static_exempt clean validates");
 
     let mut doc = native_v3();
     {
@@ -645,7 +642,7 @@ fn t19_gate_coherence_rules() {
         f.verifier = None;
         f.severity = Severity::Warning;
     }
-    validate_review_result_v3(&doc).expect("verifier_error clean validates");
+    validate_review_result(&doc).expect("verifier_error clean validates");
 
     // gate=None tolerance: legacy-shaped rows keep validating
     // even with a verifier present at any confidence.
@@ -655,14 +652,14 @@ fn t19_gate_coherence_rules() {
         f.gate = None;
         f.confidence = 30;
     }
-    validate_review_result_v3(&doc).expect("gate None is unconstrained");
+    validate_review_result(&doc).expect("gate None is unconstrained");
 
     // Acceptance-side cells (A3 m5): Gated+Uncertain at/above the
     // drop band validates; GateOff may carry Blocking; a
     // VerifierError Suggestion validates (cap never promotes).
     let mut doc = native_v3();
     finding_mut(&mut doc).verifier.as_mut().unwrap().verdict = Verification::Uncertain;
-    validate_review_result_v3(&doc).expect("gated uncertain >= 40 validates");
+    validate_review_result(&doc).expect("gated uncertain >= 40 validates");
 
     let mut doc = native_v3();
     {
@@ -672,7 +669,7 @@ fn t19_gate_coherence_rules() {
         f.severity = Severity::Blocking;
     }
     doc.review.as_mut().unwrap().verdict = Verdict::Fail;
-    validate_review_result_v3(&doc).expect("gate_off blocking validates");
+    validate_review_result(&doc).expect("gate_off blocking validates");
 
     let mut doc = native_v3();
     {
@@ -681,7 +678,7 @@ fn t19_gate_coherence_rules() {
         f.verifier = None;
         f.severity = Severity::Suggestion;
     }
-    validate_review_result_v3(&doc).expect("verifier_error suggestion validates");
+    validate_review_result(&doc).expect("verifier_error suggestion validates");
 }
 
 // ---------------------------------------------------------------------------
@@ -712,7 +709,7 @@ fn t20_category_agrees_required_and_caps_blocking() {
     }
     doc.review.as_mut().unwrap().verdict = Verdict::Fail;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("mismatch blocking"),
+        &validate_review_result(&doc).expect_err("mismatch blocking"),
         "category_agrees false caps severity below blocking",
     );
 
@@ -723,7 +720,7 @@ fn t20_category_agrees_required_and_caps_blocking() {
         .as_mut()
         .unwrap()
         .category_agrees = false;
-    validate_review_result_v3(&doc).expect("mismatch warning validates");
+    validate_review_result(&doc).expect("mismatch warning validates");
 }
 
 // ---------------------------------------------------------------------------
@@ -798,12 +795,12 @@ fn t23_lane_failure_caps_and_blob_scrub() {
     };
     let mut doc = native_v3();
     doc.meta.lane_failures = vec![failure("core/security", "infrastructure", "boom")];
-    validate_review_result_v3(&doc).expect("one clean failure validates");
+    validate_review_result(&doc).expect("one clean failure validates");
 
     let mut doc = native_v3();
     doc.meta.lane_failures = (0..9).map(|_| failure("core", "worker", "boom")).collect();
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("9 entries"),
+        &validate_review_result(&doc).expect_err("9 entries"),
         "lane_failures exceeds limit",
     );
 
@@ -814,21 +811,21 @@ fn t23_lane_failure_caps_and_blob_scrub() {
     ] {
         let mut doc = native_v3();
         doc.meta.lane_failures = vec![bad];
-        let err = validate_review_result_v3(&doc).expect_err("empty field");
+        let err = validate_review_result(&doc).expect_err("empty field");
         expect_config_contains(&err, needle);
     }
 
     let mut doc = native_v3();
     doc.meta.lane_failures = vec![failure("core", "worker", &"x".repeat(513))];
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("513B message"),
+        &validate_review_result(&doc).expect_err("513B message"),
         "message exceeds limit",
     );
 
     let mut doc = native_v3();
     doc.meta.lane_failures = vec![failure(&"l".repeat(65), "worker", "boom")];
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("65B lane"),
+        &validate_review_result(&doc).expect_err("65B lane"),
         "lane exceeds limit",
     );
 
@@ -981,7 +978,7 @@ fn barkley_gate_ran_cross_check_and_blind_usage_counts() {
     let mut doc = native_v3();
     doc.meta.gate_ran = false;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("gated without gate_ran"),
+        &validate_review_result(&doc).expect_err("gated without gate_ran"),
         "gate gated requires meta.gate_ran",
     );
 
@@ -991,7 +988,7 @@ fn barkley_gate_ran_cross_check_and_blind_usage_counts() {
     doc.meta.usage = None;
     doc.meta.usage_prompt_n = 2;
     expect_config_contains(
-        &validate_review_result_v3(&doc).expect_err("blind with counts"),
+        &validate_review_result(&doc).expect_err("blind with counts"),
         "per-field usage counts must be zero when usage is absent",
     );
     let mut doc = native_v3();
@@ -999,7 +996,7 @@ fn barkley_gate_ran_cross_check_and_blind_usage_counts() {
     doc.meta.usage_prompt_n = 0;
     doc.meta.usage_completion_n = 0;
     doc.meta.usage_total_n = 0;
-    validate_review_result_v3(&doc).expect("blind gateway shape validates");
+    validate_review_result(&doc).expect("blind gateway shape validates");
 
     // S1 converse deliberately unenforced: the migrated shape
     // (usage present, all counts zero) validates — it is
@@ -1010,7 +1007,7 @@ fn barkley_gate_ran_cross_check_and_blind_usage_counts() {
     doc.meta.usage_prompt_n = 0;
     doc.meta.usage_completion_n = 0;
     doc.meta.usage_total_n = 0;
-    validate_review_result_v3(&doc).expect("migrated usage shape validates");
+    validate_review_result(&doc).expect("migrated usage shape validates");
 }
 
 #[test]
@@ -1025,7 +1022,7 @@ fn stage_tool_calls_serde_defaults_none_and_round_trips() {
     assert_eq!(value["verifier_tool_calls"], serde_json::json!(0));
     assert_eq!(value["synth_tool_calls"], serde_json::Value::Null);
 
-    let round_tripped: RunMetaV3 =
+    let round_tripped: RunMeta =
         serde_json::from_value(value.clone()).expect("populated meta deserialises");
     assert_eq!(round_tripped.finder_tool_calls, Some(12));
     assert_eq!(round_tripped.verifier_tool_calls, Some(0));
@@ -1036,7 +1033,7 @@ fn stage_tool_calls_serde_defaults_none_and_round_trips() {
     obj.remove("finder_tool_calls");
     obj.remove("verifier_tool_calls");
     obj.remove("synth_tool_calls");
-    let legacy: RunMetaV3 =
+    let legacy: RunMeta =
         serde_json::from_value(value).expect("legacy v3 meta without stage tool calls parses");
     assert_eq!(legacy.finder_tool_calls, None);
     assert_eq!(legacy.verifier_tool_calls, None);

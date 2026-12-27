@@ -411,7 +411,7 @@ fn remove_drops_queue_and_state_keeps_history() {
                 review_generation: 1,
                 completed_at: Utc::now(),
                 result_json: serde_json::json!({
-                    "schema_version": caduceus::review::REVIEW_SCHEMA_VERSION,
+                    "schema_version": caduceus::review::REVIEW_SCHEMA_VERSION_V1,
                     "status": "success",
                     "review": { "verdict": "pass", "summary": "ok", "findings": [] }
                 })

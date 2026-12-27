@@ -725,7 +725,7 @@ pub(crate) async fn run_review_claim(
     let result_json = match serde_json::to_string(&result) {
         Ok(json) => json,
         Err(err) => {
-            let err = CaduceusError::Other(format!("serialize ReviewResult: {err}"));
+            let err = CaduceusError::Other(format!("serialize ReviewResultV1: {err}"));
             let class = classify_error(&err);
             return handle_review_infra_or_retry(cfg, guard, &err, class).await;
         }
@@ -1524,7 +1524,7 @@ async fn run_review_claim_in_process(
     let result_json = match serde_json::to_string(&result) {
         Ok(json) => json,
         Err(err) => {
-            let err = CaduceusError::Other(format!("serialize ReviewResultV3: {err}"));
+            let err = CaduceusError::Other(format!("serialize ReviewResult: {err}"));
             if merge_skip_if_killed(&mut merge_watch, guard, &target, &run_id).await? {
                 return Ok(TickOutcome::Processed);
             }
@@ -2015,7 +2015,7 @@ async fn run_review_claim_oci_binary(
     let result_json = match serde_json::to_string(&result) {
         Ok(json) => json,
         Err(err) => {
-            let err = CaduceusError::Other(format!("serialize ReviewResultV3: {err}"));
+            let err = CaduceusError::Other(format!("serialize ReviewResult: {err}"));
             let class = classify_error(&err);
             return handle_review_infra_or_retry(cfg, guard, &err, class).await;
         }

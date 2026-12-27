@@ -1695,7 +1695,7 @@ fn prior_findings_projection_caps_at_max_prior_findings() {
             })
         })
         .collect();
-    let doc: caduceus::review::ReviewResultV3 = serde_json::from_value(serde_json::json!({
+    let doc: caduceus::review::ReviewResult = serde_json::from_value(serde_json::json!({
         "schema_version": 3,
         "status": "success",
         "review": { "verdict": "pass", "summary": "s", "findings": findings },

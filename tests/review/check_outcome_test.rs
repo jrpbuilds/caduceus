@@ -7,16 +7,16 @@
 
 use caduceus::review::check_outcome::derive_check_outcome;
 use caduceus::review::{
-    Category, Evidence, ExecutionStatus, FindingV3, ReviewV3, RunMetaV3, Severity, TokenUsage,
-    Verdict, REVIEW_SCHEMA_VERSION,
+    Category, Evidence, ExecutionStatus, Finding, Review, RunMeta, Severity, TokenUsage, Verdict,
+    REVIEW_SCHEMA_VERSION_V1,
 };
 
 const CLEAN_SUMMARY: &str = "looks fine\n\n**Coverage:** 3 of 3 files examined (3 paths read) · **Lane stops:** none · **Verdict scope:** clean over the examined set";
 const PARTIAL_SUMMARY: &str = "mostly fine\n\n**Coverage:** 2 of 3 files examined (2 paths read) · **Lane stops:** none · **Verdict scope:** partial (unexamined files remain)";
 const SCOPE_ZERO_SUMMARY: &str = "nothing to review\n\n**Coverage:** 0 of 0 files examined (0 paths read) · **Lane stops:** finder no finder lane ran · **Verdict scope:** partial (no finder lane ran)";
 
-fn meta() -> RunMetaV3 {
-    RunMetaV3 {
+fn meta() -> RunMeta {
+    RunMeta {
         engine_version: "caduceus-engine-1".to_string(),
         finder_model: Some("test-model".to_string()),
         verifier_model: None,
@@ -73,8 +73,8 @@ fn meta() -> RunMetaV3 {
     }
 }
 
-fn finding(severity: Severity) -> FindingV3 {
-    FindingV3 {
+fn finding(severity: Severity) -> Finding {
+    Finding {
         id: "f_0123456789abcdef0123456789abcdef".to_string(),
         severity,
         category: Category::Security,
@@ -102,8 +102,8 @@ fn finding(severity: Severity) -> FindingV3 {
     }
 }
 
-fn review(summary: &str, findings: Vec<FindingV3>) -> ReviewV3 {
-    ReviewV3 {
+fn review(summary: &str, findings: Vec<Finding>) -> Review {
+    Review {
         verdict: Verdict::Pass,
         summary: summary.to_string(),
         findings,
@@ -254,9 +254,9 @@ fn w_c34_execution_error_both_shapes() {
 #[test]
 fn w_c35_migrated_v1_row_never_guesses_partial_or_skipped() {
     let mut m = meta();
-    m.migrated_from_schema_version = Some(REVIEW_SCHEMA_VERSION);
+    m.migrated_from_schema_version = Some(REVIEW_SCHEMA_VERSION_V1);
     m.gate_ran = false; // provisional-exempt for migrated rows
-    let r = ReviewV3 {
+    let r = Review {
         verdict: Verdict::Pass,
         summary: "legacy summary without daemon segments".to_string(),
         findings: vec![],

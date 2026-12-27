@@ -29,7 +29,7 @@ use caduceus::review::engine::worker_run::{
     ENV_WORKER_KEY,
 };
 use caduceus::review::engine::{run_engine, EngineInputs};
-use caduceus::review::{RepositoryId, ReviewTarget, REVIEW_SCHEMA_VERSION_V3};
+use caduceus::review::{RepositoryId, ReviewTarget, REVIEW_SCHEMA_VERSION};
 use caduceus::worktree::GitRunner;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
@@ -827,7 +827,7 @@ async fn binary_worker_run_happy_path() {
 
     let text = std::fs::read_to_string(&result_path).expect("result envelope written");
     let parsed: WorkerOutputEnvelope = serde_json::from_str(&text).expect("typed output");
-    assert_eq!(parsed.schema_version, REVIEW_SCHEMA_VERSION_V3);
+    assert_eq!(parsed.schema_version, REVIEW_SCHEMA_VERSION);
     assert_eq!(parsed.run_id, envelope.run_id);
     assert_eq!(parsed.head_sha, envelope.head_sha);
     assert_eq!(

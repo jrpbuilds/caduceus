@@ -24,8 +24,8 @@ use caduceus::review::engine::capture::{CaptureLoopBreakReason, CaptureStallNudg
 use caduceus::review::engine::prep::PrepBundle;
 use caduceus::review::engine::verifier::SpanReadOutcome;
 use caduceus::review::{
-    Category, Evidence, ExecutionStatus, FindingV3, GateStratum, LaneFailureRecord, RepositoryId,
-    ReviewResultV3, ReviewTarget, ReviewV3, RunMetaV3, Severity, TokenUsage, Verdict,
+    Category, Evidence, ExecutionStatus, Finding, GateStratum, LaneFailureRecord, RepositoryId,
+    Review, ReviewResult, ReviewTarget, RunMeta, Severity, TokenUsage, Verdict,
 };
 
 #[path = "../fixtures/mod.rs"]
@@ -60,8 +60,8 @@ fn lane_failure() -> LaneFailureRecord {
     }
 }
 
-fn meta() -> RunMetaV3 {
-    RunMetaV3 {
+fn meta() -> RunMeta {
+    RunMeta {
         engine_version: "test-engine-1".to_string(),
         finder_model: Some("finder-model".to_string()),
         verifier_model: Some("verifier-model".to_string()),
@@ -113,8 +113,8 @@ fn evidence() -> Evidence {
     }
 }
 
-fn finding() -> FindingV3 {
-    FindingV3 {
+fn finding() -> Finding {
+    Finding {
         id: FINDING_ID.to_string(),
         severity: Severity::Warning,
         category: Category::Correctness,
@@ -137,11 +137,11 @@ fn finding() -> FindingV3 {
     }
 }
 
-fn result() -> ReviewResultV3 {
-    ReviewResultV3 {
+fn result() -> ReviewResult {
+    ReviewResult {
         schema_version: 3,
         status: ExecutionStatus::Success,
-        review: Some(ReviewV3 {
+        review: Some(Review {
             verdict: Verdict::Pass,
             summary: "looks fine".to_string(),
             findings: vec![finding()],

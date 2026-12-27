@@ -17,9 +17,8 @@ use caduceus::review::gate::{
     PRODUCTION_BANDS,
 };
 use caduceus::review::{
-    is_provisional, rubric_stratum, validate_review_result_v3, Category, FindingV3, GateStratum,
-    RepositoryId, ReviewResultV3, ReviewTarget, RubricStratum, Severity, TokenUsage,
-    VerifierOutcomeV3,
+    is_provisional, rubric_stratum, validate_review_result, Category, Finding, GateStratum,
+    RepositoryId, ReviewResult, ReviewTarget, RubricStratum, Severity, TokenUsage, VerifierOutcome,
 };
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
@@ -247,18 +246,18 @@ fn base_inputs(cfg: &Config) -> EngineInputs<'_> {
     }
 }
 
-fn rows(result: &ReviewResultV3) -> &Vec<FindingV3> {
+fn rows(result: &ReviewResult) -> &Vec<Finding> {
     &result.review.as_ref().expect("review present").findings
 }
 
-fn assert_invariant(result: &ReviewResultV3) {
+fn assert_invariant(result: &ReviewResult) {
     assert_eq!(
         result.meta.rubric_version.is_some(),
         result.meta.gate_ran,
         "rubric stamp iff gate entered"
     );
     assert!(
-        validate_review_result_v3(result).is_ok(),
+        validate_review_result(result).is_ok(),
         "whole document validates"
     );
 }
@@ -461,7 +460,7 @@ async fn a9_rubric_stamp_iff_gate_entered() {
             .iter()
             .filter(|r| r.gate == Some(GateStratum::Gated))
             .count();
-        let err_rows: Vec<&FindingV3> = rows(&result)
+        let err_rows: Vec<&Finding> = rows(&result)
             .iter()
             .filter(|r| r.gate == Some(GateStratum::VerifierError))
             .collect();
@@ -517,7 +516,7 @@ async fn a9_rubric_stamp_iff_gate_entered() {
 async fn arm5_run(
     secret: Option<String>,
 ) -> (
-    ReviewResultV3,
+    ReviewResult,
     caduceus::review::engine::capture::CaptureRecord,
 ) {
     let root = tempdir("arm5-shape");
@@ -1015,7 +1014,7 @@ fn parse_error_class(token: &str) -> GateErrorClass {
 /// T1 recompute: rebuild the gate input from the capture row,
 /// re-run slice-0 `gate` + `apply_decision`, and compare the
 /// gate-owned fields against the blob row.
-fn recompute_applied(blob_row: &FindingV3, cluster: &CaptureCluster) -> FindingV3 {
+fn recompute_applied(blob_row: &Finding, cluster: &CaptureCluster) -> Finding {
     let row: &CaptureRow = &cluster.representative;
     let pre = if cluster.static_tier.is_some() {
         PreGate::StaticExempt
@@ -1060,7 +1059,7 @@ fn recompute_applied(blob_row: &FindingV3, cluster: &CaptureCluster) -> FindingV
         (row.effective_severity != row.proposed_severity).then_some(row.proposed_severity);
     pre_gate.gate = None;
     pre_gate.verifier = None;
-    let outcome = row.verifier.as_ref().map(|v| VerifierOutcomeV3 {
+    let outcome = row.verifier.as_ref().map(|v| VerifierOutcome {
         verdict: v.verdict,
         confidence: v.confidence,
         rationale: v.rationale.clone(),

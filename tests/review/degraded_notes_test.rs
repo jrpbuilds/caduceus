@@ -10,15 +10,15 @@ use caduceus::config::PublicationMode;
 use caduceus::review::engine::dedupe_lane_notes;
 use caduceus::review::engine::prep::{ChangedFile, PrepBundle};
 use caduceus::review::engine::synth::{build_summary, CoverageReport};
-use caduceus::review::sticky_comment::{render_sticky_comment_v3, RenderInputV3};
-use caduceus::review::{RepositoryId, ReviewTarget, ReviewV3, RunMetaV3, TokenUsage, Verdict};
+use caduceus::review::sticky_comment::{render_sticky_comment, RenderInput};
+use caduceus::review::{RepositoryId, Review, ReviewTarget, RunMeta, TokenUsage, Verdict};
 use std::collections::HashSet;
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NOTE: &str = "shared review token pool drained; findings emitted in a final pass";
 
-fn meta(degraded_reason: Option<String>) -> RunMetaV3 {
-    RunMetaV3 {
+fn meta(degraded_reason: Option<String>) -> RunMeta {
+    RunMeta {
         engine_version: "caduceus-engine-1".to_string(),
         finder_model: Some("test-model".to_string()),
         verifier_model: None,
@@ -66,16 +66,16 @@ fn meta(degraded_reason: Option<String>) -> RunMetaV3 {
     }
 }
 
-fn review_v3(summary: &str) -> ReviewV3 {
-    ReviewV3 {
+fn review_v3(summary: &str) -> Review {
+    Review {
         verdict: Verdict::Pass,
         summary: summary.to_string(),
         findings: Vec::new(),
     }
 }
 
-fn input_v3<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3<'a> {
-    RenderInputV3 {
+fn input_v3<'a>(review: &'a Review, meta: Option<&'a RunMeta>) -> RenderInput<'a> {
+    RenderInput {
         review,
         meta,
         reviewed_head_sha: SHA,
@@ -96,7 +96,7 @@ fn v3_sticky_renders_degraded_note_once_when_summary_repeats_it() {
     );
     let review = review_v3(&summary);
     let m = meta(Some(NOTE.to_string()));
-    let body = render_sticky_comment_v3(&input_v3(&review, Some(&m)));
+    let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
         body.matches(NOTE).count(),
         1,
@@ -116,7 +116,7 @@ fn v3_sticky_renders_degraded_note_once_when_summary_repeats_it() {
 fn v3_sticky_renders_callout_once_when_summary_lacks_the_prefix() {
     let review = review_v3("plain summary text");
     let m = meta(Some(NOTE.to_string()));
-    let body = render_sticky_comment_v3(&input_v3(&review, Some(&m)));
+    let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
         body.matches(NOTE).count(),
         1,
@@ -133,7 +133,7 @@ fn v3_sticky_keeps_summary_prefix_when_no_wire_note() {
     let summary = format!("**Incomplete review:** {NOTE}\n\nsummary tail");
     let review = review_v3(&summary);
     let m = meta(None);
-    let body = render_sticky_comment_v3(&input_v3(&review, Some(&m)));
+    let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
         body.matches(NOTE).count(),
         1,
@@ -155,7 +155,7 @@ fn v3_sticky_drops_degraded_paragraph_everywhere_in_summary() {
     );
     let review = review_v3(&summary);
     let m = meta(Some(NOTE.to_string()));
-    let body = render_sticky_comment_v3(&input_v3(&review, Some(&m)));
+    let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
         body.matches(NOTE).count(),
         1,
@@ -210,7 +210,7 @@ fn v3_sticky_strips_real_build_summary_paragraph() {
     );
     let review = review_v3(&summary);
     let m = meta(Some(NOTE.to_string()));
-    let body = render_sticky_comment_v3(&input_v3(&review, Some(&m)));
+    let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
         body.matches(NOTE).count(),
         1,

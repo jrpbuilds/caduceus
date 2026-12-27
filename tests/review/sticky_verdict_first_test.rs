@@ -30,18 +30,18 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 mod fixtures;
 
 use caduceus::review::sticky_comment::{
-    marker_for_generation, render_sticky_comment_v3, RenderInputV3, STICKY_COMMENT_MAX_BYTES,
+    marker_for_generation, render_sticky_comment, RenderInput, STICKY_COMMENT_MAX_BYTES,
 };
 use caduceus::review::{
-    Category, Evidence, FindingV3, LaneFailureRecord, RepositoryId, ReviewTarget, ReviewV3,
-    RunMetaV3, Severity, TokenUsage, Verdict,
+    Category, Evidence, Finding, LaneFailureRecord, RepositoryId, Review, ReviewTarget, RunMeta,
+    Severity, TokenUsage, Verdict,
 };
 use fixtures::{tempdir, FakeClient};
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-fn meta() -> RunMetaV3 {
-    RunMetaV3 {
+fn meta() -> RunMeta {
+    RunMeta {
         engine_version: "caduceus-engine-1".to_string(),
         finder_model: Some("test-model".to_string()),
         verifier_model: None,
@@ -98,14 +98,14 @@ fn meta() -> RunMetaV3 {
     }
 }
 
-fn gated_meta() -> RunMetaV3 {
+fn gated_meta() -> RunMeta {
     let mut m = meta();
     m.gate_ran = true;
     m
 }
 
-fn finding(title: &str, severity: Severity) -> FindingV3 {
-    FindingV3 {
+fn finding(title: &str, severity: Severity) -> Finding {
+    Finding {
         id: "f_0123456789abcdef0123456789abcdef".to_string(),
         severity,
         category: Category::Security,
@@ -133,24 +133,24 @@ fn finding(title: &str, severity: Severity) -> FindingV3 {
     }
 }
 
-fn fail_review(findings: Vec<FindingV3>) -> ReviewV3 {
-    ReviewV3 {
+fn fail_review(findings: Vec<Finding>) -> Review {
+    Review {
         verdict: Verdict::Fail,
         summary: "one blocking issue".to_string(),
         findings,
     }
 }
 
-fn pass_review(findings: Vec<FindingV3>) -> ReviewV3 {
-    ReviewV3 {
+fn pass_review(findings: Vec<Finding>) -> Review {
+    Review {
         verdict: Verdict::Pass,
         summary: "gated findings confirmed".to_string(),
         findings,
     }
 }
 
-fn input<'a>(review: &'a ReviewV3, meta: Option<&'a RunMetaV3>) -> RenderInputV3<'a> {
-    RenderInputV3 {
+fn input<'a>(review: &'a Review, meta: Option<&'a RunMeta>) -> RenderInput<'a> {
+    RenderInput {
         review,
         meta,
         reviewed_head_sha: SHA,
@@ -172,7 +172,7 @@ fn verdict_line_pass_carries_counts() {
         finding("s1", Severity::Suggestion),
     ]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("## ✅ Auto review: PASS — **3 warnings, 1 suggestion**"),
         "verdict line:\n{a}"
@@ -183,7 +183,7 @@ fn verdict_line_pass_carries_counts() {
 fn verdict_line_fail_blocking_singular_and_provisional() {
     let review = fail_review(vec![finding("hardcoded secret", Severity::Blocking)]);
     let m = meta(); // gate_ran=false → provisional
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet"),
         "verdict line:\n{a}"
@@ -196,7 +196,7 @@ fn verdict_line_fail_blocking_singular_and_provisional() {
         finding("s", Severity::Suggestion),
     ]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review_all, Some(&m)));
+    let a = render_sticky_comment(&input(&review_all, Some(&m)));
     assert!(
         a.contains("## ❌ Auto review: FAIL — **1 blocking, 1 warning, 1 suggestion**"),
         "singular counts:\n{a}"
@@ -207,7 +207,7 @@ fn verdict_line_fail_blocking_singular_and_provisional() {
 fn verdict_line_clean_pass_has_no_counts_suffix() {
     let review = pass_review(vec![]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     let heading = a
         .lines()
         .find(|line| line.starts_with("## "))
@@ -221,7 +221,7 @@ fn meta_line_links_short_sha_with_repo() {
     let m = gated_meta();
     let mut inp = input(&review, Some(&m));
     inp.repo_full_name = Some("jrpbuilds/caduceus");
-    let a = render_sticky_comment_v3(&inp);
+    let a = render_sticky_comment(&inp);
     assert!(
         a.contains(&format!(
             "Reviewed [`aaaaaaaaaaaa`](https://github.com/jrpbuilds/caduceus/commit/{SHA})"
@@ -234,7 +234,7 @@ fn meta_line_links_short_sha_with_repo() {
 fn meta_line_plain_short_sha_without_repo() {
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(a.contains("Reviewed `aaaaaaaaaaaa`"), "meta line:\n{a}");
     assert!(
         !a.contains("Reviewed SHA:"),
@@ -251,7 +251,7 @@ fn meta_line_names_stopped_lanes_only_when_present() {
         class: "terminal".to_string(),
         message: "boom".to_string(),
     }];
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("1 lane stopped: core (terminal)"),
         "singular lane stop:\n{a}"
@@ -270,7 +270,7 @@ fn meta_line_names_stopped_lanes_only_when_present() {
             message: "down".to_string(),
         },
     ];
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("2 lanes stopped: core (terminal), docs (infrastructure)"),
         "plural lane stops:\n{a}"
@@ -278,7 +278,7 @@ fn meta_line_names_stopped_lanes_only_when_present() {
 
     // Routine all-clean run: the meta line stays silent.
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(!a.contains("lane stopped"), "clean lanes:\n{a}");
 }
 
@@ -287,7 +287,7 @@ fn degraded_alert_sits_under_header_not_in_footer() {
     let review = fail_review(vec![finding("hardcoded secret", Severity::Blocking)]);
     let mut m = gated_meta();
     m.degraded_reason = Some("loop exhausted".to_string());
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("> [!WARNING]\n> **Incomplete review:** loop exhausted"),
         "degraded alert:\n{a}"
@@ -311,7 +311,7 @@ fn findings_table_is_three_columns_and_contiguous() {
         finding("second bug", Severity::Warning),
     ]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| Severity | Location | Issue |\n| --- | --- | --- |"),
         "three-column header:\n{a}"
@@ -332,7 +332,7 @@ fn findings_table_is_three_columns_and_contiguous() {
 fn details_summary_carries_category_and_confidence() {
     let review = fail_review(vec![finding("leased conn", Severity::Warning)]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains(
             "<summary><strong>leased conn</strong><br><strong>Warning</strong> · \
@@ -350,7 +350,7 @@ fn no_thematic_breaks_between_details_blocks() {
         finding("three", Severity::Warning),
     ]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert_eq!(a.matches("\n---\n\n").count(), 0, "no separators:\n{a}");
     assert_eq!(a.matches("<details>").count(), 3, "all blocks render");
 }
@@ -359,7 +359,7 @@ fn no_thematic_breaks_between_details_blocks() {
 fn footer_tokens_only_table_and_provenance_line() {
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let m = meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
     assert!(
         a.contains("| Stage | Model | Tokens | Cached | Tools |\n| --- | --- | --- | --- | --- |"),
@@ -393,7 +393,7 @@ fn footer_usd_column_and_provenance_line() {
     m.usd_ceiling_micro = 2_500_000;
     m.usd_pooled_micro = 1_500_000;
     m.usd_computed_micro = 1_500_000;
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| Stage | Model | Tokens | Cached | Tools | Cost USD |"),
         "usd header:\n{a}"
@@ -439,7 +439,7 @@ fn footer_stage_legs_render_per_row_tokens_and_usd() {
     m.synth_tool_calls = None;
     m.usd_pooled_micro = 1_257_500;
     m.usd_ceiling_micro = 2_500_000;
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| Finder | `test-model` | 1,234 | 321 | 1,234 | $0.25 |"),
         "finder leg:\n{a}"
@@ -460,7 +460,7 @@ fn footer_absent_stage_legs_render_dash_never_zero() {
     let mut m = meta();
     m.usd_pooled_micro = 1_500_000;
     m.usd_computed_micro = 1_500_000;
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| Finder | `test-model` | — | — | — | — |"),
         "finder dash:\n{a}"
@@ -496,7 +496,7 @@ fn footer_stage_cached_marked_partial_when_coverage_incomplete() {
     m.counted_face_tokens = Some(1_469_134);
     m.cached_read_tokens = 321;
     m.cached_read_incomplete_n = 1;
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| Finder | `test-model` | 1,234 | ~321 | — |"),
         "stage cached cell marked partial:\n{a}"
@@ -527,8 +527,8 @@ fn footer_totals_identical_with_and_without_stage_legs() {
     with_legs.synth_usage = Some(stage_usage(10));
     with_legs.synth_usd_micro = Some(500_000);
     with_legs.synth_tool_calls = Some(0);
-    let a = render_sticky_comment_v3(&input(&review, Some(&pooled_only)));
-    let b = render_sticky_comment_v3(&input(&review, Some(&with_legs)));
+    let a = render_sticky_comment(&input(&review, Some(&pooled_only)));
+    let b = render_sticky_comment(&input(&review, Some(&with_legs)));
     let total_line = |s: &str| {
         s.lines()
             .find(|l| l.contains("**Total**"))
@@ -578,7 +578,7 @@ fn footer_stage_leg_without_total_renders_qualified_parts() {
         completion_tokens: Some(45),
         ..Default::default()
     });
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 | — | — |"),
         "qualified parts render:\n{a}"
@@ -611,7 +611,7 @@ fn footer_disjoint_stage_leg_renders_qualified_parts() {
     m.finder_usage = legs.finder_usage;
     m.finder_tool_calls = legs.finder_tool_calls;
     m.verifier_usage = usage(Some(6), Some(4), Some(10));
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 | — | 0 |"),
         "disjoint leg renders qualified parts and complete tool calls:\n{a}"
@@ -637,7 +637,7 @@ fn footer_disjoint_stage_leg_renders_qualified_parts() {
     let mut mixed_meta = meta();
     mixed_meta.finder_usage = mixed_legs.finder_usage;
     mixed_meta.finder_tool_calls = mixed_legs.finder_tool_calls;
-    let mixed_render = render_sticky_comment_v3(&input(&review, Some(&mixed_meta)));
+    let mixed_render = render_sticky_comment(&input(&review, Some(&mixed_meta)));
     assert!(
         mixed_render.contains("| Finder | `test-model` | 15 | — | — |"),
         "mixed-reporting tool calls render dash:\n{mixed_render}"
@@ -652,7 +652,7 @@ fn footer_partial_total_keeps_partial_qualifier() {
     m.usage_prompt_n = 10;
     m.usage_completion_n = 3;
     m.usage_total_n = 10;
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| **150 (partial sum over reporting calls)** |"),
         "partial qualifier rides the total cell:\n{a}"
@@ -662,7 +662,7 @@ fn footer_partial_total_keeps_partial_qualifier() {
 #[test]
 fn provenance_line_shows_duration_when_stamped() {
     let review = pass_review(vec![finding("w", Severity::Warning)]);
-    let stamped: RunMetaV3 = serde_json::from_str(
+    let stamped: RunMeta = serde_json::from_str(
         r#"{
             "engine_version": "caduceus-engine-1",
             "finder_model": "test-model",
@@ -679,7 +679,7 @@ fn provenance_line_shows_duration_when_stamped() {
         }"#,
     )
     .expect("stamped meta parses");
-    let a = render_sticky_comment_v3(&input(&review, Some(&stamped)));
+    let a = render_sticky_comment(&input(&review, Some(&stamped)));
     assert!(
         a.contains("Engine `caduceus-engine-1` · 3 tool calls · ⏱ 4m 12s"),
         "duration on provenance line:\n{a}"
@@ -694,7 +694,7 @@ fn words_first_survives_emoji_stripping() {
         finding("s", Severity::Suggestion),
     ]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     let stripped: String = a
         .chars()
         .filter(|c| !"✅❌🔴🟠🟡💰⏱".contains(*c))
@@ -716,7 +716,7 @@ fn markers_head_and_tail_with_update_banner() {
     let m = gated_meta();
     let mut inp = input(&review, Some(&m));
     inp.review_generation = 2;
-    let a = render_sticky_comment_v3(&inp);
+    let a = render_sticky_comment(&inp);
     let marker = marker_for_generation(2);
     assert!(a.starts_with(&marker), "head marker:\n{a}");
     assert!(a.trim_end().ends_with(&marker), "tail marker:\n{a}");
@@ -737,7 +737,7 @@ fn byte_budget_truncation_still_holds() {
     }
     let review = pass_review(findings);
     let m = meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(a.len() <= STICKY_COMMENT_MAX_BYTES, "len {}", a.len());
     assert!(
         a.contains("_Additional findings truncated to fit the comment size limit._"),
@@ -754,7 +754,7 @@ fn update_banner_marker_alone_on_its_line() {
     let m = gated_meta();
     let mut inp = input(&review, Some(&m));
     inp.review_generation = 2;
-    let a = render_sticky_comment_v3(&inp);
+    let a = render_sticky_comment(&inp);
     let lines: Vec<&str> = a.lines().collect();
     assert_eq!(lines[2], "> [!IMPORTANT]");
     assert_eq!(
@@ -787,7 +787,7 @@ fn degraded_bold_lead_marker_alone_and_prefix_stripped() {
     ] {
         let mut m = gated_meta();
         m.degraded_reason = Some(note.to_string());
-        let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+        let a = render_sticky_comment(&input(&review, Some(&m)));
         let expected = format!("> [!WARNING]\n> **Incomplete review:** {rendered}");
         assert!(a.contains(&expected), "bold lead for {note:?}:\n{a}");
         assert!(
@@ -807,7 +807,7 @@ fn spend_footer_off_by_default_keeps_provenance_line() {
     let m = meta();
     let mut inp = input(&review, Some(&m));
     inp.show_spend = false;
-    let a = render_sticky_comment_v3(&inp);
+    let a = render_sticky_comment(&inp);
     assert!(!a.contains("Spend & tokens"), "no spend section:\n{a}");
     assert!(!a.contains("**Total**"), "no spend total row:\n{a}");
     assert!(
@@ -823,7 +823,7 @@ fn spend_enabled_groups_token_and_usd_figures() {
     m.usage.as_mut().expect("usage present").total_tokens = Some(5_357_451);
     m.usd_ceiling_micro = 2_000_000_000_000;
     m.usd_pooled_micro = 1_234_567_890_000;
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains("| **Total** | | **5,357,451** | **—** | **3** | **$1,234,567.89** |"),
         "grouped totals:\n{a}"
@@ -846,7 +846,7 @@ fn long_titles_truncate_in_table_and_summary_but_not_body() {
                  meant to redact";
     let review = fail_review(vec![finding(title, Severity::Warning)]);
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
 
     // Summary: title-first, truncated, no severity emoji, bold
     // severity word opens the `<br>` meta line.
@@ -917,7 +917,7 @@ fn bolded_synth_summary_survives_renderer_verbatim() {
         .to_string();
     let expected = review.summary.clone();
     let m = gated_meta();
-    let a = render_sticky_comment_v3(&input(&review, Some(&m)));
+    let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
         a.contains(&expected),
         "bolded summary survives byte-for-byte:\n{a}"
@@ -941,7 +941,7 @@ fn table_cells_break_long_tokens_and_show_basename() {
     let m = gated_meta();
     let mut inp = input(&review, Some(&m));
     inp.repo_full_name = Some("jrpbuilds/caduceus");
-    let a = render_sticky_comment_v3(&inp);
+    let a = render_sticky_comment(&inp);
     assert!(
         a.contains("last_\u{200b}published_\u{200b}verdict"),
         "ZWSP break opportunities in the Issue cell:\n{a}"
@@ -1299,7 +1299,7 @@ async fn footer_judged_usd_renders_from_fetched_only_meta() {
     assert_eq!(meta.usd_ceiling_micro, 1_500_000);
 
     let review = pass_review(vec![]);
-    let rendered = render_sticky_comment_v3(&input(&review, Some(meta)));
+    let rendered = render_sticky_comment(&input(&review, Some(meta)));
     assert!(
         rendered.contains("| Stage | Model | Tokens | Cached | Tools | Cost USD |"),
         "usd column header:\n{rendered}"
@@ -1342,7 +1342,7 @@ async fn footer_judged_usd_renders_from_fetched_only_meta() {
     bare.usd_upstream_micro = 0;
     bare.usd_estimated_micro = 0;
     bare.usd_ceiling_micro = 0;
-    let rendered_bare = render_sticky_comment_v3(&input(&review, Some(&bare)));
+    let rendered_bare = render_sticky_comment(&input(&review, Some(&bare)));
     assert!(
         !rendered_bare.contains("Cost USD") && !rendered_bare.contains("Cost $"),
         "no USD column without stamps:\n{rendered_bare}"
@@ -1404,7 +1404,7 @@ async fn footer_stage_tool_calls_populate_end_to_end_across_stages() {
     assert_eq!(meta.synth_tool_calls, Some(0));
 
     let review = result.review.as_ref().expect("review");
-    let rendered = render_sticky_comment_v3(&input(review, Some(meta)));
+    let rendered = render_sticky_comment(&input(review, Some(meta)));
     assert!(
         rendered.contains("| Finder | `fake-model` | 163,000 | 1,000 | 1 |"),
         "finder row tool calls:\n{rendered}"
