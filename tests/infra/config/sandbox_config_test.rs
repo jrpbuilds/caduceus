@@ -502,16 +502,10 @@ fn legacy_trusted_host_config_is_rejected_at_load() {
          reduced_containment_acknowledged: true\n\
          state_dir: \"{state_dir}\"\n"
     ))
-    .expect_err("legacy executor_mode must be intercepted");
+    .expect_err("legacy executor_mode must be rejected");
     let msg = err.to_string();
-    assert!(
-        msg.contains("executor_mode: removed in 3.0"),
-        "error must name the executor_mode intercept; got: {msg}"
-    );
-    assert!(
-        msg.contains("trusted_host execution is deleted"),
-        "error must carry the special trusted_host message; got: {msg}"
-    );
+    assert!(msg.contains("unknown field"), "got: {msg}");
+    assert!(msg.contains("executor_mode"), "got: {msg}");
 }
 
 // ---------------------------------------------------------------------------

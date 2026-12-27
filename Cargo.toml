@@ -909,10 +909,6 @@ name = "review_engine_config_test"
 path = "tests/config/review_engine_config_test.rs"
 
 [[test]]
-name = "migration_3_0_test"
-path = "tests/config/migration_3_0_test.rs"
-
-[[test]]
 name = "llm_env_test"
 path = "tests/config/llm_env_test.rs"
 

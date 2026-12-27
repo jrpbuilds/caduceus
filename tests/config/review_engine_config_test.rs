@@ -86,20 +86,10 @@ fn legacy_executor_mode_key_rejected_with_oci_engine() {
          \
          \x20 engine: oci\n",
     )
-    .expect_err("legacy executor_mode key must be intercepted");
-    match &err {
-        CaduceusError::Config(msg) => {
-            assert!(
-                msg.contains("executor_mode: removed in 3.0"),
-                "error: {msg:?}"
-            );
-            assert!(
-                msg.contains("trusted_host execution is deleted"),
-                "error: {msg:?}"
-            )
-        }
-        other => panic!("expected CaduceusError::Config; got: {other:?}"),
-    }
+    .expect_err("legacy executor_mode key must be rejected");
+    let msg = err.to_string();
+    assert!(msg.contains("unknown field"), "error: {msg:?}");
+    assert!(msg.contains("executor_mode"), "error: {msg:?}");
 }
 
 #[test]

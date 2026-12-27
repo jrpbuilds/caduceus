@@ -779,13 +779,11 @@ fn test_config_provider_authority_failures() {
         "missing caduceus block must surface Config or Yaml error, got {err:?}"
     );
 
-    // --- Legacy executor key ------------------------------------------
-    // `executor_mode: trusted_host` is rejected by `Config::from_raw`
-    // with a `Config(String)` error (the P6-4 migration intercept).
+    // Legacy executor key fails closed at YAML deserialization.
     fs::write(&cfg_path, UNACKNOWLEDGED_CONTAINMENT_YAML).expect("write unack yaml");
     let err = Config::load_from(&cfg_path).unwrap_err();
     assert!(
-        matches!(err, CaduceusError::Config(_)),
-        "legacy executor key must be rejected with Config error, got {err:?}"
+        matches!(err, CaduceusError::Config(_) | CaduceusError::Yaml(_)),
+        "legacy executor key must be rejected with Config or Yaml error, got {err:?}"
     );
 }

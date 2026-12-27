@@ -10,7 +10,7 @@
 # (fetched and verified 2026-12-26).
 FROM docker.io/rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
 
-RUN dnf -y install gcc gcc-c++ make git curl ca-certificates tar gzip xz binutils \
+RUN dnf -y install --allowerasing gcc gcc-c++ make git curl ca-certificates tar gzip xz binutils \
     && dnf clean all
 
 ENV CARGO_HOME=/usr/local/cargo \

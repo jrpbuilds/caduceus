@@ -2,11 +2,9 @@
 //! env-variable overrides.
 //!
 //! The public [`Config`] is the daemon's canonical view. It is built
-//! from a private [`RawConfig`] deserialisation layer that keeps
-//! removed/renamed keys as presence-only intercept carriers so
-//! [`Config::from_raw`] can fail them with named migration
-//! messages (never resolved, no dual-read).
-//! All
+//! from a [`RawConfig`] deserialisation layer with
+//! `#[serde(deny_unknown_fields)]` so unknown keys fail closed at parse
+//! time. All
 //! validation (regex compilation, allowlist syntax, repo slug
 //! validation, durations, label uniqueness, GitHub-credential denial)
 //! happens in [`Config::from_raw`] so callers see one consolidated
@@ -773,6 +771,7 @@ impl BudgetPreset {
 /// preset-scaled) loop-budget field; `None` keeps the derived
 /// value. Only accepted under `budget_preset: expert`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpertLimits {
     pub rounds: Option<usize>,
     pub calls: Option<usize>,
@@ -807,10 +806,6 @@ impl ForkPolicy {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawReviewConfig {
-    /// Intercept carrier (never resolved); see `archive_on_retry`
-    /// on `RawConfig` for the presence-tracking rationale.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub enabled: Option<Option<serde_yaml::Value>>,
     pub instruction: Option<String>,
     pub draft_pull_requests: Option<bool>,
     pub rerun_command: Option<String>,
@@ -1281,19 +1276,7 @@ pub struct RawConfig {
     pub log_path: Option<PathBuf>,
     pub log_max_bytes: Option<u64>,
     pub log_keep_files: Option<u32>,
-    /// Intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub workdir_base: Option<Option<PathBuf>>,
     pub watched_repos: Option<Vec<String>>,
-    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub worker_command: Option<Option<Vec<String>>>,
-    /// Rename intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub worker_instruction: Option<Option<String>>,
-    /// Rename intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub worker_timeout_seconds: Option<Option<u64>>,
     pub run_timeout_seconds: Option<u64>,
     pub http_timeout_seconds: Option<u64>,
     pub git_timeout_seconds: Option<u64>,
@@ -1307,58 +1290,25 @@ pub struct RawConfig {
     pub stale_run_hours: Option<u64>,
     pub worktree_gc_older_than_days: Option<u64>,
     pub worktree_gc_disabled: Option<bool>,
-    /// Removed-key intercept carrier (never resolved): presence
-    /// hard-fails load with the named migration message (already
-    /// enforced). The outer `Option` tracks key presence (absent vs
-    /// explicit null) so valued and null occurrences hard-fail alike.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub archive_on_retry: Option<Option<bool>>,
-    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub attic_retention_days: Option<Option<u64>>,
-    /// Rename intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub max_retries_per_issue: Option<Option<u32>>,
     pub max_attempts_per_review: Option<u32>,
     pub retry_backoff_seconds: Option<u64>,
-    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub ticket_label_code: Option<Option<String>>,
-    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub remove_label_on_completion: Option<Option<bool>>,
     pub feedback_author_allowlist: Option<Vec<String>>,
-    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub comment_ignore_patterns: Option<Option<Vec<String>>>,
     pub comment_forbidden_strings: Option<Vec<String>>,
-    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub worker_env_allowlist: Option<Option<Vec<String>>>,
     /// Deleted YAML token rung: retained only so a
-    /// config still carrying the key fails load in `from_raw`
-    /// with the migration message — `deny_unknown_fields`
-    /// would otherwise surface a generic serde error. Presence
-    /// includes null and empty values; the value is never read
-    /// as a credential.
+    /// config still carrying the key fails load with the
+    /// security guidance message instead of a generic error.
+    /// Presence includes null and empty values; the value is
+    /// never read as a credential.
     #[serde(default, deserialize_with = "de_presence_option")]
     pub github_token: Option<Option<String>>,
     /// Presence-preserving: a bare `github_app:` (YAML null) is
     /// present and fails validation instead of disabling App auth.
     #[serde(default, deserialize_with = "de_presence_github_app")]
     pub github_app: Option<RawGitHubAppConfig>,
-    /// Removed-key intercept carriers (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub git_author_name: Option<Option<String>>,
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub git_author_email: Option<Option<String>>,
     pub api_base: Option<String>,
     pub dry_run: Option<bool>,
     pub worker_parallelism: Option<u32>,
     pub per_repo_parallelism: Option<u32>,
-    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub max_issues_per_tick: Option<Option<u32>>,
     pub max_reviews_per_tick: Option<u32>,
     pub discovery_max_pages: Option<u32>,
     pub scheduler_lease_ttl_seconds: Option<u64>,
@@ -1371,15 +1321,6 @@ pub struct RawConfig {
     pub circuit_open_interval_seconds: Option<u64>,
     pub circuit_max_degraded_seconds: Option<u64>,
     pub repo_storage_root: Option<PathBuf>,
-    /// Removed-key intercept carrier (never resolved); see
-    /// `archive_on_retry`. Kept as a string so the historical
-    /// `trusted_host` value can be special-cased with its named
-    /// message.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub executor_mode: Option<Option<String>>,
-    /// Removed-key intercept carrier (never resolved); see `archive_on_retry`.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub reduced_containment_acknowledged: Option<Option<bool>>,
 
     /// Optional in the raw layer — absent means `Config.sandbox` is
     /// `None` (valid only for the in-process review engine).
@@ -1389,12 +1330,6 @@ pub struct RawConfig {
     /// present and resolves to the default block.
     #[serde(default, deserialize_with = "de_presence_default_option")]
     pub review: Option<RawReviewConfig>,
-    /// Rename intercept carrier (never resolved): presence
-    /// hard-fails with the named migration message. Kept as a
-    /// value so an `enabled` key inside the legacy block can be
-    /// named in its own error.
-    #[serde(default, deserialize_with = "de_presence_option")]
-    pub auto_review: Option<Option<serde_yaml::Value>>,
 }
 
 /// Load context — used to resolve paths when the raw layer leaves
@@ -1586,92 +1521,14 @@ review:
 impl Config {
     /// Construct a validated [`Config`] from the supplied raw layer.
     ///
-    /// Validates every field, compiles regexes, rejects duplicate
-    /// labels and credential names in the allowlist, and fails
-    /// removed/renamed keys (intercept carriers) with named
-    /// migration messages.
-    /// The supplied context carries the captured environment.
+    /// Validates every field, rejects credential names in the allowlist
+    /// and YAML `github_token` entries, and resolves defaults from the
+    /// captured environment in `ctx`.
     pub fn from_raw(raw: RawConfig, ctx: &LoadContext) -> CaduceusResult<Self> {
         let mut errors: Vec<String> = Vec::new();
 
         if raw.github_token.is_some() {
             errors.push(GITHUB_TOKEN_RUNG_REMOVED_MESSAGE.to_string());
-        }
-
-        // Removed/renamed keys survive only as load intercepts
-        // (github_token precedent above): presence hard-fails
-        // with the named migration message instead of a generic
-        // unknown-field error. Values are never read as config;
-        // the tables in `migration_3_0` are the single source.
-        // `executor_mode` is handled separately below so the
-        // historical `trusted_host` value keeps its special
-        // message.
-        if raw.executor_mode.is_some() {
-            let value = raw.executor_mode.as_ref().and_then(|v| v.as_deref());
-            if value == Some("trusted_host") {
-                errors.push(format!(
-                    "executor_mode: {}",
-                    migration_3_0::EXECUTOR_MODE_TRUSTED_HOST_MESSAGE
-                ));
-            } else if let Some(message) = migration_3_0::removed_in_3_0_message("executor_mode") {
-                errors.push(format!("executor_mode: {message}"));
-            }
-        }
-        for (present, key) in [
-            (raw.archive_on_retry.is_some(), "archive_on_retry"),
-            (raw.attic_retention_days.is_some(), "attic_retention_days"),
-            (
-                raw.comment_ignore_patterns.is_some(),
-                "comment_ignore_patterns",
-            ),
-            (raw.git_author_email.is_some(), "git_author_email"),
-            (raw.git_author_name.is_some(), "git_author_name"),
-            (raw.max_issues_per_tick.is_some(), "max_issues_per_tick"),
-            (
-                raw.remove_label_on_completion.is_some(),
-                "remove_label_on_completion",
-            ),
-            (raw.ticket_label_code.is_some(), "ticket_label_code"),
-            (
-                raw.reduced_containment_acknowledged.is_some(),
-                "reduced_containment_acknowledged",
-            ),
-            (raw.workdir_base.is_some(), "workdir_base"),
-            (raw.worker_command.is_some(), "worker_command"),
-            (raw.worker_env_allowlist.is_some(), "worker_env_allowlist"),
-        ] {
-            if present {
-                if let Some(message) = migration_3_0::removed_in_3_0_message(key) {
-                    errors.push(format!("{key}: {message}"));
-                }
-            }
-        }
-
-        for (present, old) in [
-            (raw.worker_instruction.is_some(), "worker_instruction"),
-            (
-                raw.worker_timeout_seconds.is_some(),
-                "worker_timeout_seconds",
-            ),
-            (raw.max_retries_per_issue.is_some(), "max_retries_per_issue"),
-            (raw.auto_review.is_some(), "auto_review"),
-        ] {
-            if present {
-                if let Some(message) = migration_3_0::renamed_in_3_0_message(old) {
-                    errors.push(format!("{old}: {message}"));
-                }
-            }
-        }
-        if let Some(Some(legacy)) = raw.auto_review.as_ref() {
-            if legacy
-                .as_mapping()
-                .is_some_and(|m| m.contains_key("enabled"))
-            {
-                errors.push(format!(
-                    "auto_review.enabled: {}",
-                    migration_3_0::AUTO_REVIEW_ENABLED_REMOVED_MESSAGE
-                ));
-            }
         }
 
         let github_app = match raw.github_app.as_ref() {
@@ -1730,9 +1587,7 @@ impl Config {
             ));
         }
 
-        // Non-configurable derived root: the YAML key hard-fails
-        // as a removed-key intercept above, so the resolved value
-        // is always the default.
+        // Derived default clone root (not configurable in YAML).
         let workdir_base = default_workdir_base();
 
         let watched_repos = raw.watched_repos.unwrap_or_default();
@@ -1887,12 +1742,6 @@ impl Config {
         // an enabled config missing its sandbox fails with the
         // required change named before any other surface reads it.
         let mut review = raw.review.map(|raw_ar| {
-            if raw_ar.enabled.is_some() {
-                errors.push(format!(
-                    "review.enabled: {}",
-                    migration_3_0::REVIEW_ENABLED_REMOVED_MESSAGE
-                ));
-            }
             let rerun_command = raw_ar
                 .rerun_command
                 .unwrap_or_else(|| DEFAULT_RERUN_COMMAND.to_string());
@@ -2723,9 +2572,8 @@ impl Config {
     /// Load configuration from a single, explicit file path.
     ///
     /// The file is a flat Caduceus config whose top-level keys
-    /// map to [`RawConfig`] directly. A wrapped document (a
-    /// top-level ``caduceus:`` mapping) hard-fails with the named
-    /// wrapper migration message.
+    /// map to [`RawConfig`] directly. Unknown keys (including a
+    /// top-level `caduceus:` wrapper) fail closed at parse time.
     ///
     /// This entry point is mostly useful for tests and for the
     /// `caduceus migrate-state` flow that needs to read a known file.
@@ -3523,7 +3371,6 @@ fn resolve_if_missing_with_runner(
 // `Config`, `RawConfig`, `OciPullPolicy`, etc. at `crate::infra::config::*`.
 
 pub mod load;
-pub mod migration_3_0;
 pub mod setup;
 pub mod token;
 

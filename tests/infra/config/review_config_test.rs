@@ -132,21 +132,15 @@ fn bare_review_block_resolves_like_empty_block() {
 }
 
 #[test]
-fn matrix_trusted_host_key_intercepted_even_with_valid_sandbox() {
-    // P6-4 cell: a valid sandbox: section does NOT soften the
-    // executor_mode intercept — the legacy key is rejected
-    // with its special message regardless.
+fn matrix_trusted_host_key_rejected_even_with_valid_sandbox() {
     let err = load(&format!(
         "{}executor_mode: trusted_host\nreview:\n  engine: oci\n",
         sandbox_base()
     ))
-    .expect_err("executor_mode key must be intercepted");
+    .expect_err("executor_mode key must be rejected");
     let msg = format!("{err}");
-    assert!(msg.contains("executor_mode: removed in 3.0"), "got: {msg}");
-    assert!(
-        msg.contains("trusted_host execution is deleted"),
-        "got: {msg}"
-    );
+    assert!(msg.contains("unknown field"), "got: {msg}");
+    assert!(msg.contains("executor_mode"), "got: {msg}");
 }
 
 #[test]
