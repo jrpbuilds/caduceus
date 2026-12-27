@@ -1,8 +1,7 @@
 //! Per-`(repo, pr)` review state store and the [`ReviewStore`]
 //! facade over both backends: the JSON side is
 //! v1-born versioned files under `<state_dir>/review.lock`; the
-//! SQLite side is matching tables in the same `state.db` (review-era
-//! activation at v8; CI-rejection set at v10).
+//! SQLite side is matching tables in the same `state.db`.
 //!
 //! Connection discipline: every load/persist helper takes a
 //! [`ReviewConn`] so SQLite operations run on the SAME connection
@@ -261,16 +260,16 @@ impl ReviewStore {
         Ok(store)
     }
 
-    /// Open a SQLite-backed store. Ensures the database schema (the
-    /// migration chain runs on first open — a v7 store migrates
-    /// through to the current version here), then forces a validated
-    /// load of every review table. Claim files remain on disk for
-    /// both backends.
+    /// Open a SQLite-backed store. Ensures the database schema
+    /// (v1 tables are created on first open; a mismatched store is
+    /// refused without mutation), then forces a validated load of
+    /// every review table. Claim files remain on disk for both
+    /// backends.
     pub fn open_sqlite(state_dir: &Path) -> CaduceusResult<Self> {
         fs::create_dir_all(state_dir)?;
         let claims_dir = state_dir.join(REVIEW_CLAIMS_DIRNAME);
         fs::create_dir_all(&claims_dir)?;
-        // Open once to run the migration chain / create the schema;
+        // Open once to create/validate the schema;
         // operations below open their own short-lived connections so
         // the store stays Send/Sync.
         let conn = crate::state::store::open_in(state_dir)?;
@@ -1077,7 +1076,7 @@ impl ReviewStore {
                     state: state.clone(),
                     head_sha: row.head_sha.clone(),
                     completed_at: row.completed_at,
-                    verdict: crate::review::parse_review_result_v1(&row.result_json)
+                    verdict: crate::review::parse_review_result_any(&row.result_json)
                         .ok()
                         .and_then(|result| result.review)
                         .map(|review| review.verdict),

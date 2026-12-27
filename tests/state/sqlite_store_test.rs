@@ -605,3 +605,85 @@ fn pre_3_0_schema_v1_with_legacy_table_fails_closed_without_mutation() {
 fn temp_dir_path() -> PathBuf {
     db_path().parent().expect("db parent dir").to_path_buf()
 }
+
+#[test]
+fn legacy_table_without_schema_version_fails_closed_without_mutation() {
+    for legacy_table in ["queue_entries", "checkpoints"] {
+        let state_dir = temp_dir_path();
+        let db = state_dir.join(DB_FILENAME);
+        {
+            let conn = Connection::open(&db).expect("seed db");
+            conn.execute_batch(&format!(
+                "CREATE TABLE {legacy_table} (id TEXT PRIMARY KEY);"
+            ))
+            .expect("seed legacy table");
+        }
+
+        let err = open_in(&state_dir).expect_err("legacy store must fail closed on first open");
+        assert!(
+            matches!(err, caduceus::error::CaduceusError::StateCorrupt { .. }),
+            "expected StateCorrupt for {legacy_table}, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(legacy_table),
+            "error should name '{legacy_table}', got: {err}"
+        );
+
+        let conn = Connection::open(&db).expect("reopen raw db");
+        for table in ["schema_version", "review_state"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .expect("inspect sqlite_master");
+            assert_eq!(count, 0, "{table} must not be created for {legacy_table}");
+        }
+        drop(conn);
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+}
+
+#[test]
+fn rejected_non_wal_store_is_byte_identical_after_failed_open() {
+    let path = db_path();
+    {
+        let conn = Connection::open(&path).expect("open raw");
+        conn.execute_batch("PRAGMA journal_mode=DELETE;")
+            .expect("pin DELETE journal mode");
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);",
+        )
+        .expect("seed schema_version");
+        conn.execute(
+            "INSERT INTO schema_version (version, migrated_at) VALUES (?1, ?2)",
+            params![13_i64, "2026-01-01T00:00:00Z"],
+        )
+        .expect("seed v13");
+    }
+
+    let before = fs::read(&path).expect("read seeded bytes");
+
+    let err = open(&path).expect_err("v13 store must be rejected");
+    match err {
+        caduceus::error::CaduceusError::StoreVersionUnsupported {
+            found, supported, ..
+        } => {
+            assert_eq!(found, 13);
+            assert_eq!(supported, SCHEMA_VERSION);
+        }
+        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
+    }
+
+    let after = fs::read(&path).expect("read bytes after failed open");
+    assert_eq!(before, after, "refused open must not mutate the file");
+
+    let conn = Connection::open(&path).expect("reopen raw");
+    let journal: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .expect("read journal mode");
+    assert_eq!(journal.to_lowercase(), "delete");
+    drop(conn);
+    let _ = fs::remove_file(&path);
+}

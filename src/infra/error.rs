@@ -155,17 +155,6 @@ pub enum CaduceusError {
         detail: String,
     },
 
-    #[error("reconciliation failed for {stage}: {details}")]
-    ReconciliationFailed { stage: String, details: String },
-
-    /// Conflicting remote marker; routes to `NeedsAttention` for operator resolution.
-    #[error("conflicting remote marker for {stage}: expected {expected}, found {actual}")]
-    ConflictingMarker {
-        stage: String,
-        expected: String,
-        actual: String,
-    },
-
     #[error("scheduler leadership contended: {context}: {stderr}")]
     LeadershipContended {
         context: &'static str,

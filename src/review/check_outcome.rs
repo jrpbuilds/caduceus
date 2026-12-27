@@ -9,7 +9,7 @@
 //! PassWarnings > PassClean. `has_fail` is always recomputed from
 //! severities — the stored verdict word is never trusted for it.
 
-use super::{CheckOutcome, ExecutionStatus, Finding, Review, ReviewV1, RunMeta, Severity, Verdict};
+use super::{CheckOutcome, ExecutionStatus, Finding, Review, RunMeta, Severity, Verdict};
 
 /// Daemon-generated summary segment marking a partial verdict
 /// scope. Exact literal from `engine::synth::summary_coverage`;
@@ -109,27 +109,6 @@ pub fn derive_check_outcome(
         );
     }
     // 7. PassClean.
-    (CheckOutcome::PassClean { findings: 0 }, false)
-}
-
-/// Derive the check outcome for a migrated/v1-arm execution:
-/// severities only (no meta, no daemon coverage segments), so
-/// Fail / PassWarnings / PassClean are the reachable outcomes.
-pub fn derive_check_outcome_v1(review: &ReviewV1) -> (CheckOutcome, bool) {
-    let (blocking, warning, suggestion) =
-        severity_counts(review.findings.iter().map(|f| f.severity));
-    let warning_count = warning + suggestion;
-    if blocking > 0 {
-        return (CheckOutcome::Fail { blocking }, true);
-    }
-    if warning_count > 0 {
-        return (
-            CheckOutcome::PassWarnings {
-                findings: warning_count,
-            },
-            false,
-        );
-    }
     (CheckOutcome::PassClean { findings: 0 }, false)
 }
 

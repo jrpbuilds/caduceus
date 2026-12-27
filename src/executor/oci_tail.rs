@@ -686,7 +686,7 @@ pub fn persist_envelope_capture(
     if let Some(digest) = image_digest.filter(|value| !value.is_empty()) {
         host_stamped.image_digest = Some(digest.to_string());
     }
-    // Full provenance (v16): repo/pin stamp present-wins like
+    // Full provenance: repo/pin stamp present-wins like
     // `image_digest`; `execution_regime` is stamped
     // unconditionally — this seam only persists envelope
     // (OCI) captures, so it is the regime authority and
@@ -1065,7 +1065,7 @@ pub fn validate_capture_coherence(
         )?;
     }
 
-    // Full provenance (v16): provenance shapes are bounded
+    // Full provenance: provenance shapes are bounded
     // when present — a malformed repo/pin/regime value
     // in an envelope is an intake rejection, not a
     // persisted row. Assembly leaves all three absent;

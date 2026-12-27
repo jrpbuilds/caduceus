@@ -852,7 +852,7 @@ def build():
                 "added_lines": added_lines(diff),
             })
         prep = {
-            "schema_version": 2,
+            "schema_version": 1,
             "target": {
                 "repository": {"owner": "synthetic-golden-seed", "repo": "seed-corpus"},
                 "pull_request": 9000 + index,

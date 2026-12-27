@@ -37,4 +37,4 @@ pub use self::publish::{publish, StickyOutcome};
 pub use self::render::{
     render_spend_block, render_sticky_comment, RenderInput, STICKY_COMMENT_MAX_BYTES,
 };
-pub(crate) use self::text::{bare_degraded_note, findings_in_severity_order_v1, neutralised};
+pub(crate) use self::text::{bare_degraded_note, neutralised};

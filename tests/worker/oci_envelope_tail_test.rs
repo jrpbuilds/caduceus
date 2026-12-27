@@ -21,7 +21,7 @@ use caduceus::review::engine::capture::{
     CaptureRow, CaptureTruncated, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_VERSION,
 };
 use caduceus::review::engine::capture::{CaptureLoopBreakReason, CaptureStallNudgeOutcome};
-use caduceus::review::engine::prep::PrepBundle;
+use caduceus::review::engine::prep::{PrepBundle, PREP_BUNDLE_SCHEMA_VERSION};
 use caduceus::review::engine::verifier::SpanReadOutcome;
 use caduceus::review::{
     Category, Evidence, ExecutionStatus, Finding, GateStratum, LaneFailureRecord, RepositoryId,
@@ -1068,7 +1068,7 @@ fn future_capture_schema_with_unknown_fields_gets_typed_version_error() {
 fn prep_envelope() -> WorkerInputEnvelope {
     WorkerInputEnvelope {
         prep: PrepBundle {
-            schema_version: 3,
+            schema_version: PREP_BUNDLE_SCHEMA_VERSION,
             target: ReviewTarget {
                 repository: RepositoryId {
                     owner: "owner".to_string(),

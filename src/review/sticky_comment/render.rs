@@ -257,9 +257,9 @@ pub fn render_spend_block(meta: &RunMeta) -> String {
     footer
 }
 
-/// Render the canonical v3 sticky body beside the retained v1
-/// renderer (v1/v2 blobs migrate
-/// to canonical v3 before rendering). Verdict-first
+/// Render the canonical sticky body (v1 blobs migrate to
+/// canonical v3 before rendering, so this is the only renderer).
+/// Verdict-first
 /// shape: an emoji verdict heading carrying finding
 /// counts, one muted meta line (short linked SHA, plus stopped
 /// lanes only when a lane actually stopped), the unchanged

@@ -11,10 +11,11 @@
 //!   persisted at admission.
 //! - [`ReviewState`] — per-`(repo, pr)` durable current-state pointer,
 //!   including the monotonic `review_generation` publication guard.
-//! - [`ReviewResultV1`] / [`ReviewV1`] / [`FindingV1`] — the per-run worker
-//!   result contract. `ReviewResultV1` is the only review type
-//!   carrying `schema_version`: it crosses a process boundary and is
-//!   persisted as an opaque version-tagged history blob.
+//! - [`ReviewResultV1`] / [`ReviewV1`] / [`FindingV1`] — the v1 per-run
+//!   worker result contract; [`ReviewResult`] is the canonical v3
+//!   shape. Both result documents carry `schema_version`, cross a
+//!   process boundary, and persist as opaque version-tagged history
+//!   blobs.
 //!
 //! Diff semantics: the review scope is always
 //! `git diff <merge_base> <head_sha>` — merge-base (three-dot)

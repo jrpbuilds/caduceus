@@ -792,7 +792,7 @@ pub(crate) async fn run_review_claim(
 /// routes through the existing skip handler). No worktree is
 /// materialised and no worker runs — prep + tools resolve
 /// everything by OID against the mirror. Success persists the
-/// v2 result exactly like the worker path (history row before
+/// result exactly like the worker path (history row before
 /// the terminal transition, completion observation, then
 /// `finish_done` + verdict events). There is no lease
 /// heartbeat for review runs to service during the engine
@@ -1471,7 +1471,7 @@ async fn run_review_claim_in_process(
                 ..
             } = &err
             {
-                // Full provenance (v16): stamp the regime on a
+                // Full provenance: stamp the regime on a
                 // clone — the partial is borrowed out of
                 // the error, and this seam only persists
                 // in-process captures.
@@ -1503,7 +1503,7 @@ async fn run_review_claim_in_process(
     // failure is harmless (retention prunes it), while a blob
     // without its capture would be a sweep gap. A refused
     // write warns and never alters the publish path.
-    // Full provenance (v16): this seam stamps the in-process
+    // Full provenance: this seam stamps the in-process
     // regime (assembly leaves it absent).
     let mut capture = capture;
     capture.execution_regime = Some("in_process".to_string());
