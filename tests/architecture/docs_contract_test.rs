@@ -16,8 +16,8 @@
 //!    `LC_ALL`, `PATH`, `TERM`, `TMPDIR`) appear in both the Rust
 //!    fixture and the daemon's `crate::worker::DEFAULT_ALLOWLIST_*`
 //!    constants.
-//! 4. **README operator requirements** — pre-clone/`~/projects`,
-//!    standalone `worker_command`, and PAT-vs-git-auth guidance.
+//! 4. **README operator requirements** — pre-clone/`~/projects` and
+//!    PAT-vs-git-auth guidance.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -185,7 +185,7 @@ fn canonical_config_keys_appear_in_readme_examples() {
     for key in [
         "watched_repos",
         "poll_interval_seconds",
-        "ticket_label_code",
+        "review",
         "sandbox",
     ] {
         // Documented config examples must mention the canonical key.
@@ -194,9 +194,11 @@ fn canonical_config_keys_appear_in_readme_examples() {
             "README.md has no occurrence of canonical config key `{key}`"
         );
     }
-    // None of the removed flat prototype keys may appear anywhere in
-    // the README (word-boundary match — backticks do not block).
+    // None of the removed flat prototype or 2.x keys may appear
+    // anywhere in the README (word-boundary match — backticks do not
+    // block).
     for key in [
+        "ticket_label_code",
         "oci_cli",
         "oci_image_digest",
         "oci_pull_policy",
@@ -209,7 +211,7 @@ fn canonical_config_keys_appear_in_readme_examples() {
     ] {
         assert!(
             !matches_word(&readme, key),
-            "README.md must not mention removed prototype config key `{key}`"
+            "README.md must not mention removed prototype or 2.x config key `{key}`"
         );
     }
 }
