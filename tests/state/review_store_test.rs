@@ -986,6 +986,178 @@ fn json_dedup_is_state_plus_active_queue_not_history() {
 }
 
 #[test]
+fn auto_enqueue_dedups_failed_same_sha_and_operator_escapes_work() {
+    let dir = tempdir("rv-terminal-failed");
+    let store = ReviewStore::open(&dir).unwrap();
+    let target = sample_target();
+    assert_eq!(
+        store.enqueue_review(&target).unwrap(),
+        ReviewEnqueueOutcome::Inserted
+    );
+
+    let now = Utc.with_ymd_and_hms(2026, 9, 5, 12, 0, 0).unwrap();
+    let claimed = store
+        .acquire_next_review("run-tf1", 4242, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .retry_or_fail_review(claimed.claim, "boom", 1)
+            .unwrap(),
+        ReviewPhase::Failed
+    );
+
+    // Terminal same-SHA: dedup reads true, auto enqueue is a no-op
+    // (no generation bump, no attempts reset), a new head is free.
+    assert!(store.is_active_or_reviewed(&target).unwrap());
+    assert!(!store
+        .is_active_or_reviewed(&target_with_sha(SHA_D))
+        .unwrap());
+    assert_eq!(
+        store.enqueue_review(&target).unwrap(),
+        ReviewEnqueueOutcome::AlreadyPresent
+    );
+    let entry = store
+        .review_queue_snapshot()
+        .unwrap()
+        .entries
+        .get(&review_queue_key(&target))
+        .unwrap()
+        .clone();
+    assert_eq!(entry.phase, ReviewPhase::Failed);
+    assert_eq!(entry.attempts, 1, "polling must not reset attempts");
+    assert_eq!(
+        entry.review_generation, 1,
+        "polling must not bump generation"
+    );
+
+    // Reset escape: back to Queued, generation preserved.
+    let reset = store.reset_review(&sample_repository(), PR).unwrap();
+    assert_eq!(reset.previous_phase, "failed");
+    assert_eq!(reset.review_generation, 1);
+
+    // Fail again, then the explicit-request escape re-admits the
+    // same SHA with a generation bump.
+    let claimed = store
+        .acquire_next_review("run-tf2", 4242, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .retry_or_fail_review(claimed.claim, "boom", 1)
+            .unwrap(),
+        ReviewPhase::Failed
+    );
+    assert_eq!(
+        store
+            .enqueue_review_with_reason(&target, EnqueueReason::ExplicitUserRequest)
+            .unwrap(),
+        ReviewEnqueueOutcome::Inserted
+    );
+    let entry = store
+        .review_queue_snapshot()
+        .unwrap()
+        .entries
+        .get(&review_queue_key(&target))
+        .unwrap()
+        .clone();
+    assert_eq!(entry.phase, ReviewPhase::Queued);
+    assert_eq!(entry.attempts, 0);
+    assert_eq!(entry.review_generation, 2);
+
+    // Remove escape: entry and dedup visibility both drop, and a
+    // fresh auto enqueue inserts again.
+    let removed = store
+        .remove_review(&sample_repository(), PR, false)
+        .unwrap();
+    assert_eq!(removed.removed_queue_keys.len(), 1);
+    assert!(!store.is_active_or_reviewed(&target).unwrap());
+    assert_eq!(
+        store.enqueue_review(&target).unwrap(),
+        ReviewEnqueueOutcome::Inserted
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_enqueue_dedups_needs_attention_and_done_same_sha() {
+    let dir = tempdir("rv-terminal-blocked");
+    let store = ReviewStore::open(&dir).unwrap();
+    let target = sample_target();
+    assert_eq!(
+        store.enqueue_review(&target).unwrap(),
+        ReviewEnqueueOutcome::Inserted
+    );
+
+    let now = Utc.with_ymd_and_hms(2026, 9, 5, 12, 0, 0).unwrap();
+    let claimed = store
+        .acquire_next_review("run-na1", 4242, now)
+        .unwrap()
+        .unwrap();
+    store
+        .route_review_to_needs_attention(
+            claimed.claim,
+            "violation",
+            "review/mutation_violation",
+            "see archived worktree",
+        )
+        .unwrap();
+
+    // NeedsAttention same-SHA: auto enqueue dedups in place.
+    assert!(store.is_active_or_reviewed(&target).unwrap());
+    assert_eq!(
+        store.enqueue_review(&target).unwrap(),
+        ReviewEnqueueOutcome::AlreadyPresent
+    );
+    let entry = store
+        .review_queue_snapshot()
+        .unwrap()
+        .entries
+        .get(&review_queue_key(&target))
+        .unwrap()
+        .clone();
+    assert_eq!(entry.phase, ReviewPhase::NeedsAttention);
+    assert_eq!(entry.review_generation, 1);
+
+    // Reprocess escape: generation bump, back to Queued.
+    let reprocessed = store.reprocess_review(&sample_repository(), PR).unwrap();
+    assert_eq!(reprocessed.previous_generation, 1);
+    assert_eq!(reprocessed.new_generation, 2);
+
+    // Complete the reprocessed run: Done same-SHA also dedups
+    // against auto-discovery (no generation bump).
+    let claimed = store
+        .acquire_next_review("run-na2", 4242, now)
+        .unwrap()
+        .unwrap();
+    store.complete_review(claimed.claim).unwrap();
+    assert!(store.is_active_or_reviewed(&target).unwrap());
+    assert_eq!(
+        store.enqueue_review(&target).unwrap(),
+        ReviewEnqueueOutcome::AlreadyPresent
+    );
+    let entry = store
+        .review_queue_snapshot()
+        .unwrap()
+        .entries
+        .get(&review_queue_key(&target))
+        .unwrap()
+        .clone();
+    assert_eq!(entry.phase, ReviewPhase::Done);
+    assert_eq!(entry.review_generation, 2);
+
+    // A new head SHA still admits cleanly.
+    assert!(!store
+        .is_active_or_reviewed(&target_with_sha(SHA_D))
+        .unwrap());
+    assert_eq!(
+        store.enqueue_review(&target_with_sha(SHA_D)).unwrap(),
+        ReviewEnqueueOutcome::Inserted
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn json_restart_durability_round_trip() {
     let dir = tempdir("rv-durability");
     {

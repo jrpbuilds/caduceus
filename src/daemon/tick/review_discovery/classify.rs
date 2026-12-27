@@ -8,7 +8,7 @@ use super::types::{HeldShas, RowAction, RowDecision};
 // panics on any wire shape; mirrors classify_fork's contract)
 
 /// Classify one `/pulls` row through the eligibility order:
-/// malformed -> closed/merged -> draft -> fork -> dedup ->
+/// malformed -> closed/merged -> draft -> dedup -> fork ->
 /// stale-observe -> admit. Pure: no I/O, no logging, never panics.
 ///
 /// Public via [`classify_discovery_row_for_tests`] (the integration
@@ -64,7 +64,43 @@ pub(crate) fn classify_discovery_row(
         };
     }
 
-    // 5. Fork gate (default contract): every non-SameRepo
+    // 5. Dedup: the exact `(repo, pr, head_sha)` is already active
+    //    in the queue, already reviewed, or terminally failed ->
+    //    `review_skipped_already_complete` (pointer + active +
+    //    terminal dedup; history is never consulted). Evaluated
+    //    before the fork gate so an already-held fork head skips
+    //    instead of re-admitting through quarantine every poll.
+    //    A CI-rejected head is NOT deduped here: check runs for a
+    //    SHA mutate on rerun, so a durable rejection must not
+    //    short-circuit before the CI gate. It routes to
+    //    `RecheckCi`, which re-fetches the rollup at the gate and
+    //    clears the record once the head is no longer red.
+    let already_held = held.active.iter().any(|sha| sha == head_sha)
+        || held.last_reviewed.as_deref() == Some(head_sha)
+        || held.terminal.iter().any(|sha| sha == head_sha);
+    if already_held {
+        return RowDecision {
+            action: RowAction::SkipAlreadyComplete,
+            stale: None,
+            head_sha: head_sha.to_string(),
+            base_sha: base_sha.to_string(),
+            base_ref: base_ref.to_string(),
+        };
+    }
+
+    // Stale source for admissions below: the first held SHA that
+    // differs from the observed head, in active -> last_reviewed
+    // -> terminal order. A new head after a terminal failure
+    // therefore admits with the failed SHA as the observation.
+    let stale = held
+        .active
+        .iter()
+        .chain(held.last_reviewed.iter())
+        .chain(held.terminal.iter())
+        .find(|sha| sha.as_str() != head_sha)
+        .map(|previous| (previous.clone(), head_sha.to_string()));
+
+    // 6. Fork gate (default contract): every non-SameRepo
     //    verdict skips with the existing event; `head.repo: null`
     //    (deleted head branch) lands here as `HeadRepoMissing`. When
     //    the gate DENIES but the BASE (watched) repo is
@@ -93,7 +129,7 @@ pub(crate) fn classify_discovery_row(
                     action: RowAction::AdmitFork {
                         head_repo: head_repo.to_string(),
                     },
-                    stale: None,
+                    stale,
                     head_sha: head_sha.to_string(),
                     base_sha: base_sha.to_string(),
                     base_ref: base_ref.to_string(),
@@ -102,27 +138,6 @@ pub(crate) fn classify_discovery_row(
         }
         return RowDecision {
             action: RowAction::SkipFork { head_repo },
-            stale: None,
-            head_sha: head_sha.to_string(),
-            base_sha: base_sha.to_string(),
-            base_ref: base_ref.to_string(),
-        };
-    }
-
-    // 6. Dedup: the exact `(repo, pr, head_sha)` is already active in
-    //    the queue or already reviewed ->
-    //    `review_skipped_already_complete` (pointer +
-    //    active-only dedup; history is never consulted).
-    //    A CI-rejected head is NOT deduped here: check runs for a
-    //    SHA mutate on rerun, so a durable rejection must not
-    //    short-circuit before the CI gate. It routes to
-    //    `RecheckCi`, which re-fetches the rollup at the gate and
-    //    clears the record once the head is no longer red.
-    let already_held = held.active.iter().any(|sha| sha == head_sha)
-        || held.last_reviewed.as_deref() == Some(head_sha);
-    if already_held {
-        return RowDecision {
-            action: RowAction::SkipAlreadyComplete,
             stale: None,
             head_sha: head_sha.to_string(),
             base_sha: base_sha.to_string(),
@@ -145,13 +160,6 @@ pub(crate) fn classify_discovery_row(
     // 7. Stale observation: ANY other held SHA differs from the
     //    observed head -> emit once at the emit site and CONTINUE -
     //    the observed head is itself genuinely new and admits now.
-    let stale = held
-        .active
-        .first()
-        .cloned()
-        .or_else(|| held.last_reviewed.clone())
-        .filter(|previous| previous != head_sha)
-        .map(|previous| (previous, head_sha.to_string()));
 
     // 8. Admit (budget permitting at the caller).
     RowDecision {

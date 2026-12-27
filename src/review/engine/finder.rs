@@ -919,6 +919,9 @@ pub fn build_messages(
     vec![ChatMessage::system(system), ChatMessage::user(user)]
 }
 
+// No minimum/maximum anywhere: Anthropic strict schemas reject
+// numeric bounds on integer types (HTTP 400); ranges are enforced
+// by Rust validation at decode instead.
 fn candidate_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -930,19 +933,19 @@ fn candidate_schema() -> serde_json::Value {
                     "properties": {
                         "severity": {"type": "string", "enum": ["blocking", "warning", "suggestion"]},
                         "category": {"type": "string", "enum": ["correctness", "security", "performance", "api_compat", "tests", "docs", "style", "other"]},
-                        "confidence": {"type": "integer", "minimum": 0, "maximum": 100},
+                        "confidence": {"type": "integer"},
                         "title": {"type": "string"},
                         "body": {"type": "string"},
                         "path": {"type": ["string", "null"]},
-                        "line": {"type": ["integer", "null"], "minimum": 1},
-                        "line_end": {"type": ["integer", "null"], "minimum": 1},
+                        "line": {"type": ["integer", "null"]},
+                        "line_end": {"type": ["integer", "null"]},
                         "symbol": {"type": ["string", "null"]},
                         "evidence": {"type": "array", "items": {
                             "type": "object",
                             "properties": {
                                 "path": {"type": "string"},
-                                "line_start": {"type": "integer", "minimum": 1},
-                                "line_end": {"type": ["integer", "null"], "minimum": 1}
+                                "line_start": {"type": "integer"},
+                                "line_end": {"type": ["integer", "null"]}
                             },
                             "required": ["path", "line_start"],
                             "additionalProperties": false
@@ -962,6 +965,10 @@ fn candidate_schema() -> serde_json::Value {
         "additionalProperties": false
     })
 }
+
+#[cfg(test)]
+#[path = "../../../tests/review/finder_schema_test.rs"]
+mod tests;
 
 pub(crate) fn strict_response_format() -> ResponseFormat {
     ResponseFormat::JsonSchemaStrict {

@@ -27,13 +27,16 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use caduceus::config::{Config, GitHubAppConfig};
+use caduceus::daemon::tick::review_discovery::admit_fork_target_for_tests;
 use caduceus::repo::fork_quarantine::{
-    fork_quarantine_root, quarantine_leaf, quarantine_queue_key, QUARANTINE_MARKER_FILENAME,
-    REMOVED_DIRNAME,
+    fork_quarantine_root, quarantine_leaf, quarantine_queue_key, QuarantineMarker,
+    QUARANTINE_MARKER_FILENAME, REMOVED_DIRNAME,
 };
 use caduceus::repo::ForkQuarantine;
 use caduceus::review::RepositoryId;
+use caduceus::state::review::ReviewStore;
 use caduceus::worktree::GitRunner;
+use chrono::{Duration, Utc};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -441,6 +444,20 @@ async fn remove_deletes_clone_and_writes_forensic_marker() {
     q.remove(&runner).await.expect("second remove is a no-op");
 }
 
+/// Age a quarantine clone past the sweep grace window by
+/// rewriting its marker `created_at` into the past.
+fn backdate_marker(quarantine_path: &Path) {
+    let marker_path = quarantine_path.join(QUARANTINE_MARKER_FILENAME);
+    let raw = std::fs::read_to_string(&marker_path).expect("marker readable");
+    let mut marker: QuarantineMarker = serde_json::from_str(&raw).expect("marker parses");
+    marker.created_at = Utc::now() - Duration::hours(2);
+    std::fs::write(
+        &marker_path,
+        serde_json::to_vec_pretty(&marker).expect("marker serializes"),
+    )
+    .expect("marker rewritable");
+}
+
 #[tokio::test]
 async fn sweep_removes_orphans_and_keeps_active() {
     let f = fork_remote_fixture("q-sweep");
@@ -475,6 +492,17 @@ async fn sweep_removes_orphans_and_keeps_active() {
     )
     .await
     .expect("create orphan");
+
+    // Age both clones past the sweep grace window so the sweep
+    // decides on active-key membership alone.
+    for pr in [7, 99] {
+        backdate_marker(
+            &fork_quarantine_root(&cfg.state_dir)
+                .join("owner")
+                .join("repo")
+                .join(quarantine_leaf(pr, &f.fork_head)),
+        );
+    }
 
     let active_key = quarantine_queue_key("owner", "repo", &quarantine_leaf(7, &f.fork_head));
     let removed = ForkQuarantine::sweep(&cfg.state_dir, &runner, &[active_key])
@@ -886,5 +914,208 @@ async fn broken_app_config_clone_denied_never_seeded() {
     assert!(
         auths.is_empty(),
         "broken App config denies the credential, never falls back to seeded: {auths:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Adopted-clone admission safety: base refresh + guarded cleanup
+// ---------------------------------------------------------------------------
+
+/// Add an orphan root commit (no parents) on `refs/heads/orphan`
+/// to the bare repo at `path`; unrelated to every other history.
+fn add_orphan_root(path: &Path) -> String {
+    let run = |cmd: &mut Command| {
+        let output = cmd.output().expect("spawn command");
+        assert!(
+            output.status.success(),
+            "command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let tree = {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(["hash-object", "-w", "-t", "tree", "/dev/null"])
+            .output()
+            .expect("hash-object");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let commit = {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(["commit-tree", &tree, "-m", "orphan root"])
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("commit-tree");
+        assert!(
+            output.status.success(),
+            "commit-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    run(Command::new("git")
+        .current_dir(path)
+        .args(["update-ref", "refs/heads/orphan", &commit]));
+    commit
+}
+
+#[tokio::test]
+async fn adopted_quarantine_survives_failed_readmission_and_refreshes_base() {
+    let f = fork_remote_fixture("q-adopted");
+    let base_dir = f.root.join("base.git");
+    let fork_dir = f.root.join("fork.git");
+    let cfg = runner_cfg(&f.root);
+    let runner = GitRunner::new(&cfg);
+    let store = ReviewStore::open(&cfg.state_dir).expect("review store opens");
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "repo".to_string(),
+    };
+    let clone_head = |pr: u64, head: &str| {
+        fork_quarantine_root(&cfg.state_dir)
+            .join("owner")
+            .join("repo")
+            .join(quarantine_leaf(pr, head))
+            .join("HEAD")
+    };
+
+    // PR7 admits fresh: clone created by this call, entry queued.
+    let inserted = admit_fork_target_for_tests(
+        &runner,
+        &store,
+        &repo,
+        7,
+        &f.fork_head,
+        &f.base_sha,
+        "main",
+        "attacker/fork",
+        &f.fork_url,
+        &f.base_url,
+    )
+    .await
+    .expect("fresh fork admission succeeds");
+    assert!(inserted, "fresh admission inserts");
+    assert!(clone_head(7, &f.fork_head).exists(), "clone materialised");
+
+    // The review is claimed (InProgress): it runs from this clone.
+    let claimed = store
+        .acquire_next_review("run-adopted", 4242, Utc::now())
+        .expect("claim succeeds")
+        .expect("entry claimable");
+
+    // PR8 leaves an adopted clone behind with no queue entry (the
+    // crashed-admission shape), cloned at the pre-move base.
+    ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "owner",
+        "repo",
+        8,
+        &f.fork_head,
+        &f.base_sha,
+        &f.base_url,
+        "attacker/fork",
+    )
+    .await
+    .expect("pre-create adopted clone");
+
+    // The base branch moves; neither adopted clone carries the new
+    // tip yet.
+    let moved_base = add_commit(&base_dir, "main", &f.base_sha, "base moves");
+    let orphan = add_orphan_root(&base_dir);
+
+    // Adopted re-admission against an unrelated base fails, but the
+    // clone serving the in-flight PR7 review must survive.
+    let err = admit_fork_target_for_tests(
+        &runner,
+        &store,
+        &repo,
+        7,
+        &f.fork_head,
+        &orphan,
+        "main",
+        "attacker/fork",
+        &f.fork_url,
+        &f.base_url,
+    )
+    .await
+    .expect_err("unrelated base must fail admission");
+    assert!(
+        clone_head(7, &f.fork_head).exists(),
+        "adopted clone held by InProgress entry survives failure: {err:?}"
+    );
+
+    // Adopted re-admission against the moved base refreshes the
+    // clone and merge-bases cleanly; the InProgress entry dedups.
+    let again = admit_fork_target_for_tests(
+        &runner,
+        &store,
+        &repo,
+        7,
+        &f.fork_head,
+        &moved_base,
+        "main",
+        "attacker/fork",
+        &f.fork_url,
+        &f.base_url,
+    )
+    .await
+    .expect("moved-base refresh succeeds");
+    assert!(!again, "in-flight entry dedups the re-admission");
+    assert!(clone_head(7, &f.fork_head).exists(), "clone still intact");
+    drop(claimed);
+
+    // The entry-less adopted clone refreshes its missing base tip
+    // and admits with the true merge base.
+    let inserted8 = admit_fork_target_for_tests(
+        &runner,
+        &store,
+        &repo,
+        8,
+        &f.fork_head,
+        &moved_base,
+        "main",
+        "attacker/fork",
+        &f.fork_url,
+        &f.base_url,
+    )
+    .await
+    .expect("adopted admission after base move succeeds");
+    assert!(inserted8, "adopted admission inserts");
+    let snapshot = store.review_queue_snapshot().expect("snapshot");
+    let entry8 = snapshot
+        .entries
+        .values()
+        .find(|entry| entry.target.pull_request == 8)
+        .expect("PR8 entry");
+    assert_eq!(
+        entry8.target.merge_base, f.base_sha,
+        "merge base computed after refreshing the moved base"
+    );
+
+    // Control: a clone created by THIS call is removed when its
+    // admission fails and no active entry holds the target.
+    let head2 = add_commit(&fork_dir, "fork-branch-2", &f.base_sha, "second head");
+    let _err9 = admit_fork_target_for_tests(
+        &runner,
+        &store,
+        &repo,
+        9,
+        &head2,
+        &orphan,
+        "main",
+        "attacker/fork",
+        &f.fork_url,
+        &f.base_url,
+    )
+    .await
+    .expect_err("fresh admission against unrelated base fails");
+    assert!(
+        !clone_head(9, &head2).exists(),
+        "freshly created clone is removed on failure"
     );
 }

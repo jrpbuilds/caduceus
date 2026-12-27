@@ -90,9 +90,14 @@ pub(crate) async fn admit_target(
 /// review-worktree creation reuses the existing code with the
 /// quarantine clone as its `BareMirror`.
 ///
-/// Cleanup: on ANY failure here (fetch, merge-base, enqueue), the
-/// quarantine clone is removed immediately — no attacker-triggerable
-/// accumulation. The per-tick orphan sweep is the crash backstop.
+/// Cleanup: on failure here (fetch, merge-base, enqueue), the
+/// quarantine clone is removed immediately ONLY when this call
+/// created it and no active queue entry holds the target. An
+/// adopted clone may be serving an in-flight review (its worktree
+/// lives inside it), so deleting it on a sibling admission's
+/// failure would destroy the running review's mirror — the
+/// per-tick orphan sweep (with its `created_at` grace window) is
+/// the crash backstop for adopted clones.
 /// Credential scope for a fork fetch: the fork's own owner/repo,
 /// parsed from `head_repo` ("owner/repo" — the same identity
 /// `resolve_fork_remote` built the fork URL from). Anything that
@@ -128,6 +133,16 @@ pub(crate) async fn admit_fork_target(
     base_url: &str,
 ) -> CaduceusResult<bool> {
     let state_dir = review_store.state_dir().to_path_buf();
+    // Adopted vs created decides both the base refresh (an adopted
+    // clone predates a possibly-moved base) and error cleanup (an
+    // adopted clone may be serving an in-flight review).
+    let adopted = ForkQuarantine::clone_exists(
+        &state_dir,
+        &repository.owner,
+        &repository.repo,
+        pull_request,
+        head_sha,
+    );
     let quarantine = ForkQuarantine::create(
         runner,
         &state_dir,
@@ -148,14 +163,55 @@ pub(crate) async fn admit_fork_target(
         .fetch_fork_sha(runner, fork_url, head_sha, &fork_identity)
         .await
     {
-        let _ = ForkQuarantine::remove(&quarantine, runner).await;
+        cleanup_failed_fork_admission(
+            runner,
+            review_store,
+            &quarantine,
+            adopted,
+            repository,
+            pull_request,
+            head_sha,
+        )
+        .await;
         return Err(err);
+    }
+
+    // An adopted clone may predate the current base_sha (the base
+    // branch moved after it was cloned); refresh it from the
+    // trusted base URL before merge-base so missing objects do
+    // not fail an otherwise valid admission.
+    if adopted {
+        if let Err(err) = quarantine
+            .fetch_base_sha(runner, base_url, base_sha, repository)
+            .await
+        {
+            cleanup_failed_fork_admission(
+                runner,
+                review_store,
+                &quarantine,
+                adopted,
+                repository,
+                pull_request,
+                head_sha,
+            )
+            .await;
+            return Err(err);
+        }
     }
 
     let merge_base = match quarantine.merge_base(runner, base_sha, head_sha).await {
         Ok(mb) => mb,
         Err(err) => {
-            let _ = ForkQuarantine::remove(&quarantine, runner).await;
+            cleanup_failed_fork_admission(
+                runner,
+                review_store,
+                &quarantine,
+                adopted,
+                repository,
+                pull_request,
+                head_sha,
+            )
+            .await;
             return Err(err);
         }
     };
@@ -179,10 +235,55 @@ pub(crate) async fn admit_fork_target(
             Ok(false)
         }
         Err(err) => {
-            let _ = ForkQuarantine::remove(&quarantine, runner).await;
+            cleanup_failed_fork_admission(
+                runner,
+                review_store,
+                &quarantine,
+                adopted,
+                repository,
+                pull_request,
+                head_sha,
+            )
+            .await;
             Err(err)
         }
     }
+}
+
+/// Error cleanup for fork admission: remove the quarantine clone
+/// only when THIS call created it (`adopted == false`) and no
+/// active queue entry holds the same target. An adopted clone is
+/// never deleted here — a concurrent in-flight review may be
+/// running from it. Best-effort; the orphan sweep is the backstop.
+#[allow(clippy::too_many_arguments)] // fixed cleanup contract
+async fn cleanup_failed_fork_admission(
+    runner: &GitRunner,
+    review_store: &ReviewStore,
+    quarantine: &ForkQuarantine,
+    adopted: bool,
+    repository: &RepositoryId,
+    pull_request: u64,
+    head_sha: &str,
+) {
+    if adopted {
+        return;
+    }
+    // Unreadable queue: cannot prove no active holder, so keep
+    // the clone (the sweep reclaims it once the grace passes).
+    let held_active = match review_store.review_queue_snapshot() {
+        Ok(snapshot) => snapshot.entries.values().any(|entry| {
+            entry.phase.is_active()
+                && entry.target.repository.owner == repository.owner
+                && entry.target.repository.repo == repository.repo
+                && entry.target.pull_request == pull_request
+                && entry.target.head_sha == head_sha
+        }),
+        Err(_) => true,
+    };
+    if held_active {
+        return;
+    }
+    let _ = quarantine.remove(runner).await;
 }
 
 #[cfg(test)]
