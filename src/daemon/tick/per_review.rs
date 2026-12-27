@@ -41,7 +41,7 @@ use crate::repo::fork_quarantine::ForkQuarantine;
 use crate::repo::review_worktree::review_worktree_path_from_root;
 use crate::repo::{capture_control_file_digests, BareMirror, ReviewWorktree};
 use crate::review::{ExecutionStatus, ReviewTarget, Verdict};
-use crate::state::meta::TickOutcome;
+use crate::state::meta::{MetaStore, RateLimitObservation, RateLimitObserver, TickOutcome};
 use crate::state::review::{ClaimedReview, ReviewHistoryRow, ReviewPhase, ReviewStore};
 use crate::worker::prompt::write_prompt;
 use crate::worker::review_prompt::{
@@ -277,11 +277,63 @@ pub(crate) async fn handle_review_infra_or_retry(
         return Ok(map_review_phase_to_outcome(new_phase));
     }
     let now = Utc::now();
+    if let CaduceusError::RateLimited {
+        reset_at,
+        remaining,
+        limit,
+    } = err.source_error()
+    {
+        // `reset_at` is seconds-until-reset, never an epoch stamp.
+        let wait_secs = (*reset_at).max(cfg.retry_backoff_seconds);
+        observe_worker_rate_limit(&cfg, guard.state_dir(), *reset_at, *remaining, *limit);
+        let not_before = now + chrono::Duration::seconds(wait_secs as i64);
+        guard
+            .finish_infrastructure(&err.to_string(), not_before)
+            .await?;
+        return Ok(TickOutcome::RateLimited);
+    }
     let not_before = now + chrono::Duration::seconds(cfg.retry_backoff_seconds as i64);
     guard
         .finish_infrastructure(&err.to_string(), not_before)
         .await?;
     Ok(outcome_for_class(class))
+}
+
+fn observe_worker_rate_limit(
+    cfg: &Config,
+    state_dir: &std::path::Path,
+    reset_at: u64,
+    remaining: u32,
+    limit: Option<u32>,
+) {
+    let opened = if cfg.state_backend == "sqlite" {
+        MetaStore::open_sqlite(state_dir)
+    } else {
+        MetaStore::open(state_dir)
+    };
+    let meta = match opened {
+        Ok(meta) => meta,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "worker rate-limit observation skipped; metadata store failed to open"
+            );
+            return;
+        }
+    };
+    let now = Utc::now();
+    let obs = RateLimitObservation {
+        limit,
+        remaining,
+        reset_at: now + chrono::Duration::seconds(reset_at as i64),
+        observed_at: now,
+    };
+    if let Err(err) = RateLimitObserver::new(&meta).observe(obs) {
+        tracing::warn!(
+            error = %err,
+            "worker rate-limit observation failed to persist"
+        );
+    }
 }
 
 /// Map a review queue phase to the tick outcome the drain folds into
@@ -946,7 +998,9 @@ fn record_llm_success(
             error = %err,
             "LLM circuit success not recorded"
         );
+        return;
     }
+    binding.disarm();
 }
 
 /// Record an LLM-originated engine failure. The
@@ -998,7 +1052,9 @@ fn record_llm_failure(
             error = %err,
             "LLM circuit failure not recorded"
         );
+        return;
     }
+    binding.disarm();
 }
 
 /// Zero-Ok detection over the published

@@ -3,7 +3,7 @@
 //!
 //! Module shape:
 //!
-//! - [`orchestration`] — the `Services` graph, `ActiveRunGuard`,
+//! - [`orchestration`] — the `Services` graph, `ReviewRunGuard`,
 //!   `FailureClass`, and the production supervisor adapters.
 //! - [`signals`] — Unix signal handling and the daemon's shutdown
 //!   handshake.

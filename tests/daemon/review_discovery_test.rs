@@ -1715,7 +1715,11 @@ async fn pr_step_rate_limit_is_persisted_and_drain_runs() {
         .await;
 
     let outcome = run_tick(cfg, &server).await.expect("tick returns Ok (AC3)");
-    assert_eq!(outcome, TickOutcome::IdleEmpty, "drain still ran");
+    assert_eq!(
+        outcome,
+        TickOutcome::RateLimited,
+        "PR-step rate limit surfaces as RateLimited while tick completes cleanly"
+    );
 
     // D14: the PR step's rate-limit observation is persisted for the
     // next tick's cadence gate. The gate reads the same state_dir the
@@ -1726,6 +1730,7 @@ async fn pr_step_rate_limit_is_persisted_and_drain_runs() {
         .rate_limit
         .expect("D14: PR-step rate limit persisted via last_error");
     assert_eq!(obs.remaining, 0);
+    assert_eq!(snap.next_allowed_poll_at, Some(obs.reset_at));
 }
 
 #[test]

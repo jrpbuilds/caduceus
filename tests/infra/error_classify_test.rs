@@ -1,8 +1,8 @@
 //! Tests for refuse-to-operate error classification.
 //!
-//! The three reserved `context` tags on `CaduceusError::Worktree` and
-//! `CaduceusError::Queue` must classify as `FailureClass::Terminal`;
-//! everything else stays `Infrastructure` (or its existing class).
+//! The reserved `context` tags on `CaduceusError::Worktree` must
+//! classify as `FailureClass::Terminal`; everything else stays
+//! `Infrastructure` (or its existing class).
 
 use caduceus::orchestration::{classify_error, failure_class_predicates_for_tests, FailureClass};
 use caduceus::CaduceusError;
@@ -24,18 +24,6 @@ fn terminal_for_path_collision() {
     let err = CaduceusError::Worktree {
         context: "create-path-collision",
         stderr: "path collision".to_string(),
-    };
-    let class = classify_error(&err);
-    assert_eq!(class, FailureClass::Terminal);
-    assert!(class.is_terminal());
-    assert!(!class.counts_against_retry_budget());
-}
-
-#[test]
-fn terminal_for_claim_mismatch() {
-    let err = CaduceusError::Queue {
-        context: "claim-terminal-mismatch",
-        stderr: "claim mismatch".to_string(),
     };
     let class = classify_error(&err);
     assert_eq!(class, FailureClass::Terminal);

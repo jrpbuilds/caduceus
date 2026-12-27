@@ -110,6 +110,7 @@ pub async fn tick_inner(
     let last_error: Option<CaduceusError> = pr_step_error;
     let worker_parallelism = cfg.worker_parallelism.max(1) as usize;
 
+    let mut folded_outcome = TickOutcome::IdleEmpty;
     let (http_status, last_error) = review_dispatch::dispatch_reviews(
         &cfg,
         Arc::clone(&services),
@@ -123,11 +124,12 @@ pub async fn tick_inner(
         http_status,
         last_error,
         worker_parallelism,
+        &mut folded_outcome,
     )
     .await?;
 
     let (http_status, last_error) =
-        dispatch::fold_finished(set, drain_all, http_status, last_error).await;
+        dispatch::fold_finished(set, drain_all, http_status, last_error, &mut folded_outcome).await;
 
     persist(
         &gate,
@@ -136,6 +138,7 @@ pub async fn tick_inner(
         http_status,
         cfg.poll_interval_seconds,
         last_error.as_ref(),
+        folded_outcome,
     )
 }
 
@@ -146,10 +149,19 @@ fn persist(
     http_status: Option<u16>,
     poll_interval_seconds: u64,
     last_error: Option<&CaduceusError>,
+    folded_outcome: TickOutcome,
 ) -> CaduceusResult<TickOutcome> {
     // 7. Persist the final tick outcome. A tick with nothing
-    //    to fold reports IdleEmpty.
-    let outcome = TickOutcome::IdleEmpty;
+    //    to fold reports IdleEmpty. Worker- or step-observed
+    //    RateLimited arms the cadence gate via this outcome.
+    let outcome = if folded_outcome == TickOutcome::RateLimited
+        || last_error
+            .is_some_and(|err| matches!(err.source_error(), CaduceusError::RateLimited { .. }))
+    {
+        TickOutcome::RateLimited
+    } else {
+        TickOutcome::IdleEmpty
+    };
     finish_tick_outcome(
         gate,
         meta,

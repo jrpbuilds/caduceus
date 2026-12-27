@@ -594,20 +594,23 @@ impl CadenceGate {
         if let Some(info) = rate_limit {
             persisted_rate_limit = Some(self.record_rate_limit(info)?);
         }
-        let next_allowed_poll_at = match outcome {
-            TickOutcome::RateLimited => persisted_rate_limit
-                .as_ref()
-                .map(|r| r.reset_at)
-                .or_else(|| self.store.snapshot().rate_limit.map(|r| r.reset_at)),
-            // A cadence-skipped tick did no work: the next allowed
-            // poll is still whatever the last completed tick
-            // computed. Sliding this (or `last_tick_finished`)
-            // forward re-arms the gate from the skip itself and
-            // turns cron jitter into a permanent skip loop.
-            TickOutcome::SkippedCadence => None,
-            _ => Some(now + chrono::Duration::seconds(poll_interval_seconds as i64)),
-        };
         self.store.update(|meta| {
+            let next_allowed_poll_at = match outcome {
+                // Read reloaded `meta.rate_limit` inside `update` so worker-observed
+                // writes from another handle are visible on both JSON and SQLite.
+                TickOutcome::RateLimited => meta
+                    .rate_limit
+                    .as_ref()
+                    .or(persisted_rate_limit.as_ref())
+                    .map(|r| r.reset_at),
+                // A cadence-skipped tick did no work: the next allowed
+                // poll is still whatever the last completed tick
+                // computed. Sliding this (or `last_tick_finished`)
+                // forward re-arms the gate from the skip itself and
+                // turns cron jitter into a permanent skip loop.
+                TickOutcome::SkippedCadence => None,
+                _ => Some(now + chrono::Duration::seconds(poll_interval_seconds as i64)),
+            };
             // Same invariant for the gate base: only a tick that did
             // work may move `last_tick_finished`.
             if outcome != TickOutcome::SkippedCadence {

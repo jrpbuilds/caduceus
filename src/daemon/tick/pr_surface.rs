@@ -267,6 +267,50 @@ pub async fn classify_probe(client: &Client, owner: &str, name: &str) -> ProbeRe
     }
 }
 
+/// Releases a probing PR-surface mark when the list call exits
+/// before recording an HTTP outcome.
+struct ProbeReleaseGuard<'a> {
+    circuit: Option<&'a Mutex<CircuitStore>>,
+    repo: &'a str,
+    armed: bool,
+}
+
+impl ProbeReleaseGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProbeReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(mutex) = self.circuit else {
+            return;
+        };
+        let store = match mutex.lock() {
+            Ok(store) => store,
+            Err(_) => {
+                warn!(
+                    target: "caduceus",
+                    repo = self.repo,
+                    "pr_surface: circuit mutex poisoned; probe mark not released"
+                );
+                return;
+            }
+        };
+        if let Err(err) = store.release_probe(PR_SURFACE_SCOPE, &scope_id(self.repo)) {
+            warn!(
+                target: "caduceus",
+                repo = self.repo,
+                error = %err,
+                "pr_surface: probe mark not released after pre-outcome exit"
+            );
+        }
+    }
+}
+
 /// Sync admit helper that locks the optional circuit mutex.
 pub fn admit_locked(
     circuit: Option<&Mutex<CircuitStore>>,
@@ -350,11 +394,17 @@ pub async fn list_or_skip(
         }
         Admission::Go { probing } => probing,
     };
+    let mut probe_guard = ProbeReleaseGuard {
+        circuit,
+        repo,
+        armed: probing,
+    };
 
     let list_result = list_pull_requests(client, owner, name).await;
     let outcome = match list_result {
         Ok(pulls) => {
             observe_success_locked(circuit, clock, repo)?;
+            probe_guard.disarm();
             RepoList::Pulls(pulls)
         }
         Err(err @ CaduceusError::RateLimited { .. }) => return Err(err),
@@ -372,6 +422,7 @@ pub async fn list_or_skip(
                 ProbeResult::Conclusive(reason) => {
                     let observe =
                         observe_unavailable_locked(circuit, clock, repo, reason, probing)?;
+                    probe_guard.disarm();
                     log_unavailable(repo, reason, observe, probing);
                     // Once the circuit is open (threshold trip or a
                     // failed re-probe), count as SkippedOpen so

@@ -512,3 +512,24 @@ fn deferred_forced_probe_does_not_stamp_until_claimed() {
         "deferred admit must not burn the forced-probe slot"
     );
 }
+
+#[test]
+fn deferred_half_open_admit_does_not_stamp_until_claimed() {
+    let (store, clock) = circuit_store();
+    seed_open(&store, &clock);
+    clock.advance(1800);
+    assert_eq!(
+        admit_deferring_forced_probe_mark(&store, &clock, &origin()).expect("admit"),
+        LlmAdmission::Go { probing: true }
+    );
+    let after = row(&store);
+    assert_eq!(
+        after.state,
+        CircuitState::Open,
+        "deferred half-open admit must not transition before the claim"
+    );
+    assert_eq!(
+        after.last_probe_at, None,
+        "deferred admit must not burn the half-open probe slot"
+    );
+}

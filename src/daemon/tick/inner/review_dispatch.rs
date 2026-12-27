@@ -20,7 +20,7 @@ use crate::daemon::tick::run::fold_joined;
 use crate::github::Client;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::scheduler::circuit::{AdmissionResult, CircuitStore};
+use crate::scheduler::circuit::{AdmissionResult, CircuitState, CircuitStore};
 use crate::scheduler::{LeaderToken, Pool};
 use crate::state::meta::TickOutcome;
 
@@ -38,6 +38,7 @@ pub(super) async fn dispatch_reviews(
     mut http_status: Option<u16>,
     mut last_error: Option<CaduceusError>,
     worker_parallelism: usize,
+    folded_outcome: &mut TickOutcome,
 ) -> CaduceusResult<(Option<u16>, Option<CaduceusError>)> {
     // Review-claim drain (strict
     //      phase order): claim eligible review
@@ -100,17 +101,45 @@ pub(super) async fn dispatch_reviews(
             // still consume quota so a flood cannot starve real work.
             processed_review += 1;
 
+            let log_path = state_dir.join("processor.log");
+            let mut guard = ReviewRunGuard::new(
+                claimed.claim.clone(),
+                Arc::clone(&review_store),
+                log_path,
+                claimed.entry.target.clone(),
+                review_runner.clone(),
+            );
+
             // 6.5a.2. Circuit-breaker probe (same shape as the issue
-            //         arm, keyed on the repository full name).
+            //         arm, keyed on the repository full name). Peek
+            //         without stamping: Open→HalfOpen and stale
+            //         HalfOpen marks wait until pool admission.
             let repo_key = claimed.entry.target.repository.full_name();
-            let (repo_admit, provider_admit) = {
-                let store = circuit_store.lock().map_err(|_| {
-                    CaduceusError::Other("circuit mutex poisoned during review admit".into())
-                })?;
-                (
-                    store.try_admit("repository", &repo_key, services.clock.as_ref())?,
-                    store.try_admit("provider", "github", services.clock.as_ref())?,
-                )
+            let peek = {
+                let store = match circuit_store.lock() {
+                    Ok(store) => store,
+                    Err(_) => {
+                        let err = CaduceusError::Other(
+                            "circuit mutex poisoned during review admit".into(),
+                        );
+                        requeue_claimed(cfg, &mut guard, &err).await?;
+                        if last_error.is_none() {
+                            last_error = Some(err);
+                        }
+                        continue 'review_dispatch;
+                    }
+                };
+                peek_dispatch_circuits(&store, services.clock.as_ref(), &repo_key)
+            };
+            let (repo_admit, provider_admit, repo_probing, provider_probing) = match peek {
+                Ok(v) => v,
+                Err(err) => {
+                    requeue_claimed(cfg, &mut guard, &err).await?;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
+                }
             };
 
             let circuit_blocked = matches!(
@@ -125,24 +154,13 @@ pub(super) async fn dispatch_reviews(
             );
 
             if circuit_blocked {
-                let log_path = state_dir.join("processor.log");
-                let mut guard = ReviewRunGuard::new(
-                    claimed.claim.clone(),
-                    Arc::clone(&review_store),
-                    log_path,
-                    claimed.entry.target.clone(),
-                    review_runner.clone(),
-                );
                 let err = CaduceusError::CircuitOpen {
                     scope: "repository",
                     scope_id: repo_key.clone(),
                     retry_after: 1800,
                     probe_in_flight: false,
                 };
-                let class = classify_error(&err);
-                let outcome =
-                    handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
-                let _ = outcome;
+                requeue_claimed(cfg, &mut guard, &err).await?;
                 if last_error.is_none() {
                     last_error = Some(err);
                 }
@@ -160,16 +178,37 @@ pub(super) async fn dispatch_reviews(
             // a blocked repo/provider circuit or a saturated pool
             // cannot burn the 2-hour slot.
             let llm_admission = {
-                let store = circuit_store.lock().map_err(|_| {
-                    CaduceusError::Other("circuit mutex poisoned during review admit".into())
-                })?;
+                let store = match circuit_store.lock() {
+                    Ok(store) => store,
+                    Err(_) => {
+                        let err = CaduceusError::Other(
+                            "circuit mutex poisoned during review admit".into(),
+                        );
+                        requeue_claimed(cfg, &mut guard, &err).await?;
+                        if last_error.is_none() {
+                            last_error = Some(err);
+                        }
+                        continue 'review_dispatch;
+                    }
+                };
                 match &llm_origin {
-                    Some(origin) => Some(llm_circuit::admit_deferring_forced_probe_mark(
+                    Some(origin) => llm_circuit::admit_deferring_forced_probe_mark(
                         &store,
                         services.clock.as_ref(),
                         origin,
-                    )?),
-                    None => None,
+                    )
+                    .map(Some),
+                    None => Ok(None),
+                }
+            };
+            let llm_admission = match llm_admission {
+                Ok(v) => v,
+                Err(err) => {
+                    requeue_claimed(cfg, &mut guard, &err).await?;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
                 }
             };
             let llm_probing = match &llm_admission {
@@ -184,14 +223,6 @@ pub(super) async fn dispatch_reviews(
                     let origin = llm_origin
                         .as_deref()
                         .expect("LLM Exhausted implies an origin was checked");
-                    let log_path = state_dir.join("processor.log");
-                    let mut guard = ReviewRunGuard::new(
-                        claimed.claim.clone(),
-                        Arc::clone(&review_store),
-                        log_path,
-                        claimed.entry.target.clone(),
-                        review_runner.clone(),
-                    );
                     let err = CaduceusError::CircuitOpen {
                         scope: llm_circuit::LLM_PROVIDER_SCOPE,
                         scope_id: origin.to_string(),
@@ -211,14 +242,17 @@ pub(super) async fn dispatch_reviews(
                             opened_at: *opened_at,
                         },
                     );
-                    guard
+                    if let Err(finish_err) = guard
                         .finish_needs_attention(
                             &error_text,
                             "llm_circuit_exhausted",
                             "LLM provider unreachable after repeated failed probes; \
                              fix the endpoint or config, then requeue the entry",
                         )
-                        .await?;
+                        .await
+                    {
+                        requeue_claimed(cfg, &mut guard, &finish_err).await?;
+                    }
                     if last_error.is_none() {
                         last_error = Some(err);
                     }
@@ -231,24 +265,13 @@ pub(super) async fn dispatch_reviews(
                     let origin = llm_origin
                         .as_deref()
                         .expect("LLM Skip implies an origin was checked");
-                    let log_path = state_dir.join("processor.log");
-                    let mut guard = ReviewRunGuard::new(
-                        claimed.claim.clone(),
-                        Arc::clone(&review_store),
-                        log_path,
-                        claimed.entry.target.clone(),
-                        review_runner.clone(),
-                    );
                     let err = CaduceusError::CircuitOpen {
                         scope: llm_circuit::LLM_PROVIDER_SCOPE,
                         scope_id: origin.to_string(),
                         retry_after: *retry_after,
                         probe_in_flight: *probe_in_flight,
                     };
-                    let class = classify_error(&err);
-                    let outcome =
-                        handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
-                    let _ = outcome;
+                    requeue_claimed(cfg, &mut guard, &err).await?;
                     if last_error.is_none() {
                         last_error = Some(err);
                     }
@@ -279,18 +302,7 @@ pub(super) async fn dispatch_reviews(
                     // infrastructure failure: requeue with backoff
                     // and continue the drain (mirror of the issue
                     // arm).
-                    let log_path = state_dir.join("processor.log");
-                    let mut guard = ReviewRunGuard::new(
-                        claimed.claim.clone(),
-                        Arc::clone(&review_store),
-                        log_path,
-                        claimed.entry.target.clone(),
-                        review_runner.clone(),
-                    );
-                    let class = classify_error(&err);
-                    let outcome =
-                        handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
-                    let _ = outcome;
+                    requeue_claimed(cfg, &mut guard, &err).await?;
                     if last_error.is_none() {
                         last_error = Some(err);
                     }
@@ -298,43 +310,72 @@ pub(super) async fn dispatch_reviews(
                 }
             };
 
-            if let (true, Some(origin)) = (llm_probing, llm_origin.as_deref()) {
-                let claimed_slot = {
-                    let store = circuit_store.lock().map_err(|_| {
-                        CaduceusError::Other(
-                            "circuit mutex poisoned during forced-probe claim".into(),
-                        )
-                    })?;
-                    let row = store.get_record(llm_circuit::LLM_PROVIDER_SCOPE, origin)?;
-                    if row
-                        .as_ref()
-                        .is_some_and(|r| r.state == crate::scheduler::circuit::CircuitState::Open)
-                    {
-                        llm_circuit::claim_forced_probe(&store, services.clock.as_ref(), origin)?
-                    } else {
-                        true
+            let mut claimed_repo_probe = false;
+            let mut claimed_provider_probe = false;
+            let mut claimed_llm_probe = false;
+            let probe_claim = {
+                let store = match circuit_store.lock() {
+                    Ok(store) => store,
+                    Err(_) => {
+                        drop(admit);
+                        let err = CaduceusError::Other(
+                            "circuit mutex poisoned during probe claim".into(),
+                        );
+                        requeue_claimed(cfg, &mut guard, &err).await?;
+                        if last_error.is_none() {
+                            last_error = Some(err);
+                        }
+                        continue 'review_dispatch;
                     }
                 };
-                if !claimed_slot {
-                    drop(admit);
-                    let log_path = state_dir.join("processor.log");
-                    let mut guard = ReviewRunGuard::new(
-                        claimed.claim.clone(),
-                        Arc::clone(&review_store),
-                        log_path,
-                        claimed.entry.target.clone(),
-                        review_runner.clone(),
+                claim_dispatch_probes(
+                    &store,
+                    services.clock.as_ref(),
+                    &repo_key,
+                    repo_probing,
+                    provider_probing,
+                    llm_probing,
+                    llm_origin.as_deref(),
+                    &mut claimed_repo_probe,
+                    &mut claimed_provider_probe,
+                    &mut claimed_llm_probe,
+                )
+            };
+            match probe_claim {
+                Ok(true) => {}
+                Ok(false) => {
+                    release_claimed_probes(
+                        &circuit_store,
+                        &repo_key,
+                        claimed_repo_probe,
+                        claimed_provider_probe,
+                        claimed_llm_probe,
+                        llm_origin.as_deref(),
                     );
+                    drop(admit);
                     let err = CaduceusError::CircuitOpen {
                         scope: llm_circuit::LLM_PROVIDER_SCOPE,
-                        scope_id: origin.to_string(),
+                        scope_id: llm_origin.clone().unwrap_or_else(|| repo_key.clone()),
                         retry_after: llm_circuit::PROBE_PENDING_SECONDS,
                         probe_in_flight: true,
                     };
-                    let class = classify_error(&err);
-                    let outcome =
-                        handle_review_infra_or_retry(cfg.clone(), &mut guard, &err, class).await?;
-                    let _ = outcome;
+                    requeue_claimed(cfg, &mut guard, &err).await?;
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                    continue 'review_dispatch;
+                }
+                Err(err) => {
+                    release_claimed_probes(
+                        &circuit_store,
+                        &repo_key,
+                        claimed_repo_probe,
+                        claimed_provider_probe,
+                        claimed_llm_probe,
+                        llm_origin.as_deref(),
+                    );
+                    drop(admit);
+                    requeue_claimed(cfg, &mut guard, &err).await?;
                     if last_error.is_none() {
                         last_error = Some(err);
                     }
@@ -343,28 +384,19 @@ pub(super) async fn dispatch_reviews(
             }
 
             // 6.5a.4. Spawn `run_review_claim` into the SAME JoinSet.
-            let log_path = state_dir.join("processor.log");
-            let guard = ReviewRunGuard::new(
-                claimed.claim.clone(),
-                Arc::clone(&review_store),
-                log_path,
-                claimed.entry.target.clone(),
-                review_runner.clone(),
-            );
             let services_for_task = Arc::clone(&services);
             let store_for_task = Arc::clone(&review_store);
             let client_for_task = Arc::clone(&client);
             let cfg_for_task = cfg.clone();
             let cancellation_for_task = cancellation.clone();
             let resolve_remote_for_task = Arc::clone(&resolve_remote);
-            let llm_binding_for_task =
-                llm_origin
-                    .as_ref()
-                    .map(|origin| llm_circuit::LlmProbeBinding {
-                        store: Arc::clone(&circuit_store),
-                        origin: origin.clone(),
-                        probing: llm_probing,
-                    });
+            let llm_binding_for_task = llm_origin.as_ref().map(|origin| {
+                llm_circuit::LlmProbeBinding::new(
+                    Arc::clone(&circuit_store),
+                    origin.clone(),
+                    llm_probing,
+                )
+            });
 
             set.spawn(async move {
                 let mut guard = guard;
@@ -396,6 +428,7 @@ pub(super) async fn dispatch_reviews(
                         joined,
                         &mut http_status,
                         &mut last_error,
+                        folded_outcome,
                         "review worker task join error",
                     );
                 }
@@ -420,6 +453,118 @@ pub(super) async fn dispatch_reviews(
         .await;
     }
     Ok((http_status, last_error))
+}
+
+fn peek_dispatch_circuits(
+    store: &CircuitStore,
+    clock: &dyn crate::daemon::orchestration::Clock,
+    repo_key: &str,
+) -> CaduceusResult<(AdmissionResult, AdmissionResult, bool, bool)> {
+    let repo_prior = store.get_record("repository", repo_key)?;
+    let provider_prior = store.get_record("provider", "github")?;
+    let repo_admit = store.peek_admit("repository", repo_key, clock)?;
+    let provider_admit = store.peek_admit("provider", "github", clock)?;
+    Ok((
+        repo_admit.clone(),
+        provider_admit.clone(),
+        admission_is_probe(repo_prior.as_ref(), &repo_admit),
+        admission_is_probe(provider_prior.as_ref(), &provider_admit),
+    ))
+}
+
+fn admission_is_probe(
+    prior: Option<&crate::scheduler::circuit::CircuitRecord>,
+    admit: &AdmissionResult,
+) -> bool {
+    matches!(admit, AdmissionResult::Admitted)
+        && prior.is_some_and(|record| {
+            matches!(record.state, CircuitState::Open | CircuitState::HalfOpen)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_dispatch_probes(
+    store: &CircuitStore,
+    clock: &dyn crate::daemon::orchestration::Clock,
+    repo_key: &str,
+    repo_probing: bool,
+    provider_probing: bool,
+    llm_probing: bool,
+    llm_origin: Option<&str>,
+    claimed_repo_probe: &mut bool,
+    claimed_provider_probe: &mut bool,
+    claimed_llm_probe: &mut bool,
+) -> CaduceusResult<bool> {
+    if repo_probing {
+        if !store.try_claim_half_open_probe("repository", repo_key, clock)? {
+            return Ok(false);
+        }
+        *claimed_repo_probe = true;
+    }
+    if provider_probing {
+        if !store.try_claim_half_open_probe("provider", "github", clock)? {
+            return Ok(false);
+        }
+        *claimed_provider_probe = true;
+    }
+    if let (true, Some(origin)) = (llm_probing, llm_origin) {
+        if !llm_circuit::claim_probe_slot(store, clock, origin)? {
+            return Ok(false);
+        }
+        *claimed_llm_probe = true;
+    }
+    Ok(true)
+}
+
+fn release_claimed_probes(
+    circuit_store: &Mutex<CircuitStore>,
+    repo_key: &str,
+    claimed_repo_probe: bool,
+    claimed_provider_probe: bool,
+    claimed_llm_probe: bool,
+    llm_origin: Option<&str>,
+) {
+    let Ok(store) = circuit_store.lock() else {
+        tracing::warn!("circuit mutex poisoned during probe release");
+        return;
+    };
+    if claimed_repo_probe {
+        if let Err(err) = store.release_probe("repository", repo_key) {
+            tracing::warn!(error = %err, "repository probe release failed");
+        }
+    }
+    if claimed_provider_probe {
+        if let Err(err) = store.release_probe("provider", "github") {
+            tracing::warn!(error = %err, "provider probe release failed");
+        }
+    }
+    if claimed_llm_probe {
+        if let Some(origin) = llm_origin {
+            if let Err(err) = llm_circuit::release_probe(&store, origin) {
+                tracing::warn!(error = %err, "LLM probe release failed");
+            }
+        }
+    }
+}
+
+async fn requeue_claimed(
+    cfg: &Config,
+    guard: &mut ReviewRunGuard,
+    err: &CaduceusError,
+) -> CaduceusResult<()> {
+    let class = classify_error(err);
+    if let Err(finish_err) = handle_review_infra_or_retry(cfg.clone(), guard, err, class).await {
+        let not_before =
+            chrono::Utc::now() + chrono::Duration::seconds(cfg.retry_backoff_seconds as i64);
+        if guard
+            .finish_infrastructure(&err.to_string(), not_before)
+            .await
+            .is_err()
+        {
+            return Err(finish_err);
+        }
+    }
+    Ok(())
 }
 
 /// Quarantine orphan sweep over one queue snapshot. A failed

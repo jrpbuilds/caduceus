@@ -12,9 +12,8 @@ use crate::state::review::{ReviewClaimToken, ReviewPhase, ReviewStore};
 use crate::worktree::GitRunner;
 
 // ReviewRunGuard — async cleanup primitive for review claims.
-// Mirrors `ActiveRunGuard` but is ReviewStore/ReviewTarget
-// bound: issue claims are IssueKey/ClaimToken bound and the two must
-// never mix (claim files live in separate directories by contract).
+// Review claims are ReviewStore/ReviewTarget bound; claim files live
+// in a dedicated directory by contract.
 
 /// Cleanup primitive the review drain constructs after a successful
 /// review claim. The guard owns:
@@ -370,7 +369,7 @@ impl Drop for ReviewRunGuard {
                         self.target.pull_request
                     ),
                     "ReviewRunGuard dropped without calling a finish_* method; \
-                     claim must be reaped on the next tick"
+                     claim remains until a finish_* route or stale-claim reap"
                 );
             }
         } else {
