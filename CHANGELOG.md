@@ -118,14 +118,20 @@ JSON is the default state backend; SQLite installs should back up
   (fetched at load/tick and cached under the state dir), else the
   public models.dev registry (keyless, cached, refreshed weekly);
   OpenRouter-shaped catalogs, including tiered overrides, are
-  understood (#822, #823). A stage model that resolves from no source
-  while a ceiling is set refuses load naming the model. `caduceus
-  doctor` shows per-model pricing-source rows and warns when the
-  verifier resolves to the finder model (#779).
+  understood (#822, #823). `review.usd_pricing_lookup` (default:
+  whether `usd_ceiling` is set) gates those automatic gateway and
+  registry fetches and the stale-cache merge at load; every
+  token-bearing response left unpriced is counted in
+  `usd_unavailable_n` on run metadata and captures, and the flag
+  rides the OCI worker envelope (#971). A stage model that resolves
+  from no source while a ceiling is set refuses load naming the
+  model. `caduceus doctor` shows per-model pricing-source rows and
+  warns when the verifier resolves to the finder model (#779).
 - **Spend footer.** With `review.show_spend: true` (default off), the
   sticky comment footer shows pooled judged spend against the ceiling
   (`Cost $X / $Y`) plus a pooled tokens line, and the per-stage table
-  gains Cached and Cost USD columns (#658, #811).
+  gains Cached, Tools, and Cost USD columns; a stage leg with no
+  recorded tool-call count renders `—`, never 0 (#658, #811, #827).
 - **Diff-size bucketed budgets.** Prep measures files and churn and
   picks one of four budget buckets (B0–B3); token walls are rated from
   measured burn (2.2M–5.3M by bucket) under a 6M per-review token
@@ -155,7 +161,12 @@ JSON is the default state backend; SQLite installs should back up
 - **RPM and deb packages with systemd units.** `packaging/` builds RPM
   (Fedora) and deb (Ubuntu) packages that install a systemd unit
   running `caduceus run --loop`; CI builds and smoke-tests both
-  packages on `packaging/` or `Cargo.toml` changes to `main`.
+  packages on `packaging/` or `Cargo.toml` changes to `main`. The
+  release binary comes from a digest-pinned Rocky Linux 9 (EL9)
+  builder with a glibc 2.34 floor (`packaging/el9/build-binary.sh`),
+  `packaging/rpm/build-rpm.sh` stages and drives `rpmbuild`, and
+  `packaging/sign-packages.sh` signs the RPM (embedded), the deb,
+  and `SHA256SUMS` (detached) with one GPG key (#1026, #1027).
 - **Operator docs regenerated for 3.0.** Install, configuration,
   operations, recovery, CLI reference, GitHub App setup, migration, and
   auto-review guides rewritten against the shipped daemon.
@@ -182,8 +193,12 @@ JSON is the default state backend; SQLite installs should back up
   through `gh auth token` logs a load-time deprecation warning naming
   the migration (GitHub App config or `CADUCEUS_GITHUB_TOKEN`);
   App-configured and env paths are unaffected.
-- **Capture records (per-run LLM diagnostics) evolve to schema v16.**
-  Older captures read back unchanged.
+- **Capture records (per-run LLM diagnostics) evolve to schema v17**,
+  adding `usd_unavailable_n`. Older captures read back unchanged.
+- **Test-only seams are gated behind the `test-seams` Cargo feature.**
+  `*_for_tests`, `Services::for_tests`, and `with_jitter_seed` compile
+  only for the test suite and are excluded from shipped release
+  binaries (#1090).
 
 ### Fixed
 
@@ -219,6 +234,27 @@ JSON is the default state backend; SQLite installs should back up
   emits an in-log WARN and keeps retrying instead of latching off;
   and while rotation keeps failing, records past twice the budget are
   dropped and counted instead of growing the log without bound.
+- **SQLite parity and fail-closed state decoding (#1080, #1081,
+  #1092).** SQLite now matches the JSON backend across the reaper,
+  `status`, `MetaStore`, and `migrate-state`; migration shortfalls,
+  unknown lease states, and malformed OCI run rows fail closed
+  instead of degrading to a default; circuit-store writes and lease
+  transitions are atomic.
+- **Review engine USD caps, salvage, and LLM client hardening
+  (#1087).** USD ceilings are enforced across every stage (per lane
+  and through the shared pool), a run stopped at a wall keeps the
+  findings it already salvaged, HTTP 400 ladder downgrades fire only
+  on format-rejection bodies, and non-streaming tool-call merges
+  require a matching non-empty `id` and `name`.
+- **GitHub API, check-lane, and daemon reliability (#1075, #1077,
+  #1079, #1084, #1085, #1086).** Check runs are deduped to the latest
+  attempt per publishing App, predecessor supersedes are capped, and
+  pagination enforces same-origin `Link` targets with
+  `x-ratelimit-remaining: 0` handling; static-PAT sticky adoption is
+  scoped to the authenticated login with bounded marker pages; App
+  auth token caching and check-lane FSM transitions are hardened; and
+  the fork-quarantine sweep aborts on a snapshot error while finish
+  errors propagate.
 
 ### Security
 
@@ -238,6 +274,28 @@ JSON is the default state backend; SQLite installs should back up
   controls in state-derived text with `?`, so PR-controlled strings
   cannot inject terminal sequences or spoof rows; JSON output keeps
   raw values.
+- **Git subprocess and worktree containment hardening (#1078, #1082,
+  #1093).** `GitRunner` runs git under `env_clear()` with a narrow
+  preserved-variable set, every ref and SHA is validated before it
+  reaches a git subprocess across the mirror entry points, option
+  parsing is terminated with `--` (`--end-of-options` where `--`
+  would start a pathspec), and `worktree::remove` requires the target
+  to canonicalise to a strict child of an explicit caller-owned base.
+  Review claim and reaper file operations refuse symlinks and
+  non-directory entries.
+- **Unified redaction and worker key scrubbing (#1083).** The logging
+  and error redactors are one implementation covering more credential
+  names, JSON-shaped assignments, bare token shapes, and URL
+  userinfo, and the OCI worker LLM key is registered for scrubbing
+  even when it differs from the host key.
+- **URL, egress, and config-bound checks hardened (#1082, #1088).**
+  `api_base` rejects userinfo and recognises loopback by parsed IP
+  instead of a `127.` hostname prefix; registry override and fetch
+  URLs pass the gateway base-URL validator (HTTPS, or HTTP on a
+  loopback/private/LAN host; no userinfo); the `doctor` diagnostic
+  canary runs with no network and inherits no host environment; and
+  pre-3.0 config validation and worktree-GC day bounds fail closed
+  instead of wrapping or ignoring values.
 
 ## [2.3.0] - 2026-12-13
 
