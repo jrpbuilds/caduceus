@@ -5,7 +5,7 @@
 //! check:
 //!
 //! * Bare `review` / `review list` — table with aggregate phase counts
-//!   in the header (human) and `counts` + full rows (JSON, `review/1.2`).
+//!   in the header (human) and `counts` + full rows (JSON, `review/1.0`).
 //! * `review show <repo> <pr>` — full detail + run history, with
 //!   defensive `result_json` parsing (old schema versions never
 //!   crash and are surfaced raw with a `parse_error`).
@@ -102,13 +102,13 @@ fn result_doc(verdict: Verdict) -> String {
     .unwrap()
 }
 
-/// A v2 `result_json` document that deserialises as
-/// `ReviewResultV2` but fails validation (success status with no
-/// review) — `review show` must surface the validation error,
-/// never render verdict/summary from it (#829 G3).
-fn invalid_v2_doc() -> String {
+/// A v3 `result_json` document that deserialises as
+/// `ReviewResultV3` but fails validation (success status with
+/// no review) — `review show` must surface the validation
+/// error, never render verdict/summary from it.
+fn invalid_v3_doc() -> String {
     serde_json::json!({
-        "schema_version": 2,
+        "schema_version": 3,
         "status": "success",
         "review": null,
         "meta": {
@@ -409,7 +409,7 @@ fn list_json_emits_counts_and_full_rows() {
         let output = run_cli(&dir, backend, &["review", "list", "--json"]);
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.2");
+        assert_eq!(envelope["schema"], "review/1.0");
         assert_eq!(envelope["app_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(envelope["diagnostic"], serde_json::Value::Null);
         let counts = &envelope["payload"]["counts"];
@@ -483,7 +483,7 @@ fn empty_store_lists_placeholder() {
     let output = run_cli(&dir, Backend::Json, &["review", "list", "--json"]);
     assert_success(&output);
     let envelope = parse_json(&output);
-    assert_eq!(envelope["schema"], "review/1.2");
+    assert_eq!(envelope["schema"], "review/1.0");
     assert_eq!(envelope["payload"]["entries"], serde_json::json!([]));
     assert_eq!(envelope["payload"]["counts"]["queued"], 0);
 }
@@ -523,7 +523,7 @@ fn list_renders_each_entrys_own_verdict() {
         let output = run_cli(&dir, backend, &["review", "list", "--json"]);
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.2");
+        assert_eq!(envelope["schema"], "review/1.0");
         let entries = &envelope["payload"]["entries"];
 
         let old = row_by_head_sha(entries, SHA_OLD);
@@ -630,7 +630,7 @@ fn show_json_includes_history_with_parsed_fields() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.2");
+        assert_eq!(envelope["schema"], "review/1.0");
         let entry = &envelope["payload"]["entry"];
         assert_eq!(entry["repo"], "other/repo");
         assert_eq!(entry["pr"], 7);
@@ -686,31 +686,31 @@ fn show_surfaces_old_schema_result_json_defensively() {
     }
 }
 
-/// #829 G3 pin (store layer): an invalid-but-deserialisable v2
-/// document (success status, no review) is rejected by
-/// `append_history` validation on both backends, so it can never
-/// reach the CLI render path — invalid v2 docs surface as store
-/// errors, never as rendered verdict/summary. The defensive
-/// rows-level validation in `parse_result_document` covers any
-/// future non-validating loader.
+/// Store-layer pin: an invalid-but-deserialisable v3 document
+/// (success status, no review) is rejected by `append_history`
+/// validation on both backends, so it can never reach the CLI
+/// render path — invalid v3 docs surface as store errors, never
+/// as rendered verdict/summary. The defensive rows-level
+/// validation in `parse_result_document` covers any future
+/// non-validating loader.
 #[test]
-fn store_rejects_invalid_v2_history_row() {
+fn store_rejects_invalid_v3_history_row() {
     for backend in [Backend::Json, Backend::Sqlite] {
-        let dir = tempdir(&format!("review-store-invalid-v2-{backend:?}"));
+        let dir = tempdir(&format!("review-store-invalid-v3-{backend:?}"));
         let store = open_store(&dir, backend);
         let row = ReviewHistoryRow {
-            review_run_id: "RUN-V2BAD".to_string(),
+            review_run_id: "RUN-V3BAD".to_string(),
             repository: repo("Legacy", "Repo"),
             pull_request: 5,
             head_sha: "d".repeat(40),
             review_generation: 1,
             completed_at: Utc::now(),
-            result_json: invalid_v2_doc(),
+            result_json: invalid_v3_doc(),
         };
         let err = store.append_history(row).unwrap_err();
         assert!(
-            err.to_string().contains("ReviewResultV2/V3"),
-            "expected v2/v3 validity rejection; got {err}"
+            err.to_string().contains("ReviewResultV3"),
+            "expected v3 validity rejection; got {err}"
         );
     }
 }
@@ -741,7 +741,7 @@ fn show_missing_entry_json_emits_no_entry_diagnostic() {
     );
     assert!(!output.status.success(), "expected non-zero exit");
     let envelope = parse_json(&output);
-    assert_eq!(envelope["schema"], "review/1.2");
+    assert_eq!(envelope["schema"], "review/1.0");
     assert_eq!(envelope["diagnostic"], "no_entry");
     assert_eq!(envelope["payload"], serde_json::Value::Null);
 }

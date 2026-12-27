@@ -31,6 +31,7 @@ fn open_creates_fresh_database_with_current_version() {
             row.get(0)
         })
         .expect("read version");
+    assert_eq!(SCHEMA_VERSION, 1, "clean-slate schema is v1");
     assert_eq!(version, SCHEMA_VERSION, "schema version must match");
     conn.close().expect("close");
     let _ = fs::remove_file(&path);
@@ -55,7 +56,7 @@ fn open_rejects_future_schema() {
 }
 
 #[test]
-fn open_rejects_v6_without_migration() {
+fn open_rejects_legacy_v6_without_mutation() {
     let path = db_path();
     let conn = Connection::open(&path).expect("open raw");
     conn.execute_batch(
@@ -65,9 +66,23 @@ fn open_rejects_v6_without_migration() {
     .expect("create v6 fixture");
     drop(conn);
 
-    let err = open(&path).expect_err("v6 must be rejected");
-    let text = err.to_string();
-    assert!(text.contains("stale schema v6"), "got: {text}");
+    let err = open(&path).expect_err("legacy v6 must be rejected");
+    match err {
+        caduceus::error::CaduceusError::StoreVersionUnsupported {
+            found,
+            supported,
+            guidance,
+            ..
+        } => {
+            assert_eq!(found, 6);
+            assert_eq!(supported, SCHEMA_VERSION);
+            assert!(
+                guidance.contains("fresh state directory"),
+                "guidance: {guidance}"
+            );
+        }
+        other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
+    }
 
     let conn = Connection::open(&path).expect("reopen raw");
     let version: i64 = conn
@@ -75,7 +90,7 @@ fn open_rejects_v6_without_migration() {
             row.get(0)
         })
         .expect("read unchanged version");
-    assert_eq!(version, 6, "rejection must not record v7");
+    assert_eq!(version, 6, "rejection must not mutate the store");
     let _ = fs::remove_file(&path);
 }
 
@@ -92,11 +107,12 @@ fn schema_tables_are_created() {
         .filter_map(|r| r.ok())
         .collect();
 
-    // P6-3b: the issue tables are dropped at v13.
+    // The issue tables never existed at v1, and the dead
+    // `checkpoints` table is not created.
     assert!(!tables.contains(&"queue_entries".to_string()));
     assert!(tables.contains(&"state_meta".to_string()));
     assert!(!tables.contains(&"claims".to_string()));
-    assert!(tables.contains(&"checkpoints".to_string()));
+    assert!(!tables.contains(&"checkpoints".to_string()));
     assert!(tables.contains(&"circuit_state".to_string()));
     assert!(tables.contains(&"leases".to_string()));
     assert!(tables.contains(&"oci_runs".to_string()));
@@ -186,168 +202,88 @@ fn reconnect_after_close_works() {
     let _ = fs::remove_file(&path);
 }
 
-#[test]
-fn migrate_v2_to_v3_adds_leases_table() {
-    // Create a v2 database by opening with SCHEMA_VERSION=2,
-    // then verify that a v3 open adds the leases table.
+fn raw_db_at_version(version: i64) -> PathBuf {
     let path = db_path();
-    {
-        // Force SCHEMA_VERSION to 2 by creating the database
-        // without the leases table.
-        let conn = Connection::open(&path).expect("open raw");
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);
-             INSERT INTO schema_version (version, migrated_at) VALUES (2, '2026-01-01T00:00:00Z');",
-        )
-        .expect("init v2 schema");
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS queue_entries (issue_key TEXT PRIMARY KEY, phase TEXT NOT NULL, ticket_type TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_run_id TEXT, next_attempt_at TEXT, finalization TEXT, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1);
-             CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS claims (claim_id TEXT PRIMARY KEY, issue_key TEXT NOT NULL, worker_pid INTEGER, token TEXT NOT NULL, claimed_at TEXT NOT NULL, expires_at TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS checkpoints (run_id TEXT NOT NULL, stage TEXT NOT NULL, checkpoint_data TEXT, created_at TEXT NOT NULL, operation_id TEXT, remote_marker TEXT, PRIMARY KEY (run_id, stage));
-             CREATE TABLE IF NOT EXISTS circuit_breakers (issue_key TEXT PRIMARY KEY, failure_count INTEGER NOT NULL DEFAULT 0, last_failure_at TEXT, opened_at TEXT);",
-        )
-        .expect("create v2 tables");
-        conn.close().expect("close");
-    }
-    // Re-open with current SCHEMA_VERSION (4) — the migration
-    // should add the circuit_state table and drop circuit_breakers.
-    let conn = open(&path).expect("open v4");
-
-    let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-        .expect("prepare")
-        .query_map([], |row| row.get(0))
-        .expect("query")
-        .filter_map(|r| r.ok())
-        .collect();
-
-    assert!(
-        tables.contains(&"circuit_state".to_string()),
-        "circuit_state table must exist after v2→v4 migration; tables: {tables:?}"
-    );
-    assert!(
-        !tables.contains(&"circuit_breakers".to_string()),
-        "circuit_breakers table must be dropped after v2→v4 migration; tables: {tables:?}"
-    );
-    assert!(
-        tables.contains(&"leases".to_string()),
-        "leases table must exist after v2→v4 migration; tables: {tables:?}"
-    );
+    let conn = Connection::open(&path).expect("open raw");
+    conn.execute_batch(
+        "CREATE TABLE schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);
+         CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )
+    .expect("seed schema");
+    conn.execute(
+        "INSERT INTO schema_version (version, migrated_at) VALUES (?1, '2026-01-01T00:00:00Z')",
+        params![version],
+    )
+    .expect("seed version");
+    conn.execute(
+        "INSERT INTO state_meta (key, value) VALUES ('sentinel', 'keep')",
+        [],
+    )
+    .expect("seed sentinel row");
     conn.close().expect("close");
-    let _ = fs::remove_file(&path);
+    path
 }
 
-#[test]
-fn migrate_v3_to_v4_adds_circuit_state_and_drops_circuit_breakers() {
-    // Create a v3 database with both circuit_breakers but no circuit_state,
-    // then verify that a v4 open adds circuit_state and drops circuit_breakers.
-    let path = db_path();
-    {
-        let conn = Connection::open(&path).expect("open raw");
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);
-             INSERT INTO schema_version (version, migrated_at) VALUES (3, '2026-01-01T00:00:00Z');",
-        )
-        .expect("init v3 schema");
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS queue_entries (issue_key TEXT PRIMARY KEY, phase TEXT NOT NULL, ticket_type TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_run_id TEXT, next_attempt_at TEXT, finalization TEXT, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1);
-             CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS claims (claim_id TEXT PRIMARY KEY, issue_key TEXT NOT NULL, worker_pid INTEGER, token TEXT NOT NULL, claimed_at TEXT NOT NULL, expires_at TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS checkpoints (run_id TEXT NOT NULL, stage TEXT NOT NULL, checkpoint_data TEXT, created_at TEXT NOT NULL, operation_id TEXT, remote_marker TEXT, PRIMARY KEY (run_id, stage));
-             CREATE TABLE IF NOT EXISTS circuit_breakers (issue_key TEXT PRIMARY KEY, failure_count INTEGER NOT NULL DEFAULT 0, last_failure_at TEXT, opened_at TEXT);
-             CREATE TABLE IF NOT EXISTS leases (issue_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fencing_token INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('held', 'released', 'expired')));",
-        )
-        .expect("create v3 tables");
-        conn.close().expect("close");
-    }
-    // Re-open with current SCHEMA_VERSION (4) — migration should add circuit_state
-    // and drop circuit_breakers.
-    let conn = open(&path).expect("open v4");
-
-    let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-        .expect("prepare")
-        .query_map([], |row| row.get(0))
-        .expect("query")
-        .filter_map(|r| r.ok())
-        .collect();
-
-    assert!(
-        tables.contains(&"circuit_state".to_string()),
-        "circuit_state table must exist after v3→v4 migration; tables: {tables:?}"
-    );
-    assert!(
-        !tables.contains(&"circuit_breakers".to_string()),
-        "circuit_breakers table must be dropped after v3→v4 migration; tables: {tables:?}"
-    );
-    conn.close().expect("close");
-    let _ = fs::remove_file(&path);
-}
-
-#[test]
-fn v5_store_migrates_to_current_and_drops_issue_tables() {
-    let path = db_path();
-    {
-        let conn = Connection::open(&path).expect("open raw");
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);
-             INSERT INTO schema_version (version, migrated_at) VALUES (5, '2026-01-01T00:00:00Z');",
-        )
-        .expect("init v5 schema");
-        // v5 queue_entries lacks blocked_source/blocked_recovery_hint.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS queue_entries (issue_key TEXT PRIMARY KEY, phase TEXT NOT NULL, ticket_type TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_run_id TEXT, next_attempt_at TEXT, finalization TEXT, queued_at TEXT NOT NULL, updated_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1);
-             CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS claims (claim_id TEXT PRIMARY KEY, issue_key TEXT NOT NULL, worker_pid INTEGER, token TEXT NOT NULL, claimed_at TEXT NOT NULL, expires_at TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS checkpoints (run_id TEXT NOT NULL, stage TEXT NOT NULL, checkpoint_data TEXT, created_at TEXT NOT NULL, operation_id TEXT, remote_marker TEXT, PRIMARY KEY (run_id, stage));
-             CREATE TABLE IF NOT EXISTS circuit_state (scope TEXT NOT NULL, scope_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'closed', consecutive_failures INTEGER NOT NULL DEFAULT 0, last_failure_at INTEGER, opened_at INTEGER, last_probe_at INTEGER, PRIMARY KEY (scope, scope_id));
-             CREATE TABLE IF NOT EXISTS leases (issue_key TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fencing_token INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('held', 'released', 'expired')));
-             CREATE TABLE IF NOT EXISTS oci_runs (run_id TEXT PRIMARY KEY, container_id TEXT, state TEXT NOT NULL, engine TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, daemon_id TEXT NOT NULL, issue_id TEXT NOT NULL, worker_command_sha256 TEXT NOT NULL);",
-        )
-        .expect("create v5 tables");
-        // Seed one v5 row; the v13 drop must remove it with the table.
-        conn.execute(
-            "INSERT INTO queue_entries (issue_key, phase, ticket_type, attempts, queued_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, ?4, ?4)",
-            params![
-                "owner/repo#1",
-                "queued",
-                "code",
-                chrono::Utc::now().to_rfc3339()
-            ],
-        )
-        .expect("seed v5 row");
-        conn.close().expect("close");
-    }
-
-    let conn = open(&path).expect("open current schema");
+fn raw_probe(path: &std::path::Path) -> (i64, String, bool) {
+    let conn = Connection::open(path).expect("reopen raw");
     let version: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
             row.get(0)
         })
         .expect("read version");
-    assert_eq!(
-        version, SCHEMA_VERSION,
-        "schema version must be current after migration"
-    );
+    let sentinel: String = conn
+        .query_row(
+            "SELECT value FROM state_meta WHERE key = 'sentinel'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("sentinel row survives");
+    let review_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='review_state'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("probe review_state");
+    (version, sentinel, review_table > 0)
+}
 
-    // The chain walks v5→v6 (blocked columns) … →v13, where the
-    // P6-3b step drops the issue tables outright (#958). The v6
-    // ALTER still runs mid-chain on any real v5 store; its effect
-    // is subsumed by the drop.
-    for dropped in ["queue_entries", "claims"] {
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                [dropped],
-                |row| row.get(0),
-            )
-            .expect("probe dropped table");
-        assert_eq!(count, 0, "{dropped} must be dropped at v13 (P6-3b)");
+#[test]
+fn legacy_versions_fail_closed_without_mutation() {
+    for version in [2_i64, 13_i64] {
+        let path = raw_db_at_version(version);
+        let err = open(&path).expect_err("non-v1 store must be rejected");
+        match err {
+            caduceus::error::CaduceusError::StoreVersionUnsupported {
+                found, supported, ..
+            } => {
+                assert_eq!(found, version);
+                assert_eq!(supported, SCHEMA_VERSION);
+            }
+            other => panic!("expected StoreVersionUnsupported; got: {other:?}"),
+        }
+        assert_eq!(
+            raw_probe(&path),
+            (version, "keep".to_string(), false),
+            "rejection must not mutate the v{version} store"
+        );
+        let _ = fs::remove_file(&path);
     }
+}
 
-    conn.close().expect("close");
+#[test]
+fn v0_store_fails_closed_without_mutation() {
+    let path = raw_db_at_version(0);
+    let err = open(&path).expect_err("v0 store must be rejected");
+    assert!(
+        matches!(err, caduceus::error::CaduceusError::StateCorrupt { .. }),
+        "expected StateCorrupt; got: {err:?}"
+    );
+    assert_eq!(
+        raw_probe(&path),
+        (0, "keep".to_string(), false),
+        "rejection must not mutate the v0 store"
+    );
     let _ = fs::remove_file(&path);
 }
 
@@ -623,4 +559,49 @@ fn incremental_vacuum_on_none_mode_store_is_a_noop() {
     let after = store_report(&dir).expect("report after");
     assert_eq!(after.freelist_pages, before.freelist_pages);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_3_0_schema_v1_with_legacy_table_fails_closed_without_mutation() {
+    for legacy_table in ["queue_entries", "checkpoints"] {
+        let state_dir = temp_dir_path();
+        let db = state_dir.join(DB_FILENAME);
+        {
+            let conn = Connection::open(&db).expect("seed db");
+            conn.execute_batch(&format!(
+                "CREATE TABLE schema_version (version INTEGER NOT NULL, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_version (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');
+                 CREATE TABLE {legacy_table} (id TEXT PRIMARY KEY);"
+            ))
+            .expect("seed legacy v1 schema");
+        }
+
+        let err = open_in(&state_dir).expect_err("legacy v1 store must fail closed");
+        assert!(
+            matches!(err, caduceus::error::CaduceusError::StateCorrupt { .. }),
+            "expected StateCorrupt for {legacy_table}, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(legacy_table),
+            "error should name '{legacy_table}', got: {err}"
+        );
+
+        let conn = Connection::open(&db).expect("reopen raw db");
+        let review_state_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'review_state'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("inspect sqlite_master");
+        assert_eq!(
+            review_state_count, 0,
+            "open_in must not mutate legacy v1 store containing {legacy_table}"
+        );
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+}
+
+fn temp_dir_path() -> PathBuf {
+    db_path().parent().expect("db parent dir").to_path_buf()
 }

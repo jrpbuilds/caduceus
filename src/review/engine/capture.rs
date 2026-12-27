@@ -35,8 +35,7 @@ use crate::review::{
 /// version the compatibility contract. Visibility/telemetry
 /// fields added over time (pooled spend, USD legs, timing
 /// echoes, provenance stamps) are never read by enforcement.
-/// The current assignment is 17.
-pub const CAPTURE_SCHEMA_VERSION: u32 = 17;
+pub const CAPTURE_SCHEMA_VERSION: u32 = 1;
 /// Capture directory name under the daemon state dir. The
 /// retention prune and a snapshot test pin the same literal.
 pub const CAPTURE_DIR_NAME: &str = "capture";
@@ -97,7 +96,7 @@ pub struct CaptureRecord {
     /// Pooled judged USD spend at capture time.
     pub pooled_judged_micro_usd: u64,
     /// Responses judged Unavailable for lack of a rate card
-    /// (v17; serde-defaulted, skip-at-zero).
+    /// (serde-defaulted, skip-at-zero).
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub usd_unavailable_n: u32,
     /// Raw changed files (reviewable + prep-skipped).
@@ -161,7 +160,7 @@ pub struct CaptureRecord {
     /// Closed-set route-class echo; empty = unstamped. Never raw URL.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub route_class: String,
-    /// Run-level template stamp (v15): sha256 hex over
+    /// Run-level template stamp: sha256 hex over
     /// the lane-invariant template bytes (core pack ‖ schema
     /// section, exactly as assembled in `build_messages`) —
     /// the H0-AGG no-pooling cell axis. Empty = unstamped
@@ -173,7 +172,7 @@ pub struct CaptureRecord {
     /// assembly-time stamping equals prime-build stamping).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system_template_sha256: String,
-    /// Provenance stamp (minimal, v15): sha256 hex of
+    /// Provenance stamp (minimal): sha256 hex of
     /// the binary that ran this review, stamped at assembly
     /// by the assembling process itself — the worker under
     /// OCI (assembly runs in the container), the daemon
@@ -185,7 +184,7 @@ pub struct CaptureRecord {
     /// at stamp time — never fabricated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_binary_sha256: Option<String>,
-    /// Acquired OCI image identity (minimal, v15):
+    /// Acquired OCI image identity (minimal):
     /// the runtime-inspection image id of the image the
     /// worker ran in, host-stamped at envelope persist from
     /// the executor's acquisition facts. Distinct from the
@@ -196,30 +195,30 @@ pub struct CaptureRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
     /// Repository digest the configured pin verified
-    /// against (full, v16): the `repo_digests`
+    /// against (full): the `repo_digests`
     /// entry carrying the pin's manifest digest, selected
     /// by the same rule `verify_digest` uses and
     /// host-stamped under OCI at envelope persist.
     /// Distinct from `image_digest` (inspection config
     /// id) — this is the manifest digest the pin names.
-    /// `None` in-process, on pre-v16 rows, and when no
+    /// `None` in-process, on unstamped rows, and when no
     /// entry matched (unreachable post-verification).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_repo_digest: Option<String>,
-    /// Configured pin digest half (full, v16):
+    /// Configured pin digest half (full):
     /// `sha256:<manifest>` from the configured image
     /// ref, host-stamped under OCI at envelope persist,
     /// so pin == suffix(`image_repo_digest`) is checkable
     /// on the record without registry topology. `None`
-    /// in-process and on pre-v16 rows.
+    /// in-process and on unstamped rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pin_digest: Option<String>,
-    /// Execution regime (full, v16): `in_process`
+    /// Execution regime (full): `in_process`
     /// or `oci_binary`, stamped by the host persist seam
     /// that wrote the row — the seam is the regime
     /// authority; assembly leaves it absent and an
-    /// envelope value is overwritten. `None` on pre-v16
-    /// rows and unstamped assemblies.
+    /// envelope value is overwritten. `None` on unstamped
+    /// rows and assemblies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_regime: Option<String>,
 }

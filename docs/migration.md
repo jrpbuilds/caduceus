@@ -66,7 +66,7 @@ v13, dropping the queue tables:
 | Table | Drop release |
 | --- | --- |
 | `queue_entries`, `claims` | dropped (v13) |
-| `checkpoints`, `circuit_state`, `leases`, `state_meta`, `oci_runs` | keeper |
+| `circuit_state`, `leases`, `state_meta`, `oci_runs` | keeper |
 | `review_queue_entries`, `review_state`, `review_history`, `review_ci_rejections` | keeper |
 
 The `caduceus queue` CLI surface and the `migrate-state --from` JSON
@@ -81,11 +81,12 @@ downgrading the binary: **back up `state.db` before upgrading past
 this release.** In-place downgrade of a live v13 store is not
 possible.
 
-The drop rehearsal lives in `tests/state/upgrade_rehearsal_test.rs`
-(replays a seeded pre-drop store: keeper tables and rows survive, the
-issue tables drop, JSON fossils stay untouched); compatibility
-fixtures live under `tests/fixtures/state/`, each with an `ORIGIN.md`
-recording provenance.
+Caduceus 3.0 starts clean: its SQLite schema is v1 (no
+`checkpoints` table, no migrations), and a pre-3.0 store (schema
+v2..=v13) is refused without mutation. Point a 3.0 binary at a fresh
+state directory, or move the old `state.db` aside and reinitialise;
+JSON review sidecars can still be imported with
+`caduceus migrate-state --to-sqlite`.
 
 ## Switching the state backend to SQLite
 

@@ -945,16 +945,14 @@ async fn test_scenario_9_config_bootstrap_cadence_default() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 10: schema initialization at v7 (idempotent).
+// Scenario 10: schema initialization at v1 (idempotent).
 //
-// We don't drive this through `caduceus run` because the
-// schema migration lives in `caduceus migrate-state`. We
-// invoke that subcommand and assert the migration is a
-// no-op when the database is already at v7.
+// A fresh store initialises at SCHEMA_VERSION and a second
+// open is a no-op at the same version.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_scenario_10_schema_v7_idempotent() {
+async fn test_scenario_10_schema_v1_idempotent() {
     use caduceus::state::store::{open_in, SCHEMA_VERSION};
 
     let state = IsolatedState::new("http://127.0.0.1:1".to_string());
@@ -974,11 +972,11 @@ async fn test_scenario_10_schema_v7_idempotent() {
     );
     assert_eq!(
         v_after_open, SCHEMA_VERSION,
-        "v9 is the canonical current schema"
+        "v1 is the canonical current schema"
     );
 
-    // Second open: idempotent — no migration, schema_version
-    // table is unchanged, oci_runs table still exists.
+    // Second open: idempotent — schema_version table is
+    // unchanged, oci_runs table still exists.
     let conn2 = open_in(&state.state_dir).expect("open_in 2");
     let v_again: i64 = conn2
         .query_row("SELECT MAX(version) FROM schema_version", [], |row| {

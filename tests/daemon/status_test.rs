@@ -101,10 +101,7 @@ fn empty_config(state_dir: &Path) -> Config {
 
 #[test]
 fn schema_version_is_pinned() {
-    // The 7.10.0 bump retires the readiness `bridge`/`harness`
-    // keys in favour of `worker` (P6-1/L7) — see
-    // `src/daemon/status/types.rs`.
-    assert_eq!(STATUS_SCHEMA_VERSION, "7.11.0");
+    assert_eq!(STATUS_SCHEMA_VERSION, "1.0.0");
 }
 
 #[test]

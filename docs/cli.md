@@ -33,7 +33,7 @@ caduceus logs [--lines N] [-f|--follow]
 - Every subcommand resolves its configuration from `$CADUCEUS_CONFIG` when set,
   falling back to the canonical resolution chain (`Config::load`).
 - `--json` output is a versioned envelope: the review commands emit `schema:
-  "review/1.2"` with `app_version`, `state_dir`, `diagnostic`, and `payload`
+  "review/1.0"` with `app_version`, `state_dir`, `diagnostic`, and `payload`
   fields; `status` emits its own `version` field.
 - Bare `caduceus review` defaults to list.
 - Exit codes:
@@ -79,7 +79,7 @@ workers (including `#pr/N` review heartbeats with fresh/stale within 90s),
 recent errors, and last tick. When workers are live and the current tick has
 not finished, human output annotates that finished/outcome describe the last
 *completed* tick. `--json` prints the machine-readable report (`version`
-currently `7.11.0`); its `readiness` map carries `worker` and `provider`,
+currently `1.0.0`); its `readiness` map carries `worker` and `provider`,
 both unconditionally `not-applicable` (the keys are retained for schema
 stability). Exits `2` when no state exists yet, `1` on corrupt state, `0`
 otherwise; a corrupt review store only zero-fills `review_phases` and
@@ -196,7 +196,7 @@ run id) with aggregate phase counts (queued, in_progress, done, failed,
 skipped, needs_attention) in the header. An optional `owner/repo` filter scopes
 both the rows and the counts (case-insensitive match). Read-only: the daemon
 lock is never taken and state is never written. `--json` emits the
-`review/1.2` envelope with `counts` and the full per-row field set — repo, PR,
+`review/1.0` envelope with `counts` and the full per-row field set — repo, PR,
 base SHA, head SHA, merge base, review state, run id, review generation,
 execution attempts, execution status, verdict, last error, reviewed-at,
 publication state, publication attempt count, next publication attempt, last
@@ -224,7 +224,7 @@ Return a `Failed`, `Skipped`, or `NeedsAttention` review to `Queued` without
 bumping `review_generation` and without touching publication state. Refuses
 non-terminal phases and an active claim file. The live path takes the daemon
 lock; `--dry-run` is read-only and never takes it. `--json` emits the
-`review/1.2` envelope with the reset outcome (`key`, `previous_phase`,
+`review/1.0` envelope with the reset outcome (`key`, `previous_phase`,
 `review_generation`) under the uniform mutation wrapper described below.
 
 ## review reprocess <owner/repo> <pr> [--dry-run] [--json]

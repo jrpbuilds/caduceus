@@ -32,8 +32,8 @@ use caduceus::review::sticky_comment::{
 use caduceus::review::{
     backoff_delay, claim_for_publication, finalize_review, parse_review_result_any,
     DueFinalization, ExecutionStatus, FinalizeOutcome, Finding, PublicationState, RepositoryId,
-    Review, ReviewResult, ReviewResultV2, ReviewState, ReviewTarget, ReviewV2, RunMeta, Severity,
-    TokenUsage, Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
+    Review, ReviewResult, ReviewState, ReviewTarget, Severity, TokenUsage, Verdict,
+    REVIEW_SCHEMA_VERSION,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 use chrono::{DateTime, TimeZone, Utc};
@@ -1849,113 +1849,17 @@ async fn stale_generation_suppression_holds_in_new_comment_mode() {
     assert_eq!(gh.counts().total(), 0, "zero GitHub requests mounted");
 }
 
-/// Native v2 (engine) rows publish through the canonical v3
-/// renderer (migrated in memory) and record the verdict
-/// (Phase 1 §1.7 shape): one create, terminal Published state,
-/// last_verdict from the migrated review.
+/// Schema v2 rows are unsupported: the finalizer records the
+/// refusal retryable with backoff and never publishes (same
+/// posture as unknown future versions).
 #[tokio::test]
-async fn native_v2_row_publishes_through_canonical_renderer() {
-    let gh = MockGitHub::start().await;
-    mount_publish_open(&gh, 888).await;
-    let (client, cfg) = mock_client(&gh);
-    let (store, _dir) = seeded_store("fin-v2", 1, PublicationState::Pending);
-
-    // Re-seed history with a native v2 result (the seeded v1 row
-    // is replaced by appending the v2 row for the same head; the
-    // finalizer reads the last row).
-    let v2 = ReviewResultV2 {
-        schema_version: REVIEW_SCHEMA_VERSION_V2,
-        status: ExecutionStatus::Success,
-        review: Some(ReviewV2 {
-            verdict: Verdict::Fail,
-            summary: "blocking issue found (provisional)".to_string(),
-            findings: vec![caduceus::review::FindingV2 {
-                id: caduceus::review::finding_fingerprint(
-                    caduceus::review::Category::Security,
-                    Some("src/main.rs"),
-                    Some(3),
-                    None,
-                    "hardcoded credential",
-                ),
-                severity: caduceus::review::Severity::Blocking,
-                category: caduceus::review::Category::Security,
-                confidence: 90,
-                title: "hardcoded credential".to_string(),
-                body: "credential in source".to_string(),
-                path: Some("src/main.rs".to_string()),
-                line: Some(3),
-                line_end: Some(3),
-                symbol: None,
-                evidence: vec![],
-                repro: None,
-                remediation: None,
-                source_finder: "core".to_string(),
-                verifier: None,
-                legacy: false,
-            }],
-        }),
-        meta: RunMeta {
-            engine_version: "caduceus-engine-1".to_string(),
-            finder_model: Some("test-model".to_string()),
-            verifier_model: None,
-            synth_model: None,
-            usage: None,
-            tool_calls: 0,
-            started_at: None,
-            finished_at: None,
-            migrated_from_schema_version: None,
-        },
-    };
-    let row = ReviewHistoryRow {
-        review_run_id: "run-v2".to_string(),
-        repository: repository(),
-        pull_request: PR,
-        head_sha: SHA.to_string(),
-        review_generation: 1,
-        completed_at: Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap(),
-        result_json: serde_json::to_string(&v2).expect("v2 serializes"),
-    };
-    store.append_history(row).expect("seed v2 history");
-
-    let outcome = finalize_review(
-        &client,
-        &cfg,
-        &store,
-        &due(1),
-        now(),
-        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+async fn v2_row_records_retryable_without_publish() {
+    assert_unknown_row_recorded_then_backs_off(
+        "fin-v2-recorded",
+        result_json(Some(sample_review())).replace("\"schema_version\":1", "\"schema_version\":2"),
+        "schema",
     )
-    .await
-    .expect("finalize succeeds");
-    assert_eq!(outcome, FinalizeOutcome::Published);
-    let state = load_state(&store);
-    assert_eq!(state.publication_state, PublicationState::Published);
-    assert_eq!(state.sticky_comment_id, Some(888));
-    assert_eq!(state.last_verdict, Some(Verdict::Fail));
-    assert_eq!(gh.counts().post, 1, "one create");
-    // T-M8: assert the POSTed body itself — v2 table, finding
-    // title, and the locked provisional marker all present.
-    let posts: Vec<_> = gh
-        .received_requests()
-        .into_iter()
-        .filter(|r| r.method.as_str() == "POST")
-        .collect();
-    assert_eq!(posts.len(), 1, "exactly one comment POST");
-    let payload: serde_json::Value =
-        serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
-    let body = payload["body"].as_str().expect("comment body text");
-    assert!(
-        body.contains("provisional: no verifier yet"),
-        "provisional marker in POST body:\n{body}"
-    );
-    assert!(
-        body.contains("hardcoded credential"),
-        "finding title:\n{body}"
-    );
-    assert!(
-        body.contains("| Severity | Location | Issue |"),
-        "v2 table header:\n{body}"
-    );
+    .await;
 }
 
 /// Native v3 rows publish through the canonical renderer

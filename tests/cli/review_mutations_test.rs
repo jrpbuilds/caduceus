@@ -203,7 +203,7 @@ fn reset_failed_to_queued_preserves_generation_and_publication() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.2");
+        assert_eq!(envelope["schema"], "review/1.0");
         assert_eq!(envelope["payload"]["action"], "reset");
         assert_eq!(envelope["payload"]["dry_run"], false);
         assert_eq!(envelope["payload"]["previous_phase"], "failed");
@@ -304,7 +304,7 @@ fn reprocess_bumps_generation_and_rearms_publication() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.2");
+        assert_eq!(envelope["schema"], "review/1.0");
         assert_eq!(envelope["payload"]["action"], "reprocess");
         assert_eq!(envelope["payload"]["dry_run"], false);
         assert_eq!(envelope["payload"]["previous_generation"], prev);
@@ -429,7 +429,7 @@ fn remove_drops_queue_and_state_keeps_history() {
         );
         assert_success(&output);
         let envelope = parse_json(&output);
-        assert_eq!(envelope["schema"], "review/1.2");
+        assert_eq!(envelope["schema"], "review/1.0");
         assert_eq!(envelope["payload"]["action"], "remove");
         assert_eq!(envelope["payload"]["dry_run"], false);
         assert_eq!(envelope["payload"]["dropped_state"], true);
@@ -454,7 +454,7 @@ fn remove_drops_queue_and_state_keeps_history() {
 
 /// CAD-88 S4 (#475): every review mutation `--json` payload —
 /// dry-run or live — carries `action` + `dry_run` alongside the
-/// outcome fields under schema `review/1.2`, on both backends.
+/// outcome fields under schema `review/1.0`, on both backends.
 /// Dropping the envelope merge (or either key) reddens the
 /// affected combo; outcome fields must survive the merge.
 #[test]
@@ -491,7 +491,7 @@ fn mutation_json_envelopes_uniform_all_commands() {
             let envelope = parse_json(&output);
             let payload = &envelope["payload"];
             assert_eq!(
-                envelope["schema"], "review/1.2",
+                envelope["schema"], "review/1.0",
                 "{command} dry_run={dry_run} schema"
             );
             assert_eq!(payload["action"], command, "{command} dry_run={dry_run}");

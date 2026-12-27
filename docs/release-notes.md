@@ -12,17 +12,21 @@ is unaffected.
 
 ### Issue queue store removed — point of no return (#958)
 
-The SQLite schema bumps to v13 and drops the issue-queue tables
-(`queue_entries`, `claims`); the `caduceus queue` CLI, the
-`migrate-state --from` JSON import, and the queue sections of
-`caduceus status` are deleted with them. Keeper tables
-(checkpoints, review state, OCI runs) are untouched and survive
-the upgrade in place.
+The SQLite schema resets to v1: there are no issue-queue tables
+(`queue_entries`, `claims`) and no `checkpoints` table, and no
+migrations. The `caduceus queue` CLI, the `migrate-state --from`
+JSON import, and the queue sections of `caduceus status` are
+deleted with them.
 
-A pre-3.0 binary refuses a v13 store, so this upgrade cannot
-be rolled back by downgrading the binary: back up `state.db`
-before upgrading. Legacy `state.json` and `claims/` files are
-inert fossils that are never read and may be deleted.
+A 3.0 binary refuses pre-3.0 stores (both schema v2..=v13 and legacy
+v1 stores carrying pre-3.0 tables) without mutating them, and a
+pre-3.0 binary cannot safely open a 3.0 v1 store (its v1→v12
+migrations expect the deleted legacy tables). Back up `state.db`
+before upgrading, then point 3.0 at a fresh state directory (JSON
+review sidecars can be imported with
+`caduceus migrate-state --to-sqlite`). Legacy `state.json` and
+`claims/` files are inert fossils that are never read and may
+be deleted.
 
 ### TrustedHost executor and `worker_command` removed (#959)
 
@@ -78,9 +82,9 @@ every finding so the file can be fixed from the checklist.
 Rollback envelope for the config cut: keep your pre-upgrade config
 file and restore it together with the prior binary. Configs are
 plain YAML, so no conversion tooling is needed in either direction
-— but note the schema bump above: a pre-3.0 binary refuses a v13
+— but note the schema reset above: a pre-3.0 binary refuses a v1
 store, so a downgrade also needs the pre-upgrade `state.db`
-backup. In-place downgrade of a live v13 store is not possible.
+backup. In-place downgrade of a live v1 store is not possible.
 
 ## 1.0.0 (in-tree, 2026-08-08) — Auto Review available, Investigation deprecated
 

@@ -1530,28 +1530,29 @@ fn schema_stamp_machine_cells() {
     }
 }
 
-/// #581 AC1 · v3 fixture self-heal: a v3 record (schema 3, no
-/// `finder_lane_loop_stats` key) under stamp "3" is older
-/// than the v4 writer — the clean scan persists and upserts
-/// the stamp to current; the historical row stays untouched
-/// generic JSON for the sweep.
+/// #581 AC1 · self-heal: a record stamped below the current
+/// writer (schema 0, no `finder_lane_loop_stats` key) under
+/// stamp "0" — the clean scan persists and upserts the stamp
+/// to current; the historical row stays untouched generic JSON
+/// for the sweep. (A record stamped above current is refused
+/// instead — see `future_schema_dir_refuses_persist`.)
 #[test]
-fn v3_record_in_dir_self_heals_under_v4_writer() {
-    let root = tempdir("capture-v3-selfheal");
+fn v0_record_in_dir_self_heals_under_v1_writer() {
+    let root = tempdir("capture-v0-selfheal");
     let state = root.join("state");
     let dir = state.join(CAPTURE_DIR_NAME);
     std::fs::create_dir_all(&dir).expect("capture dir");
-    std::fs::write(stamp_path(&dir), "3").expect("seed v3 stamp");
-    let v3 = br#"{"capture_schema_version":3,"run_id":"01V3ROW","finder_lane_usage_responses":[]}"#;
-    std::fs::write(dir.join("run-01V3ROW.json"), v3).expect("plant v3 record");
+    std::fs::write(stamp_path(&dir), "0").expect("seed v0 stamp");
+    let v0 = br#"{"capture_schema_version":0,"run_id":"01V0ROW","finder_lane_usage_responses":[]}"#;
+    std::fs::write(dir.join("run-01V0ROW.json"), v0).expect("plant v0 record");
     let outcome = persist_capture(&state, &empty_record(), "claim-empty");
     assert!(
         matches!(outcome, CapturePersist::Written(_)),
-        "v3 dir persists under the v4 writer"
+        "v0 dir persists under the v1 writer"
     );
     assert_stamp_is_current(&dir);
-    let kept = std::fs::read(dir.join("run-01V3ROW.json")).expect("v3 row kept");
-    assert_eq!(kept, v3, "historical v3 row untouched");
+    let kept = std::fs::read(dir.join("run-01V0ROW.json")).expect("v0 row kept");
+    assert_eq!(kept, v0, "historical v0 row untouched");
 }
 
 /// #581 AC4 (shape half) · The serialised stats row carries
@@ -2388,7 +2389,7 @@ fn pooled_finder_attribution_from_lane_rows() {
     });
     assert_eq!(
         record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
-        "v15 stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break, leg-weight-stamp, prep-facts, T5 telemetry, #682 stage-leg and H0-ECHO timing/retry echo shape"
+        "current schema stamps the pooled-attribution, synth-outcome, USD echo, pool-nudge, pool-break, leg-weight-stamp, prep-facts, T5 telemetry, #682 stage-leg and H0-ECHO timing/retry echo shape"
     );
     assert_eq!(
         record.pooled_finder_tokens, 90,
@@ -2456,10 +2457,10 @@ fn pooled_finder_attribution_from_lane_rows() {
 }
 
 #[test]
-fn capture_schema_version_is_17_and_unavailable_counter_round_trips() {
+fn capture_schema_version_is_1_and_unavailable_counter_round_trips() {
     assert_eq!(
-        CAPTURE_SCHEMA_VERSION, 17,
-        "v17 stamps the unavailable counter"
+        CAPTURE_SCHEMA_VERSION, 1,
+        "clean-slate capture schema is v1"
     );
     let meta = meta();
     let finder = finder_outcome(vec![], vec![]);
@@ -2467,21 +2468,20 @@ fn capture_schema_version_is_17_and_unavailable_counter_round_trips() {
     let mut input = assembly(&meta, &finder, &[], &[], &[], &truncated);
     input.usd_unavailable_n = 3;
     let record = assemble_capture(input);
-    assert_eq!(record.capture_schema_version, 17);
+    assert_eq!(record.capture_schema_version, CAPTURE_SCHEMA_VERSION);
     assert_eq!(record.usd_unavailable_n, 3);
     let json = serde_json::to_string(&record).expect("record serialises");
     assert!(
         json.contains("\"usd_unavailable_n\":3"),
         "counter rides the wire: {json}"
     );
-    // Pre-v17 payload (no key, version 16) reads as zero.
+    // Payload without the key reads as zero.
     let mut value: serde_json::Value = serde_json::from_str(&json).expect("record json");
     value
         .as_object_mut()
         .expect("object")
         .remove("usd_unavailable_n");
-    value["capture_schema_version"] = serde_json::json!(16);
-    let old: CaptureRecord = serde_json::from_value(value).expect("pre-v17 payload parses");
+    let old: CaptureRecord = serde_json::from_value(value).expect("keyless payload parses");
     assert_eq!(old.usd_unavailable_n, 0);
     // Zero counts stay off the wire.
     let zero = assemble_capture(assembly(&meta, &finder, &[], &[], &[], &truncated));
@@ -2810,7 +2810,7 @@ fn prep_facts_map_onto_record_fields() {
     assert!(record.sampled, "sampled flag echoes");
     assert_eq!(
         record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
-        "v15 carries the prep facts alongside the leg-weight stamp, T5 echoes, #682 stage legs and H0-ECHO echoes"
+        "current schema carries the prep facts alongside the leg-weight stamp, T5 echoes, #682 stage legs and H0-ECHO echoes"
     );
 }
 
@@ -2966,10 +2966,10 @@ fn leg_weight_stamp_derives_milli_from_rate_cards() {
     );
 }
 
-/// T5 echoes (#737, schema v13): the synth usage list, budget
-/// preset, and denormalised PR/head/merge-base trio record
-/// verbatim (the prep diff size rides the v12 prep-facts
-/// fields), and the per-lane cache-leg aggregates tile from
+/// T5 echoes: the synth usage list, budget preset, and
+/// denormalised PR/head/merge-base trio record verbatim (the
+/// prep diff size rides the prep-facts fields), and the
+/// per-lane cache-leg aggregates tile from
 /// the lane usage rows (the lane hit-rate inputs). Visibility
 /// only — assembly enforces nothing here.
 #[test]
@@ -3010,7 +3010,7 @@ fn t5_echoes_and_lane_cache_aggregates() {
     let record = assemble_capture(a);
     assert_eq!(
         record.capture_schema_version, CAPTURE_SCHEMA_VERSION,
-        "v13 stamps the T5 telemetry shape"
+        "current schema stamps the T5 telemetry shape"
     );
     assert_eq!(record.synth_usage_responses, vec![usage(5)]);
     assert_eq!(record.budget_preset, "frugal");
@@ -3025,14 +3025,12 @@ fn t5_echoes_and_lane_cache_aggregates() {
     );
 }
 
-/// Back-compat pins (#737): v12- and v11-shaped payloads —
-/// current serialisation minus the newer keys — still
-/// deserialise, with the newer fields at their defaults.
-/// These are the exact pre-v13/pre-v12 wire shapes
-/// (deny_unknown_fields tolerates the missing keys only
-/// because each newer field is defaulted).
+/// Stripped payloads — current serialisation minus newer keys —
+/// still deserialise, with the newer fields at their defaults
+/// (deny_unknown_fields tolerates the missing keys only because
+/// each newer field is defaulted).
 #[test]
-fn v12_payload_reads_with_t5_defaults() {
+fn stripped_payload_reads_with_defaults() {
     let meta = meta();
     let finder = finder_outcome(Vec::new(), Vec::new());
     let truncated = no_truncation();
@@ -3056,7 +3054,6 @@ fn v12_payload_reads_with_t5_defaults() {
     let record = assemble_capture(a);
     let mut value = serde_json::to_value(&record).expect("serialise record");
     let obj = value.as_object_mut().expect("record object");
-    obj.insert("capture_schema_version".to_string(), serde_json::json!(12));
     for key in [
         "synth_usage_responses",
         "budget_preset",
@@ -3085,8 +3082,8 @@ fn v12_payload_reads_with_t5_defaults() {
         finder0.remove(key);
     }
     let read_back: caduceus::review::engine::capture::CaptureRecord =
-        serde_json::from_value(value).expect("v12 payload reads");
-    assert_eq!(read_back.capture_schema_version, 12);
+        serde_json::from_value(value).expect("stripped payload reads");
+    assert_eq!(read_back.capture_schema_version, CAPTURE_SCHEMA_VERSION);
     assert!(read_back.synth_usage_responses.is_empty());
     assert_eq!(read_back.budget_preset, "");
     assert_eq!(read_back.pull_request, 0);
@@ -3112,16 +3109,15 @@ fn v12_payload_reads_with_t5_defaults() {
     stats_obj.remove("cache_read_tokens");
     stats_obj.remove("input_leg_tokens");
     let stats_back: CaptureLaneLoopStats =
-        serde_json::from_value(stats_value).expect("pre-v13 stats row reads");
+        serde_json::from_value(stats_value).expect("stripped stats row reads");
     assert_eq!(stats_back.cache_read_tokens, 0);
     assert_eq!(stats_back.input_leg_tokens, 0);
 
-    // Genuine v11 shape alongside: also strip the v12 prep-facts
-    // keys (record + embedded stats row) and stamp version 11 —
-    // prep facts, T5 echoes, and cache aggregates all default.
+    // Deeper-stripped shape alongside: also strip the prep-facts
+    // keys (record + embedded stats row) — prep facts, T5 echoes,
+    // and cache aggregates all default.
     let mut value11 = serde_json::to_value(&record).expect("serialise record");
     let obj11 = value11.as_object_mut().expect("record object");
-    obj11.insert("capture_schema_version".to_string(), serde_json::json!(11));
     for key in [
         "synth_usage_responses",
         "budget_preset",
@@ -3170,8 +3166,8 @@ fn v12_payload_reads_with_t5_defaults() {
         stats0.remove(key);
     }
     let read11: caduceus::review::engine::capture::CaptureRecord =
-        serde_json::from_value(value11).expect("v11 payload reads");
-    assert_eq!(read11.capture_schema_version, 11);
+        serde_json::from_value(value11).expect("deeper-stripped payload reads");
+    assert_eq!(read11.capture_schema_version, CAPTURE_SCHEMA_VERSION);
     assert_eq!(read11.changed_files, 0);
     assert_eq!(read11.reviewable_files, 0);
     assert_eq!(read11.total_churn, 0);
@@ -3187,14 +3183,10 @@ fn v12_payload_reads_with_t5_defaults() {
 
 // --- H0-ECHO pins (CAD-191, design §6/§A.7) ---
 
-/// Strip every v15 echo key from a serialised record value and
-/// stamp `version` (E1 fixture builder): models a pre-bump row.
-fn strip_v15_echoes(value: &mut serde_json::Value, version: u64) {
+/// Strip every echo key from a serialised record value (E1
+/// fixture builder): models an unstamped row.
+fn strip_echo_keys(value: &mut serde_json::Value) {
     let obj = value.as_object_mut().expect("record object");
-    obj.insert(
-        "capture_schema_version".to_string(),
-        serde_json::json!(version),
-    );
     for key in [
         "prep_ms",
         "prep_listing_ms",
@@ -3242,14 +3234,14 @@ fn strip_v15_echoes(value: &mut serde_json::Value, version: u64) {
     }
 }
 
-/// E1: pre-bump rows (v14, v13, v8 shapes) decode under v15
-/// types with every echo at its unstamped default, and
-/// re-encode (version patched back) identical to the fixture.
+/// E1: stripped rows (echo keys absent, and a deeper strip)
+/// decode under the current types with every echo at its
+/// unstamped default, and re-encode faithfully.
 #[test]
-fn e1_old_rows_decode_with_echo_defaults() {
+fn e1_stripped_rows_decode_with_echo_defaults() {
     let record = empty_record();
     // Inject one stamped stats row (the empty assembly carries
-    // none) so the strip paths exercise real v15 keys.
+    // none) so the strip paths exercise real echo keys.
     let stamped_stats = CaptureLaneLoopStats::from_tap(
         "core/correctness",
         &caduceus::review::engine::finder::FinderLoopStats {
@@ -3262,23 +3254,14 @@ fn e1_old_rows_decode_with_echo_defaults() {
     );
     let mut record = record;
     record.finder_lane_loop_stats = vec![stamped_stats];
-    // v14 shape: strip only the v15 echo keys.
-    let mut value14 = serde_json::to_value(&record).expect("serialise record");
-    strip_v15_echoes(&mut value14, 14);
-    // v13 shape: capture-record shape is unchanged v13->v14
-    // (v14 legs ride the run meta), so the fixture differs only
-    // in the version stamp.
-    let mut value13 = value14.clone();
-    value13
-        .as_object_mut()
-        .expect("record object")
-        .insert("capture_schema_version".to_string(), serde_json::json!(13));
-    // v8 shape: additionally strip the v9-v13 additions (all
-    // serde-defaulted, so the older payload still reads).
-    let mut value8 = value14.clone();
+    // Echo-stripped shape: strip only the echo keys.
+    let mut value_echo = serde_json::to_value(&record).expect("serialise record");
+    strip_echo_keys(&mut value_echo);
+    // Deeper shape: additionally strip the later additions (all
+    // serde-defaulted, so the stripped payload still reads).
+    let mut value_deep = value_echo.clone();
     {
-        let obj = value8.as_object_mut().expect("record object");
-        obj.insert("capture_schema_version".to_string(), serde_json::json!(8));
+        let obj = value_deep.as_object_mut().expect("record object");
         for key in [
             "synth_usage_responses",
             "budget_preset",
@@ -3330,7 +3313,7 @@ fn e1_old_rows_decode_with_echo_defaults() {
             finder0.remove(key);
         }
     }
-    for (label, fixture) in [("v14", value14), ("v13", value13), ("v8", value8)] {
+    for (label, fixture) in [("echo-stripped", value_echo), ("deep-stripped", value_deep)] {
         let version = fixture["capture_schema_version"].as_u64().expect("version");
         let decoded: caduceus::review::engine::capture::CaptureRecord =
             serde_json::from_value(fixture.clone()).expect("pre-bump payload reads");
@@ -3367,25 +3350,21 @@ fn e1_old_rows_decode_with_echo_defaults() {
             assert_eq!(row.http_attempts, 0, "{label} attempts unstamped");
             assert_eq!(row.retry_sleep_ms, 0, "{label}");
         }
-        // Re-encode with the version patched back: identical.
-        let mut reencoded = serde_json::to_value(&decoded).expect("re-serialise");
-        reencoded.as_object_mut().expect("record object").insert(
-            "capture_schema_version".to_string(),
-            fixture["capture_schema_version"].clone(),
-        );
-        if version >= 13 {
-            // v14/v13 fixtures differ from current only in
-            // skip-at-default v15 keys: re-encode is identical.
+        // Re-encode: identical for the echo-stripped fixture.
+        let reencoded = serde_json::to_value(&decoded).expect("re-serialise");
+        if label == "echo-stripped" {
+            // The echo-stripped fixture differs from current only
+            // in skip-at-default echo keys: re-encode is identical.
             assert_eq!(
                 serde_json::to_string(&reencoded).expect("reserialise fixture"),
                 serde_json::to_string(&fixture).expect("serialise fixture"),
                 "{label} re-encode is byte-identical after version patch"
             );
         } else {
-            // v8 fixtures also lack plain-defaulted later keys,
-            // which legitimately reappear at their defaults on
-            // re-encode: every fixture value must survive verbatim
-            // (deep subset, nested rows included).
+            // The deep-stripped fixture also lacks plain-defaulted
+            // later keys, which legitimately reappear at their
+            // defaults on re-encode: every fixture value must
+            // survive verbatim (deep subset, nested rows included).
             fn assert_deep_subset(
                 label: &str,
                 fixture: &serde_json::Value,
@@ -3444,7 +3423,7 @@ fn e2_e3_skip_at_default_and_stamped_keys() {
     let slept_text = serde_json::to_string(&slept).expect("serialise slept usage");
     assert!(slept_text.contains("\"retry_sleep_ms\":42"), "{slept_text}");
 
-    // Zero-echo stats row (tap defaults): no v15 keys at all.
+    // Zero-echo stats row (tap defaults): no echo keys at all.
     let row = CaptureLaneLoopStats::from_tap(
         "core/correctness",
         &caduceus::review::engine::finder::FinderLoopStats::default(),
@@ -3712,7 +3691,7 @@ fn e21_pre_stamp_cohorts_decode_empty_and_stay_absent() {
     // A stamped record with both hash keys stripped is the
     // pre-stamp cohort shape: empty on decode, absent on wire.
     let mut value = serde_json::to_value(empty_record()).expect("serialise record");
-    strip_v15_echoes(&mut value, 15);
+    strip_echo_keys(&mut value);
     let decoded: caduceus::review::engine::capture::CaptureRecord =
         serde_json::from_value(value).expect("pre-stamp payload reads");
     assert_eq!(decoded.system_template_sha256, "");
@@ -3787,11 +3766,11 @@ fn e23_worker_binary_stamped_at_assembly() {
     );
 }
 
-/// E27 (PR-H5a full, v16): v15 wire rows (new keys absent,
-/// version 15) decode with the new fields `None`; a v16
-/// record with provenance fields set round-trips them.
+/// A current record with provenance fields set round-trips
+/// them; the same record with those keys stripped decodes with
+/// the fields `None` (serde defaults, no version assumption).
 #[test]
-fn e27_v15_rows_decode_new_fields_absent_v16_round_trips() {
+fn current_rows_decode_provenance_fields_absent_when_stripped() {
     let mut record = empty_record();
     record.image_repo_digest = Some(format!("registry.example/worker@sha256:{}", "c".repeat(64)));
     record.image_pin_digest = Some(format!("sha256:{}", "c".repeat(64)));
@@ -3801,22 +3780,22 @@ fn e27_v15_rows_decode_new_fields_absent_v16_round_trips() {
         text.contains(&format!(
             "\"capture_schema_version\":{CAPTURE_SCHEMA_VERSION}"
         )),
-        "current stamp is v17: {text}"
+        "current stamp: {text}"
     );
     assert!(
         text.contains("\"image_repo_digest\""),
-        "v16 wire carries repo digest: {text}"
+        "wire carries repo digest: {text}"
     );
     assert!(
         text.contains("\"image_pin_digest\""),
-        "v16 wire carries pin digest: {text}"
+        "wire carries pin digest: {text}"
     );
     assert!(
         text.contains("\"execution_regime\":\"oci_binary\""),
-        "v16 wire carries regime: {text}"
+        "wire carries regime: {text}"
     );
     let round: caduceus::review::engine::capture::CaptureRecord =
-        serde_json::from_str(&text).expect("v16 round trip");
+        serde_json::from_str(&text).expect("round trip");
     assert_eq!(round.image_repo_digest, record.image_repo_digest);
     assert_eq!(round.image_pin_digest, record.image_pin_digest);
     assert_eq!(round.execution_regime, record.execution_regime);
@@ -3824,56 +3803,47 @@ fn e27_v15_rows_decode_new_fields_absent_v16_round_trips() {
     let mut value = serde_json::to_value(&record).expect("serialise record");
     let object = value.as_object_mut().expect("record object");
     for key in ["image_repo_digest", "image_pin_digest", "execution_regime"] {
-        assert!(object.remove(key).is_some(), "v16 wire carries {key}");
+        assert!(object.remove(key).is_some(), "wire carries {key}");
     }
-    object.insert(
-        "capture_schema_version".to_string(),
-        serde_json::json!(CAPTURE_SCHEMA_VERSION - 1),
-    );
-    let v15: caduceus::review::engine::capture::CaptureRecord =
-        serde_json::from_value(value).expect("v15 row decodes under the v16 binary");
-    assert_eq!(v15.capture_schema_version, CAPTURE_SCHEMA_VERSION - 1);
-    assert_eq!(v15.image_repo_digest, None);
-    assert_eq!(v15.image_pin_digest, None);
-    assert_eq!(v15.execution_regime, None);
+    let stripped: caduceus::review::engine::capture::CaptureRecord =
+        serde_json::from_value(value).expect("stripped row decodes");
+    assert_eq!(stripped.capture_schema_version, CAPTURE_SCHEMA_VERSION);
+    assert_eq!(stripped.image_repo_digest, None);
+    assert_eq!(stripped.image_pin_digest, None);
+    assert_eq!(stripped.execution_regime, None);
 }
 
-/// E28c (PR-H5a matrix rows 5/6): a v15-era dir (v15 record
-/// with stamp 15) under the v16 binary scans clean and the
-/// stamp upserts to current, the v15 record retained
-/// byte-identical. The rollback leg (v16 stamp confronting
-/// a v15 binary) is the same guard with roles reversed —
-/// pinned version-relatively by `schema_stamp_machine_cells`
-/// (future stamp/scan ⇒ `future_capture_schema`, stamp
-/// intact, nothing deleted).
+/// A capture dir holding a future-schema record (and stamp)
+/// refuses persists: `future_capture_schema`, stamp intact,
+/// record retained byte-identical.
 #[test]
-fn e28c_v15_dir_upserts_under_v16_binary() {
-    let root = tempdir("capture-e28c-upsert");
+fn future_schema_dir_refuses_persist() {
+    let root = tempdir("capture-future-dir");
     let state = root.join("state");
     let dir = state.join(CAPTURE_DIR_NAME);
     std::fs::create_dir_all(&dir).expect("capture dir");
-    let mut v15 = empty_record();
-    v15.capture_schema_version = CAPTURE_SCHEMA_VERSION - 1;
-    let v15_bytes = serde_json::to_vec(&v15).expect("serialise v15 record");
-    let v15_path = dir.join(format!("run-{}.json", v15.run_id));
-    std::fs::write(&v15_path, &v15_bytes).expect("plant v15 record");
-    std::fs::write(stamp_path(&dir), (CAPTURE_SCHEMA_VERSION - 1).to_string())
-        .expect("seed v15 stamp");
+    let mut future = empty_record();
+    future.capture_schema_version = CAPTURE_SCHEMA_VERSION + 1;
+    let future_bytes = serde_json::to_vec(&future).expect("serialise future record");
+    let future_path = dir.join(format!("run-{}.json", future.run_id));
+    std::fs::write(&future_path, &future_bytes).expect("plant future record");
+    std::fs::write(stamp_path(&dir), (CAPTURE_SCHEMA_VERSION + 1).to_string())
+        .expect("seed future stamp");
 
-    let outcome = persist_capture(&state, &empty_record(), "claim-e28c");
+    let outcome = persist_capture(&state, &empty_record(), "claim-future");
     assert!(
-        matches!(outcome, CapturePersist::Written(_)),
-        "v15 dir accepts the v16 persist: {outcome:?}"
+        matches!(outcome, CapturePersist::Skipped("future_capture_schema")),
+        "future dir refuses the persist: {outcome:?}"
     );
     assert_eq!(
         std::fs::read_to_string(stamp_path(&dir)).expect("stamp readable"),
-        CAPTURE_SCHEMA_VERSION.to_string(),
-        "stamp upserts to current on the clean scan"
+        (CAPTURE_SCHEMA_VERSION + 1).to_string(),
+        "stamp intact after refusal"
     );
     assert_eq!(
-        std::fs::read(&v15_path).expect("v15 record retained"),
-        v15_bytes,
-        "pre-bump record retained byte-identical (never deleted by code)"
+        std::fs::read(&future_path).expect("future record retained"),
+        future_bytes,
+        "future record retained byte-identical (never deleted by code)"
     );
 }
 

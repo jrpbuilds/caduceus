@@ -635,17 +635,16 @@ fn t16_footer_usd_column_follows_ceiling_and_spend() {
 }
 
 // ---------------------------------------------------------------------------
-// B1: migrated v2 content renders de-identified through v3
+// B1: token/PEM content renders de-identified through v3
 // ---------------------------------------------------------------------------
 
 #[test]
-fn migrated_v2_token_and_pem_content_renders_deidentified() {
-    // A v2 blob minted under the pre-extension narrow set: token
-    // shapes in every text field plus a PEM body in the snippet.
-    // Migration carries the text verbatim; the canonical v3
-    // renderer must de-identify at display (B1).
-    let v2_json = serde_json::json!({
-        "schema_version": 2,
+fn token_and_pem_content_renders_deidentified() {
+    // A v3 blob carrying token shapes in every text field plus a
+    // PEM body in the snippet: the canonical v3 renderer must
+    // de-identify at display (B1).
+    let v3_json = serde_json::json!({
+        "schema_version": 3,
         "status": "success",
         "review": {
             "verdict": "pass",
@@ -687,8 +686,8 @@ fn migrated_v2_token_and_pem_content_renders_deidentified() {
         }
     })
     .to_string();
-    let canon = parse_review_result_any(&v2_json).expect("v2 migrates");
-    // Provenance: migration itself stays verbatim (blob text
+    let canon = parse_review_result_any(&v3_json).expect("v3 parses");
+    // Provenance: the blob itself stays verbatim (blob text
     // immutable) — de-identification is a display-boundary act.
     let raw = &canon.review.as_ref().unwrap().findings[0];
     assert!(raw.body.contains("abcdefgh12345678"), "blob stays verbatim");
@@ -704,7 +703,7 @@ fn migrated_v2_token_and_pem_content_renders_deidentified() {
         // No secret/rendered interpolation in failure messages:
         // CodeQL cleartext-logging flags panic output carrying
         // the tainted render (alert #11 on this test).
-        assert!(!rendered.contains(secret), "migrated secret published");
+        assert!(!rendered.contains(secret), "secret published");
     }
     assert!(rendered.contains("summary"), "summary still renders");
 }

@@ -1,23 +1,22 @@
 //! Phase 2 schema v3 pins (T1–T24 matrix, W3 design): one
-//! bump-or-additive step — distinct v3 types, `migrate_v2_to_v3`
-//! in `parse_review_result_any`, frozen v1/v2 contracts, blob
-//! text immutability, history validation branch, gate coherence,
-//! usage denominators, rubric strata. Renderer-side pins
-//! (T14/T15/T22) live in `sticky_table_v2_test.rs`; finalizer
-//! routing (T12) in `finalizer_test.rs`; CLI display (T13) in
+//! bump-or-additive step — distinct v3 types, v1 blobs migrated
+//! forward by `parse_review_result_any` (v2 rejected as
+//! unsupported), blob text immutability, history validation
+//! branch, gate coherence, usage denominators, rubric strata.
+//! Renderer-side pins (T14/T15/T22) live in
+//! `sticky_table_v2_test.rs`; finalizer routing (T12) in
+//! `finalizer_test.rs`; CLI display (T13) in
 //! `tests/cli/review_cli_test.rs`.
 
 use caduceus::infra::error::CaduceusError;
 use caduceus::review::engine::prep::prior_findings_from;
 use caduceus::review::engine::synth::{aggregate_usage_and_counts, scrub_blob_field};
 use caduceus::review::{
-    derive_verdict_v3, finding_fingerprint, migrate_v2_to_v3, parse_review_result,
-    parse_review_result_any, rubric_stratum, validate_review_result_v2, validate_review_result_v3,
-    Category, Evidence, ExecutionStatus, Finding, FindingV2, FindingV3, GateStratum,
-    LaneFailureRecord, Repro, ReproKind, Review, ReviewResult, ReviewResultV2, ReviewResultV3,
-    ReviewV2, ReviewV3, RubricStratum, RunMeta, RunMetaV3, Severity, TokenUsage, Verdict,
-    Verification, VerifierOutcome, VerifierOutcomeV3, REVIEW_SCHEMA_VERSION,
-    REVIEW_SCHEMA_VERSION_V2, REVIEW_SCHEMA_VERSION_V3,
+    derive_verdict_v3, finding_fingerprint, parse_review_result, parse_review_result_any,
+    rubric_stratum, validate_review_result_v3, Category, Evidence, ExecutionStatus, Finding,
+    FindingV3, GateStratum, LaneFailureRecord, Repro, ReproKind, Review, ReviewResult,
+    ReviewResultV3, ReviewV3, RubricStratum, RunMetaV3, Severity, TokenUsage, Verdict,
+    Verification, VerifierOutcomeV3, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V3,
 };
 use caduceus::state::review::{
     parse_review_history, serialize_review_history, ReviewHistoryFile, ReviewHistoryRow,
@@ -59,68 +58,6 @@ fn v1_doc(verdict: Verdict, findings: Vec<Finding>) -> String {
 
 fn migrated_id(title: &str) -> String {
     finding_fingerprint(Category::Other, Some("src/main.rs"), Some(12), None, title)
-}
-
-fn native_v2(verifier: Option<VerifierOutcome>) -> ReviewResultV2 {
-    ReviewResultV2 {
-        schema_version: REVIEW_SCHEMA_VERSION_V2,
-        status: ExecutionStatus::Success,
-        review: Some(ReviewV2 {
-            verdict: Verdict::Pass,
-            summary: "looks fine".to_string(),
-            findings: vec![FindingV2 {
-                id: migrated_id("off-by-one"),
-                severity: Severity::Warning,
-                category: Category::Other,
-                confidence: 85,
-                title: "off-by-one".to_string(),
-                body: "loop bound".to_string(),
-                path: Some("src/main.rs".to_string()),
-                line: Some(10),
-                line_end: Some(12),
-                symbol: Some("run".to_string()),
-                evidence: vec![Evidence {
-                    path: "src/main.rs".to_string(),
-                    line_start: 10,
-                    line_end: 12,
-                    snippet: "for i in 0..=n".to_string(),
-                }],
-                repro: Some(Repro {
-                    kind: ReproKind::Test,
-                    detail: "cargo test loop_bound".to_string(),
-                }),
-                remediation: Some("use 0..n".to_string()),
-                source_finder: "core".to_string(),
-                verifier,
-                legacy: false,
-            }],
-        }),
-        meta: RunMeta {
-            engine_version: "test-engine-1".to_string(),
-            finder_model: Some("finder-x".to_string()),
-            verifier_model: None,
-            synth_model: None,
-            usage: Some(TokenUsage {
-                prompt_tokens: Some(10),
-                completion_tokens: Some(5),
-                total_tokens: Some(15),
-                input_uncached: None,
-                cache_read: None,
-                cache_write: None,
-                output_visible: None,
-                reasoning: None,
-                reported_charged_micro_usd: None,
-                upstream_micro_usd: None,
-                is_byok: None,
-                legs_complete: false,
-                ..Default::default()
-            }),
-            tool_calls: 3,
-            started_at: Some("2026-12-15T10:00:00Z".parse().expect("ts")),
-            finished_at: Some("2026-12-15T10:00:05Z".parse().expect("ts")),
-            migrated_from_schema_version: None,
-        },
-    }
 }
 
 fn native_v3() -> ReviewResultV3 {
@@ -285,83 +222,23 @@ fn t1_v1_failure_blob_keeps_meta_without_review() {
 }
 
 // ---------------------------------------------------------------------------
-// T2/T3: v2 → V3 migration fidelity
+// v2 rejection: schema_version 2 is unsupported
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t2_v2_blob_migrates_preserving_every_field() {
-    for verifier in [
-        None,
-        Some(VerifierOutcome {
-            verdict: Verification::Confirmed,
-            confidence: 90,
-            rationale: "re-read the loop".to_string(),
-        }),
-    ] {
-        let doc = native_v2(verifier);
-        let json = serde_json::to_string(&doc).expect("serializes");
-        let canon = parse_review_result_any(&json).expect("v2 migrates");
-        let f = &canon.review.as_ref().expect("review").findings[0];
-        let orig = &doc.review.as_ref().expect("review").findings[0];
-        assert_eq!(canon.schema_version, 3);
-        assert_eq!(f.id, orig.id);
-        assert_eq!(f.severity, orig.severity);
-        assert_eq!(f.category, orig.category);
-        assert_eq!(f.confidence, orig.confidence);
-        assert_eq!(f.title, orig.title);
-        assert_eq!(f.body, orig.body);
-        assert_eq!(f.path, orig.path);
-        assert_eq!(f.line, orig.line);
-        assert_eq!(f.line_end, orig.line_end);
-        assert_eq!(f.symbol, orig.symbol);
-        assert_eq!(f.evidence, orig.evidence);
-        assert_eq!(f.repro, orig.repro);
-        assert_eq!(f.remediation, orig.remediation);
-        assert_eq!(f.source_finder, orig.source_finder);
-        assert_eq!(f.legacy, orig.legacy);
-        // New fields: finder_confidence stays None even though
-        // post-gate confidence is 85 — never backfilled.
-        assert_eq!(f.finder_confidence, None);
-        assert_eq!(f.proposed_severity, None);
-        assert_eq!(f.gate, None);
-        match (&f.verifier, &orig.verifier) {
-            (None, None) => {}
-            (Some(migrated), Some(orig)) => {
-                assert_eq!(migrated.verdict, orig.verdict);
-                assert_eq!(migrated.confidence, orig.confidence);
-                assert_eq!(migrated.rationale, orig.rationale);
-                assert!(migrated.category_agrees, "T20: migration sets true");
+fn v2_blob_is_rejected_as_unsupported() {
+    let err = parse_review_result_any(r#"{"schema_version":2,"status":"success","review":null}"#)
+        .expect_err("v2 is unsupported");
+    assert!(
+        matches!(
+            err,
+            CaduceusError::ReviewSchemaVersion {
+                found: 2,
+                supported: REVIEW_SCHEMA_VERSION_V3
             }
-            other => panic!("verifier mismatch: {other:?}"),
-        }
-        assert_eq!(canon.meta.migrated_from_schema_version, None);
-        assert_eq!(canon.meta.usage, doc.meta.usage);
-        assert_eq!(canon.meta.tool_calls, doc.meta.tool_calls);
-        assert_eq!(canon.meta.engine_version, doc.meta.engine_version);
-        assert_eq!(canon.meta.rubric_version, None);
-        assert_eq!(canon.meta.usage_calls_total, 0);
-        validate_review_result_v3(&canon).expect("migrated validates");
-    }
-    // Direct migration fn agrees with the parse path.
-    let doc = native_v2(None);
-    let json = serde_json::to_string(&doc).unwrap();
-    assert_eq!(
-        migrate_v2_to_v3(doc),
-        parse_review_result_any(&json).unwrap()
+        ),
+        "got: {err:?}"
     );
-}
-
-#[test]
-fn t3_missing_legacy_key_still_parses_through_migration() {
-    let doc = native_v2(None);
-    let mut value: serde_json::Value =
-        serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
-    value["review"]["findings"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("legacy");
-    let canon = parse_review_result_any(&value.to_string()).expect("parses without legacy");
-    assert!(!canon.review.unwrap().findings[0].legacy);
 }
 
 // ---------------------------------------------------------------------------
@@ -421,11 +298,11 @@ fn t4_native_v3_round_trips_and_carries_wire_fields() {
 }
 
 // ---------------------------------------------------------------------------
-// T5/T18: legacy readers reject v3 (rollback posture, pinned)
+// T5: the v1 parser rejects v3 (rollback posture, pinned)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t5_t18_legacy_readers_reject_v3_blobs() {
+fn t5_v1_parser_rejects_v3_blobs() {
     let json = serde_json::to_string(&native_v3()).unwrap();
     // v1 parser rejects: the full v3 document never deserializes
     // as v1 (deny_unknown_fields on `meta`), and a v1-shaped
@@ -440,8 +317,6 @@ fn t5_t18_legacy_readers_reject_v3_blobs() {
             supported: 1
         }
     ));
-    // v2 typed read: deny_unknown_fields rejects the v3 wire set.
-    assert!(serde_json::from_str::<ReviewResultV2>(&json).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -456,13 +331,10 @@ fn t6_parse_any_never_rewrites_source_blobs() {
     assert_eq!(v1_json, before, "v1 text untouched");
     parse_review_result(&v1_json).expect("still parses as v1");
 
-    let v2 = native_v2(None);
-    let v2_json = serde_json::to_string(&v2).unwrap();
-    let before = v2_json.clone();
-    parse_review_result_any(&v2_json).expect("v2 migrates");
-    assert_eq!(v2_json, before, "v2 text untouched");
-    let reparsed: ReviewResultV2 = serde_json::from_str(&v2_json).unwrap();
-    validate_review_result_v2(&reparsed).expect("still validates as v2");
+    let v3_json = serde_json::to_string(&native_v3()).unwrap();
+    let before = v3_json.clone();
+    parse_review_result_any(&v3_json).expect("v3 parses");
+    assert_eq!(v3_json, before, "v3 text untouched");
 }
 
 // ---------------------------------------------------------------------------
@@ -495,11 +367,9 @@ fn history_text(rows: Vec<(String, String)>) -> String {
 #[test]
 fn t7_history_loads_mixed_versions_and_rejects_invalid_v3() {
     let v1 = v1_doc(Verdict::Pass, vec![]);
-    let v2 = serde_json::to_string(&native_v2(None)).unwrap();
     let v3 = serde_json::to_string(&native_v3()).unwrap();
     parse_review_history(&history_text(vec![
         ("run-v1".into(), v1),
-        ("run-v2".into(), v2),
         ("run-v3".into(), v3),
         (
             "run-99".into(),
@@ -519,7 +389,7 @@ fn t7_history_loads_mixed_versions_and_rejects_invalid_v3() {
         "got: {err:?}"
     );
     assert!(
-        format!("{err:?}").contains("ReviewResultV2/V3"),
+        format!("{err:?}").contains("ReviewResultV3"),
         "got: {err:?}"
     );
 
@@ -649,19 +519,16 @@ fn t10_wire_verdict_is_checked_against_derivation() {
 
 #[test]
 fn t11_prior_findings_identical_across_versions() {
-    // Same finding in all three shapes: line 10 to match the
+    // Same finding in both shapes: line 10 to match the
     // native fixtures (the fingerprint buckets by decade, so
     // the id is identical either way).
     let mut finding = v1_finding(Severity::Warning, "off-by-one");
     finding.line = Some(10);
     let v1 = parse_review_result_any(&v1_doc(Verdict::Pass, vec![finding])).expect("v1 canonical");
-    let v2 = parse_review_result_any(&serde_json::to_string(&native_v2(None)).unwrap())
-        .expect("v2 canonical");
     let v3 = parse_review_result_any(&serde_json::to_string(&native_v3()).unwrap())
         .expect("v3 canonical");
     let from_v1 = prior_findings_from(&v1);
     assert_eq!(from_v1.len(), 1);
-    assert_eq!(from_v1, prior_findings_from(&v2));
     assert_eq!(from_v1, prior_findings_from(&v3));
 }
 
@@ -1020,8 +887,7 @@ fn t24_rubric_strata_inferred_never_stored() {
         RubricStratum::Unstamped
     );
     // Migration never backfills a rubric version.
-    let migrated =
-        parse_review_result_any(&serde_json::to_string(&native_v2(None)).unwrap()).unwrap();
+    let migrated = parse_review_result_any(&v1_doc(Verdict::Pass, vec![])).unwrap();
     assert_eq!(migrated.meta.rubric_version, None);
     // Zero-findings migrated v1 → Legacy via the run-level witness.
     let v1_empty = parse_review_result_any(&v1_doc(Verdict::Pass, vec![])).unwrap();
@@ -1045,10 +911,9 @@ fn t24_rubric_strata_inferred_never_stored() {
 
 #[test]
 fn prior_findings_projection_redacts_token_shapes() {
-    let mut doc = native_v2(None);
+    let mut doc = native_v3();
     doc.review.as_mut().unwrap().findings[0].title = "leak ghp_1234567890abcdef here".to_string();
-    let canon = migrate_v2_to_v3(doc);
-    let projected = prior_findings_from(&canon);
+    let projected = prior_findings_from(&doc);
     assert_eq!(projected.len(), 1);
     assert!(
         !projected[0].title.contains("ghp_1234567890abcdef"),
@@ -1138,7 +1003,7 @@ fn barkley_gate_ran_cross_check_and_blind_usage_counts() {
 
     // S1 converse deliberately unenforced: the migrated shape
     // (usage present, all counts zero) validates — it is
-    // indistinguishable from forged native, and migrated v2
+    // indistinguishable from forged native, and migrated v1
     // history rows carry exactly this shape.
     let mut doc = native_v3();
     doc.meta.usage_calls_total = 0;

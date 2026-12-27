@@ -97,8 +97,7 @@ use crate::review::check_outcome::derive_check_outcome;
 use crate::review::sticky_comment::{publish_v3, RenderInputV3, StickyOutcome};
 use crate::review::{
     parse_review_result, parse_review_result_any, PublicationState, RepositoryId, ReviewState,
-    Verdict, MAX_PUBLISH_ERROR_BYTES, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V2,
-    REVIEW_SCHEMA_VERSION_V3,
+    Verdict, MAX_PUBLISH_ERROR_BYTES, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V3,
 };
 use crate::state::review::ReviewStore;
 
@@ -521,11 +520,11 @@ pub async fn finalize_review(
     let Some(row) = rows.last() else {
         return Ok(FinalizeOutcome::NoState);
     };
-    // Branch on the persisted schema version (peek only): v1/v2/v3
-    // rows publish through the canonical v3 renderer (v1/v2 blobs
-    // migrate in memory inside `parse_review_result_any`); there is
-    // no v1->v2 downgrade writer. Rows whose peeked version is
-    // outside {1,2,3} (or absent) take the recorded-refusal else
+    // Branch on the persisted schema version (peek only): v1/v3
+    // rows publish through the canonical v3 renderer (v1 blobs
+    // migrate in memory inside `parse_review_result_any`). Rows
+    // whose peeked version is outside {1,3} (or absent, including
+    // legacy v2 blobs) take the recorded-refusal else
     // arm below — the canonical path is `publish_v3` via
     // `parse_review_result_any`.
     let publication_mode = cfg
@@ -534,9 +533,7 @@ pub async fn finalize_review(
         .unwrap_or(PublicationMode::Update);
     let (verdict, sticky_result, merge_commit_sha, lane_seed) = if matches!(
         peek_schema_version(&row.result_json),
-        Some(REVIEW_SCHEMA_VERSION)
-            | Some(REVIEW_SCHEMA_VERSION_V2)
-            | Some(REVIEW_SCHEMA_VERSION_V3)
+        Some(REVIEW_SCHEMA_VERSION) | Some(REVIEW_SCHEMA_VERSION_V3)
     ) {
         // Known-version malformed blobs ride the same recorded
         // refusal as the else arm:
