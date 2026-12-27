@@ -288,9 +288,9 @@ case "$1" in
     if [ -n "$STUB_WAIT_SLEEP" ]; then sleep "$STUB_WAIT_SLEEP"; fi
     echo "${STUB_WAIT_EXIT:-0}" ;;
   ps) if [ -n "$STUB_PS_OUTPUT" ]; then printf "%s\n" "$STUB_PS_OUTPUT"; fi ;;
-  stop) touch "$DIR/stopped"; if [ -n "$STUB_STOP_FAIL" ]; then exit 1; fi ;;
+  stop) touch "$DIR/stopped"; printf '%s\n' "$*" >> "$DIR/stop.log"; if [ -n "$STUB_STOP_FAIL" ]; then exit 1; fi ;;
   kill) touch "$DIR/killed"; if [ -n "$STUB_KILL_FAIL" ]; then exit 1; fi ;;
-  rm) touch "$DIR/removed"; if [ -n "$STUB_RM_FAIL" ]; then exit 1; fi ;;
+  rm) touch "$DIR/removed"; printf '%s\n' "$*" >> "$DIR/rm.log"; if [ -n "$STUB_RM_FAIL" ]; then exit 1; fi ;;
   inspect)
     if [ -n "$STUB_INSPECT_PRESENT" ]; then echo "container still present"; else echo "container not found" >&2; exit 1; fi ;;
   logs)
@@ -315,6 +315,8 @@ struct StubEngine {
     stopped: PathBuf,
     killed: PathBuf,
     removed: PathBuf,
+    stop_log: PathBuf,
+    rm_log: PathBuf,
 }
 
 impl StubEngine {
@@ -328,6 +330,8 @@ impl StubEngine {
             stopped: dir.path().join("stopped"),
             killed: dir.path().join("killed"),
             removed: dir.path().join("removed"),
+            stop_log: dir.path().join("stop.log"),
+            rm_log: dir.path().join("rm.log"),
             _dir: dir,
         }
     }
@@ -1307,5 +1311,167 @@ async fn logs_child_hang_after_eof_stays_bounded() {
     assert!(
         elapsed < Duration::from_secs(20),
         "eof-then-hang logs child must stay bounded by capture_timeout, elapsed={elapsed:?}"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn reconcile_skips_active_lifecycle_lock_and_cleans_unlocked_orphans() {
+    let root = tempdir("oci-reconcile-lifecycle-lock");
+    let cfg = Config::test_defaults(&root);
+    let stub = StubEngine::new();
+    let state = Arc::new(FakeOciRunState::new());
+
+    let active_lock = oci_lifecycle::RunLifecycleLock::try_acquire(&cfg.state_dir, "active-run")
+        .expect("active lock I/O")
+        .expect("acquire active-run lifecycle.lock");
+    let active_creating_lock =
+        oci_lifecycle::RunLifecycleLock::try_acquire(&cfg.state_dir, "active-creating-run")
+            .expect("active creating lock I/O")
+            .expect("acquire active-creating-run lifecycle.lock");
+    assert!(
+        cfg.state_dir
+            .join("oci-runs")
+            .join("active-run")
+            .join(oci_lifecycle::OCI_LIFECYCLE_LOCK_FILENAME)
+            .is_file(),
+        "lifecycle.lock must live under <state_dir>/oci-runs/<run_id>/"
+    );
+
+    state
+        .insert(&reconciliation_row(
+            "active-run",
+            Some("active-container"),
+            OciLifecycleState::Running,
+        ))
+        .expect("insert active-run");
+    state
+        .insert(&reconciliation_row(
+            "orphan-run",
+            Some("orphan-container"),
+            OciLifecycleState::Running,
+        ))
+        .expect("insert orphan-run");
+    state
+        .insert(&reconciliation_row(
+            "active-creating-run",
+            None,
+            OciLifecycleState::Created,
+        ))
+        .expect("insert active-creating-run");
+    state
+        .insert(&reconciliation_row(
+            "dead-creating-run",
+            None,
+            OciLifecycleState::Created,
+        ))
+        .expect("insert dead-creating-run");
+
+    std::env::set_var(
+        "STUB_PS_OUTPUT",
+        "active-container\ttest-daemon\tactive-run\n\
+         orphan-container\ttest-daemon\torphan-run\n\
+         untracked-orphan-container\ttest-daemon\tuntracked-orphan-run",
+    );
+
+    oci_lifecycle::reconcile_installation(
+        &cfg,
+        Arc::clone(&state) as Arc<dyn OciRunState>,
+        "test-daemon",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("reconcile succeeds");
+
+    let stop_log = std::fs::read_to_string(&stub.stop_log).expect("read stop.log");
+    let rm_log = std::fs::read_to_string(&stub.rm_log).expect("read rm.log");
+    assert!(
+        !stop_log.contains("active-container") && !rm_log.contains("active-container"),
+        "reconcile must never stop or remove a container with a held lifecycle.lock: \
+         stop={stop_log:?} rm={rm_log:?}"
+    );
+    assert!(
+        stop_log.contains("orphan-container") && rm_log.contains("orphan-container"),
+        "unlocked orphan container must be torn down: stop={stop_log:?} rm={rm_log:?}"
+    );
+    assert!(
+        stop_log.contains("untracked-orphan-container")
+            && rm_log.contains("untracked-orphan-container"),
+        "unlocked untracked orphan container must be torn down: stop={stop_log:?} rm={rm_log:?}"
+    );
+    assert_eq!(
+        state.get("active-run").expect("get").expect("row").state,
+        OciLifecycleState::Running,
+        "locked active-run DB row must remain Running"
+    );
+    assert_eq!(
+        state
+            .get("active-creating-run")
+            .expect("get")
+            .expect("row")
+            .state,
+        OciLifecycleState::Created,
+        "locked active-creating-run DB row must remain Created"
+    );
+    assert_eq!(
+        state.get("orphan-run").expect("get").expect("row").state,
+        OciLifecycleState::Removed,
+        "unlocked orphan-run DB row must become Removed"
+    );
+    assert_eq!(
+        state
+            .get("dead-creating-run")
+            .expect("get")
+            .expect("row")
+            .state,
+        OciLifecycleState::Removed,
+        "unlocked dead-creating-run DB row must become Removed"
+    );
+
+    drop(active_lock);
+    drop(active_creating_lock);
+}
+
+#[tokio::test]
+#[serial]
+async fn live_lifecycle_holds_lock_until_teardown_completes() {
+    let root = tempdir("oci-live-lifecycle-lock");
+    let cfg = Config::test_defaults(&root);
+    let stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_SLEEP", "10");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-live-lock-run");
+    let cancel = CancellationToken::new();
+
+    let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(1);
+    let lifecycle = tokio::spawn({
+        let cfg = cfg.clone();
+        let state = Arc::clone(&state);
+        let cancel = cancel.clone();
+        async move {
+            let outcome = run_lifecycle(&cfg, &spec, state, cancel, CancellationToken::new()).await;
+            let _ = result_tx.send(format!("{outcome:?}")).await;
+            outcome
+        }
+    });
+
+    wait_for_marker(&stub.started, Duration::from_secs(10), &mut result_rx).await;
+    assert!(
+        oci_lifecycle::RunLifecycleLock::try_acquire(&cfg.state_dir, "stub-live-lock-run")
+            .expect("probe lock I/O")
+            .is_none(),
+        "lifecycle.lock must be held while the container is running"
+    );
+
+    cancel.cancel();
+    lifecycle
+        .await
+        .expect("lifecycle task joins")
+        .expect("teardown completes");
+    assert!(
+        oci_lifecycle::RunLifecycleLock::try_acquire(&cfg.state_dir, "stub-live-lock-run")
+            .expect("post-teardown lock I/O")
+            .is_some(),
+        "lifecycle.lock must be released once teardown completes"
     );
 }

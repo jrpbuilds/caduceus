@@ -10,20 +10,20 @@
 //! one:
 //!
 //! 1. Load + validate config, initialise structured logging.
-//! 2. Take the whole-tick [`DaemonLock`]. On contention return
-//!    [`TickOutcome::SkippedConcurrent`] / exit 0.
-//! 3. Open [`MetaStore`], [`CadenceGate`], and
-//!    enforce the rate-limit and cadence gates; persist
-//!    `last_tick_started` and the gated outcome.
-//! 4. Reap stale claims / abandoned worktrees; prune state-dir
-//!    backup/corruption archives, finished-run artifacts
-//!    (transcripts, results, previews, stale heartbeats),
-//!    terminal OCI run directories past `run_retention_days`,
-//!    and lease rows past the lease-retention grace bound
-//!    (one permanent row per review revision otherwise).
-//!    Orphaned atomic-write temporaries in the state
-//!    root are recovered under the DaemonLock just before the
-//!    worktree GC.
+//! 2. Probe `scheduler.lock` (`LeaderToken`, held only during short
+//!    state-mutation transactions, never the whole tick). On
+//!    contention return [`TickOutcome::SkippedConcurrent`] / exit 0.
+//! 3. Open [`MetaStore`], [`CadenceGate`], and enforce the rate-limit
+//!    and cadence gates; persist `last_tick_started` and the gated
+//!    outcome. On the first iteration, reconcile OCI containers while
+//!    skipping any run whose per-run `lifecycle.lock` is held by a
+//!    live peer.
+//! 4. Under `daemon.lock` (`DaemonLock`), reap stale claims /
+//!    abandoned worktrees; recover orphaned atomic-write temporaries;
+//!    prune state-dir backup/corruption archives, finished-run
+//!    artifacts (transcripts, results, previews, stale heartbeats),
+//!    terminal OCI run directories past `run_retention_days`, and
+//!    lease rows past the lease-retention grace bound.
 //! 5. Build the typed GitHub [`Client`] and discover watched
 //!    repos. Then, when a `review:` block and not in
 //!    dry run, poll watched repos' pull requests and admit
@@ -32,7 +32,8 @@
 //!    merge-base capture at admission, bounded by
 //!    `max_reviews_per_tick`. Per-repo failures
 //!    log-and-continue; the step never aborts the tick.
-//!    Between discovery and the publication poll, scan open
+//!    Between discovery and the publication poll (serialized across
+//!    processes by `publish.lock` + atomic publication CAS), scan open
 //!    PRs' comments for the configured `rerun_command` and
 //!    enqueue an explicit same-SHA re-review when an
 //!    allowlisted author asked. The tick never opens the

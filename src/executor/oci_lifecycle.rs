@@ -5,10 +5,12 @@
 //! argv construction, teardown bounds, removal confirmation, and heartbeat
 //! ownership therefore cannot drift between the two paths.
 
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fs2::FileExt;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -38,6 +40,53 @@ pub const OCI_DIAGNOSTIC_MAX_BYTES: u64 = 1024 * 1024;
 /// warning. The full bounded capture still lands in
 /// `engine.log` on disk; this tail is the log-line-sized excerpt.
 pub const OCI_DIAGNOSTIC_TAIL_BYTES: usize = 4096;
+
+/// Filename of the per-run OCI lifecycle lock under
+/// `<state_dir>/oci-runs/<run_id>/`.
+pub const OCI_LIFECYCLE_LOCK_FILENAME: &str = "lifecycle.lock";
+
+/// Nonblocking exclusive `flock` on
+/// `<state_dir>/oci-runs/<run_id>/lifecycle.lock`. Held across container
+/// lifecycle execution so peer startup reconciliation never tears down a
+/// live container or unresolved DB row.
+#[derive(Debug)]
+pub struct RunLifecycleLock {
+    file: File,
+}
+
+impl RunLifecycleLock {
+    /// Attempt to take the exclusive per-run lifecycle lock. Returns
+    /// `Ok(None)` when another process already holds it.
+    pub fn try_acquire(state_dir: &Path, run_id: &str) -> CaduceusResult<Option<Self>> {
+        let run_dir = state_dir.join("oci-runs").join(run_id);
+        fs::create_dir_all(&run_dir)?;
+        let lock_path = run_dir.join(OCI_LIFECYCLE_LOCK_FILENAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+impl Drop for RunLifecycleLock {
+    fn drop(&mut self) {
+        if let Err(err) = self.file.unlock() {
+            tracing::debug!(error = %err, "OCI lifecycle lock unlock failed; OS will reap");
+        }
+    }
+}
 
 /// Timeout values used by the single lifecycle path.
 #[derive(Clone, Debug)]
@@ -251,6 +300,13 @@ async fn run_lifecycle_core(
     cancel: CancellationToken,
     pressure: CancellationToken,
 ) -> CaduceusResult<SupervisorOutcome> {
+    let _lifecycle_lock = RunLifecycleLock::try_acquire(&adapter.state_dir, &input.run_id)?
+        .ok_or_else(|| {
+            CaduceusError::Other(format!(
+                "OCI lifecycle lock contended for run_id {}",
+                input.run_id
+            ))
+        })?;
     let now = chrono::Utc::now().to_rfc3339();
     state.insert(&ContainerRunRow {
         run_id: input.run_id.clone(),
@@ -840,6 +896,18 @@ pub async fn reconcile_installation(
             break;
         }
         seen_runs.insert(run_id.clone());
+        let _lifecycle_lock = match RunLifecycleLock::try_acquire(&adapter.state_dir, &run_id)? {
+            Some(lock) => lock,
+            None => {
+                tracing::info!(
+                    event = "oci_reconcile_skipped_active_lock",
+                    run_id = %run_id,
+                    container_id = %container_id,
+                    "startup reconciliation skipping active container owned by peer process"
+                );
+                continue;
+            }
+        };
         let row = rows.iter().find(|row| row.run_id == run_id).cloned();
         match row {
             Some(row) if !row.state.is_terminal() => {
@@ -928,6 +996,19 @@ pub async fn reconcile_installation(
         if row.state == OciLifecycleState::Removed || seen_runs.contains(&row.run_id) {
             continue;
         }
+        let _lifecycle_lock = match RunLifecycleLock::try_acquire(&adapter.state_dir, &row.run_id)?
+        {
+            Some(lock) => lock,
+            None => {
+                tracing::info!(
+                    event = "oci_reconcile_skipped_active_lock",
+                    run_id = %row.run_id,
+                    row_state = %row.state,
+                    "startup reconciliation skipping unresolved row owned by peer process"
+                );
+                continue;
+            }
+        };
         let absent = match row.container_id.as_deref() {
             Some(cid) => {
                 confirm_absent(

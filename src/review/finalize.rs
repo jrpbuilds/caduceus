@@ -21,11 +21,11 @@
 //!    with a future `next_publish_at` → retry not yet due. No write, no
 //!    GitHub call.
 //! 3. Claim: `Pending|FailedRetryable|Publishing → Publishing` with
-//!    `publication_attempt_count += 1`, persisted via
-//!    `ReviewStore::save_review_state`. The store rejects
-//!    generation-regressing writes, so a newer admission winning the
-//!    race surfaces as `StateCorrupt` → `SkipConcurrent` (the CAS IS the
-//!    generation guard).
+//!    `publication_attempt_count += 1`, persisted atomically via
+//!    `ReviewStore::claim_publication_cas`. The CAS requires matching
+//!    `review_generation`, non-`Published` state, `publication_state`,
+//!    and `publication_attempt_count`, so a concurrent publisher or
+//!    newer admission returns `Ok(false)` → `SkipConcurrent`.
 //! 4. Publish via the v3 sticky path (`publish`) with the PR
 //!    lifecycle from `poll_pr_merge_status` (gone-states A–D).
 //! 5. Terminal save: success → `Published` (+ sticky comment id);
@@ -73,9 +73,12 @@
 //! - Dispatch routing / skip routing is: the tick's poll step
 //!   (`daemon::tick::review_finalize_step`) scans the store; will
 //!   own completion-driven wakeups.
-//! - Single-daemon assumption: concurrent daemons are bounded by the
-//!   CAS idempotency (worst case a wasted API call, never a
-//!   duplicate comment), but scheduling is not coordinated.
+//! - Cross-process locking: the publication poll acquires a
+//!   nonblocking exclusive `<state_dir>/publish.lock` `flock`
+//!   (`PublishLock`) before strand reconciliation or finalization,
+//!   paired with the atomic CAS in `ReviewStore::claim_publication_cas`
+//!   (scheduler mutations use `scheduler.lock`, reap/GC/vacuum use
+//!   `daemon.lock`, and OCI runs use per-run `lifecycle.lock`).
 //! - `enqueue_review` re-arms publication on a new admission: bumping
 //!   `review_generation` resets `publication_state` to `Pending` (and
 //!   clears the stale publication-retry debt) so the next generation's
@@ -320,8 +323,8 @@ pub enum FinalizeOutcome {
     /// `FailedRetryable` whose `next_publish_at` is still in the
     /// future. No write, no GitHub call.
     SkipRetryNotDue,
-    /// The claim's CAS save lost to a newer admission
-    /// (generation regression). No GitHub call.
+    /// The claim's atomic CAS lost to a concurrent publisher or newer
+    /// admission. No GitHub call.
     SkipConcurrent,
     /// Stale generation (pre-publish guard or post-publish CAS loss):
     /// history only, presentation untouched by this run.
@@ -373,22 +376,17 @@ pub(crate) fn truncate_error(msg: &str) -> String {
 
 // Claim (Pending|FailedRetryable|Publishing → Publishing, CAS-guarded)
 
-/// Persist the `Publishing` claim for `state`:
+/// Atomically persist the `Publishing` claim for `state`:
 /// `publication_state := Publishing`, `publication_attempt_count += 1`,
-/// retry debt cleared. The equal-generation write is allowed by
-/// `save_review_state`; a generation-regression rejection (a newer
-/// admission won the race) returns `Ok(false)` — the caller must not
-/// publish. Any other store error propagates.
+/// retry debt cleared. Backed by `ReviewStore::claim_publication_cas`,
+/// returning `Ok(false)` if another publisher or a newer admission
+/// already mutated the row. Any store I/O error propagates.
 pub fn claim_for_publication(store: &ReviewStore, state: &ReviewState) -> CaduceusResult<bool> {
     let mut claimed = state.clone();
     claimed.publication_state = PublicationState::Publishing;
     claimed.publication_attempt_count = claimed.publication_attempt_count.saturating_add(1);
     claimed.next_publish_at = None;
-    match store.save_review_state(&claimed) {
-        Ok(()) => Ok(true),
-        Err(CaduceusError::StateCorrupt { .. }) => Ok(false),
-        Err(err) => Err(err),
-    }
+    store.claim_publication_cas(state, &claimed)
 }
 
 /// Reconcile strands left by an exited process before the due scan:

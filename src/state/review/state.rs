@@ -892,6 +892,36 @@ impl ReviewStore {
         })
     }
 
+    /// Atomically claim a publication transition if the persisted row
+    /// still matches `expected`'s generation, non-`Published` state,
+    /// and attempt count. Returns `Ok(true)` when `claimed` won the
+    /// CAS, or `Ok(false)` on any mismatch or missing row.
+    pub fn claim_publication_cas(
+        &self,
+        expected: &ReviewState,
+        claimed: &ReviewState,
+    ) -> CaduceusResult<bool> {
+        validated_review_state(claimed)?;
+        self.with_exclusive(|store, conn| {
+            let mut states = store.load_state_map(conn)?;
+            let key = review_state_key(&claimed.repository, claimed.pull_request);
+            let Some(existing) = states.states.get(&key) else {
+                return Ok(false);
+            };
+            if existing.review_generation != expected.review_generation
+                || claimed.review_generation != expected.review_generation
+                || existing.publication_state == crate::review::PublicationState::Published
+                || existing.publication_state != expected.publication_state
+                || existing.publication_attempt_count != expected.publication_attempt_count
+            {
+                return Ok(false);
+            }
+            states.states.insert(key, claimed.clone());
+            store.persist_state_map(conn, &states)?;
+            Ok(true)
+        })
+    }
+
     /// Read the per-`(repo, pr)` state row, if any.
     pub fn review_state(
         &self,
