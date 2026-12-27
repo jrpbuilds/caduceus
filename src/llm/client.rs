@@ -379,6 +379,7 @@ impl ReqwestChatClient {
     }
 
     /// Test seam: pin jitter for deterministic backoff sequences.
+    #[cfg(feature = "test-seams")]
     pub fn with_jitter_seed(self, seed: u64) -> Self {
         self.jitter_state.store(seed, Ordering::SeqCst);
         self

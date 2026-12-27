@@ -185,7 +185,8 @@ values:
 
 - `TicketType::Investigation` (queue rows),
 - the `FinalizationStage::InvestigationReady` /
-  `InvestigationCommented` variants (checkpoints),
+  `InvestigationCommented` variants (checkpoints; removed in 3.0.0,
+  #1092),
 - the `investigation` field in `worker-result.json` (ignored on read),
 - the `proposed_investigation_comment` field in dry-run preview
   reports (always `null`).
