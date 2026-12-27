@@ -202,9 +202,6 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
             FailureClass::Terminal
         }
         CaduceusError::Worktree { .. } => FailureClass::Infrastructure,
-        CaduceusError::Queue { context, .. } if *context == "claim-terminal-mismatch" => {
-            FailureClass::Terminal
-        }
         CaduceusError::Queue { .. } => FailureClass::Infrastructure,
         CaduceusError::StateCorrupt { .. } => FailureClass::Infrastructure,
         CaduceusError::StoreVersionUnsupported { .. } => FailureClass::Infrastructure,

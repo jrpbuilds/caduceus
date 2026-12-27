@@ -540,3 +540,185 @@ async fn pool_saturation_does_not_burn_llm_forced_probe() {
         "pool-saturated claim must not consume the LLM forced-probe slot"
     );
 }
+
+fn seed_llm_half_open(state_dir: &std::path::Path, origin: &str) {
+    let conn = caduceus::state::store::open_in(state_dir).expect("state connection opens");
+    let store = caduceus::scheduler::circuit::CircuitStore::new(
+        conn,
+        caduceus::scheduler::circuit::CircuitConfig::test_defaults(),
+    );
+    for _ in 0..3 {
+        store
+            .record_failure("provider", origin, &SystemClock)
+            .expect("seed LLM failure");
+    }
+    store
+        .conn()
+        .execute(
+            "UPDATE circuit_state SET state = 'half_open', last_probe_at = NULL
+             WHERE scope = 'provider' AND scope_id = ?1",
+            rusqlite::params![origin],
+        )
+        .expect("seed LLM half-open");
+}
+
+fn leftover_review_claims(state_dir: &std::path::Path) -> usize {
+    let dir = state_dir.join("review-claims");
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry.path().extension().and_then(|ext| ext.to_str()) == Some("claim")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Pool saturation after a deferred half-open admit must leave the
+/// LLM probe slot free: the Open/HalfOpen stamp waits for pool.admit.
+#[tokio::test]
+async fn pool_saturation_does_not_burn_llm_half_open_probe() {
+    let base = tempdir("review-drain-llm-half-open-pool");
+    let server = MockServer::start().await;
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
+    cfg.llm.base_url = Some(server.uri());
+    cfg.worker_parallelism = 1;
+    cfg.max_reviews_per_tick = 0;
+    cfg.git_timeout_seconds = 30;
+    seed_review_entries(&cfg.state_dir, 1);
+
+    let origin = caduceus::daemon::tick::llm_circuit::scope_id_for(cfg.llm.base_url.as_deref())
+        .expect("fake LLM origin normalises");
+    seed_llm_half_open(&cfg.state_dir, &origin);
+
+    let pool = make_pool(&cfg);
+    let _held_permit = pool
+        .admit("repo:owner/r", "owner/r")
+        .await
+        .expect("test holds the only permit");
+
+    run_tick(cfg.clone(), &server, pool)
+        .await
+        .expect("tick completes");
+
+    assert_eq!(
+        llm_last_probe_at(&cfg.state_dir, &origin),
+        None,
+        "pool-saturated claim must not consume the LLM half-open probe slot"
+    );
+}
+
+/// A probing claim that exits before the engine (PR 404 skip) must
+/// clear `last_probe_at` so a later tick can probe immediately.
+#[tokio::test]
+async fn pre_engine_exit_releases_llm_half_open_probe() {
+    let base = tempdir("review-drain-llm-half-open-early-exit");
+    let server = MockServer::start().await;
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
+    cfg.llm.base_url = Some(server.uri());
+    cfg.git_timeout_seconds = 30;
+    seed_review_entries(&cfg.state_dir, 1);
+
+    let origin = caduceus::daemon::tick::llm_circuit::scope_id_for(cfg.llm.base_url.as_deref())
+        .expect("fake LLM origin normalises");
+    seed_llm_half_open(&cfg.state_dir, &origin);
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/repos/owner/r/pulls/[0-9]+"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    run_tick(cfg.clone(), &server, make_pool(&cfg))
+        .await
+        .expect("tick completes");
+
+    assert_eq!(
+        llm_last_probe_at(&cfg.state_dir, &origin),
+        None,
+        "pre-engine exit must release the half-open probe mark"
+    );
+}
+
+/// A corrupt circuit_state row after claim must requeue the review
+/// instead of stranding an InProgress live-PID claim.
+#[tokio::test]
+async fn corrupt_circuit_row_requeues_claimed_review() {
+    let base = tempdir("review-drain-corrupt-circuit");
+    let server = MockServer::start().await;
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
+    cfg.git_timeout_seconds = 30;
+    seed_review_entries(&cfg.state_dir, 1);
+
+    {
+        let conn = caduceus::state::store::open_in(&cfg.state_dir).expect("state connection opens");
+        conn.execute(
+            "INSERT INTO circuit_state (scope, scope_id, state, consecutive_failures)
+             VALUES ('repository', 'owner/r', 'not-a-state', 1)",
+            [],
+        )
+        .expect("seed corrupt circuit row");
+    }
+
+    let _ = run_tick(cfg.clone(), &server, make_pool(&cfg)).await;
+
+    let phases = review_phases(&cfg.state_dir);
+    assert_eq!(phases, vec![ReviewPhase::Queued]);
+    assert_eq!(
+        leftover_review_claims(&cfg.state_dir),
+        0,
+        "dispatch error must not leave a live claim file"
+    );
+}
+
+/// A worker-observed GitHub RateLimited error updates StateMeta and
+/// arms next_allowed_poll_at.
+#[tokio::test]
+async fn worker_rate_limited_arms_cadence_gate() {
+    let base = tempdir("review-drain-worker-rate-limit");
+    let server = MockServer::start().await;
+    let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
+    cfg.git_timeout_seconds = 30;
+    seed_review_entries(&cfg.state_dir, 1);
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let reset_at = (chrono::Utc::now().timestamp() + 300).to_string();
+    Mock::given(method("GET"))
+        .and(path_regex(r"/repos/owner/r/pulls/[0-9]+"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", reset_at.as_str())
+                .insert_header("retry-after", "180")
+                .set_body_string("too many requests"),
+        )
+        .mount(&server)
+        .await;
+
+    let outcome = run_tick(cfg.clone(), &server, make_pool(&cfg))
+        .await
+        .expect("tick completes");
+    assert_eq!(outcome, TickOutcome::RateLimited);
+
+    let meta = caduceus::meta::MetaStore::open(&cfg.state_dir)
+        .expect("meta opens")
+        .snapshot();
+    let rate = meta.rate_limit.expect("rate_limit observation persisted");
+    assert_eq!(rate.remaining, 0);
+    assert!(
+        meta.next_allowed_poll_at.is_some(),
+        "RateLimited tick must arm next_allowed_poll_at"
+    );
+    assert_eq!(review_phases(&cfg.state_dir), vec![ReviewPhase::Queued]);
+}

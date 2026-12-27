@@ -7,8 +7,10 @@
 //! A `None` origin skips the gate, safe only because client build faults Terminal on the
 //! same inputs — keep in step. Forced probes are single-flight: first max-degraded [`admit`]
 //! persists a mark; later claims block until an outcome or [`PROBE_PENDING_SECONDS`] elapses.
-//! Callers hold the store lock around [`admit`]. Gate covers OCI claims; recording in-process only.
+//! Callers hold the store lock around [`admit`]. Gate covers OCI claims;
+//! recording covers in-process and binary-OCI engine outcomes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::daemon::orchestration::Clock;
@@ -59,11 +61,61 @@ pub enum LlmAdmission {
 
 /// Admitted origin plus probe flag for recording the claim
 /// outcome; `None` at the seam (tests) skips recording.
+///
+/// A probing binding releases `last_probe_at` on drop unless
+/// [`Self::disarm`] ran after `observe_success` / `observe_failure`.
 #[derive(Debug)]
 pub struct LlmProbeBinding {
     pub store: Arc<Mutex<CircuitStore>>,
     pub origin: String,
     pub probing: bool,
+    disarmed: AtomicBool,
+}
+
+impl LlmProbeBinding {
+    pub fn new(store: Arc<Mutex<CircuitStore>>, origin: String, probing: bool) -> Self {
+        Self {
+            store,
+            origin,
+            probing,
+            disarmed: AtomicBool::new(false),
+        }
+    }
+
+    /// Keep `last_probe_at` after a recorded probe outcome.
+    pub fn disarm(&self) {
+        self.disarmed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for LlmProbeBinding {
+    fn drop(&mut self) {
+        if !self.probing || self.disarmed.load(Ordering::Acquire) {
+            return;
+        }
+        let store = match self.store.lock() {
+            Ok(guard) => guard,
+            Err(err) => {
+                tracing::warn!(
+                    target: "caduceus",
+                    event = "llm_circuit_lock_poisoned",
+                    origin = %self.origin,
+                    error = %err,
+                    "LLM probe mark not released; store mutex poisoned"
+                );
+                return;
+            }
+        };
+        if let Err(err) = release_probe(&store, &self.origin) {
+            tracing::warn!(
+                target: "caduceus",
+                event = "llm_circuit_probe_release_failed",
+                origin = %self.origin,
+                error = %err,
+                "LLM probe mark not released after pre-outcome exit"
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,9 +135,10 @@ pub fn admit(
     admit_inner(store, clock, origin, true)
 }
 
-/// Same decision as [`admit`], but leaves the forced-probe mark
-/// unstamped so the caller can claim it only after every other
-/// gate (repo/provider circuits, pool) has passed.
+/// Same decision as [`admit`], but leaves both the forced-probe
+/// mark and any half-open `last_probe_at` unstamped so the caller
+/// can claim them only after every other gate (repo/provider
+/// circuits, pool) has passed.
 pub fn admit_deferring_forced_probe_mark(
     store: &CircuitStore,
     clock: &dyn Clock,
@@ -102,6 +155,36 @@ pub fn claim_forced_probe(
     origin: &str,
 ) -> CaduceusResult<bool> {
     store.try_claim_forced_probe(LLM_PROVIDER_SCOPE, origin, clock, PROBE_PENDING_SECONDS)
+}
+
+/// Claim the LLM probe slot after pool admission. Forced probes
+/// (max-degraded Open) stamp `last_probe_at` and leave the row
+/// Open; ordinary half-open probes transition Open → HalfOpen or
+/// restamp a stale HalfOpen mark.
+pub fn claim_probe_slot(
+    store: &CircuitStore,
+    clock: &dyn Clock,
+    origin: &str,
+) -> CaduceusResult<bool> {
+    let Some(row) = store.get_record(LLM_PROVIDER_SCOPE, origin)? else {
+        return Ok(true);
+    };
+    match row.state {
+        CircuitState::Closed => Ok(true),
+        CircuitState::Open => {
+            let now = clock.now_unix();
+            let opened_at = row.opened_at.unwrap_or(now);
+            let max_degraded = store.config().max_degraded_seconds as i64;
+            if now >= opened_at + max_degraded {
+                claim_forced_probe(store, clock, origin)
+            } else {
+                store.try_claim_half_open_probe(LLM_PROVIDER_SCOPE, origin, clock)
+            }
+        }
+        CircuitState::HalfOpen => {
+            store.try_claim_half_open_probe(LLM_PROVIDER_SCOPE, origin, clock)
+        }
+    }
 }
 
 fn admit_inner(
@@ -152,7 +235,12 @@ fn admit_inner(
         }
     }
     let prior_state = prior.as_ref().map(|record| record.state);
-    match store.try_admit(LLM_PROVIDER_SCOPE, origin, clock)? {
+    let admission = if mark_forced {
+        store.try_admit(LLM_PROVIDER_SCOPE, origin, clock)?
+    } else {
+        store.peek_admit(LLM_PROVIDER_SCOPE, origin, clock)?
+    };
+    match admission {
         AdmissionResult::CircuitOpen {
             retry_after,
             probe_in_flight,
@@ -212,6 +300,11 @@ pub fn observe_success(
         );
     }
     Ok(())
+}
+
+/// Release a claimed probe mark without recording an outcome.
+pub fn release_probe(store: &CircuitStore, origin: &str) -> CaduceusResult<()> {
+    store.release_probe(LLM_PROVIDER_SCOPE, origin)
 }
 
 /// Record a failure: probes reopen, ordinary failures count

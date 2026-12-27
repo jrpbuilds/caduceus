@@ -14,6 +14,7 @@ pub(super) async fn fold_finished(
     drain_all: bool,
     mut http_status: Option<u16>,
     mut last_error: Option<CaduceusError>,
+    folded_outcome: &mut TickOutcome,
 ) -> (Option<u16>, Option<CaduceusError>) {
     // 6.6. Fold any finished in-flight tasks. In drain-all mode
     //      (one-shot tick) this awaits the JoinSet to empty; in
@@ -27,6 +28,7 @@ pub(super) async fn fold_finished(
                 joined,
                 &mut http_status,
                 &mut last_error,
+                folded_outcome,
                 "worker task join error",
             );
         }
@@ -36,6 +38,7 @@ pub(super) async fn fold_finished(
                 joined,
                 &mut http_status,
                 &mut last_error,
+                folded_outcome,
                 "worker task join error",
             );
         }

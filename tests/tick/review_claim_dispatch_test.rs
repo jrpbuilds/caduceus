@@ -2102,11 +2102,11 @@ fn llm_binding(
     origin: &str,
     probing: bool,
 ) -> caduceus::daemon::tick::llm_circuit::LlmProbeBinding {
-    caduceus::daemon::tick::llm_circuit::LlmProbeBinding {
-        store: Arc::clone(store),
-        origin: origin.to_string(),
+    caduceus::daemon::tick::llm_circuit::LlmProbeBinding::new(
+        Arc::clone(store),
+        origin.to_string(),
         probing,
-    }
+    )
 }
 
 fn llm_row(

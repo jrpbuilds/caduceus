@@ -375,12 +375,14 @@ pub async fn run_with_config_and_clock(
     let drain_timeout = std::time::Duration::from_secs(cfg.drain_timeout_seconds.max(1));
     let mut http_status: Option<u16> = None;
     let mut last_error: Option<CaduceusError> = None;
+    let mut folded_outcome = TickOutcome::IdleEmpty;
     let drained = tokio::time::timeout(drain_timeout, async {
         while let Some(joined) = set.join_next().await {
             fold_joined(
                 joined,
                 &mut http_status,
                 &mut last_error,
+                &mut folded_outcome,
                 "worker task join error",
             );
         }
@@ -412,7 +414,11 @@ pub async fn run_with_config_and_clock(
             } else {
                 LeaderToken::with_lock(&state_dir, || CadenceGate::open(&state_dir))?
             };
-            let outcome = result.as_ref().map(|o| *o).unwrap_or(TickOutcome::Failed);
+            let outcome = if folded_outcome == TickOutcome::RateLimited {
+                TickOutcome::RateLimited
+            } else {
+                result.as_ref().map(|o| *o).unwrap_or(TickOutcome::Failed)
+            };
             finish_tick_outcome(
                 &gate,
                 &meta,
@@ -449,20 +455,31 @@ pub(super) fn fold_joined(
     joined: Result<(CaduceusResult<TickOutcome>, Option<u16>), tokio::task::JoinError>,
     http_status: &mut Option<u16>,
     last_error: &mut Option<CaduceusError>,
+    folded_outcome: &mut TickOutcome,
     join_error_prefix: &str,
 ) {
     match joined {
-        Ok((Ok(_outcome), Some(status))) => {
+        Ok((Ok(outcome), Some(status))) => {
             if http_status.is_none() {
                 *http_status = Some(status);
             }
+            if outcome == TickOutcome::RateLimited {
+                *folded_outcome = TickOutcome::RateLimited;
+            }
         }
-        Ok((Ok(_outcome), None)) => {}
+        Ok((Ok(outcome), None)) => {
+            if outcome == TickOutcome::RateLimited {
+                *folded_outcome = TickOutcome::RateLimited;
+            }
+        }
         Ok((Err(err), status_opt)) => {
             if let Some(s) = status_opt {
                 if http_status.is_none() {
                     *http_status = Some(s);
                 }
+            }
+            if matches!(err.source_error(), CaduceusError::RateLimited { .. }) {
+                *folded_outcome = TickOutcome::RateLimited;
             }
             if last_error.is_none() {
                 *last_error = Some(err);

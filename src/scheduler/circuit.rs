@@ -220,7 +220,7 @@ impl std::fmt::Debug for CircuitStore {
 impl CircuitStore {
     /// Open a circuit store on the given connection with the given
     /// config. The caller is responsible for ensuring the
-    /// `circuit_state` table exists (migration v4).
+    /// `circuit_state` table exists.
     pub fn new(conn: rusqlite::Connection, config: CircuitConfig) -> Self {
         Self { conn, config }
     }
@@ -275,6 +275,20 @@ impl CircuitStore {
             )
             .map_err(|e| CaduceusError::Other(format!("circuit forced-probe claim: {e}")))?;
         Ok(affected == 1)
+    }
+
+    /// Clear `last_probe_at` without changing `state`. Used when a
+    /// claimed probe exits before any provider/LLM outcome is
+    /// recorded, so the 7200s slot is not stranded.
+    pub fn release_probe(&self, scope: &str, scope_id: &str) -> CaduceusResult<()> {
+        self.conn
+            .execute(
+                "UPDATE circuit_state SET last_probe_at = NULL
+                 WHERE scope = ?1 AND scope_id = ?2",
+                params![scope, scope_id],
+            )
+            .map_err(|e| CaduceusError::Other(format!("circuit probe release: {e}")))?;
+        Ok(())
     }
 
     /// Record an infrastructure failure for the given scope and
@@ -402,6 +416,118 @@ impl CircuitStore {
         tx.commit()
             .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
         Ok(result)
+    }
+
+    /// Same decision as [`Self::try_admit`], but never writes
+    /// `Open -> HalfOpen` or a stale `HalfOpen` `last_probe_at`.
+    /// Callers claim the probe slot only after later gates (pool
+    /// admission) succeed.
+    pub fn peek_admit(
+        &self,
+        scope: &str,
+        scope_id: &str,
+        clock: &dyn Clock,
+    ) -> CaduceusResult<AdmissionResult> {
+        let now = clock.now_unix();
+        let Some(record) = Self::read_record(&self.conn, scope, scope_id)? else {
+            return Ok(AdmissionResult::NoCircuit);
+        };
+
+        Ok(match record.state {
+            CircuitState::Closed => AdmissionResult::Admitted,
+            CircuitState::Open => {
+                let opened_at = record.opened_at.unwrap_or(now);
+                let open_interval = self.config.open_interval_seconds as i64;
+                let max_degraded = self.config.max_degraded_seconds as i64;
+
+                if now >= opened_at + max_degraded {
+                    AdmissionResult::MaxDegradedAgeExceeded
+                } else if now >= opened_at + open_interval {
+                    AdmissionResult::Admitted
+                } else {
+                    AdmissionResult::CircuitOpen {
+                        retry_after: opened_at + open_interval - now,
+                        probe_in_flight: false,
+                    }
+                }
+            }
+            CircuitState::HalfOpen => {
+                if let Some(last_probe) = record.last_probe_at {
+                    let elapsed = now - last_probe;
+                    if elapsed < HALF_OPEN_PROBE_SECONDS {
+                        AdmissionResult::CircuitOpen {
+                            retry_after: HALF_OPEN_PROBE_SECONDS - elapsed,
+                            probe_in_flight: true,
+                        }
+                    } else {
+                        AdmissionResult::Admitted
+                    }
+                } else {
+                    AdmissionResult::Admitted
+                }
+            }
+        })
+    }
+
+    /// Atomically claim a half-open probe slot in `BEGIN IMMEDIATE`.
+    /// Returns `true` when this caller won the stamp. Closed / missing
+    /// rows are a no-op win so ordinary admissions need no claim.
+    /// Max-degraded Open rows stay unclaimed here; forced probes use
+    /// [`Self::try_claim_forced_probe`].
+    pub fn try_claim_half_open_probe(
+        &self,
+        scope: &str,
+        scope_id: &str,
+        clock: &dyn Clock,
+    ) -> CaduceusResult<bool> {
+        let now = clock.now_unix();
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| CaduceusError::Other(format!("circuit tx start: {e}")))?;
+
+        let Some(record) = Self::read_record(&tx, scope, scope_id)? else {
+            tx.commit()
+                .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
+            return Ok(true);
+        };
+
+        let won = match record.state {
+            CircuitState::Closed => true,
+            CircuitState::Open => {
+                let opened_at = record.opened_at.unwrap_or(now);
+                let open_interval = self.config.open_interval_seconds as i64;
+                let max_degraded = self.config.max_degraded_seconds as i64;
+                if now >= opened_at + max_degraded || now < opened_at + open_interval {
+                    false
+                } else {
+                    let affected = tx
+                        .execute(
+                            "UPDATE circuit_state SET state = 'half_open', last_probe_at = ?1
+                             WHERE scope = ?2 AND scope_id = ?3 AND state = 'open'",
+                            params![now, scope, scope_id],
+                        )
+                        .map_err(|e| {
+                            CaduceusError::Other(format!("circuit half-open claim: {e}"))
+                        })?;
+                    affected == 1
+                }
+            }
+            CircuitState::HalfOpen => {
+                let stale_before = now.saturating_sub(HALF_OPEN_PROBE_SECONDS);
+                let affected = tx
+                    .execute(
+                        "UPDATE circuit_state SET last_probe_at = ?1
+                         WHERE scope = ?2 AND scope_id = ?3 AND state = 'half_open'
+                           AND (last_probe_at IS NULL OR last_probe_at <= ?4)",
+                        params![now, scope, scope_id, stale_before],
+                    )
+                    .map_err(|e| CaduceusError::Other(format!("circuit probe claim: {e}")))?;
+                affected == 1
+            }
+        };
+
+        tx.commit()
+            .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
+        Ok(won)
     }
 
     fn claim_half_open_probe(
