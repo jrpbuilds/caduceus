@@ -14,10 +14,10 @@ use caduceus::review::engine::r#loop::{
 use caduceus::review::engine::usd::{
     billed_equivalent_tokens, resolve_leg_weights, UsdAccumulator,
 };
-use caduceus::review::sticky_comment::{render_sticky_comment_v3, RenderInputV3};
+use caduceus::review::sticky_comment::{render_sticky_comment, RenderInput};
 use caduceus::review::{
-    validate_review_result_v3, ExecutionStatus, ReviewResultV3, ReviewV3, RunMetaV3, TokenUsage,
-    Verdict, REVIEW_SCHEMA_VERSION_V3,
+    validate_review_result, ExecutionStatus, Review, ReviewResult, RunMeta, TokenUsage, Verdict,
+    REVIEW_SCHEMA_VERSION,
 };
 use std::collections::BTreeMap;
 
@@ -249,10 +249,10 @@ fn legweight_stage_stamp_validator_closed_set() {
     // the OCI path, so the v3 validator accepts only the
     // closed stamp set (empty on pre-Slice-B rows), tying
     // the validator literals to LegWeightStage::stamp().
-    let result_for = |stage: &str| ReviewResultV3 {
-        schema_version: REVIEW_SCHEMA_VERSION_V3,
+    let result_for = |stage: &str| ReviewResult {
+        schema_version: REVIEW_SCHEMA_VERSION,
         status: ExecutionStatus::Success,
-        review: Some(ReviewV3 {
+        review: Some(Review {
             verdict: Verdict::Pass,
             summary: "clean".to_string(),
             findings: Vec::new(),
@@ -261,7 +261,7 @@ fn legweight_stage_stamp_validator_closed_set() {
     };
     for stage in ["", "reporting", "s1-k500", "s2-k250", "s3-price"] {
         assert!(
-            validate_review_result_v3(&result_for(stage)).is_ok(),
+            validate_review_result(&result_for(stage)).is_ok(),
             "stamp {stage:?} must validate"
         );
     }
@@ -272,13 +272,13 @@ fn legweight_stage_stamp_validator_closed_set() {
         LegWeightStage::S3Price,
     ] {
         assert!(
-            validate_review_result_v3(&result_for(stage.stamp())).is_ok(),
+            validate_review_result(&result_for(stage.stamp())).is_ok(),
             "LegWeightStage stamp {} must validate",
             stage.stamp()
         );
     }
-    assert!(validate_review_result_v3(&result_for("bogus")).is_err());
-    assert!(validate_review_result_v3(&result_for(&"x".repeat(4096))).is_err());
+    assert!(validate_review_result(&result_for("bogus")).is_err());
+    assert!(validate_review_result(&result_for(&"x".repeat(4096))).is_err());
 }
 
 fn card(input: u64, read: u64, write: Option<u64>) -> UsdRates {
@@ -390,8 +390,8 @@ fn meta_with(
     stage: &str,
     incomplete_n: u32,
     cached_incomplete: u32,
-) -> RunMetaV3 {
-    RunMetaV3 {
+) -> RunMeta {
+    RunMeta {
         engine_version: "caduceus-engine-test".to_string(),
         finder_model: Some("finder-model".to_string()),
         verifier_model: Some("verifier-model".to_string()),
@@ -443,15 +443,15 @@ fn meta_with(
     }
 }
 
-fn render(meta: &RunMetaV3) -> String {
-    let review = ReviewV3 {
+fn render(meta: &RunMeta) -> String {
+    let review = Review {
         verdict: Verdict::Pass,
         summary: "clean".to_string(),
         findings: Vec::new(),
     };
     // Leak is test-local and intentional (render borrows).
-    let review: &'static ReviewV3 = Box::leak(Box::new(review));
-    render_sticky_comment_v3(&RenderInputV3 {
+    let review: &'static Review = Box::leak(Box::new(review));
+    render_sticky_comment(&RenderInput {
         review,
         meta: Some(meta),
         reviewed_head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

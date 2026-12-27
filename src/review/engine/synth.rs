@@ -14,8 +14,8 @@ use crate::llm::client::ChatClient;
 use crate::llm::types::{ChatMessage, ChatRequest, ReasoningEffort};
 use crate::review::packs::RUBRIC_VERSION;
 use crate::review::{
-    category_wire_name, FindingV3, LaneFailureRecord, RunMetaV3, Severity, TokenUsage,
-    Verification, MAX_DEGRADED_REASON_BYTES, MAX_LANE_FAILURES, MAX_LANE_FAILURE_CLASS_BYTES,
+    category_wire_name, Finding, LaneFailureRecord, RunMeta, Severity, TokenUsage, Verification,
+    MAX_DEGRADED_REASON_BYTES, MAX_LANE_FAILURES, MAX_LANE_FAILURE_CLASS_BYTES,
     MAX_LANE_FAILURE_LANE_BYTES, MAX_LANE_FAILURE_MESSAGE_BYTES, MAX_MODEL_NAME_BYTES,
     MAX_REVIEW_SUMMARY_BYTES,
 };
@@ -110,7 +110,7 @@ pub fn truncate_bytes(text: &str, max: usize) -> String {
     text[..end].to_string()
 }
 
-fn severity_counts(findings: &[FindingV3]) -> (usize, usize, usize) {
+fn severity_counts(findings: &[Finding]) -> (usize, usize, usize) {
     let mut counts = (0usize, 0usize, 0usize);
     for f in findings {
         match f.severity {
@@ -306,7 +306,7 @@ fn count_word(n: usize, singular: &'static str, plural: &'static str) -> &'stati
 
 /// One builder for both modes so template and accepted counts
 /// surfaces can never contradict each other.
-fn counts_clause(prep: &PrepBundle, findings: &[FindingV3]) -> String {
+fn counts_clause(prep: &PrepBundle, findings: &[Finding]) -> String {
     let (blocking, warning, suggestion) = severity_counts(findings);
     format!(
         "**{blocking} blocking · {warning} {} · {suggestion} {}** across {} changed {}; {} skipped.",
@@ -322,7 +322,7 @@ fn counts_clause(prep: &PrepBundle, findings: &[FindingV3]) -> String {
 /// wording and `drops` is the resolution drop-reason histogram.
 pub fn build_summary(
     prep: &PrepBundle,
-    findings: &[FindingV3],
+    findings: &[Finding],
     drops: &[(String, u64)],
     degraded: Option<&str>,
     provisional: bool,
@@ -534,7 +534,7 @@ impl SynthStageResult {
 
 /// One gated finding as a synth input line. Bodies, snippets,
 /// remediations, and rationales never enter synth input.
-fn synth_finding_line(finding: &FindingV3) -> String {
+fn synth_finding_line(finding: &Finding) -> String {
     let severity = match finding.severity {
         Severity::Blocking => "blocking",
         Severity::Warning => "warning",
@@ -567,7 +567,7 @@ fn synth_finding_line(finding: &FindingV3) -> String {
 /// Gated findings only, suggestions last, in one untrusted
 /// fence. Tail-drop removes whole lines and records an exact
 /// omitted count; never a mid-line cut.
-pub fn build_synth_input(findings: &[FindingV3], secret: Option<&str>) -> String {
+pub fn build_synth_input(findings: &[Finding], secret: Option<&str>) -> String {
     let mut ordered: Vec<String> = Vec::with_capacity(findings.len());
     for finding in findings
         .iter()
@@ -624,7 +624,7 @@ fn fence_shaped(line: &str) -> bool {
 pub async fn run_synth<C: ChatClient>(
     client: &C,
     model: &str,
-    findings: &[FindingV3],
+    findings: &[Finding],
     secret: Option<&str>,
     voice_cfg: &Config,
     cancel: Option<CancellationToken>,
@@ -642,7 +642,7 @@ pub async fn run_synth<C: ChatClient>(
 pub async fn run_synth_with_deadline<C: ChatClient>(
     client: &C,
     model: &str,
-    findings: &[FindingV3],
+    findings: &[Finding],
     secret: Option<&str>,
     voice_cfg: &Config,
     cancel: Option<CancellationToken>,
@@ -813,7 +813,7 @@ pub async fn run_synth_with_deadline<C: ChatClient>(
 /// never parsed from synth text. The caller appends the
 /// ceiling line on the fallback path only (ceiling means no
 /// call, so accepted summaries never carry it).
-pub fn build_footer(prep: &PrepBundle, findings: &[FindingV3]) -> String {
+pub fn build_footer(prep: &PrepBundle, findings: &[Finding]) -> String {
     counts_clause(prep, findings)
 }
 
@@ -824,7 +824,7 @@ pub fn build_footer(prep: &PrepBundle, findings: &[FindingV3]) -> String {
 pub fn build_accepted_summary(
     text: &str,
     prep: &PrepBundle,
-    findings: &[FindingV3],
+    findings: &[Finding],
     degraded: Option<&str>,
     provisional: bool,
     drops: &[(String, u64)],
@@ -964,8 +964,8 @@ pub fn build_meta(
     cached_read_tokens: u64,
     cached_read_incomplete_n: u32,
     stage_legs: StageLegs,
-) -> RunMetaV3 {
-    RunMetaV3 {
+) -> RunMeta {
+    RunMeta {
         engine_version: ENGINE_VERSION.to_string(),
         finder_model,
         verifier_model,

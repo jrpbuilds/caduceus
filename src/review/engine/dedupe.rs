@@ -18,7 +18,7 @@
 //! windows cannot chain (10~15~20 stays two clusters).
 
 use crate::review::engine::static_analysis::{static_tier_for, Tier};
-use crate::review::{category_wire_name, FindingV3, Severity};
+use crate::review::{category_wire_name, Finding, Severity};
 
 /// Tier of a cluster representative's static rule (the
 /// static lane's [`Tier`] under its dedupe-facing name).
@@ -34,11 +34,11 @@ pub const MAX_FINDINGS_PER_RUN: usize = 100;
 /// absorbed into it, verbatim and in priority order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Cluster {
-    pub representative: FindingV3,
+    pub representative: Finding,
     /// Every absorbed member, in priority order, verbatim
     /// (own severity/confidence/gate/source_finder intact —
     /// merged member values survive only here and in capture).
-    pub members: Vec<FindingV3>,
+    pub members: Vec<Finding>,
     /// Tier of the representative's static rule, if static.
     pub static_tier: Option<StaticTier>,
 }
@@ -73,14 +73,14 @@ pub(crate) fn severity_rank(severity: Severity) -> u8 {
     }
 }
 
-fn is_static(finding: &FindingV3) -> bool {
+fn is_static(finding: &Finding) -> bool {
     finding.source_finder.starts_with("static:")
 }
 
 /// Tier-A static members outrank every other lane member for
 /// the representative slot (D7-7(i)): an exempt Tier-A row
 /// at 95 beats a verified LLM row at 100.
-fn tier_priority(finding: &FindingV3) -> u8 {
+fn tier_priority(finding: &Finding) -> u8 {
     match static_tier_for(&finding.source_finder) {
         Some(Tier::A) => 1,
         _ => 0,
@@ -97,7 +97,7 @@ pub(crate) fn exemption_applies(tier: Option<Tier>) -> bool {
 
 /// Priority for representative selection: earlier sorts higher.
 fn priority_key(
-    finding: &FindingV3,
+    finding: &Finding,
 ) -> (
     std::cmp::Reverse<u8>,
     std::cmp::Reverse<u8>,
@@ -116,7 +116,7 @@ fn priority_key(
     )
 }
 
-fn same_cluster(representative: &FindingV3, candidate: &FindingV3) -> bool {
+fn same_cluster(representative: &Finding, candidate: &Finding) -> bool {
     if representative.id == candidate.id {
         return true;
     }
@@ -132,7 +132,7 @@ fn same_cluster(representative: &FindingV3, candidate: &FindingV3) -> bool {
     }
 }
 
-fn merge_into(representative: &mut FindingV3, member: &FindingV3, exempt: bool) {
+fn merge_into(representative: &mut Finding, member: &Finding, exempt: bool) {
     // Representative fields (including finder_confidence,
     // proposed_severity, and gate) win verbatim — merged
     // members' values survive only in capture (and in
@@ -178,7 +178,7 @@ type SortKey = (
     String,
 );
 
-fn sort_key(finding: &FindingV3) -> SortKey {
+fn sort_key(finding: &Finding) -> SortKey {
     // None path/line sort LAST within their key
     // (None-last): the bool probe sorts present values
     // (false) before absent ones (true).
@@ -198,7 +198,7 @@ fn sort_key(finding: &FindingV3) -> SortKey {
 /// Dedupe and deterministically sort merged findings, capped at
 /// [`MAX_FINDINGS_PER_RUN`]. Pure: shuffled input yields identical
 /// output.
-pub fn dedupe_findings(findings: Vec<FindingV3>) -> DedupedOutput {
+pub fn dedupe_findings(findings: Vec<Finding>) -> DedupedOutput {
     // Priority order first so representative selection and every
     // fallback fill are input-order independent.
     let mut ordered = findings;

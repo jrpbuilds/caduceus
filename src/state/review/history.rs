@@ -23,7 +23,7 @@ pub struct ReviewHistoryRow {
     /// The generation the run completed under.
     pub review_generation: u64,
     pub completed_at: DateTime<Utc>,
-    /// Verbatim serialized `ReviewResult` document
+    /// Verbatim serialized `ReviewResultV1` document
     /// (version-tagged by its own `schema_version`). This is the
     /// canonical durable result; the PR comment is
     /// presentation derived from it, never the reverse. Old versions

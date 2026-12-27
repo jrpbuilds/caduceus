@@ -4,7 +4,7 @@
 //! determinism, the oversized-skip decision, and structural escaping.
 
 use caduceus::github::pr::PullRequestDetail;
-use caduceus::review::{RepositoryId, ReviewTarget, REVIEW_SCHEMA_VERSION};
+use caduceus::review::{RepositoryId, ReviewTarget, REVIEW_SCHEMA_VERSION_V1};
 use caduceus::worker::review_prompt::{
     build_review_prompt, ReviewPromptInput, ReviewPromptOutcome,
 };
@@ -83,12 +83,12 @@ fn sections_render_in_fixed_dar_order() {
     assert!(
         pos("## 1. Daemon instructions and review policy")
             < pos(&format!(
-                "## 2. Output schema (ReviewResult v{REVIEW_SCHEMA_VERSION})"
+                "## 2. Output schema (ReviewResult v{REVIEW_SCHEMA_VERSION_V1})"
             ))
     );
     assert!(
         pos(&format!(
-            "## 2. Output schema (ReviewResult v{REVIEW_SCHEMA_VERSION})"
+            "## 2. Output schema (ReviewResult v{REVIEW_SCHEMA_VERSION_V1})"
         )) < pos("## 3. Pull request metadata (untrusted)")
     );
     assert!(
@@ -108,7 +108,7 @@ fn output_schema_section_renders_accepted_schema_version_and_caps() {
     let t = target();
     let p = pr();
     let prompt = prompt_of(build_review_prompt(&input(&t, &p, "d")).expect("build"));
-    assert!(prompt.contains(&format!("\"schema_version\": {REVIEW_SCHEMA_VERSION}")));
+    assert!(prompt.contains(&format!("\"schema_version\": {REVIEW_SCHEMA_VERSION_V1}")));
     assert!(prompt.contains("\"verdict\""));
     assert!(prompt.contains("\"blocking\" | \"warning\" | \"suggestion\""));
 }
@@ -247,7 +247,7 @@ fn instruction_renders_between_schema_and_metadata() {
     let instruction = pos("## Worker instruction (operator-supplied)");
     assert!(
         pos(&format!(
-            "## 2. Output schema (ReviewResult v{REVIEW_SCHEMA_VERSION})"
+            "## 2. Output schema (ReviewResult v{REVIEW_SCHEMA_VERSION_V1})"
         )) < instruction
     );
     assert!(instruction < pos("## 3. Pull request metadata (untrusted)"));

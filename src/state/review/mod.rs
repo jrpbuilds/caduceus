@@ -40,8 +40,8 @@ use std::path::PathBuf;
 
 use crate::infra::error::{store_version_guidance, CaduceusError, CaduceusResult};
 use crate::review::{
-    RepositoryId, ReviewResult, MAX_REPO_COMPONENT_BYTES, MAX_RUN_ID_BYTES, MAX_SHA_BYTES,
-    REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V3,
+    RepositoryId, ReviewResultV1, MAX_REPO_COMPONENT_BYTES, MAX_RUN_ID_BYTES, MAX_SHA_BYTES,
+    REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V1,
 };
 
 pub use ci_rejections::{CiRejection, CiRejectionFile, MAX_CI_REJECTIONS_PER_PR};
@@ -188,7 +188,7 @@ pub(crate) fn bounded_string(
 /// caps apply to the identity components only. The blob must be a
 /// JSON object carrying an integer `schema_version` — corruption is
 /// caught at append time by the writer, not the reader.
-/// Current-version rows must parse as a full `ReviewResult`; v3
+/// Current-version rows must parse as a full `ReviewResultV1`; v3
 /// rows must validate (via `parse_review_result_any`); any other
 /// version is accepted as an opaque, read-only blob (old
 /// versions are never back-migrated).
@@ -221,18 +221,20 @@ pub(crate) fn validate_history_row(row: &ReviewHistoryRow) -> CaduceusResult<()>
             path: PathBuf::from(SCOPE),
             message: "result_json must be an object with an integer schema_version".to_string(),
         })?;
-    if schema_version == REVIEW_SCHEMA_VERSION as u64 {
-        let result: ReviewResult =
+    if schema_version == REVIEW_SCHEMA_VERSION_V1 as u64 {
+        let result: ReviewResultV1 =
             serde_json::from_str(&row.result_json).map_err(|err| CaduceusError::StateCorrupt {
                 path: PathBuf::from(SCOPE),
-                message: format!("current-version result_json is not a valid ReviewResult: {err}"),
+                message: format!(
+                    "current-version result_json is not a valid ReviewResultV1: {err}"
+                ),
             })?;
-        crate::review::validate_review_result(&result)?;
-    } else if schema_version == REVIEW_SCHEMA_VERSION_V3 as u64 {
+        crate::review::validate_review_result_v1(&result)?;
+    } else if schema_version == REVIEW_SCHEMA_VERSION as u64 {
         crate::review::parse_review_result_any(&row.result_json).map_err(|e| {
             CaduceusError::StateCorrupt {
                 path: PathBuf::from(SCOPE),
-                message: format!("current-version result_json is not a valid ReviewResultV3: {e}"),
+                message: format!("current-version result_json is not a valid ReviewResult: {e}"),
             }
         })?;
     }

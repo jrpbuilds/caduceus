@@ -27,8 +27,8 @@ use caduceus::daemon::tick::review_discovery::poll_review_step_for_tests;
 use caduceus::daemon::tick::review_rerun::{poll_rerun_step_for_tests, ReviewRerunStats};
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::{
-    ExecutionStatus, RepositoryId, Review, ReviewResult, ReviewTarget, Verdict,
-    REVIEW_SCHEMA_VERSION,
+    ExecutionStatus, RepositoryId, ReviewResultV1, ReviewTarget, ReviewV1, Verdict,
+    REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewPhase, ReviewStore};
 use caduceus::worktree::GitRunner;
@@ -154,11 +154,11 @@ fn init_bare_remote_with_feature(path: &Path) -> (String, String, String) {
 }
 
 fn valid_result_json(status: ExecutionStatus) -> String {
-    serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status,
         review: match status {
-            ExecutionStatus::Success => Some(Review {
+            ExecutionStatus::Success => Some(ReviewV1 {
                 verdict: Verdict::Pass,
                 summary: "ok".to_string(),
                 findings: vec![],

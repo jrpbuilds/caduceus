@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::review::engine::prep::PrepBundle;
-use crate::review::{finding_fingerprint, Category, Evidence, FindingV3, GateStratum, Severity};
+use crate::review::{finding_fingerprint, Category, Evidence, Finding, GateStratum, Severity};
 
 /// Lane-wide finding cap per run (after deterministic sort).
 pub const MAX_STATIC_FINDINGS: usize = 25;
@@ -159,7 +159,7 @@ fn compiled_rules() -> &'static [CompiledRule] {
 /// Outcome of one static-lane pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaticReport {
-    pub findings: Vec<FindingV3>,
+    pub findings: Vec<Finding>,
     /// Files actually entered by the scan loop: files the
     /// line budget never reached are NOT counted here.
     pub files_scanned: usize,
@@ -428,7 +428,7 @@ fn severity_rank(severity: Severity) -> u8 {
 /// pre-compiled constant patterns.
 pub fn run_static(bundle: &PrepBundle) -> StaticReport {
     let rules = compiled_rules();
-    let mut findings: Vec<FindingV3> = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
     let mut hits_dropped = 0usize;
     let mut per_rule_file: HashMap<(usize, &str), usize> = HashMap::new();
     let mut lines_scanned = 0usize;
@@ -520,7 +520,7 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                     None,
                     &snippet,
                 );
-                findings.push(FindingV3 {
+                findings.push(Finding {
                     id,
                     severity,
                     category: rule.def.category,

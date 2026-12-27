@@ -28,16 +28,16 @@ use crate::infra::config::token::AuthResolution;
 use crate::infra::config::{checks_enabled, Config};
 use crate::infra::error::CaduceusError;
 use crate::review::check_outcome::{
-    derive_check_outcome, derive_check_outcome_v1, findings_in_severity_order_v3,
+    derive_check_outcome, derive_check_outcome_v1, findings_in_severity_order,
 };
 use crate::review::finalize::DueCheckPublication;
 use crate::review::finalize::{peek_schema_version, truncate_error};
 use crate::review::sticky_comment::{neutralised, render_spend_block};
 use crate::review::{
-    parse_review_result, parse_review_result_any, transition, CheckConclusion, CheckEffect,
-    CheckEvent, CheckFields, CheckLaneErrorClass, CheckOutcome, ConclusionMap, Finding, FindingV3,
-    RepositoryId, Review, ReviewState, ReviewV3, RunMetaV3, REVIEW_SCHEMA_VERSION,
-    REVIEW_SCHEMA_VERSION_V3,
+    parse_review_result_any, parse_review_result_v1, transition, CheckConclusion, CheckEffect,
+    CheckEvent, CheckFields, CheckLaneErrorClass, CheckOutcome, ConclusionMap, Finding, FindingV1,
+    RepositoryId, Review, ReviewState, ReviewV1, RunMeta, REVIEW_SCHEMA_VERSION,
+    REVIEW_SCHEMA_VERSION_V1,
 };
 use crate::state::review::ReviewStore;
 
@@ -318,10 +318,10 @@ fn finding_block(title: &str, body: &str, location: &str, remediation: &Option<S
 }
 
 /// Render finding blocks for a v3 review in sticky severity order.
-pub fn render_finding_lines_v3(review: &ReviewV3) -> Vec<String> {
-    findings_in_severity_order_v3(&review.findings)
+pub fn render_finding_lines(review: &Review) -> Vec<String> {
+    findings_in_severity_order(&review.findings)
         .into_iter()
-        .map(|f: &FindingV3| {
+        .map(|f: &Finding| {
             finding_block(
                 &f.title,
                 &f.body,
@@ -333,10 +333,10 @@ pub fn render_finding_lines_v3(review: &ReviewV3) -> Vec<String> {
 }
 
 /// Render finding blocks for a v1 review in sticky severity order.
-pub fn render_finding_lines_v1(review: &Review) -> Vec<String> {
-    crate::review::sticky_comment::findings_in_severity_order(review)
+pub fn render_finding_lines_v1(review: &ReviewV1) -> Vec<String> {
+    crate::review::sticky_comment::findings_in_severity_order_v1(review)
         .into_iter()
-        .map(|f: &Finding| {
+        .map(|f: &FindingV1| {
             finding_block(
                 &f.title,
                 &f.body,
@@ -351,7 +351,7 @@ pub fn render_finding_lines_v1(review: &Review) -> Vec<String> {
 /// `show_spend` is on, via the shared sticky extractor, so the
 /// check summary appends it verbatim (exact-byte cap maths in
 /// `build_summary` price the rendered string itself).
-pub fn seed_spend_footer(meta: &RunMetaV3, show_spend: bool) -> Option<String> {
+pub fn seed_spend_footer(meta: &RunMeta, show_spend: bool) -> Option<String> {
     show_spend.then(|| render_spend_block(meta))
 }
 
@@ -2149,7 +2149,7 @@ fn build_seed_from_history(
     };
     if matches!(
         peek_schema_version(&row.result_json),
-        Some(REVIEW_SCHEMA_VERSION) | Some(REVIEW_SCHEMA_VERSION_V3)
+        Some(REVIEW_SCHEMA_VERSION_V1) | Some(REVIEW_SCHEMA_VERSION)
     ) {
         let parsed = parse_review_result_any(&row.result_json)?;
         return Ok(Some(match &parsed.review {
@@ -2160,7 +2160,7 @@ fn build_seed_from_history(
                     &parsed.meta,
                 )),
                 started_at: parsed.meta.started_at,
-                finding_lines: render_finding_lines_v3(review),
+                finding_lines: render_finding_lines(review),
                 spend_footer: seed_spend_footer(
                     &parsed.meta,
                     crate::infra::config::show_spend(cfg),
@@ -2169,7 +2169,7 @@ fn build_seed_from_history(
             None => LaneSeed::execution_error(parsed.meta.started_at),
         }));
     }
-    let parsed = parse_review_result(&row.result_json)?;
+    let parsed = parse_review_result_v1(&row.result_json)?;
     Ok(Some(match &parsed.review {
         Some(review) => LaneSeed {
             derived: Some(derive_check_outcome_v1(review)),

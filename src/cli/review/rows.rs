@@ -5,8 +5,8 @@ use serde::Serialize;
 
 use caduceus::error::CaduceusResult;
 use caduceus::review::{
-    ExecutionStatus, PublicationState, ReviewResult, ReviewResultV3, ReviewState, Verdict,
-    REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V3,
+    ExecutionStatus, PublicationState, ReviewResult, ReviewResultV1, ReviewState, Verdict,
+    REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewQueueEntry, ReviewStore};
 
@@ -114,7 +114,7 @@ pub(super) fn row_for(
 
 /// Execution status is a presentation field, not a stored column: it
 /// is derived from the latest same-generation history row's durable
-/// `ReviewResult.status` once the run completed. Active and
+/// `ReviewResultV1.status` once the run completed. Active and
 /// non-terminal rows (no history row for their generation) carry
 /// `None`. A `failed` verdict run is still `success` here —
 /// `status` describes execution, `verdict` describes the outcome
@@ -144,7 +144,7 @@ fn latest_same_generation_row<'a>(
 
 /// Per-entry verdict: an entry that HAS a completed run
 /// shows that run's verdict — the latest same-generation history
-/// row's `ReviewResult.review.verdict` — never the PR's current
+/// row's `ReviewResultV1.review.verdict` — never the PR's current
 /// verdict, so a superseded FAIL review no longer displays as PASS.
 /// When the row's document cannot be read (old schema version,
 /// malformed document, or an execution failure with no review
@@ -203,8 +203,8 @@ fn parse_result_document(
     };
     let schema_version = value.get("schema_version").and_then(|v| v.as_u64());
     match schema_version {
-        Some(version) if version == REVIEW_SCHEMA_VERSION as u64 => {
-            match serde_json::from_str::<ReviewResult>(json) {
+        Some(version) if version == REVIEW_SCHEMA_VERSION_V1 as u64 => {
+            match serde_json::from_str::<ReviewResultV1>(json) {
                 Ok(result) => {
                     let status = match result.status {
                         ExecutionStatus::Success => Some("success".to_string()),
@@ -227,8 +227,8 @@ fn parse_result_document(
                 ),
             }
         }
-        Some(version) if version == REVIEW_SCHEMA_VERSION_V3 as u64 => {
-            match serde_json::from_str::<ReviewResultV3>(json) {
+        Some(version) if version == REVIEW_SCHEMA_VERSION as u64 => {
+            match serde_json::from_str::<ReviewResult>(json) {
                 Ok(result) => {
                     let status = match result.status {
                         ExecutionStatus::Success => Some("success".to_string()),

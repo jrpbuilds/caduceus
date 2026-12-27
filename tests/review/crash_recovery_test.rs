@@ -31,11 +31,12 @@
 use caduceus::config::{Config, PublicationMode};
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::sticky_comment::{
-    marker_for_generation, render_sticky_comment_v3, RenderInputV3, REVIEW_MARKER,
+    marker_for_generation, render_sticky_comment, RenderInput, REVIEW_MARKER,
 };
 use caduceus::review::{
     finalize_review, parse_review_result_any, ExecutionStatus, FinalizeOutcome, PublicationState,
-    RepositoryId, Review, ReviewResult, ReviewState, ReviewTarget, Verdict, REVIEW_SCHEMA_VERSION,
+    RepositoryId, ReviewResultV1, ReviewState, ReviewTarget, ReviewV1, Verdict,
+    REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{
     review_claim_digest, review_queue_key, ReviewClaimFileBody, ReviewHistoryRow, ReviewPhase,
@@ -71,17 +72,17 @@ fn target(sha: &str) -> ReviewTarget {
     }
 }
 
-fn sample_review() -> Review {
-    Review {
+fn sample_review() -> ReviewV1 {
+    ReviewV1 {
         verdict: Verdict::Pass,
         summary: "looks good".to_string(),
         findings: vec![],
     }
 }
 
-fn result_json(review: Option<Review>) -> String {
-    serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+fn result_json(review: Option<ReviewV1>) -> String {
+    serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: match review {
             Some(_) => ExecutionStatus::Success,
             None => ExecutionStatus::Failure,
@@ -225,7 +226,7 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
     // repo slug, which links the meta-line SHA since Mockup A):
     // the adoption byte-compare depends on identical renders.
     let repo_full = format!("{OWNER}/{REPO}");
-    let rendered = render_sticky_comment_v3(&RenderInputV3 {
+    let rendered = render_sticky_comment(&RenderInput {
         review: &migrated_review,
         meta: Some(&migrated.meta),
         reviewed_head_sha: SHA,

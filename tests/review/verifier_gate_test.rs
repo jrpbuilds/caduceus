@@ -7,9 +7,7 @@ use caduceus::review::gate::{
     GateErrorClass, GateEvidence, GateInput, GateReason, PreGate, VerifierHalf, GATE_DROP_MIN,
     GATE_HIGH_MIN, PRODUCTION_BANDS,
 };
-use caduceus::review::{
-    Category, FindingV3, GateStratum, Severity, Verification, VerifierOutcomeV3,
-};
+use caduceus::review::{Category, Finding, GateStratum, Severity, Verification, VerifierOutcome};
 
 fn outcome(verdict: Verification, confidence: u8, agrees: bool) -> Option<VerifierHalf> {
     Some(VerifierHalf::Outcome {
@@ -728,8 +726,8 @@ fn parameterisation_cells() {
 // §1.6 apply_decision companions (G1, G21, G16 shapes; DV-2 bridge)
 // ---------------------------------------------------------------------------
 
-fn sample_finding(severity: Severity, proposed: Option<Severity>) -> FindingV3 {
-    FindingV3 {
+fn sample_finding(severity: Severity, proposed: Option<Severity>) -> Finding {
+    Finding {
         id: "gate-pin".to_string(),
         severity,
         category: Category::Correctness,
@@ -752,8 +750,8 @@ fn sample_finding(severity: Severity, proposed: Option<Severity>) -> FindingV3 {
     }
 }
 
-fn verifier_outcome(verdict: Verification, confidence: u8, agrees: bool) -> VerifierOutcomeV3 {
-    VerifierOutcomeV3 {
+fn verifier_outcome(verdict: Verification, confidence: u8, agrees: bool) -> VerifierOutcome {
+    VerifierOutcome {
         verdict,
         confidence,
         rationale: "because".to_string(),

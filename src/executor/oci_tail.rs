@@ -61,15 +61,14 @@ pub use crate::review::engine::worker_run::{
     WorkerBudgetsWire, WorkerInputEnvelope, WorkerOutputEnvelope, WorkerVoiceWire,
 };
 use crate::review::{
-    validate_review_result_v3, LaneFailureRecord, ReviewResultV3, TokenUsage,
-    REVIEW_SCHEMA_VERSION_V3,
+    validate_review_result, LaneFailureRecord, ReviewResult, TokenUsage, REVIEW_SCHEMA_VERSION,
 };
 
 /// Output-envelope schema version. The producer (`worker-
 /// run`) stamps the inner result's v3 version onto
 /// the outer envelope; the host tail accepts exactly that
 /// version and rejects anything else as unsupported.
-pub const ENVELOPE_SCHEMA_VERSION: u32 = REVIEW_SCHEMA_VERSION_V3;
+pub const ENVELOPE_SCHEMA_VERSION: u32 = REVIEW_SCHEMA_VERSION;
 
 /// Result-envelope byte cap, enforced before parse
 /// (precedent: the worker-result reader's bounded read).
@@ -268,7 +267,7 @@ pub struct EnvelopeExpectation<'a> {
 /// capture has passed coherence checks and host re-scrub.
 #[derive(Clone, Debug)]
 pub struct ValidatedEnvelope {
-    pub result: ReviewResultV3,
+    pub result: ReviewResult,
     pub capture: CaptureRecord,
 }
 
@@ -544,13 +543,13 @@ pub fn parse_worker_output_envelope_file(
     // producer is this same binary), then the shipped v3
     // validator — presence, verdict consistency, caps,
     // path/line semantics, usage arithmetic.
-    if envelope.result.schema_version != REVIEW_SCHEMA_VERSION_V3 {
+    if envelope.result.schema_version != REVIEW_SCHEMA_VERSION {
         return Err(CaduceusError::ReviewSchemaVersion {
             found: envelope.result.schema_version,
-            supported: REVIEW_SCHEMA_VERSION_V3,
+            supported: REVIEW_SCHEMA_VERSION,
         });
     }
-    validate_review_result_v3(&envelope.result).map_err(|err| {
+    validate_review_result(&envelope.result).map_err(|err| {
         envelope_worker_error(
             "validate",
             format!("{}: inner result: {err}", path.display()),
@@ -602,7 +601,7 @@ fn scrub_capture_host_side(capture: &mut CaptureRecord, secret: Option<&str>) {
 /// remediation carry no producer value-scrub in-process
 /// either (LLM prose behind the publish-path pattern
 /// redactor), so they are not value-scrubbed here either.
-fn scrub_result_host_side(result: &mut ReviewResultV3, secret: Option<&str>) {
+fn scrub_result_host_side(result: &mut ReviewResult, secret: Option<&str>) {
     if let Some(review) = result.review.as_mut() {
         review.summary = scrub_blob_field_capped(&review.summary, secret, usize::MAX);
         for finding in review.findings.iter_mut() {
@@ -909,7 +908,7 @@ fn sha256_digest_shape(value: &str) -> bool {
 /// finding accounting, usage alignment, pooled-spend
 /// attribution, and per-row bounds.
 pub fn validate_capture_coherence(
-    result: &ReviewResultV3,
+    result: &ReviewResult,
     capture: &CaptureRecord,
 ) -> CaduceusResult<()> {
     let meta = &result.meta;

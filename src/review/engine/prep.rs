@@ -10,9 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::static_analysis::is_test_path;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::mirror::{BareMirror, DiffListingDegradation, DiffName, MAX_DIFF_NAMES_BYTES};
-use crate::review::{
-    find_ascii_case_insensitive, Category, ReviewResultV3, ReviewTarget, Severity,
-};
+use crate::review::{find_ascii_case_insensitive, Category, ReviewResult, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
 /// Per-file diff ceiling; a larger diff is skipped whole.
@@ -695,10 +693,10 @@ async fn build_prep_inner(
     Ok((bundle, timings))
 }
 
-/// Project a prior `ReviewResultV3` into prompt-context findings,
+/// Project a prior `ReviewResult` into prompt-context findings,
 /// capped, with titles truncated and extended-redacted at
 /// projection (migrated titles may predate the current redaction set).
-pub fn prior_findings_from(result: &ReviewResultV3) -> Vec<PriorFinding> {
+pub fn prior_findings_from(result: &ReviewResult) -> Vec<PriorFinding> {
     let Some(review) = &result.review else {
         return Vec::new();
     };

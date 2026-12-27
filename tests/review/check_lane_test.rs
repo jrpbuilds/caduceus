@@ -12,15 +12,15 @@ use caduceus::config::{BudgetPreset, Config, ExpertLimits, PublicationMode, Revi
 use caduceus::github::check_run::CHECK_RUN_NAME;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::check_lane::{
-    render_finding_lines_v3, resolve_lane_context, run_due_check_lane_pass,
+    render_finding_lines, resolve_lane_context, run_due_check_lane_pass,
     run_lane_pass_after_sticky, run_startup_check_sweep, LaneContext, LaneSeed,
 };
-use caduceus::review::sticky_comment::{render_sticky_comment_v3, RenderInputV3};
+use caduceus::review::sticky_comment::{render_sticky_comment, RenderInput};
 use caduceus::review::{
     Category, CheckConclusion, CheckFields, CheckOutcome, CheckState, ConclusionMap,
-    DueFinalization, Evidence, ExecutionStatus, FinalizeOutcome, FindingV3, PublicationState,
-    RepositoryId, Review, ReviewResult, ReviewResultV3, ReviewState, ReviewV3, RunMetaV3, Severity,
-    TokenUsage, Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V3,
+    DueFinalization, Evidence, ExecutionStatus, FinalizeOutcome, Finding, PublicationState,
+    RepositoryId, Review, ReviewResult, ReviewResultV1, ReviewState, ReviewV1, RunMeta, Severity,
+    TokenUsage, Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -60,8 +60,8 @@ fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 9, 7, 13, 0, 0).unwrap()
 }
 
-fn meta_started(started_at: Option<DateTime<Utc>>) -> RunMetaV3 {
-    RunMetaV3 {
+fn meta_started(started_at: Option<DateTime<Utc>>) -> RunMeta {
+    RunMeta {
         engine_version: "caduceus-engine-1".to_string(),
         finder_model: Some("test-model".to_string()),
         verifier_model: None,
@@ -110,12 +110,12 @@ fn meta_started(started_at: Option<DateTime<Utc>>) -> RunMetaV3 {
     }
 }
 
-fn meta() -> RunMetaV3 {
+fn meta() -> RunMeta {
     meta_started(Some(now() - Duration::seconds(60)))
 }
 
-fn finding(severity: Severity, title: &str, body: &str) -> FindingV3 {
-    FindingV3 {
+fn finding(severity: Severity, title: &str, body: &str) -> Finding {
+    Finding {
         id: "f_0123456789abcdef0123456789abcdef".to_string(),
         severity,
         category: Category::Security,
@@ -143,27 +143,27 @@ fn finding(severity: Severity, title: &str, body: &str) -> FindingV3 {
     }
 }
 
-fn review_v3(findings: Vec<FindingV3>) -> ReviewV3 {
+fn review_v3(findings: Vec<Finding>) -> Review {
     let verdict = if findings.iter().any(|f| f.severity == Severity::Blocking) {
         Verdict::Fail
     } else {
         Verdict::Pass
     };
-    ReviewV3 {
+    Review {
         verdict,
         summary: "summary\n\n**Coverage:** 3 of 3 files examined (3 paths read) · **Lane stops:** none · **Verdict scope:** clean over the examined set".to_string(),
         findings,
     }
 }
 
-fn blob_v3(review: Option<ReviewV3>, meta: RunMetaV3) -> String {
+fn blob_v3(review: Option<Review>, meta: RunMeta) -> String {
     let status = if review.is_some() {
         ExecutionStatus::Success
     } else {
         ExecutionStatus::Failure
     };
-    serde_json::to_string(&ReviewResultV3 {
-        schema_version: REVIEW_SCHEMA_VERSION_V3,
+    serde_json::to_string(&ReviewResult {
+        schema_version: REVIEW_SCHEMA_VERSION,
         status,
         review,
         meta,
@@ -506,7 +506,7 @@ async fn w_a1_happy_path_sticky_then_check_order() {
     let parsed = caduceus::review::parse_review_result_any(&blob).expect("blob parses");
     let review = parsed.review.as_ref().expect("review present");
     let repo_full = format!("{OWNER}/{REPO}");
-    let expected_body = render_sticky_comment_v3(&RenderInputV3 {
+    let expected_body = render_sticky_comment(&RenderInput {
         review,
         meta: Some(&parsed.meta),
         reviewed_head_sha: SHA,
@@ -2497,7 +2497,7 @@ async fn w_e43_multibyte_summary_respects_byte_cap_and_reserve() {
     // Each finding body stays under the 16,384-byte blob limit;
     // ten multibyte bodies overflow the check summary cap.
     let huge_body = format!("{} {}", "é".repeat(4_000), "🔴".repeat(2_000));
-    let findings: Vec<FindingV3> = (0..10)
+    let findings: Vec<Finding> = (0..10)
         .map(|i| finding(Severity::Warning, &format!("huge {i}"), &huge_body))
         .collect();
     let blob = blob_v3(Some(review_v3(findings)), meta());
@@ -2614,7 +2614,7 @@ fn lane_stage_usage(prompt: u64, completion: u64, total: u64, cache_read: u64) -
     }
 }
 
-fn full_meta() -> RunMetaV3 {
+fn full_meta() -> RunMeta {
     let mut m = meta();
     m.verifier_model = Some("verifier-model/2".to_string());
     m.synth_model = Some("synth-model:3".to_string());
@@ -2635,11 +2635,11 @@ fn full_meta() -> RunMetaV3 {
     m
 }
 
-fn spend_block(meta: &RunMetaV3) -> String {
+fn spend_block(meta: &RunMeta) -> String {
     caduceus::review::render_spend_block(meta)
 }
 
-fn one_warning_review(body: &str) -> ReviewV3 {
+fn one_warning_review(body: &str) -> Review {
     review_v3(vec![finding(Severity::Warning, "sized finding", body)])
 }
 
@@ -2706,7 +2706,7 @@ fn patch_summary(gh: &MockGitHub, run_id: u64) -> (String, String) {
 /// Five-finding review whose bodies split `body` across
 /// findings under the 16,384-byte per-finding blob limit the v3
 /// validator enforces (a single finding cannot reach the cap).
-fn sized_review(body: &str) -> ReviewV3 {
+fn sized_review(body: &str) -> Review {
     let mut chunks: Vec<String> = vec![String::new(); 5];
     let mut slot = 0;
     for ch in body.chars() {
@@ -2727,10 +2727,8 @@ fn sized_review(body: &str) -> ReviewV3 {
 /// Total finding-body byte count that makes the five-finding
 /// summary exactly `SUMMARY_CAP` bytes (blocks are linear in
 /// body length for plain padding text).
-fn sized_body_len_needed(meta: &RunMetaV3, title: &str) -> usize {
-    let base = render_finding_lines_v3(&sized_review(""))
-        .join("\n\n")
-        .len();
+fn sized_body_len_needed(meta: &RunMeta, title: &str) -> usize {
+    let base = render_finding_lines(&sized_review("")).join("\n\n").len();
     SUMMARY_CAP - title.len() - 2 - 2 - spend_block(meta).len() - base
 }
 
@@ -2738,7 +2736,7 @@ fn sized_body_len_needed(meta: &RunMetaV3, title: &str) -> usize {
 async fn w_f_b1_happy_path_summary_carries_spend_footer() {
     let meta = full_meta();
     let review = one_warning_review("broken thing");
-    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let joined = render_finding_lines(&review).join("\n\n");
     let blob = blob_v3(Some(review), meta.clone());
     let blob_keep = blob.clone();
     let (gh, store, _dir, outcome) = finalize_happy("fb1", blob, true, Some("neutral")).await;
@@ -2750,7 +2748,7 @@ async fn w_f_b1_happy_path_summary_carries_spend_footer() {
     let parsed = caduceus::review::parse_review_result_any(&blob_keep).expect("blob parses");
     let parsed_review = parsed.review.as_ref().expect("review present");
     let repo_full = format!("{OWNER}/{REPO}");
-    let expected_sticky = render_sticky_comment_v3(&RenderInputV3 {
+    let expected_sticky = render_sticky_comment(&RenderInput {
         review: parsed_review,
         meta: Some(&parsed.meta),
         reviewed_head_sha: SHA,
@@ -2785,7 +2783,7 @@ async fn w_f_b1_happy_path_summary_carries_spend_footer() {
 async fn w_f_b2_spend_off_summary_matches_day_one() {
     let meta = full_meta();
     let review = one_warning_review("broken thing");
-    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let joined = render_finding_lines(&review).join("\n\n");
     let blob = blob_v3(Some(review), meta);
     let (gh, _store, _dir, outcome) = finalize_happy("fb2", blob, false, Some("neutral")).await;
     assert_eq!(outcome, FinalizeOutcome::Published);
@@ -2820,10 +2818,10 @@ async fn w_f_b3_execution_error_and_v1_blob_footers() {
     // Canonical v1 blobs migrate in memory at finalize (peek routes
     // schema 1 to the v3 arm), so the migrated meta seeds the same
     // footer the sticky renders — parity, with every leg absent.
-    let v1_blob = serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    let v1_blob = serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Success,
-        review: Some(Review {
+        review: Some(ReviewV1 {
             verdict: Verdict::Pass,
             summary: "looks good".to_string(),
             findings: vec![],
@@ -2949,7 +2947,7 @@ async fn w_f_c1_exact_fit_boundary() {
     let footer = spend_block(&meta);
     let pad = sized_body_len_needed(&meta, SIZED_TITLE);
     let review = sized_review(&"x".repeat(pad));
-    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let joined = render_finding_lines(&review).join("\n\n");
     let blob = blob_v3(Some(review), meta);
     let (gh, _store, _dir, _outcome) = finalize_happy("fc1", blob, true, Some("neutral")).await;
     let (title, summary) = patch_summary(&gh, 7);
@@ -2969,7 +2967,7 @@ async fn w_f_c2_one_byte_over_truncates_findings_only() {
     let pad = sized_body_len_needed(&meta, SIZED_TITLE);
     let body = "x".repeat(pad + 1);
     let review = sized_review(&body);
-    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let joined = render_finding_lines(&review).join("\n\n");
     let blob = blob_v3(Some(review), meta);
     let (gh, _store, _dir, _outcome) = finalize_happy("fc2", blob, true, Some("neutral")).await;
     let (title, summary) = patch_summary(&gh, 7);
@@ -3004,7 +3002,7 @@ async fn w_f_c3_multibyte_units_at_boundary() {
     assert_eq!(body_r.len(), needed);
     let body_over = format!("{body_r}x");
     let review = sized_review(&body_over);
-    let joined = render_finding_lines_v3(&review).join("\n\n");
+    let joined = render_finding_lines(&review).join("\n\n");
     let blob = blob_v3(Some(review), meta);
     let (gh, _store, _dir, _outcome) = finalize_happy("fc3b", blob, true, Some("neutral")).await;
     let (title, summary) = patch_summary(&gh, 7);
@@ -3068,7 +3066,7 @@ async fn w_f_c4_findings_wholly_displaced_by_footer() {
     let seed = LaneSeed {
         derived: Some((CheckOutcome::PassWarnings { findings: 1 }, false)),
         started_at: None,
-        finding_lines: render_finding_lines_v3(&one_warning_review("small body")),
+        finding_lines: render_finding_lines(&one_warning_review("small body")),
         spend_footer: Some(footer.clone()),
     };
     let ctx = LaneContext::enabled_for_tests();
@@ -3119,7 +3117,7 @@ async fn w_f_c6_pathological_footer_dropped_whole() {
     synthetic.finder_model = Some("x".repeat(70_000));
     let footer = spend_block(&synthetic);
     let huge_body = format!("{} {}", "é".repeat(4_000), "🔴".repeat(2_000));
-    let findings: Vec<FindingV3> = (0..10)
+    let findings: Vec<Finding> = (0..10)
         .map(|i| finding(Severity::Warning, &format!("huge {i}"), &huge_body))
         .collect();
     let gh = MockGitHub::start().await;
@@ -3143,7 +3141,7 @@ async fn w_f_c6_pathological_footer_dropped_whole() {
     let seed = LaneSeed {
         derived: Some((CheckOutcome::PassWarnings { findings: 10 }, false)),
         started_at: None,
-        finding_lines: render_finding_lines_v3(&review_v3(findings)),
+        finding_lines: render_finding_lines(&review_v3(findings)),
         spend_footer: Some(footer),
     };
     let ctx = LaneContext::enabled_for_tests();

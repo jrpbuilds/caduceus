@@ -13,9 +13,7 @@ use caduceus::review::engine::dedupe::MAX_FINDINGS_PER_RUN;
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
-use caduceus::review::{
-    validate_review_result_v3, RepositoryId, ReviewTarget, Severity, TokenUsage,
-};
+use caduceus::review::{validate_review_result, RepositoryId, ReviewTarget, Severity, TokenUsage};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -256,7 +254,7 @@ async fn finding_case_resolves_evidence_and_validates() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 1);
     let f = &review.findings[0];
@@ -856,7 +854,7 @@ async fn tier_a01_undefined_key_finding_shape() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
     let f = &review.findings[0];
@@ -1280,7 +1278,7 @@ async fn malformed_twice_isolates_and_publishes_after_two_requests() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("decode-failed lane isolates; Ok lanes publish");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert!(review.findings.is_empty(), "no candidate survives");
     assert_eq!(result.meta.lane_failures.len(), 1, "one wire failure");
@@ -1421,7 +1419,7 @@ async fn oversized_symbol_and_repro_detail_truncate_not_poison() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run must not be poisoned by oversized fields");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1);
     let f = &review.findings[0];
@@ -1464,7 +1462,7 @@ async fn empty_body_candidate_drops_sibling_survives() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
     assert_eq!(review.findings[0].title, "good finding");
@@ -1708,7 +1706,7 @@ async fn many_candidates_are_bounded_before_resolution() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(
         review.findings.len(),
@@ -1979,7 +1977,7 @@ async fn wide_span_citation_is_clamped_and_bounded() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
     let ev = &review.findings[0].evidence[0];
@@ -2259,7 +2257,7 @@ async fn blank_line_citation_drops_candidate_not_document() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1, "findings: {:?}", review.findings);
     assert_eq!(review.findings[0].title, "cites helper");
@@ -2500,7 +2498,7 @@ async fn root_unknown_field_isolates_after_repair() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("root-fault lane isolates after its repair retry");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert!(review.findings.is_empty(), "no lane produced findings");
     assert_eq!(result.meta.lane_failures.len(), 1, "one wire failure");
@@ -2603,7 +2601,7 @@ async fn findings_not_array_root_isolates_after_repair() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("non-array lane isolates after its repair retry");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert!(review.findings.is_empty(), "no lane produced findings");
     assert_eq!(result.meta.lane_failures.len(), 1, "one wire failure");
@@ -2668,7 +2666,7 @@ async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("syntax-fault doc recovers the valid sibling");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -2726,7 +2724,7 @@ async fn recovery_scanner_ignores_delimiters_inside_strings() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("string-delimiter doc recovers the valid sibling");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -2771,7 +2769,7 @@ async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("truncated doc recovers the valid sibling");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),

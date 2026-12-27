@@ -6,7 +6,7 @@
 //! budget semantics are review-specific:
 //!
 //! 1. Daemon instructions & review policy (trusted)
-//! 2. Output schema — rendered from [`REVIEW_SCHEMA_VERSION`] and the
+//! 2. Output schema — rendered from [`REVIEW_SCHEMA_VERSION_V1`] and the
 //!    field caps in `src/review/mod.rs` (trusted)
 //! 3. Pull request metadata (UNTRUSTED)
 //! 4. Review diff over merge base (UNTRUSTED)
@@ -55,7 +55,7 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::{
     RepositoryId, ReviewTarget, MAX_FINDINGS, MAX_FINDING_BODY_BYTES, MAX_FINDING_PATH_BYTES,
     MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES, MAX_REVIEW_SUMMARY_BYTES,
-    REVIEW_SCHEMA_VERSION,
+    REVIEW_SCHEMA_VERSION_V1,
 };
 use crate::worker::prompt::{sanitise_fences, MAX_PROMPT_BYTES};
 
@@ -283,12 +283,12 @@ fn push_policy(out: &mut String) {
 fn push_output_schema(out: &mut String) {
     let _ = writeln!(
         out,
-        "## 2. Output schema (ReviewResult v{REVIEW_SCHEMA_VERSION})\n\n\
+        "## 2. Output schema (ReviewResult v{REVIEW_SCHEMA_VERSION_V1})\n\n\
          Write the result document as JSON to the path in\n\
          `CADUCEUS_RESULT_PATH`, with exactly this shape:\n\n\
          ```json\n\
          {{\n\
-         \x20  \"schema_version\": {REVIEW_SCHEMA_VERSION},\n\
+         \x20  \"schema_version\": {REVIEW_SCHEMA_VERSION_V1},\n\
          \x20  \"status\": \"success\" | \"failure\",\n\
          \x20  \"review\": {{\n\
          \x20    \"verdict\": \"pass\" | \"fail\",\n\

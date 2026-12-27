@@ -3,8 +3,8 @@
 //! rendering, and token figures.
 
 use crate::review::{
-    category_wire_name, find_ascii_case_insensitive, Finding, FindingV3, Review, ReviewV3,
-    RunMetaV3, Severity,
+    category_wire_name, find_ascii_case_insensitive, Finding, FindingV1, Review, ReviewV1, RunMeta,
+    Severity,
 };
 
 use super::marker::REVIEW_MARKER_PREFIX;
@@ -55,7 +55,7 @@ fn truncate_title(title: &str, max_chars: usize) -> String {
 
 /// Wall-clock span for the footer provenance line (`4m 12s`);
 /// `None` when either stamp is absent or the span is negative.
-pub(super) fn format_duration(meta: &RunMetaV3) -> Option<String> {
+pub(super) fn format_duration(meta: &RunMeta) -> Option<String> {
     let started = meta.started_at?;
     let finished = meta.finished_at?;
     let secs = u64::try_from((finished - started).num_seconds()).ok()?;
@@ -189,7 +189,7 @@ fn blob_url(repo: &str, sha: &str, path: &str, start: Option<u32>, end: Option<u
 
 /// Blob URL for a finding's own location, built from the
 /// redacted path; `None` when the finding cites no path.
-fn finding_blob_url(finding: &FindingV3, repo: &str, sha: &str) -> Option<String> {
+fn finding_blob_url(finding: &Finding, repo: &str, sha: &str) -> Option<String> {
     let path = finding.path.as_deref()?;
     let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(path);
     Some(blob_url(
@@ -203,7 +203,7 @@ fn finding_blob_url(finding: &FindingV3, repo: &str, sha: &str) -> Option<String
 
 /// Line-range suffix shared by the location displays
 /// (`:12`, `:12-15`, or empty).
-fn location_line_suffix(finding: &FindingV3) -> String {
+fn location_line_suffix(finding: &Finding) -> String {
     match (finding.line, finding.line_end) {
         (Some(line), Some(end)) if end > line => format!(":{line}-{end}"),
         (Some(line), _) => format!(":{line}"),
@@ -211,7 +211,7 @@ fn location_line_suffix(finding: &FindingV3) -> String {
     }
 }
 
-fn finding_location(finding: &FindingV3) -> String {
+fn finding_location(finding: &Finding) -> String {
     // Display shares the redacted path with the blob URL
     // (`finding_blob_url`), so link text and target cannot diverge
     // and credential-shaped path text never renders raw.
@@ -229,7 +229,7 @@ fn finding_location(finding: &FindingV3) -> String {
 /// full path sets the cell's min-content width and crushes the
 /// Issue column under email fixed layout; it stays in the
 /// expander (and the href) where width is plentiful.
-fn finding_location_table(finding: &FindingV3) -> String {
+fn finding_location_table(finding: &Finding) -> String {
     let path = finding
         .path
         .as_deref()
@@ -293,7 +293,7 @@ fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
 /// One finding's table row (rendered contiguously with all
 /// other rows — an interleaved `<details>` block would
 /// terminate the GFM table after row 1, spec M11).
-pub(super) fn render_finding_row_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> String {
+pub(super) fn render_finding_row(finding: &Finding, link: Option<(&str, &str)>) -> String {
     let location = break_long_tokens(&escape_table_cell(&finding_location_table(finding)));
     let location_cell = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
         Some(url) => format!(
@@ -323,7 +323,7 @@ pub(super) fn render_finding_row_v3(finding: &FindingV3, link: Option<(&str, &st
 /// One finding's details block, emitted after the full table.
 /// Row+block are budgeted as one unit (see renderer): a
 /// finding appears in both or neither.
-pub(super) fn render_finding_details_v3(finding: &FindingV3, link: Option<(&str, &str)>) -> String {
+pub(super) fn render_finding_details(finding: &Finding, link: Option<(&str, &str)>) -> String {
     let location = escape_table_cell(&finding_location(finding));
     let location_html = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
         Some(url) => format!("<a href=\"{url}\">{location}</a>"),
@@ -413,8 +413,8 @@ pub(super) fn render_finding_details_v3(finding: &FindingV3, link: Option<(&str,
 /// persisted `findings` order, which is load-bearing for byte-identical
 /// re-publication — the check-lane seed renders v1 findings through
 /// this order).
-pub(crate) fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {
-    let mut ordered: Vec<&Finding> = review.findings.iter().collect();
+pub(crate) fn findings_in_severity_order_v1(review: &ReviewV1) -> Vec<&FindingV1> {
+    let mut ordered: Vec<&FindingV1> = review.findings.iter().collect();
     ordered.sort_by_key(|finding| match finding.severity {
         Severity::Blocking => 0u8,
         Severity::Warning => 1,
@@ -423,8 +423,8 @@ pub(crate) fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {
     ordered
 }
 
-pub(super) fn findings_in_severity_order_v3(review: &ReviewV3) -> Vec<&FindingV3> {
-    let mut ordered: Vec<&FindingV3> = review.findings.iter().collect();
+pub(super) fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {
+    let mut ordered: Vec<&Finding> = review.findings.iter().collect();
     ordered.sort_by_key(|finding| match finding.severity {
         Severity::Blocking => 0u8,
         Severity::Warning => 1,
@@ -478,7 +478,7 @@ pub(super) fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> Str
 /// keep the legacy bare rendering — native v3 writers always
 /// stamp real counts, so `total == 0` with usage present only
 /// arises from migration.
-pub(super) fn token_summary(meta: &RunMetaV3) -> String {
+pub(super) fn token_summary(meta: &RunMeta) -> String {
     let Some(usage) = &meta.usage else {
         return "—".to_string();
     };

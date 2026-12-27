@@ -21,8 +21,7 @@ use caduceus::review::engine::synth::lane_failure_records;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{
-    validate_review_result_v3, Category, GateStratum, RepositoryId, ReviewTarget, Severity,
-    TokenUsage,
+    validate_review_result, Category, GateStratum, RepositoryId, ReviewTarget, Severity, TokenUsage,
 };
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
@@ -572,7 +571,7 @@ async fn off_lane_drop_counted_and_sibling_publishes() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 1, "only the homed sibling publishes");
     assert_eq!(
@@ -696,7 +695,7 @@ async fn lane_partition_exhaustive_eight_categories() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 8, "every homed candidate publishes");
     assert_eq!(
@@ -800,7 +799,7 @@ async fn off_lane_vs_homed_tests_cap_ordering() {
         let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
             .await
             .expect("engine run");
-        validate_review_result_v3(&result).expect("valid v3");
+        validate_review_result(&result).expect("valid v3");
         let review = result.review.expect("review present");
         assert_eq!(review.findings.len(), 1, "homed tests candidate persists");
         assert_eq!(
@@ -878,7 +877,7 @@ async fn cap_case(use_tools: bool) -> (usize, usize, String) {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     let correctness_count = review
         .findings
@@ -923,7 +922,7 @@ async fn per_lane_keep_cap_25_tool_loop() {
 /// P5/P6 shared shape: one homed finding per lane behind a
 /// yielding fake, so all three lane futures are in flight at
 /// once. Returns the result and the observed finder peak.
-async fn peak_scenario() -> (caduceus::review::ReviewResultV3, usize) {
+async fn peak_scenario() -> (caduceus::review::ReviewResult, usize) {
     let root = tempdir("lanes-peak");
     let h = harness(&root, 40).await;
     let prep = prep_for(&h).await;
@@ -1029,7 +1028,7 @@ async fn expired_deadline_at_entry_publishes_honest_partial() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("expired entry publishes the honest partial");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert!(
         review.findings.is_empty(),
@@ -1200,7 +1199,7 @@ async fn lane_transport_failure_isolates_and_others_publish() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("one failed lane isolates; the run publishes");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -1328,7 +1327,7 @@ async fn failed_lane_usage_carries_into_meta_totals() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("failed lane isolates with usage carried out");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -1428,7 +1427,7 @@ async fn panicking_lane_isolates_without_payload_leak() {
         started.elapsed() < Duration::from_secs(8),
         "panic isolation completes well under any deadline wait"
     );
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     assert!(
         result
             .meta
@@ -1562,7 +1561,7 @@ async fn infra_failed_lane_salvage_publishes_provisional() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -1682,7 +1681,7 @@ async fn panicking_lane_after_emission_carries_no_salvage() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let rendered = format!("{result:?}");
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 2, "only live-lane findings publish");
@@ -1762,7 +1761,7 @@ async fn prose_tool_round_harvests_no_salvage() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 2, "prose harvest adds no findings");
     assert!(
@@ -1844,7 +1843,7 @@ async fn salvage_over_cap_records_drop_accounting() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let over_cap_rows = capture
         .finder_drops
         .iter()
@@ -1921,7 +1920,7 @@ async fn salvage_suspect_decode_failures_ride_failure() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     assert_eq!(
         capture.suspect_decode_failures, 1,
         "salvaged suspect decode failure counted once"
@@ -1990,7 +1989,7 @@ async fn scrambled_completion_keeps_lane_pairing() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("slow failed lane isolates; the run publishes");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -2069,7 +2068,7 @@ async fn zero_ok_lanes_publish_honest_partial() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("zero Ok lanes publish the honest partial");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert!(
         review.findings.is_empty(),
@@ -2199,7 +2198,7 @@ async fn degraded_ok_lanes_count_as_ran() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("degraded-Ok lanes publish their findings");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -2400,7 +2399,7 @@ async fn p11_all_failed_static_empty_publishes_partial() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("all-failed static-empty publishes the honest partial");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert!(
         review.findings.is_empty(),
@@ -2494,7 +2493,7 @@ async fn p12_all_failed_static_tier_a_publishes_static_only() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("static-only publish");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 1, "only the static row publishes");
     assert_eq!(
@@ -2604,7 +2603,7 @@ async fn p12_twin_all_skipped_static_tier_a_publishes_static_only() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("skipped plus static publishes static-only");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(review.findings.len(), 1, "only the static row publishes");
     assert_eq!(
@@ -2728,7 +2727,7 @@ async fn mixed_run_golden_first_ok_model_and_usage() {
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
         .await
         .expect("mixed run publishes");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -2828,7 +2827,7 @@ async fn all_ceiling_lanes_dedupe_identical_notes() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("all-ceiling run publishes");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     assert!(
         result.meta.lane_failures.is_empty(),
         "ceiling lanes are Ok, never wire failures"
@@ -2881,7 +2880,7 @@ async fn mixed_ceiling_note_rides_aggregate_tail() {
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("mixed ceiling run publishes");
-    validate_review_result_v3(&result).expect("valid v3");
+    validate_review_result(&result).expect("valid v3");
     assert_eq!(
         result.meta.degraded_reason.as_deref(),
         Some(
@@ -3446,7 +3445,7 @@ async fn p18_run(
     tag: &str,
     order: [&'static str; 3],
 ) -> (
-    caduceus::review::ReviewResultV3,
+    caduceus::review::ReviewResult,
     caduceus::review::engine::capture::CaptureRecord,
     Vec<&'static str>,
     usize,
@@ -3539,7 +3538,7 @@ async fn gate_stamp_passthrough_not_reset_by_lanes() {
             order.as_slice(),
             "completion order is the injected order"
         );
-        validate_review_result_v3(&result).expect("valid v3");
+        validate_review_result(&result).expect("valid v3");
         let review = result.review.expect("review present");
         let mut titles: Vec<&str> = review.findings.iter().map(|f| f.title.as_str()).collect();
         titles.sort_unstable();

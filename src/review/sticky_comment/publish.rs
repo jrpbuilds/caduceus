@@ -15,7 +15,7 @@ use super::marker::{
     notify_marker_for_generation, resolve_adoption_identity, AdoptionIdentity, MarkerTarget,
     MarkerUserWire,
 };
-use super::render_v3::{render_sticky_comment_v3, RenderInputV3};
+use super::render::{render_sticky_comment, RenderInput};
 
 /// Why a publication did or did not touch GitHub. Drives the
 /// finalizer's FSM transitions and event emission.
@@ -33,7 +33,7 @@ pub enum StickyOutcome {
     /// search → adopt-or-create-new. Carries the NEW comment
     /// id; the finalizer persists it, replacing the stale id. A crash
     /// between create and id-persist self-heals because the next
-    /// `publish_v3` run finds the marker via
+    /// `publish` run finds the marker via
     /// [`super::marker::find_sticky_comment_by_marker`] (AC3).
     CommentGoneRecreated { new_comment_id: u64 },
     /// Gone-state B: PR lookup 404. Quiet skip; NEVER recreate (AC4).
@@ -46,12 +46,12 @@ pub enum StickyOutcome {
     PrMerged,
     /// Reserved for the finalizer: the merge was detected after
     /// the stale-generation guard suppressed the publication.
-    /// `publish_v3` returns [`StickyOutcome::PrMerged`] for the live
+    /// `publish` returns [`StickyOutcome::PrMerged`] for the live
     /// cancel-on-merge path instead.
     PrMergedSuppressed,
     /// Reserved for the finalizer: the completing run's generation
     /// is older than the current `ReviewState.review_generation`.
-    /// `publish_v3` does not own the suppression decision; it only
+    /// `publish` does not own the suppression decision; it only
     /// surfaces the state the finalizer needs.
     SuppressedStaleGeneration,
 }
@@ -113,17 +113,17 @@ async fn fetch_comment_body(
 /// with gone-state A recovery via marker search and crash-heal
 /// adoption of an unpersisted create.
 #[allow(clippy::too_many_arguments)] // plan surface: fixed 8-arg contract
-pub async fn publish_v3(
+pub async fn publish(
     client: &Client,
     cfg: &Config,
     owner: &str,
     repo: &str,
     pr_number: u64,
     state: &ReviewState,
-    input: &RenderInputV3<'_>,
+    input: &RenderInput<'_>,
     pr_state: MergeStatus,
 ) -> CaduceusResult<StickyOutcome> {
-    let body = render_sticky_comment_v3(input);
+    let body = render_sticky_comment(input);
     publish_body(
         client,
         cfg,

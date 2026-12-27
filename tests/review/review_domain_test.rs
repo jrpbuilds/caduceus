@@ -11,12 +11,12 @@
 //! - AC6 — caps declared and enforced at parse time.
 
 use caduceus::review::{
-    parse_review_result, validate_review_state, validate_review_target, ExecutionStatus, Finding,
-    PublicationState, RepositoryId, Review, ReviewResult, ReviewState, ReviewTarget, Severity,
-    Verdict, MAX_FINDINGS, MAX_FINDING_BODY_BYTES, MAX_FINDING_PATH_BYTES,
+    parse_review_result_v1, validate_review_state, validate_review_target, ExecutionStatus,
+    FindingV1, PublicationState, RepositoryId, ReviewResultV1, ReviewState, ReviewTarget, ReviewV1,
+    Severity, Verdict, MAX_FINDINGS, MAX_FINDING_BODY_BYTES, MAX_FINDING_PATH_BYTES,
     MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES, MAX_PUBLISH_ERROR_BYTES, MAX_REF_BYTES,
     MAX_REPO_COMPONENT_BYTES, MAX_REVIEW_SUMMARY_BYTES, MAX_RUN_ID_BYTES, MAX_SHA_BYTES,
-    REVIEW_SCHEMA_VERSION,
+    REVIEW_SCHEMA_VERSION_V1,
 };
 use serde_json::json;
 
@@ -42,8 +42,8 @@ fn sample_target() -> ReviewTarget {
     }
 }
 
-fn finding(severity: Severity, title: &str) -> Finding {
-    Finding {
+fn finding(severity: Severity, title: &str) -> FindingV1 {
+    FindingV1 {
         severity,
         title: title.to_string(),
         body: "body".to_string(),
@@ -53,11 +53,11 @@ fn finding(severity: Severity, title: &str) -> Finding {
     }
 }
 
-fn result_with_findings(findings: Vec<Finding>) -> ReviewResult {
-    ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+fn result_with_findings(findings: Vec<FindingV1>) -> ReviewResultV1 {
+    ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Success,
-        review: Some(Review {
+        review: Some(ReviewV1 {
             verdict: Verdict::Pass,
             summary: "ok".to_string(),
             findings,
@@ -130,7 +130,7 @@ fn review_target_rejects_unknown_fields() {
 
 #[test]
 fn review_result_round_trip_pins_wire_shape() {
-    let result = ReviewResult {
+    let result = ReviewResultV1 {
         schema_version: 1,
         status: ExecutionStatus::Failure,
         review: None,
@@ -140,7 +140,7 @@ fn review_result_round_trip_pins_wire_shape() {
         json,
         r#"{"schema_version":1,"status":"failure","review":null}"#
     );
-    let back: ReviewResult = serde_json::from_str(&json).unwrap();
+    let back: ReviewResultV1 = serde_json::from_str(&json).unwrap();
     assert_eq!(back, result);
 }
 
@@ -152,14 +152,14 @@ fn review_result_rejects_unknown_fields() {
         "review": null,
         "attempt_count": 3
     });
-    assert!(serde_json::from_str::<ReviewResult>(&doc.to_string()).is_err());
+    assert!(serde_json::from_str::<ReviewResultV1>(&doc.to_string()).is_err());
 }
 
 #[test]
 fn finding_and_review_reject_unknown_fields() {
     let mut finding_doc = serde_json::to_value(finding(Severity::Warning, "t")).unwrap();
     finding_doc["column"] = json!(3);
-    assert!(serde_json::from_str::<Finding>(&finding_doc.to_string()).is_err());
+    assert!(serde_json::from_str::<FindingV1>(&finding_doc.to_string()).is_err());
 
     let mut review_doc = json!({
         "verdict": "pass",
@@ -167,7 +167,7 @@ fn finding_and_review_reject_unknown_fields() {
         "findings": []
     });
     review_doc["score"] = json!(0.9);
-    assert!(serde_json::from_str::<Review>(&review_doc.to_string()).is_err());
+    assert!(serde_json::from_str::<ReviewV1>(&review_doc.to_string()).is_err());
 }
 
 #[test]
@@ -242,18 +242,18 @@ fn parse_review_result_accepts_v1() {
             ]
         }
     });
-    let result = parse_review_result(&doc.to_string()).unwrap();
-    assert_eq!(result.schema_version, REVIEW_SCHEMA_VERSION);
+    let result = parse_review_result_v1(&doc.to_string()).unwrap();
+    assert_eq!(result.schema_version, REVIEW_SCHEMA_VERSION_V1);
     assert_eq!(result.review.as_ref().unwrap().findings.len(), 2);
     assert!(result.review.as_ref().unwrap().findings[1].path.is_none());
-    assert_eq!(REVIEW_SCHEMA_VERSION, 1);
+    assert_eq!(REVIEW_SCHEMA_VERSION_V1, 1);
 }
 
 #[test]
 fn parse_review_result_rejects_wrong_schema_version() {
     for bad in [0u32, 2, 999] {
         let doc = json!({"schema_version": bad, "status": "success", "review": null});
-        let err = parse_review_result(&doc.to_string()).unwrap_err();
+        let err = parse_review_result_v1(&doc.to_string()).unwrap_err();
         assert!(err.to_string().contains("schema_version"), "v{bad}: {err}");
     }
 }
@@ -261,13 +261,13 @@ fn parse_review_result_rejects_wrong_schema_version() {
 #[test]
 fn parse_review_result_rejects_missing_schema_version() {
     let doc = json!({"status": "success", "review": null});
-    assert!(parse_review_result(&doc.to_string()).is_err());
+    assert!(parse_review_result_v1(&doc.to_string()).is_err());
 }
 
 #[test]
 fn parse_review_result_rejects_malformed_documents() {
-    assert!(parse_review_result("not json").is_err());
-    assert!(parse_review_result("{}").is_err());
+    assert!(parse_review_result_v1("not json").is_err());
+    assert!(parse_review_result_v1("{}").is_err());
 }
 
 // -----------------------------------------------------------------------
@@ -285,7 +285,7 @@ fn findings_order_preserved_verbatim_through_round_trip() {
         finding(Severity::Blocking, "d-blocking"),
     ]);
     let json = serde_json::to_string(&result).unwrap();
-    let back: ReviewResult = serde_json::from_str(&json).unwrap();
+    let back: ReviewResultV1 = serde_json::from_str(&json).unwrap();
     let review = back.review.unwrap();
     let titles: Vec<&str> = review.findings.iter().map(|f| f.title.as_str()).collect();
     assert_eq!(
@@ -303,7 +303,7 @@ fn review_result_serialization_is_deterministic() {
         finding(Severity::Warning, "y"),
     ]);
     let first = serde_json::to_string(&result).unwrap();
-    let reparsed: ReviewResult = serde_json::from_str(&first).unwrap();
+    let reparsed: ReviewResultV1 = serde_json::from_str(&first).unwrap();
     let second = serde_json::to_string(&reparsed).unwrap();
     assert_eq!(first, second);
 }
@@ -398,11 +398,11 @@ fn publication_state_serializes_snake_case_and_rejects_unknown() {
 fn review_summary_cap_enforced() {
     let mut at = result_with_findings(vec![]);
     at.review.as_mut().unwrap().summary = "x".repeat(MAX_REVIEW_SUMMARY_BYTES);
-    parse_review_result(&serde_json::to_string(&at).unwrap()).unwrap();
+    parse_review_result_v1(&serde_json::to_string(&at).unwrap()).unwrap();
 
     let mut over = at;
     over.review.as_mut().unwrap().summary = "x".repeat(MAX_REVIEW_SUMMARY_BYTES + 1);
-    assert!(parse_review_result(&serde_json::to_string(&over).unwrap()).is_err());
+    assert!(parse_review_result_v1(&serde_json::to_string(&over).unwrap()).is_err());
 }
 
 #[test]
@@ -412,14 +412,14 @@ fn findings_count_cap_enforced() {
             .map(|i| finding(Severity::Suggestion, &format!("f{i}")))
             .collect(),
     );
-    parse_review_result(&serde_json::to_string(&at).unwrap()).unwrap();
+    parse_review_result_v1(&serde_json::to_string(&at).unwrap()).unwrap();
 
     let over = result_with_findings(
         (0..MAX_FINDINGS + 1)
             .map(|i| finding(Severity::Suggestion, &format!("f{i}")))
             .collect(),
     );
-    assert!(parse_review_result(&serde_json::to_string(&over).unwrap()).is_err());
+    assert!(parse_review_result_v1(&serde_json::to_string(&over).unwrap()).is_err());
 }
 
 #[test]
@@ -441,7 +441,7 @@ fn finding_field_caps_enforced() {
             _ => unreachable!(),
         }
         let at = result_with_findings(vec![f]);
-        parse_review_result(&serde_json::to_string(&at).unwrap())
+        parse_review_result_v1(&serde_json::to_string(&at).unwrap())
             .unwrap_or_else(|e| panic!("{field} at limit rejected: {e}"));
 
         // One over fails.
@@ -455,7 +455,7 @@ fn finding_field_caps_enforced() {
         }
         let over = result_with_findings(vec![f]);
         assert!(
-            parse_review_result(&serde_json::to_string(&over).unwrap()).is_err(),
+            parse_review_result_v1(&serde_json::to_string(&over).unwrap()).is_err(),
             "{field} over limit accepted"
         );
     }
@@ -466,10 +466,10 @@ fn caps_count_bytes_not_chars() {
     // 'é' is two UTF-8 bytes: 128 chars = 256 bytes (at the title
     // limit), 129 chars = 258 bytes (over it). Pins byte semantics.
     let at = result_with_findings(vec![finding(Severity::Warning, &"é".repeat(128))]);
-    parse_review_result(&serde_json::to_string(&at).unwrap()).unwrap();
+    parse_review_result_v1(&serde_json::to_string(&at).unwrap()).unwrap();
 
     let over = result_with_findings(vec![finding(Severity::Warning, &"é".repeat(129))]);
-    assert!(parse_review_result(&serde_json::to_string(&over).unwrap()).is_err());
+    assert!(parse_review_result_v1(&serde_json::to_string(&over).unwrap()).is_err());
 }
 
 #[test]
@@ -477,11 +477,11 @@ fn parse_rejects_empty_required_strings() {
     let mut f = finding(Severity::Warning, "");
     f.body = "".to_string();
     let bad = result_with_findings(vec![f]);
-    assert!(parse_review_result(&serde_json::to_string(&bad).unwrap()).is_err());
+    assert!(parse_review_result_v1(&serde_json::to_string(&bad).unwrap()).is_err());
 
     let mut empty_summary = result_with_findings(vec![]);
     empty_summary.review.as_mut().unwrap().summary = String::new();
-    assert!(parse_review_result(&serde_json::to_string(&empty_summary).unwrap()).is_err());
+    assert!(parse_review_result_v1(&serde_json::to_string(&empty_summary).unwrap()).is_err());
 }
 
 #[test]

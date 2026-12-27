@@ -9,9 +9,7 @@
 //! PassWarnings > PassClean. `has_fail` is always recomputed from
 //! severities — the stored verdict word is never trusted for it.
 
-use super::{
-    CheckOutcome, ExecutionStatus, FindingV3, Review, ReviewV3, RunMetaV3, Severity, Verdict,
-};
+use super::{CheckOutcome, ExecutionStatus, Finding, Review, ReviewV1, RunMeta, Severity, Verdict};
 
 /// Daemon-generated summary segment marking a partial verdict
 /// scope. Exact literal from `engine::synth::summary_coverage`;
@@ -52,8 +50,8 @@ fn severity_counts(severities: impl Iterator<Item = Severity>) -> (usize, usize,
 /// `blocking > 0`, recomputed regardless of the stored verdict.
 pub fn derive_check_outcome(
     status: ExecutionStatus,
-    review: Option<&ReviewV3>,
-    meta: &RunMetaV3,
+    review: Option<&Review>,
+    meta: &RunMeta,
 ) -> (CheckOutcome, bool) {
     let Some(review) = review else {
         return (CheckOutcome::ExecutionError, false);
@@ -117,7 +115,7 @@ pub fn derive_check_outcome(
 /// Derive the check outcome for a migrated/v1-arm execution:
 /// severities only (no meta, no daemon coverage segments), so
 /// Fail / PassWarnings / PassClean are the reachable outcomes.
-pub fn derive_check_outcome_v1(review: &Review) -> (CheckOutcome, bool) {
+pub fn derive_check_outcome_v1(review: &ReviewV1) -> (CheckOutcome, bool) {
     let (blocking, warning, suggestion) =
         severity_counts(review.findings.iter().map(|f| f.severity));
     let warning_count = warning + suggestion;
@@ -138,8 +136,8 @@ pub fn derive_check_outcome_v1(review: &Review) -> (CheckOutcome, bool) {
 /// Severity-ordered finding slices for summary rendering
 /// (blocking, then warning, then suggestion; stable within a
 /// severity — mirrors the sticky renderer's ordering rule).
-pub fn findings_in_severity_order_v3(findings: &[FindingV3]) -> Vec<&FindingV3> {
-    let mut ordered: Vec<&FindingV3> = findings.iter().collect();
+pub fn findings_in_severity_order(findings: &[Finding]) -> Vec<&Finding> {
+    let mut ordered: Vec<&Finding> = findings.iter().collect();
     ordered.sort_by_key(|finding| match finding.severity {
         Severity::Blocking => 0u8,
         Severity::Warning => 1,

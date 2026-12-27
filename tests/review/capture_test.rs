@@ -22,8 +22,8 @@ use caduceus::review::gate::{
     GateReason, PreGate, VerifierHalf, PRODUCTION_BANDS,
 };
 use caduceus::review::{
-    Category, Evidence, FindingV3, GateStratum, RunMetaV3, Severity, TokenUsage, Verification,
-    VerifierOutcomeV3,
+    Category, Evidence, Finding, GateStratum, RunMeta, Severity, TokenUsage, Verification,
+    VerifierOutcome,
 };
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -40,8 +40,8 @@ fn finding(
     path: Option<&str>,
     line: Option<u32>,
     source_finder: &str,
-) -> FindingV3 {
-    FindingV3 {
+) -> Finding {
+    Finding {
         id: id.to_string(),
         severity,
         category,
@@ -95,8 +95,8 @@ fn usage(prompt: u64) -> Option<TokenUsage> {
     })
 }
 
-fn meta() -> RunMetaV3 {
-    RunMetaV3 {
+fn meta() -> RunMeta {
+    RunMeta {
         engine_version: "caduceus-engine-3".to_string(),
         finder_model: Some("finder-model".to_string()),
         verifier_model: None,
@@ -151,7 +151,7 @@ fn outcome_verified(
             confidence,
             category_agrees,
         },
-        outcome: Some(VerifierOutcomeV3 {
+        outcome: Some(VerifierOutcome {
             verdict,
             confidence,
             rationale: rationale.to_string(),
@@ -218,7 +218,7 @@ fn finder_outcome(captures: Vec<CandidateCapture>, drops: Vec<CapturedDrop>) -> 
 }
 
 fn assembly<'a>(
-    meta_stamp: &'a RunMetaV3,
+    meta_stamp: &'a RunMeta,
     finder: &'a FinderOutcome,
     clusters: &'a [Cluster],
     verified: &'a [VerifiedCluster],
@@ -2508,7 +2508,7 @@ fn meta_unavailable_counter_defaults_zero_and_skips_at_zero() {
         .as_object_mut()
         .expect("object")
         .remove("usd_unavailable_n");
-    let back: RunMetaV3 = serde_json::from_value(stripped).expect("v3 blob without the key parses");
+    let back: RunMeta = serde_json::from_value(stripped).expect("v3 blob without the key parses");
     assert_eq!(back.usd_unavailable_n, 0);
 }
 

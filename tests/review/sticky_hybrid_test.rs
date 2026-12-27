@@ -7,12 +7,10 @@ use caduceus::config::{Config, PublicationMode};
 use caduceus::github::merge_detect::MergeStatus;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::sticky_comment::{
-    find_sticky_comment_by_marker, marker_for_generation, notify_marker_for_generation, publish_v3,
-    render_sticky_comment_v3, MarkerTarget, RenderInputV3, StickyOutcome,
+    find_sticky_comment_by_marker, marker_for_generation, notify_marker_for_generation, publish,
+    render_sticky_comment, MarkerTarget, RenderInput, StickyOutcome,
 };
-use caduceus::review::{
-    Category, FindingV3, RepositoryId, ReviewState, ReviewV3, Severity, Verdict,
-};
+use caduceus::review::{Category, Finding, RepositoryId, Review, ReviewState, Severity, Verdict};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, ResponseTemplate};
 
@@ -34,15 +32,15 @@ fn mock_client(gh: &MockGitHub) -> (Client, Config) {
     (client, cfg)
 }
 
-fn review_with(verdict: Verdict) -> ReviewV3 {
+fn review_with(verdict: Verdict) -> Review {
     let severity = match verdict {
         Verdict::Fail => Severity::Blocking,
         Verdict::Pass => Severity::Warning,
     };
-    ReviewV3 {
+    Review {
         verdict,
         summary: format!("summary for {verdict:?}"),
-        findings: vec![FindingV3 {
+        findings: vec![Finding {
             id: "f_0123456789abcdef0123456789abcdef".to_string(),
             severity,
             category: Category::Correctness,
@@ -83,8 +81,8 @@ fn state_with(
     state
 }
 
-fn hybrid_input<'a>(r: &'a ReviewV3, generation: u64) -> RenderInputV3<'a> {
-    RenderInputV3 {
+fn hybrid_input<'a>(r: &'a Review, generation: u64) -> RenderInput<'a> {
+    RenderInput {
         review: r,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -128,7 +126,7 @@ async fn hybrid_first_publication_creates_sticky_and_notify() {
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Pass);
     let state = state_with(None, None);
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -173,7 +171,7 @@ async fn hybrid_same_verdict_patches_sticky_only() {
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Pass);
     let state = state_with(Some(901), Some(Verdict::Pass));
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -211,7 +209,7 @@ async fn hybrid_verdict_flip_patches_and_notifies() {
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -245,7 +243,7 @@ async fn hybrid_flip_back_to_pass_notifies() {
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Pass);
     let state = state_with(Some(901), Some(Verdict::Fail));
-    publish_v3(
+    publish(
         &client,
         &cfg,
         "octocat",
@@ -269,7 +267,7 @@ async fn hybrid_identical_republish_neither_patches_nor_renotifies() {
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
     let input = hybrid_input(&review, 2);
-    let sticky_body = render_sticky_comment_v3(&input);
+    let sticky_body = render_sticky_comment(&input);
     let notify_body =
         sticky_body.replace(&marker_for_generation(2), &notify_marker_for_generation(2));
     gh.mount_paged(
@@ -292,7 +290,7 @@ async fn hybrid_identical_republish_neither_patches_nor_renotifies() {
     )
     .await;
     // No POST/PATCH mounts: any mutation attempt 404s and fails.
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -315,7 +313,7 @@ async fn hybrid_crash_heal_creates_only_the_missing_notify() {
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
     let input = hybrid_input(&review, 2);
-    let sticky_body = render_sticky_comment_v3(&input);
+    let sticky_body = render_sticky_comment(&input);
     gh.mount_paged(LIST_PATH, vec![serde_json::json!([])]).await;
     gh.mount_status(
         "GET",
@@ -326,7 +324,7 @@ async fn hybrid_crash_heal_creates_only_the_missing_notify() {
     .await;
     gh.mount_status("POST", LIST_PATH, 201, comment_json(902, ""))
         .await;
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -366,7 +364,7 @@ async fn hybrid_adopts_latest_gen_from_new_comment_history() {
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Pass);
     let state = state_with(None, Some(Verdict::Pass));
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -403,7 +401,7 @@ async fn hybrid_gone_sticky_recreates_and_still_notifies() {
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -440,7 +438,7 @@ async fn update_mode_after_hybrid_never_notifies() {
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
-    let input = RenderInputV3 {
+    let input = RenderInput {
         review: &review,
         meta: None,
         reviewed_head_sha: "abc123",
@@ -451,7 +449,7 @@ async fn update_mode_after_hybrid_never_notifies() {
         show_spend: false,
         min_display_confidence: None,
     };
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -489,7 +487,7 @@ async fn hybrid_notify_reads_last_published_not_completion_verdict() {
     let review = review_with(Verdict::Fail);
     let mut state = state_with(Some(901), Some(Verdict::Pass));
     state.last_verdict = Some(Verdict::Fail); // completion-step write
-    publish_v3(
+    publish(
         &client,
         &cfg,
         "octocat",
@@ -517,7 +515,7 @@ async fn hybrid_notify_lane_patches_differing_existing_notify() {
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
     let input = hybrid_input(&review, 2);
-    let sticky_body = render_sticky_comment_v3(&input);
+    let sticky_body = render_sticky_comment(&input);
     let notify_body =
         sticky_body.replace(&marker_for_generation(2), &notify_marker_for_generation(2));
     gh.mount_paged(
@@ -541,7 +539,7 @@ async fn hybrid_notify_lane_patches_differing_existing_notify() {
     .await;
     gh.mount_status("PATCH", &single_path(902), 200, comment_json(902, ""))
         .await;
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",
@@ -568,7 +566,7 @@ async fn hybrid_notify_lane_recreates_deleted_notify() {
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
     let input = hybrid_input(&review, 2);
-    let sticky_body = render_sticky_comment_v3(&input);
+    let sticky_body = render_sticky_comment(&input);
     let notify_body =
         sticky_body.replace(&marker_for_generation(2), &notify_marker_for_generation(2));
     gh.mount_paged(
@@ -587,7 +585,7 @@ async fn hybrid_notify_lane_recreates_deleted_notify() {
         .await;
     gh.mount_status("POST", LIST_PATH, 201, comment_json(903, ""))
         .await;
-    let outcome = publish_v3(
+    let outcome = publish(
         &client,
         &cfg,
         "octocat",

@@ -24,7 +24,7 @@ use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort,
 use crate::review::gate::{GateErrorClass, VerifierHalf};
 use crate::review::packs::CORE_PACK;
 use crate::review::{
-    category_wire_name, FindingV3, TokenUsage, VerifierOutcomeV3, MAX_MODEL_NAME_BYTES,
+    category_wire_name, Finding, TokenUsage, VerifierOutcome, MAX_MODEL_NAME_BYTES,
 };
 
 pub const VERIFIER_CONTEXT_FENCE_BYTES: usize = 8 * 1024;
@@ -105,7 +105,7 @@ pub enum SpanReadOutcome {
 #[derive(Debug)]
 pub struct VerifiedCluster {
     pub half: VerifierHalf,
-    pub outcome: Option<VerifierOutcomeV3>,
+    pub outcome: Option<VerifierOutcome>,
     pub attempts: u8,
     pub sends: u32,
     pub usage: Vec<Option<TokenUsage>>,
@@ -166,7 +166,7 @@ fn deadline_expired(inputs: &VerifierInputs<'_>) -> bool {
 /// schema, evidence fences, re-read span, diff hunk, claim last.
 /// Returns the messages plus the span-read outcome computed once.
 async fn build_verifier_messages(
-    rep: &FindingV3,
+    rep: &Finding,
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &VerifierInputs<'_>,
@@ -297,7 +297,7 @@ fn verifier_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
 
 /// Strict decode: unfence, parse, bound confidence, scrub-cap
 /// rationale, then the voice gate (decode-class, never transport).
-fn decode_outcome(content: &str, inputs: &VerifierInputs<'_>) -> Result<VerifierOutcomeV3, String> {
+fn decode_outcome(content: &str, inputs: &VerifierInputs<'_>) -> Result<VerifierOutcome, String> {
     let trimmed = content.trim();
     let unfenced = match trimmed.strip_prefix("```") {
         Some(rest) => {
@@ -306,7 +306,7 @@ fn decode_outcome(content: &str, inputs: &VerifierInputs<'_>) -> Result<Verifier
         }
         None => trimmed,
     };
-    let mut outcome: VerifierOutcomeV3 = serde_json::from_str(unfenced)
+    let mut outcome: VerifierOutcome = serde_json::from_str(unfenced)
         .map_err(|e| truncate_bytes(&format!("invalid verifier JSON: {e}"), 512))?;
     if outcome.confidence > 100 {
         return Err("verifier confidence above 100".to_string());
@@ -369,7 +369,7 @@ async fn send_with_transient_resend<C: ChatClient>(
 pub async fn verify_cluster<C: ChatClient>(
     client: &C,
     model: &str,
-    rep: &FindingV3,
+    rep: &Finding,
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &VerifierInputs<'_>,
@@ -598,7 +598,7 @@ pub async fn verify_cluster<C: ChatClient>(
 pub async fn verify_clusters<C: ChatClient>(
     client: &C,
     model: &str,
-    reps: &[FindingV3],
+    reps: &[Finding],
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &VerifierInputs<'_>,

@@ -29,7 +29,7 @@ use caduceus::review::engine::prep::{build_prep, PrepInputs};
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::verifier::{verify_cluster, VerifierInputs};
 use caduceus::review::gate::VerifierHalf;
-use caduceus::review::{Category, Evidence, FindingV3, RepositoryId, ReviewTarget, Severity};
+use caduceus::review::{Category, Evidence, Finding, RepositoryId, ReviewTarget, Severity};
 use caduceus::worktree::GitRunner;
 
 #[path = "../fixtures/mod.rs"]
@@ -307,7 +307,7 @@ fn build_files() -> (ShadowFiles, ShadowSpans) {
 }
 
 struct ShadowCase {
-    rep: FindingV3,
+    rep: Finding,
     tag: &'static str,
     file: String,
     func: String,
@@ -339,7 +339,7 @@ fn mkcase(out: &mut Vec<ShadowCase>, spans: &ShadowSpans, spec: &CaseSpec) {
         .clone();
     let id = format!("shadow-{}", out.len());
     out.push(ShadowCase {
-        rep: FindingV3 {
+        rep: Finding {
             id,
             severity: *severity,
             category: *category,

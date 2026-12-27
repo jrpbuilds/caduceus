@@ -21,8 +21,8 @@ use std::process::{Command, Stdio};
 use chrono::Utc;
 
 use caduceus::review::{
-    ExecutionStatus, Finding, PublicationState, RepositoryId, Review, ReviewResult, ReviewState,
-    ReviewTarget, Severity, Verdict, REVIEW_SCHEMA_VERSION,
+    ExecutionStatus, FindingV1, PublicationState, RepositoryId, ReviewResultV1, ReviewState,
+    ReviewTarget, ReviewV1, Severity, Verdict, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 
@@ -77,10 +77,10 @@ fn target(repository: &RepositoryId, pr: u64, sha: &str) -> ReviewTarget {
     }
 }
 
-/// A validator-correct `ReviewResult` document for the given verdict.
+/// A validator-correct `ReviewResultV1` document for the given verdict.
 fn result_doc(verdict: Verdict) -> String {
     let findings = match verdict {
-        Verdict::Fail => vec![Finding {
+        Verdict::Fail => vec![FindingV1 {
             severity: Severity::Blocking,
             title: "blocking".to_string(),
             body: "must fix before merge".to_string(),
@@ -90,10 +90,10 @@ fn result_doc(verdict: Verdict) -> String {
         }],
         Verdict::Pass => vec![],
     };
-    serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+    serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: ExecutionStatus::Success,
-        review: Some(Review {
+        review: Some(ReviewV1 {
             verdict,
             summary: format!("summary-{verdict:?}"),
             findings,
@@ -103,7 +103,7 @@ fn result_doc(verdict: Verdict) -> String {
 }
 
 /// A v3 `result_json` document that deserialises as
-/// `ReviewResultV3` but fails validation (success status with
+/// `ReviewResult` but fails validation (success status with
 /// no review) — `review show` must surface the validation
 /// error, never render verdict/summary from it.
 fn invalid_v3_doc() -> String {
@@ -709,7 +709,7 @@ fn store_rejects_invalid_v3_history_row() {
         };
         let err = store.append_history(row).unwrap_err();
         assert!(
-            err.to_string().contains("ReviewResultV3"),
+            err.to_string().contains("ReviewResult"),
             "expected v3 validity rejection; got {err}"
         );
     }

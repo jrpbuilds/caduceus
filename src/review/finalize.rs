@@ -3,7 +3,7 @@
 //!
 //! The finalizer owns the publication FSM
 //! `Pending → Publishing → Published | FailedRetryable` for the sticky
-//! PR comment. The canonical [`crate::review::ReviewResult`] is durable
+//! PR comment. The canonical [`crate::review::ReviewResultV1`] is durable
 //! in review history **before any GitHub call**; publication is
 //! presentation only. A restart mid-publish resumes from the persisted
 //! `publication_state` — the model is NEVER re-run because publication
@@ -26,7 +26,7 @@
 //!    generation-regressing writes, so a newer admission winning the
 //!    race surfaces as `StateCorrupt` → `SkipConcurrent` (the CAS IS the
 //!    generation guard).
-//! 4. Publish via the v3 sticky path (`publish_v3`) with the PR
+//! 4. Publish via the v3 sticky path (`publish`) with the PR
 //!    lifecycle from `poll_pr_merge_status` (gone-states A–D).
 //! 5. Terminal save: success → `Published` (+ sticky comment id);
 //!    retryable error → `FailedRetryable` with persisted exponential
@@ -90,14 +90,14 @@ use crate::github::Client;
 use crate::infra::config::{Config, PublicationMode};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::check_lane::{
-    apply_record_intent, render_finding_lines_v3, run_lane_pass_after_sticky, seed_spend_footer,
+    apply_record_intent, render_finding_lines, run_lane_pass_after_sticky, seed_spend_footer,
     LaneContext, LaneSeed,
 };
 use crate::review::check_outcome::derive_check_outcome;
-use crate::review::sticky_comment::{publish_v3, RenderInputV3, StickyOutcome};
+use crate::review::sticky_comment::{publish, RenderInput, StickyOutcome};
 use crate::review::{
-    parse_review_result, parse_review_result_any, PublicationState, RepositoryId, ReviewState,
-    Verdict, MAX_PUBLISH_ERROR_BYTES, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V3,
+    parse_review_result_any, parse_review_result_v1, PublicationState, RepositoryId, ReviewState,
+    Verdict, MAX_PUBLISH_ERROR_BYTES, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V1,
 };
 use crate::state::review::ReviewStore;
 
@@ -525,7 +525,7 @@ pub async fn finalize_review(
     // migrate in memory inside `parse_review_result_any`). Rows
     // whose peeked version is outside {1,3} (or absent, including
     // legacy v2 blobs) take the recorded-refusal else
-    // arm below — the canonical path is `publish_v3` via
+    // arm below — the canonical path is `publish` via
     // `parse_review_result_any`.
     let publication_mode = cfg
         .review()
@@ -533,14 +533,14 @@ pub async fn finalize_review(
         .unwrap_or(PublicationMode::Update);
     let (verdict, sticky_result, merge_commit_sha, lane_seed) = if matches!(
         peek_schema_version(&row.result_json),
-        Some(REVIEW_SCHEMA_VERSION) | Some(REVIEW_SCHEMA_VERSION_V3)
+        Some(REVIEW_SCHEMA_VERSION_V1) | Some(REVIEW_SCHEMA_VERSION)
     ) {
         // Known-version malformed blobs ride the same recorded
         // refusal as the else arm:
         // claim + local mirror + `save_retryable`, never a
         // pre-claim `?` that spins identically every poll.
-        let result_v3 = match parse_review_result_any(&row.result_json) {
-            Ok(result_v3) => result_v3,
+        let result = match parse_review_result_any(&row.result_json) {
+            Ok(result) => result,
             Err(err) => {
                 if !claim_for_publication(store, &state)? {
                     return Ok(FinalizeOutcome::SkipConcurrent);
@@ -551,7 +551,7 @@ pub async fn finalize_review(
                 return save_retryable(store, &mut state, due, &err, now);
             }
         };
-        let Some(review_v3) = &result_v3.review else {
+        let Some(review) = &result.review else {
             // Well-formed no-review row: record check intent in
             // the same terminal save, then run the lane with an
             // ExecutionError seed (sticky sentinel unchanged).
@@ -566,7 +566,7 @@ pub async fn finalize_review(
                 PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
                 now,
             )?;
-            let seed = LaneSeed::execution_error(result_v3.meta.started_at);
+            let seed = LaneSeed::execution_error(result.meta.started_at);
             run_lane_pass_after_sticky(
                 client,
                 cfg,
@@ -583,7 +583,7 @@ pub async fn finalize_review(
             .await;
             return Ok(FinalizeOutcome::NoState);
         };
-        let verdict = review_v3.verdict;
+        let verdict = review.verdict;
         // Check-lane intent rides the claim save below (gated on
         // flag+auth; fork posture is evaluated in the lane pass).
         if lane.gates_enabled() {
@@ -615,15 +615,15 @@ pub async fn finalize_review(
         // so history and echo checks stay byte-identical. Scoped
         // to native v3 rows: migrated v1/v2 labels keep their
         // honest historical provenance.
-        let mut meta = result_v3.meta.clone();
+        let mut meta = result.meta.clone();
         if meta.engine_version == crate::review::engine::synth::ENGINE_VERSION
             && crate::executor::oci_tail::review_executed_via_oci(cfg)
             && meta.engine_version.len() + "-oci".len() <= crate::review::MAX_ENGINE_VERSION_BYTES
         {
             meta.engine_version.push_str("-oci");
         }
-        let input_v3 = RenderInputV3 {
-            review: review_v3,
+        let input = RenderInput {
+            review,
             meta: Some(&meta),
             reviewed_head_sha: &due.head_sha,
             current_head_sha: None,
@@ -633,24 +633,23 @@ pub async fn finalize_review(
             show_spend: crate::infra::config::show_spend(cfg),
             min_display_confidence: cfg.review().and_then(|ar| ar.min_display_confidence),
         };
-        let sticky = publish_v3(
+        let sticky = publish(
             client,
             cfg,
             owner,
             repo_name,
             due.pull_request,
             &state,
-            &input_v3,
+            &input,
             pr_state,
         )
         .await;
-        let (outcome, has_fail) =
-            derive_check_outcome(result_v3.status, Some(review_v3), &result_v3.meta);
+        let (outcome, has_fail) = derive_check_outcome(result.status, Some(review), &result.meta);
         let lane_seed = LaneSeed {
             derived: Some((outcome, has_fail)),
-            started_at: result_v3.meta.started_at,
-            finding_lines: render_finding_lines_v3(review_v3),
-            spend_footer: seed_spend_footer(&meta, input_v3.show_spend),
+            started_at: result.meta.started_at,
+            finding_lines: render_finding_lines(review),
+            spend_footer: seed_spend_footer(&meta, input.show_spend),
         };
         (verdict, sticky, arm_merge_sha, lane_seed)
     } else {
@@ -667,7 +666,7 @@ pub async fn finalize_review(
         // instant, and a binary that later knows the version
         // publishes the row normally (self-heal). A v1-shaped
         // unknown-version row takes the same recorded refusal.
-        let err = parse_review_result(&row.result_json)
+        let err = parse_review_result_v1(&row.result_json)
             .err()
             .unwrap_or_else(|| {
                 parse_review_result_any(&row.result_json)

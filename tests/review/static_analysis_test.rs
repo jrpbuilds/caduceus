@@ -262,15 +262,15 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             assert!(!ev.snippet.contains("canaryvalue1"), "redacted");
         }
     }
-    let doc = caduceus::review::ReviewResultV3 {
-        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V3,
+    let doc = caduceus::review::ReviewResult {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION,
         status: caduceus::review::ExecutionStatus::Success,
-        review: Some(caduceus::review::ReviewV3 {
-            verdict: caduceus::review::derive_verdict_v3(&report.findings),
+        review: Some(caduceus::review::Review {
+            verdict: caduceus::review::derive_verdict(&report.findings),
             summary: "static only".to_string(),
             findings: report.findings,
         }),
-        meta: caduceus::review::RunMetaV3 {
+        meta: caduceus::review::RunMeta {
             engine_version: "caduceus-engine-3".to_string(),
             finder_model: None,
             verifier_model: None,
@@ -312,7 +312,7 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             synth_tool_calls: None,
         },
     };
-    caduceus::review::validate_review_result_v3(&doc).expect("assembled doc validates");
+    caduceus::review::validate_review_result(&doc).expect("assembled doc validates");
 }
 
 /// M10: files the line budget never reaches are reported as

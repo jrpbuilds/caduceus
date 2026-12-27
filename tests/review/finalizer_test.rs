@@ -27,13 +27,13 @@ use caduceus::review::finalize::{
     EVENT_PUBLISHED, EVENT_PUBLISH_FAILED_RETRYABLE, EVENT_PUBLISH_STARTED,
 };
 use caduceus::review::sticky_comment::{
-    marker_for_generation, render_sticky_comment_v3, RenderInputV3, REVIEW_MARKER,
+    marker_for_generation, render_sticky_comment, RenderInput, REVIEW_MARKER,
 };
 use caduceus::review::{
     backoff_delay, claim_for_publication, finalize_review, parse_review_result_any,
-    DueFinalization, ExecutionStatus, FinalizeOutcome, Finding, PublicationState, RepositoryId,
-    Review, ReviewResult, ReviewState, ReviewTarget, Severity, TokenUsage, Verdict,
-    REVIEW_SCHEMA_VERSION,
+    DueFinalization, ExecutionStatus, FinalizeOutcome, FindingV1, PublicationState, RepositoryId,
+    ReviewResultV1, ReviewState, ReviewTarget, ReviewV1, Severity, TokenUsage, Verdict,
+    REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 use chrono::{DateTime, TimeZone, Utc};
@@ -83,17 +83,17 @@ impl Match for NoHeader {
     }
 }
 
-fn sample_review() -> Review {
-    Review {
+fn sample_review() -> ReviewV1 {
+    ReviewV1 {
         verdict: Verdict::Pass,
         summary: "looks good".to_string(),
         findings: vec![],
     }
 }
 
-fn result_json(review: Option<Review>) -> String {
-    serde_json::to_string(&ReviewResult {
-        schema_version: REVIEW_SCHEMA_VERSION,
+fn result_json(review: Option<ReviewV1>) -> String {
+    serde_json::to_string(&ReviewResultV1 {
+        schema_version: REVIEW_SCHEMA_VERSION_V1,
         status: match review {
             Some(_) => ExecutionStatus::Success,
             None => ExecutionStatus::Failure,
@@ -103,7 +103,7 @@ fn result_json(review: Option<Review>) -> String {
     .expect("result serializes")
 }
 
-fn history_row(run_id: &str, generation: u64, review: Option<Review>) -> ReviewHistoryRow {
+fn history_row(run_id: &str, generation: u64, review: Option<ReviewV1>) -> ReviewHistoryRow {
     ReviewHistoryRow {
         review_run_id: run_id.to_string(),
         repository: repository(),
@@ -158,7 +158,7 @@ fn rendered_body() -> String {
         parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");
     let review = migrated.review.expect("sample review present");
     let repo_full = format!("{OWNER}/{REPO}");
-    render_sticky_comment_v3(&RenderInputV3 {
+    render_sticky_comment(&RenderInput {
         review: &review,
         meta: Some(&migrated.meta),
         reviewed_head_sha: SHA,
@@ -1002,10 +1002,10 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
     let mut state = ReviewState::new(repository(), PR, 1);
     state.publication_state = PublicationState::Pending;
     store.save_review_state(&state).expect("seed state");
-    let hostile = Review {
+    let hostile = ReviewV1 {
         verdict: Verdict::Fail,
         summary: "summary sk-hunter2longvalue tail".to_string(),
-        findings: vec![Finding {
+        findings: vec![FindingV1 {
             severity: Severity::Blocking,
             title: format!("title sk-hunter2longvalue {REVIEW_MARKER}"),
             body: format!(
@@ -1872,15 +1872,15 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
     let (client, cfg) = mock_client(&gh);
     let (store, _dir) = seeded_store("fin-v3", 1, PublicationState::Pending);
 
-    let v3 = caduceus::review::ReviewResultV3 {
-        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V3,
+    let v3 = caduceus::review::ReviewResult {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION,
         status: ExecutionStatus::Success,
-        review: Some(caduceus::review::ReviewV3 {
+        review: Some(caduceus::review::Review {
             verdict: Verdict::Pass,
             summary: "gated clean".to_string(),
             findings: vec![],
         }),
-        meta: caduceus::review::RunMetaV3 {
+        meta: caduceus::review::RunMeta {
             engine_version: "caduceus-engine-3".to_string(),
             finder_model: Some("test-model".to_string()),
             verifier_model: None,
@@ -2029,15 +2029,15 @@ fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Co
 
 /// A native v3 history row carrying `engine_version`.
 fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
-    let v3 = caduceus::review::ReviewResultV3 {
-        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V3,
+    let v3 = caduceus::review::ReviewResult {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION,
         status: ExecutionStatus::Success,
-        review: Some(caduceus::review::ReviewV3 {
+        review: Some(caduceus::review::Review {
             verdict: Verdict::Pass,
             summary: "provenance check".to_string(),
             findings: vec![],
         }),
-        meta: caduceus::review::RunMetaV3 {
+        meta: caduceus::review::RunMeta {
             engine_version: engine_version.to_string(),
             finder_model: Some("test-model".to_string()),
             verifier_model: None,
@@ -2242,8 +2242,8 @@ fn spend_pin_synth_row() -> TokenUsage {
 /// One spend-bearing native v3 run: pooled + per-stage token
 /// legs, per-rung USD splits, and presentation folds all carry
 /// distinct nonzero figures so a silently zeroed store fails.
-fn spend_pin_meta() -> caduceus::review::RunMetaV3 {
-    caduceus::review::RunMetaV3 {
+fn spend_pin_meta() -> caduceus::review::RunMeta {
+    caduceus::review::RunMeta {
         engine_version: "caduceus-engine-3".to_string(),
         finder_model: Some("finder-model".to_string()),
         verifier_model: Some("verifier-model".to_string()),
@@ -2300,11 +2300,11 @@ fn spend_pin_meta() -> caduceus::review::RunMetaV3 {
     }
 }
 
-fn spend_pin_result() -> caduceus::review::ReviewResultV3 {
-    caduceus::review::ReviewResultV3 {
-        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION_V3,
+fn spend_pin_result() -> caduceus::review::ReviewResult {
+    caduceus::review::ReviewResult {
+        schema_version: caduceus::review::REVIEW_SCHEMA_VERSION,
         status: ExecutionStatus::Success,
-        review: Some(caduceus::review::ReviewV3 {
+        review: Some(caduceus::review::Review {
             verdict: Verdict::Pass,
             summary: "spend pin".to_string(),
             findings: vec![],
@@ -2347,7 +2347,7 @@ fn spend_pin_cfg(mut cfg: Config, show_spend: bool) -> Config {
 /// same spend-bearing meta stamp, finder usage rows, synth row,
 /// and pooled/ceiling USD echoes.
 fn spend_pin_assembly<'a>(
-    meta: &'a caduceus::review::RunMetaV3,
+    meta: &'a caduceus::review::RunMeta,
     finder: &'a FinderOutcome,
     truncated: &'a TruncatedClusters,
 ) -> CaptureAssembly<'a> {

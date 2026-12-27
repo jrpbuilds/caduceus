@@ -6,14 +6,14 @@
 //! over the PR's comment list is the recovery fallback (crash-heal and
 //! gone-state A).
 //!
-//! The renderer ([`render_sticky_comment_v3`]) is pure and deterministic:
-//! the same [`RenderInputV3`] always produces byte-identical output. It
+//! The renderer ([`render_sticky_comment`]) is pure and deterministic:
+//! the same [`RenderInput`] always produces byte-identical output. It
 //! reserves the header (generation-tagged marker, verdict heading,
 //! reviewed SHA, stale-revision notice, update banner (re-publications
 //! in `update` mode only)) first and NEVER front-truncates — only
 //! findings are dropped from the tail, inside a hard byte budget.
 //!
-//! [`publish_v3`] owns the four gone-states: a deleted comment
+//! [`publish`] owns the four gone-states: a deleted comment
 //! (A) is recovered via marker search; a vanished PR (B), a
 //! closed-unmerged PR (C), and a merged PR (D, when
 //! `cancel_on_merge`) are quiet skips. With `cancel_if_merged:
@@ -25,7 +25,7 @@
 
 mod marker;
 mod publish;
-mod render_v3;
+mod render;
 mod text;
 
 pub use self::marker::{
@@ -33,8 +33,8 @@ pub use self::marker::{
     marker_for_generation, notify_marker_for_generation, resolve_adoption_identity,
     AdoptionIdentity, MarkerTarget, REVIEW_MARKER, STICKY_MARKER_SEARCH_MAX_PAGES,
 };
-pub use self::publish::{publish_v3, StickyOutcome};
-pub use self::render_v3::{
-    render_spend_block, render_sticky_comment_v3, RenderInputV3, STICKY_COMMENT_MAX_BYTES,
+pub use self::publish::{publish, StickyOutcome};
+pub use self::render::{
+    render_spend_block, render_sticky_comment, RenderInput, STICKY_COMMENT_MAX_BYTES,
 };
-pub(crate) use self::text::{bare_degraded_note, findings_in_severity_order, neutralised};
+pub(crate) use self::text::{bare_degraded_note, findings_in_severity_order_v1, neutralised};

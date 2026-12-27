@@ -23,7 +23,7 @@ pub struct PackDef {
 }
 
 /// Rubric pack version: the `u32` stamped into
-/// `RunMetaV3.rubric_version` iff the engine gate was entered
+/// `RunMeta.rubric_version` iff the engine gate was entered
 /// (absent otherwise). Human rendering is `"v1"`; the wire type
 /// is never a string.
 pub const RUBRIC_VERSION: u32 = 1;

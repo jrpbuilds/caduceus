@@ -1,12 +1,12 @@
 //! Canonical v3 sticky-comment renderer.
 
 use crate::infra::config::PublicationMode;
-use crate::review::{FindingV3, ReviewV3, RunMetaV3, Severity, Verdict};
+use crate::review::{Finding, Review, RunMeta, Severity, Verdict};
 
 use super::marker::marker_for_generation;
 use super::text::{
-    bare_degraded_note, escape_table_cell, findings_in_severity_order_v3, format_duration,
-    neutralise_model_text, render_finding_details_v3, render_finding_row_v3, stage_token_cell,
+    bare_degraded_note, escape_table_cell, findings_in_severity_order, format_duration,
+    neutralise_model_text, render_finding_details, render_finding_row, stage_token_cell,
     token_summary,
 };
 
@@ -70,9 +70,9 @@ fn short_sha(sha: &str) -> &str {
 /// v1 render input field for field; `meta` is the native engine
 /// provenance (`None` in unit tests that only pin layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderInputV3<'a> {
-    pub review: &'a ReviewV3,
-    pub meta: Option<&'a RunMetaV3>,
+pub struct RenderInput<'a> {
+    pub review: &'a Review,
+    pub meta: Option<&'a RunMeta>,
     pub reviewed_head_sha: &'a str,
     pub current_head_sha: Option<&'a str>,
     pub review_generation: u64,
@@ -97,7 +97,7 @@ pub struct RenderInputV3<'a> {
 /// pooled tokens line. No provenance line, no leading separator —
 /// callers own their separators. Rendered whenever called; the
 /// `show_spend` gate stays with callers (sticky parity).
-pub fn render_spend_block(meta: &RunMetaV3) -> String {
+pub fn render_spend_block(meta: &RunMeta) -> String {
     let fmt_cents = crate::review::engine::usd::format_micro_usd_cents;
     let show_usd = meta.usd_ceiling_micro > 0 || meta.usd_pooled_micro > 0;
     let model_cell = |model: &Option<String>| match model {
@@ -274,7 +274,7 @@ pub fn render_spend_block(meta: &RunMetaV3) -> String {
 /// Provisional labelling follows the single derivation
 /// ([`crate::review::is_provisional`]);
 /// a meta-less render stays provisional.
-pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
+pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     let review = input.review;
     let provisional = input
         .meta
@@ -453,8 +453,8 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let link = input
         .repo_full_name
         .map(|repo| (repo, input.reviewed_head_sha));
-    let ordered = findings_in_severity_order_v3(review);
-    let (above, below, collapsed_heading): (Vec<&FindingV3>, Vec<&FindingV3>, Option<String>) =
+    let ordered = findings_in_severity_order(review);
+    let (above, below, collapsed_heading): (Vec<&Finding>, Vec<&Finding>, Option<String>) =
         match input.min_display_confidence {
             None => (ordered, Vec::new(), None),
             Some(threshold) => {
@@ -545,8 +545,8 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
     let mut units_cost = TABLE_HEADER.len() + 1;
     let mut dropped = false;
     for finding in above {
-        let row = render_finding_row_v3(finding, link);
-        let details = render_finding_details_v3(finding, link);
+        let row = render_finding_row(finding, link);
+        let details = render_finding_details(finding, link);
         let cost = row.len() + details.len();
         if cost + units_cost > remaining {
             dropped = true;
@@ -579,7 +579,7 @@ pub fn render_sticky_comment_v3(input: &RenderInputV3<'_>) -> String {
         // collapsed_reserve outside this budget; charging it
         // again here would drop findings that fit.
         for finding in below.iter() {
-            let details = render_finding_details_v3(finding, link);
+            let details = render_finding_details(finding, link);
             if details.len() > budget {
                 break;
             }

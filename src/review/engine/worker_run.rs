@@ -21,7 +21,7 @@ use crate::infra::config::{Config, LlmConfig};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::client::{ReqwestChatClient, LLM_REQUEST_TIMEOUT};
 use crate::repo::mirror::BareMirror;
-use crate::review::{ReviewResultV3, REVIEW_SCHEMA_VERSION_V3};
+use crate::review::{ReviewResult, REVIEW_SCHEMA_VERSION};
 use crate::worktree::GitRunner;
 
 pub const ENV_INPUT_PATH: &str = "CADUCEUS_INPUT_PATH";
@@ -158,7 +158,7 @@ pub struct WorkerOutputEnvelope {
     pub schema_version: u32,
     pub run_id: String,
     pub head_sha: String,
-    pub result: ReviewResultV3,
+    pub result: ReviewResult,
     pub capture: serde_json::Value,
 }
 
@@ -339,7 +339,7 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
     let (result, capture) = run_engine(&client, &envelope.prep, &tools, &inputs).await?;
 
     let output = WorkerOutputEnvelope {
-        schema_version: REVIEW_SCHEMA_VERSION_V3,
+        schema_version: REVIEW_SCHEMA_VERSION,
         run_id: envelope.run_id.clone(),
         head_sha: envelope.head_sha.clone(),
         result,
