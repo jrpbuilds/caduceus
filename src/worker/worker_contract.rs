@@ -86,13 +86,6 @@ pub struct WorkerResult {
     pub pull_request_title: String,
     #[serde(default)]
     pub artifacts: BTreeMap<String, serde_json::Value>,
-    /// Retained so pre-upgrade result files still parse under
-    /// `deny_unknown_fields` (see `src/state/queue/legacy_investigation.rs`).
-    /// On investigation tickets the finalizer ignores
-    /// `commit_message`/`pull_request_title` even though the schema
-    /// still requires them.
-    #[serde(default)]
-    pub investigation: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

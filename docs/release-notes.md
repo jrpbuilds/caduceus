@@ -177,20 +177,13 @@ of the schema migration chain, so it behaves identically for pre-1.0.0 →
 1.0.0-era binary was running. See [migration.md](migration.md) for the
 full upgrade procedure and how to re-file terminated work.
 
-### Retained for compatibility (not an oversight)
+### Compatibility shims removed in 3.0.0
 
-The following survive **only** so older persisted state keeps loading.
-They are terminal-never-admitted; no production path creates new
-values:
-
-- `TicketType::Investigation` (queue rows),
-- the `FinalizationStage::InvestigationReady` /
-  `InvestigationCommented` variants (checkpoints; removed in 3.0.0,
-  #1092),
-- the `investigation` field in `worker-result.json` (ignored on read),
-- the `proposed_investigation_comment` field in dry-run preview
-  reports (always `null`).
-
-Each carried a pointer to the removal checklist in the source tree.
-They can be deleted in the earliest release with no supported upgrade
-path from a pre-2.0.0 store.
+The four pre-2.0.0 compatibility shims previously kept for reading older
+persisted state (`TicketType::Investigation`,
+`FinalizationStage::InvestigationReady` / `InvestigationCommented`, the
+`investigation` field in `worker-result.json`, and
+`proposed_investigation_comment`) are deleted in 3.0.0. Legacy
+`worker-result.json` files carrying `investigation` are now rejected as
+unknown fields under `deny_unknown_fields`, as 3.0.0 does not support
+in-place upgrades from pre-2.0.0 stores.

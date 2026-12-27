@@ -71,7 +71,6 @@ pub use crate::repo::review_worktree::ReviewWorktree as RepoReviewWorktree;
 pub use crate::repo::worktree::Worktree as RepoWorktree;
 pub use crate::scheduler::{Admission, CircuitStore, Pool, PoolState};
 pub use crate::state::DaemonLock;
-pub use crate::worker::prompt::TicketType;
 pub use crate::worker::WorkerResult;
 pub use crate::worktree::{
     create as create_worktree, find_main_clone, remove as remove_worktree, GitOutput, GitRunner,

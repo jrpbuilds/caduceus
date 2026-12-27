@@ -47,7 +47,6 @@ fn minimal_result() -> WorkerResult {
         commit_message: "fix: thing".to_string(),
         pull_request_title: "fix: thing".to_string(),
         artifacts: BTreeMap::new(),
-        investigation: false,
     }
 }
 
@@ -72,7 +71,6 @@ fn parse_minimal_result_file_succeeds() {
     assert_eq!(result.commit_message, "fix: thing");
     assert_eq!(result.pull_request_title, "fix: thing");
     assert!(result.artifacts.is_empty());
-    assert!(!result.investigation);
 }
 
 #[test]
@@ -100,28 +98,6 @@ fn parse_nested_artifact_value_preserves_structure() {
         serde_json::json!({"step": 7, "tags": ["a", "b"]})
     );
     assert_eq!(arts["scalar"], serde_json::json!("hello"));
-}
-
-#[test]
-fn parse_investigation_ticket_succeeds() {
-    // Parse-compat contract (v2.0.0): a pre-upgrade
-    // `worker-result.json` written by a crashed v1.0.0-era run still
-    // parses — the retained `investigation` field is serde-known
-    // and ignored by every consumer. See the removal checklist in
-    // `src/state/queue/legacy_investigation.rs`.
-    let root = tempdir("investigation");
-    let path = root.join("worker-result.json");
-    let body = r#"{
-        "status": "success",
-        "summary": "Investigation only.",
-        "commit_message": "investigation: findings",
-        "pull_request_title": "investigation: findings",
-        "investigation": true
-    }"#;
-    write_file(&path, body.as_bytes());
-
-    let result = parse_result_file(&path, &sample_issue()).expect("parses");
-    assert!(result.investigation);
 }
 
 // Malformed containers / unknown fields / missing fields

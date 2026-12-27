@@ -2,7 +2,7 @@
 //!
 //! Prune old backup and corruption-archive files from the state
 //! directory, keeping only files within the configured retention
-//! window plus active state, claims, checkpoints, and corruption
+//! window plus active state, claims, and corruption
 //! evidence. Also prunes finished-run artifacts (transcripts,
 //! archived results, dry-run previews, stale heartbeats) from
 //! `<state_dir>/runs/`, terminal OCI run directories from
@@ -180,7 +180,6 @@ fn sweep_file_leg(
 /// - Active queue state (`state.json`, `state.db`)
 /// - Active metadata (`state_meta.json`)
 /// - Active claims (`claims/`)
-/// - Active checkpoints (`checkpoints/`)
 /// - Corruption evidence markers (`*.corrupt` without timestamp)
 ///
 /// Eligible for pruning:
