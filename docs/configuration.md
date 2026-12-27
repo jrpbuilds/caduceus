@@ -54,7 +54,7 @@ loads only if a `sandbox:` section is present (see
   `repos/` mirrors, `processor.log`, and run artifacts.
 - `state_backend` selects the store; `caduceus migrate-state --to-sqlite`
   flips it — see [recovery.md](recovery.md).
-- `run_timeout_seconds` renames the 2.x `worker_timeout_seconds`.
+- `run_timeout_seconds` replaces the 2.x `worker_timeout_seconds`.
 - `dry_run` (also `CADUCEUS_DRY_RUN`) skips PR discovery, rerun listening, dispatch, and
   publication; the tick still exercises config, auth, and repo discovery.
   `max_reviews_per_tick: 0` means unbounded.
@@ -229,22 +229,14 @@ unset) plus the `sandbox.model` / `sandbox.base_url` keys.
 
 ## Upgrading a 2.x config
 
-`caduceus doctor --config-check` lists every 3.0 finding in one pass (exit
-`1` while any remain) without loading the daemon config. Load itself
-hard-fails each of these with a named message:
+Flat YAML is the only format and unknown fields are rejected
+(`deny_unknown_fields`). There is no 2.x key mapping: a removed or
+renamed 2.x key, or the top-level `caduceus:` wrapper, fails load with
+serde's `unknown field` error. Write a fresh 3.0 file from this page and
+check it with `caduceus doctor --config-check`, which validates the YAML
+syntax and schema and prints LLM/engine advisories (exit `1` when the file
+fails to read, parse, or validate).
 
-- Cut wrapper: the top-level `caduceus:` heading — flatten the file;
-  `review:`, `sandbox:`, and `github_app:` keep their shape.
-- Removed keys: `workdir_base`, `worker_command`, `worker_env_allowlist`,
-  `executor_mode`, `reduced_containment_acknowledged`, `ticket_label_code`,
-  `remove_label_on_completion`, `comment_ignore_patterns`,
-  `max_issues_per_tick`, `archive_on_retry`, `attic_retention_days`,
-  `git_author_name`, `git_author_email`, `github_token`.
-- Renamed keys: `auto_review` → `review` (with `enabled` dropped — block
-  presence enables review), `worker_instruction` → `review.instruction`,
-  `worker_timeout_seconds` → `run_timeout_seconds`,
-  `max_retries_per_issue` → `max_attempts_per_review`.
-
-The full upgrade path — including the SQLite v13 point of no return and the
-state move to `~/.local/state/caduceus` — is in
+Use a fresh `state_dir` too: 3.0 refuses pre-3.0 SQLite stores. The full
+upgrade path and the state move to `~/.local/state/caduceus` are in
 [migration.md](migration.md).

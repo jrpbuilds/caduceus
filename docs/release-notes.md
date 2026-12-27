@@ -2,31 +2,47 @@
 
 ## Upgrading to 3.0 (unreleased)
 
+3.0 is a clean-slate release. Start with a fresh `state_dir` and a fresh
+flat YAML config; the step-by-step guide is
+[migration.md](migration.md).
+
 ### Default state directory moved
 
 Configs without an explicit `state_dir` now default to
 `~/.local/state/caduceus` instead of `~/.hermes/caduceus-state`.
 Operators who relied on the old default must either set `state_dir`
 explicitly or move their state directory; an explicit `state_dir`
-is unaffected.
+is unaffected. Reusing an existing pre-3.0 `state_dir` path requires
+moving the whole old directory aside first (see below).
 
 ### Issue queue store removed — point of no return (#958)
 
 The SQLite schema resets to v1: there are no issue-queue tables
-(`queue_entries`, `claims`) and no `checkpoints` table, and no
-migrations. The `caduceus queue` CLI, the `migrate-state --from`
-JSON import, and the queue sections of `caduceus status` are
-deleted with them.
+(`queue_entries`, `claims`), no `checkpoints` table, and no migrations.
+The `caduceus queue` CLI, the `migrate-state --from` JSON import, and
+the queue sections of `caduceus status` are deleted with them.
 
-A 3.0 binary refuses pre-3.0 stores (both schema v2..=v13 and legacy
-v1 stores carrying pre-3.0 tables) without mutating them, and a
-pre-3.0 binary cannot safely open a 3.0 v1 store (its v1→v12
-migrations expect the deleted legacy tables). Back up `state.db`
-before upgrading, then point 3.0 at a fresh state directory (JSON
-review sidecars can be imported with
-`caduceus migrate-state --to-sqlite`). Legacy `state.json` and
-`claims/` files are inert fossils that are never read and may
-be deleted.
+A 3.0 binary refuses every pre-3.0 store — schema v2..=v13, and legacy
+v1 stores carrying the deleted `queue_entries`, `claims`, `checkpoints`,
+or `circuit_breakers` tables — without mutating it. A pre-3.0 binary
+cannot safely open a 3.0 v1 store either, since its v1→v12 migrations
+expect the deleted legacy tables, so a downgrade needs the pre-upgrade
+`state_dir` backup. Back up the whole `state_dir` before upgrading, then
+point 3.0 at a fresh, empty state directory. Moving only `state.db` aside
+is not enough: a pre-3.0 `capture/SCHEMA` (`2..=17`) makes the v1 capture
+writer refuse capture writes (`future_capture_schema`) and never
+self-heals, because retention prunes only `run-*.json`. Move or clear the
+entire old `state_dir`, especially `capture/`. JSON review sidecars can be imported with
+`caduceus migrate-state --to-sqlite`. Legacy `state.json` and `claims/`
+files are inert fossils that are never read and may be deleted.
+
+### Schema versions reset
+
+Every other persisted or CLI schema constant restarts at its first
+value: capture records, the pricing cache, prep bundles, and the
+heartbeat file are version `1`; `status --json` reports `"1.0.0"`; and
+`review --json` reports `"review/1.0"`. Consumers that matched on older
+values must accept these.
 
 ### TrustedHost executor and `worker_command` removed (#959)
 
@@ -38,53 +54,58 @@ one of two engines: `in_process` — the default whenever a `review:`
 block is present, running the engine in the daemon against the
 configured LLM gateway with no `sandbox:` section — or `oci`, which
 runs `caduceus worker-run` inside a digest-pinned `sandbox.image`
-and requires a `sandbox:` section. A config still carrying any
-deleted key fails load with a named migration message
-(`executor_mode: trusted_host` keeps its special message);
-`caduceus doctor --config-check` lists them before you upgrade.
+and requires a `sandbox:` section.
 
-No schema bump: the `oci_runs.worker_command_sha256` column is
-retained and now carries a sentinel digest until the next schema
-bump drops it.
-
-The `caduceus doctor --canary-command` flag is deleted with the
-worker argv it fed; the diagnostic canary runs the configured
+The `oci_runs.worker_command_sha256` column is retained and carries a
+sentinel digest. The `caduceus doctor --canary-command` flag is deleted
+with the worker argv it fed; the diagnostic canary runs the configured
 image entrypoint.
 
-### Config cut: removed and renamed keys hard-fail; wrapper cut (#961)
+### Flat YAML only; 2.x keys fail load (#961)
 
-Fourteen removed keys — `archive_on_retry`, `attic_retention_days`,
+Flat YAML is the sole config format. The 2.x key-mapping scanner is
+gone: a config carrying a removed or renamed 2.x key, or the top-level
+`caduceus:` wrapper heading, fails load directly under
+`deny_unknown_fields` with serde's `unknown field` error (`github_token`
+in YAML fails with a dedicated load error directing you to
+`CADUCEUS_GITHUB_TOKEN` or `github_app:`). Write a fresh 3.0 config
+instead of patching a 2.x file.
+
+Keys gone with no replacement: `archive_on_retry`, `attic_retention_days`,
 `comment_ignore_patterns`, `executor_mode`, `github_token`,
 `git_author_email`, `git_author_name`, `max_issues_per_tick`,
 `reduced_containment_acknowledged`, `remove_label_on_completion`,
 `ticket_label_code`, `worker_command`, `worker_env_allowlist`, and
-`workdir_base` — fail load, one named message per key with no
-fallback dual-read (`executor_mode: trusted_host` keeps its special
-message; `github_token` keeps its dedicated message).
-
-Of the removed keys, `workdir_base` changes where clones live:
-review worktrees are created under `repo_storage_root` (default
-`<state_dir>/repos`), and watched-repo clones default to
-`~/projects/<owner>/<repo>` — a derived root the config can no
-longer move.
-
-The renames are enforced the same way: `auto_review` → `review`
-(the section's presence enables review; there is no `enabled` key),
+`workdir_base`. Renamed: `auto_review` → `review` (the section's
+presence enables review; there is no `enabled` key),
 `worker_timeout_seconds` → `run_timeout_seconds`,
-`max_retries_per_issue` → `max_attempts_per_review`,
-`worker_instruction` → `review.instruction`, and the top-level
-`caduceus:` wrapper heading is cut (flatten the file; nested
-sections such as `review:`, `sandbox:`, and `github_app:` are
-unchanged). A config still carrying any of these fails load with a
-named migration message; `caduceus doctor --config-check` lists
-every finding so the file can be fixed from the checklist.
+`max_retries_per_issue` → `max_attempts_per_review`, and
+`worker_instruction` → `review.instruction`.
 
-Rollback envelope for the config cut: keep your pre-upgrade config
-file and restore it together with the prior binary. Configs are
-plain YAML, so no conversion tooling is needed in either direction
-— but note the schema reset above: a pre-3.0 binary refuses a v1
-store, so a downgrade also needs the pre-upgrade `state.db`
-backup. In-place downgrade of a live v1 store is not possible.
+`workdir_base` changes where clones live: review worktrees are created
+under `repo_storage_root` (default `<state_dir>/repos`), and
+watched-repo clones default to `~/projects/<owner>/<repo>` — a derived
+root the config can no longer move.
+
+`caduceus doctor --config-check` now validates the flat 3.0 YAML syntax
+and schema and prints live LLM and engine advisories, without live
+GitHub auth or state directories.
+
+Rollback envelope: keep the pre-upgrade config, whole-`state_dir` backup,
+and the prior binary, and restore them together. A live 3.0 v1 store cannot
+be opened in place by a pre-3.0 binary.
+
+### Compatibility shims removed
+
+The four pre-2.0.0 compatibility shims previously kept for reading older
+persisted state (`TicketType::Investigation`,
+`FinalizationStage::InvestigationReady` / `InvestigationCommented`, the
+`investigation` field in `worker-result.json`, and
+`proposed_investigation_comment`) are deleted, along with
+`ReviewResultV2`. Legacy `worker-result.json` files carrying
+`investigation` are rejected as unknown fields under
+`deny_unknown_fields`, as 3.0 does not support in-place upgrades from
+pre-2.0.0 stores.
 
 ## 1.0.0 (in-tree, 2026-08-08) — Auto Review available, Investigation deprecated
 
@@ -178,16 +199,5 @@ investigation queue entry (queued, in-progress, or awaiting-review) is:
 The pass is idempotent: a re-open terminates 0 rows. It is independent
 of the schema migration chain, so it behaves identically for pre-1.0.0 →
 2.0.0, 1.0.0-era → 2.0.0, and stores that were migrated while the
-1.0.0-era binary was running. See [migration.md](migration.md) for the
-full upgrade procedure and how to re-file terminated work.
-
-### Compatibility shims removed in 3.0.0
-
-The four pre-2.0.0 compatibility shims previously kept for reading older
-persisted state (`TicketType::Investigation`,
-`FinalizationStage::InvestigationReady` / `InvestigationCommented`, the
-`investigation` field in `worker-result.json`, and
-`proposed_investigation_comment`) are deleted in 3.0.0. Legacy
-`worker-result.json` files carrying `investigation` are now rejected as
-unknown fields under `deny_unknown_fields`, as 3.0.0 does not support
-in-place upgrades from pre-2.0.0 stores.
+1.0.0-era binary was running. 3.0 removes this pass with the pre-3.0
+stores; see [migration.md](migration.md).

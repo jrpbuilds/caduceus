@@ -81,14 +81,14 @@ CADUCEUS_LLM_API_KEY=sk-...
 ```
 
 The full schema — `github_app:`, `sandbox:`, budgets, publication modes —
-is in [configuration.md](configuration.md). Upgrading a 2.x install? Run
-`caduceus doctor --config-check` first and follow
+is in [configuration.md](configuration.md). Upgrading a 2.x install? Use a fresh
+`state_dir` and a fresh flat config, then follow
 [migration.md](migration.md).
 
 ## Verify
 
 ```bash
-caduceus doctor --config-check   # 3.0 config findings; exit 0 when clean
+caduceus doctor --config-check   # validate flat 3.0 config; exit 0 when valid
 caduceus doctor --llm-probe      # probe the LLM gateway (in-process engine)
 caduceus run                     # one tick
 caduceus status                  # review-queue phases; exit 2 before first tick

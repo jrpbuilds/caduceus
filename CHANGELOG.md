@@ -8,10 +8,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 Caduceus 3.0 is a standalone, pull-only, review-only daemon for GitHub
 pull requests: it reviews PRs and nothing else. The upgrade from 2.x is
-config-breaking and one-way — run `caduceus doctor --config-check` on
-your config first, and follow [docs/migration.md](docs/migration.md).
-JSON is the default state backend; SQLite installs should back up
-`state.db`.
+a clean slate and one-way — start with a fresh `state_dir` and a fresh
+flat YAML config, validate it with `caduceus doctor --config-check`, and
+follow [docs/migration.md](docs/migration.md). JSON is the default state
+backend; SQLite installs should back up `state.db`.
 
 ### Breaking
 
@@ -19,18 +19,32 @@ JSON is the default state backend; SQLite installs should back up
   removed.** The issue-queue store, the `caduceus queue` CLI, the
   `migrate-state --from` JSON import, and the queue sections of
   `caduceus status` are deleted, and the `autofix` label is no longer
-  polled (it is inert). The SQLite schema bumps to v13 and drops the
-  queue tables; review state, review history, checkpoints, circuits,
-  leases, and OCI-run tables survive the upgrade in place. **This is a
-  point of no return**: a pre-3.0 binary refuses a v13 store, so
-  SQLite installs must back up `state.db` before upgrading — an
-  in-place downgrade is not possible. The ticket-family config keys
-  (`ticket_label_code`,
-  `max_issues_per_tick`, `remove_label_on_completion`,
-  `archive_on_retry`, `attic_retention_days`,
-  `comment_ignore_patterns`) fail load with a named migration message.
-  Legacy `state.json` and `claims/` files are never read and can be
-  deleted.
+  polled (it is inert). The ticket-family config keys
+  (`ticket_label_code`, `max_issues_per_tick`,
+  `remove_label_on_completion`, `archive_on_retry`,
+  `attic_retention_days`, `comment_ignore_patterns`) fail load as
+  unknown fields. Legacy `state.json` and `claims/` files are never read
+  and can be deleted.
+- **SQLite starts clean at schema v1 — pre-3.0 stores are refused.** The
+  schema is reset to v1 with zero legacy migrations and no `checkpoints`
+  table. A 3.0 binary fails closed, without mutating the file, on any
+  pre-3.0 store: schema v2..=v13, or a legacy v1 store carrying the
+  deleted `queue_entries`, `claims`, `checkpoints`, or
+  `circuit_breakers` tables. A pre-3.0 binary cannot safely open a 3.0
+  v1 store either, so **this is a point of no return**: use a fresh
+  `state_dir` and keep the old `state.db` as the backup. JSON review
+  sidecars can still be imported with
+  `caduceus migrate-state --to-sqlite`.
+- **Internal and CLI schema versions reset to their first value.**
+  Capture records, the pricing cache, prep bundles, and the heartbeat
+  file are version `1`; `status --json` reports `"1.0.0"` and
+  `review --json` reports `"review/1.0"`. Consumers that matched on
+  older values must accept these.
+- **Pre-2.0.0 investigation shims and `ReviewResultV2` are removed.**
+  `TicketType::Investigation`, `FinalizationStage::InvestigationReady` /
+  `InvestigationCommented`, the `investigation` field of
+  `worker-result.json`, and `proposed_investigation_comment` are gone;
+  legacy files carrying them are rejected under `deny_unknown_fields`.
 - **The trusted-host executor and `worker_command` are removed.** The
   trusted-host subprocess executor, the hidden `__worker-supervisor`
   command, the `doctor --canary-command` flag, and the `executor_mode`,
@@ -41,28 +55,29 @@ JSON is the default state backend; SQLite installs should back up
   configured LLM gateway and needs no `sandbox:` section, while `oci`
   (opt-in) runs `caduceus worker-run` inside a digest-pinned
   `sandbox.image` and requires a `sandbox:` section. A config still
-  carrying any deleted key fails load with a named migration message.
+  carrying any deleted key fails load as an unknown field.
 - **Configuration is flat YAML; removed and renamed 2.x keys
-  hard-fail.** The top-level `caduceus:` wrapper is cut — flatten the
-  file; nested sections such as `review:`, `sandbox:`, and `github_app:`
-  are unchanged. Fourteen removed keys (`archive_on_retry`,
-  `attic_retention_days`, `comment_ignore_patterns`, `executor_mode`,
-  `github_token`, `git_author_email`, `git_author_name`,
-  `max_issues_per_tick`, `reduced_containment_acknowledged`,
-  `remove_label_on_completion`, `ticket_label_code`, `worker_command`,
-  `worker_env_allowlist`, `workdir_base`) fail load with one named
-  message per key and no silent dual-read; `github_token` is gone
-  because tokens never belong in YAML — authenticate with a `github_app:`
-  block or `CADUCEUS_GITHUB_TOKEN`. Renames are enforced the same way:
-  `auto_review` → `review` (the block's presence enables review; the
-  `enabled` key is dropped), `worker_timeout_seconds` →
-  `run_timeout_seconds`, `max_retries_per_issue` →
-  `max_attempts_per_review`, and `worker_instruction` →
-  `review.instruction`. With `workdir_base` gone, review worktrees live
-  under `repo_storage_root` (default `<state_dir>/repos`) and
-  watched-repo clones default to `~/projects/<owner>/<repo>`.
-  `caduceus doctor --config-check` lists every finding before you
-  upgrade.
+  hard-fail.** Flat YAML is the sole config format and the 2.x
+  key-mapping scanner is removed, so a wrapped `caduceus:` file or a
+  removed or renamed 2.x key fails load directly under
+  `deny_unknown_fields` — write a fresh 3.0 config instead of patching a
+  2.x one. Nested sections such as `review:`, `sandbox:`, and
+  `github_app:` keep their shape. Removed with no replacement:
+  `archive_on_retry`, `attic_retention_days`, `comment_ignore_patterns`,
+  `executor_mode`, `github_token`, `git_author_email`,
+  `git_author_name`, `max_issues_per_tick`,
+  `reduced_containment_acknowledged`, `remove_label_on_completion`,
+  `ticket_label_code`, `worker_command`, `worker_env_allowlist`, and
+  `workdir_base`; `github_token` is gone because tokens never belong in
+  YAML — authenticate with a `github_app:` block or
+  `CADUCEUS_GITHUB_TOKEN`. Renamed: `auto_review` → `review` (the
+  block's presence enables review; there is no `enabled` key),
+  `worker_timeout_seconds` → `run_timeout_seconds`,
+  `max_retries_per_issue` → `max_attempts_per_review`, and
+  `worker_instruction` → `review.instruction`. With `workdir_base`
+  gone, review worktrees live under `repo_storage_root` (default
+  `<state_dir>/repos`) and watched-repo clones default to
+  `~/projects/<owner>/<repo>`.
 - **The default `state_dir` moved to `~/.local/state/caduceus`**
   (previously `~/.hermes/caduceus-state`). An explicit `state_dir` is
   unaffected; operators relying on the old default must move their state
@@ -98,10 +113,12 @@ JSON is the default state backend; SQLite installs should back up
   repos the App is installed on. A 401 on an App-authenticated POST
   re-mints the installation token and replays the request exactly once
   (#706). `CADUCEUS_GITHUB_TOKEN` remains the PAT path.
-- **`caduceus doctor --config-check`.** Pre-scans a 2.x config for keys
-  removed or renamed in 3.0 and for missing LLM model configuration,
-  exiting non-zero when findings are present — the checklist to fix
-  before upgrading.
+- **`caduceus doctor --config-check`.** Validates the flat 3.0 YAML
+  syntax and schema and prints live LLM and engine advisories
+  (`CADUCEUS_LLM_MODEL` unset, cleartext HTTP with an API key, the egress
+  origin, verifier equal to finder), without live GitHub auth or state
+  directories; it exits non-zero when the file fails to read, parse, or
+  validate.
 - **`caduceus logs [--lines N] [--follow]`.** The binary now prints the
   daemon log tail and can follow it live; the path comes from `log_path`
   (default `<state_dir>/processor.log`).
@@ -193,8 +210,9 @@ JSON is the default state backend; SQLite installs should back up
   through `gh auth token` logs a load-time deprecation warning naming
   the migration (GitHub App config or `CADUCEUS_GITHUB_TOKEN`);
   App-configured and env paths are unaffected.
-- **Capture records (per-run LLM diagnostics) evolve to schema v17**,
-  adding `usd_unavailable_n`. Older captures read back unchanged.
+- **Capture records (per-run LLM diagnostics) carry `usd_unavailable_n`**
+  under schema version `1` (the 3.0 reset); pre-3.0 captures are not
+  carried forward.
 - **Test-only seams are gated behind the `test-seams` Cargo feature.**
   `*_for_tests`, `Services::for_tests`, and `with_jitter_seed` compile
   only for the test suite and are excluded from shipped release
