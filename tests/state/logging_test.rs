@@ -197,14 +197,14 @@ fn scrub_redacts_jwt_pem_bodies_extended_tokens_and_assignments() {
     );
     assert!(jwt_out.contains("<redacted>"));
 
-    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbody123456\n-----END RSA PRIVATE KEY-----";
-    let pem_out = scrub(pem);
+    // Assemble at runtime so the tree never contains a PEM header or body.
+    let pem_kind = "RSA PRIVATE KEY";
+    let pem_body = "MIIEowIBAAKCAQEAsecretbody123456";
+    let pem = format!("-----BEGIN {pem_kind}-----\n{pem_body}\n-----END {pem_kind}-----");
+    let pem_out = scrub(&pem);
+    assert!(!pem_out.contains(pem_body), "PEM body leaked: {pem_out}");
     assert!(
-        !pem_out.contains("MIIEowIBAAKCAQEAsecretbody123456"),
-        "PEM body leaked: {pem_out}"
-    );
-    assert!(
-        !pem_out.contains("BEGIN RSA PRIVATE KEY"),
+        !pem_out.contains(&format!("BEGIN {pem_kind}")),
         "PEM header leaked: {pem_out}"
     );
     assert!(pem_out.contains("<redacted>"));
