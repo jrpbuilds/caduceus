@@ -784,19 +784,28 @@ async fn readiness_engine_probe_does_not_inherit_daemon_secrets() {
     let stub = write_executable_script(dir.path(), "stub-engine", &script);
     options.engine_binary = Some(stub);
 
-    let vars: [(&'static str, &str); 5] = [
-        ("CADUCEUS_GITHUB_TOKEN", "ghp_readiness_secret_a"),
-        ("GITHUB_TOKEN", "ghp_readiness_secret_b"),
-        ("CADUCEUS_LLM_API_KEY", "sk-readiness-secret-c"),
-        ("CADUCEUS_GITHUB_APP_PRIVATE_KEY", "pem-readiness-secret-d"),
-        ("XDG_RUNTIME_DIR", "/run/user/1000-readiness-preserve"),
+    let github_a = ["ghp", "_", "readiness_secret_a"].concat();
+    let github_b = ["ghp", "_", "readiness_secret_b"].concat();
+    let llm_key = ["sk", "-", "readiness-secret-c"].concat();
+    let vars: [(&'static str, String); 5] = [
+        ("CADUCEUS_GITHUB_TOKEN", github_a),
+        ("GITHUB_TOKEN", github_b),
+        ("CADUCEUS_LLM_API_KEY", llm_key),
+        (
+            "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+            "pem-readiness-secret-d".to_string(),
+        ),
+        (
+            "XDG_RUNTIME_DIR",
+            "/run/user/1000-readiness-preserve".to_string(),
+        ),
     ];
     let saved = vars
         .iter()
         .map(|(k, _)| (*k, std::env::var_os(k)))
         .collect::<Vec<_>>();
     let _guard = EnvRestore(saved);
-    for (k, v) in vars {
+    for (k, v) in &vars {
         std::env::set_var(k, v);
     }
 

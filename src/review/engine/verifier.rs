@@ -509,9 +509,13 @@ async fn verify_cluster_inner<C: ChatClient>(
                 .filter(|u| super::usd::is_blind_usage(u.as_ref()))
                 .count();
             let ceiling_active = inputs.token_cap > 0 || effective_usd_ceiling.is_some();
+            // `cluster_blind` already includes this cluster's first send.
+            // `>` keeps that last permitted response eligible for one
+            // repair; the outer loop still budget-rows anything past
+            // `MAX_BLIND_RESPONSES_VERIFIER`.
             if ceiling_active
                 && blind_before.saturating_add(cluster_blind)
-                    >= super::usd::MAX_BLIND_RESPONSES_VERIFIER
+                    > super::usd::MAX_BLIND_RESPONSES_VERIFIER
             {
                 return Ok(error_row(
                     GateErrorClass::BudgetExhausted,

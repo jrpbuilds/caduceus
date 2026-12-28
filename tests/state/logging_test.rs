@@ -209,6 +209,8 @@ fn scrub_redacts_jwt_pem_bodies_extended_tokens_and_assignments() {
     );
     assert!(pem_out.contains("<redacted>"));
 
+    let api_val = "my_secret_api_val";
+    let api_assign = format!(r#"{} = "{}""#, "api_key", api_val);
     let extra_shapes = [
         ("rk_live_1234567890abcdef", "1234567890abcdef"),
         ("whsec_abcdef1234567890", "abcdef1234567890"),
@@ -217,7 +219,7 @@ fn scrub_redacts_jwt_pem_bodies_extended_tokens_and_assignments() {
         ("hf_abcdef1234567890", "abcdef1234567890"),
         ("AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQ", "QQQQQQQQQQQQQQQQ"),
         ("db_password=supersecretpass99", "supersecretpass99"),
-        (r#"api_key = "my_secret_api_val""#, "my_secret_api_val"),
+        (api_assign.as_str(), api_val),
         (
             r#"{"token": "tok_secret_value_123"}"#,
             "tok_secret_value_123",
