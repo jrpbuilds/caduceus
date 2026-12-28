@@ -43,10 +43,11 @@ config load):
 
 ### Option A: Key file (`private_key_path`)
 
-Store the `.pem` with mode `0600` (or `0400`) and reference it by absolute path
-in `config.yaml` (leading `~` is not expanded on `private_key_path`). On Unix,
-Caduceus checks file permissions on the opened descriptor and refuses any key
-file carrying group or other permission bits before reading it.
+Store the `.pem` with mode `0600` (or `0400`) and reference it in `config.yaml`
+(`private_key_path` expands a leading `~`; the path must be absolute after
+expansion). On Unix, Caduceus checks file permissions on the opened descriptor
+and refuses any key file carrying group or other permission bits before
+reading it.
 
 ```bash
 install -d -m 0700 ~/.config/caduceus
