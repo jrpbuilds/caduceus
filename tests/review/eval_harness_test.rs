@@ -1,4 +1,4 @@
-//! Eval Slice A deterministic core (tests-only; zero
+//! Eval deterministic core (tests-only; zero
 //! `src/` diff): canonical cases encoding + hash-at-open
 //! refusal (EA-1/S3/S6), synthetic-marker brand plumbing
 //! (EA-4), XDG resolver canonicalize-before-check (EA-6/S5),
@@ -127,7 +127,7 @@ fn open_corpus(manifest: &CorpusManifest, cases: &[Value]) -> Result<OpenedCorpu
 /// JSON (corpus files) carry no brand; for those, the origin
 /// check in `open_corpus` / `manifest_counts` is the refusal
 /// point (missing or invalid origin refuses at open/count
-/// time). Full sanitiser passes are Slice A follow-up scope;
+/// time). Full sanitiser passes are follow-up scope;
 /// the brand contract pinned here is marker carriage
 /// sanitise -> assemble -> manifest.
 mod brand {
@@ -429,7 +429,7 @@ fn freeze_permitted(states: &[LabelState]) -> bool {
 
 // ---------------------------------------------------------------- provenance v2 (GT1 B2)
 
-/// GT1 schema-v2 provenance block (converged spec §3.2): the
+/// GT1 schema-v2 provenance block: the
 /// exact key set carried by every GT1 case's meta. Seed (schema
 /// v1) cases carry no provenance and never pass through here.
 const PROVENANCE_KEYS: [&str; 18] = [
@@ -479,7 +479,7 @@ fn is_sha_like(s: &str) -> bool {
 }
 
 /// Origin vocabulary here is the GT1 expected-finding `origin`
-/// field (spec §3.1; B1 matcher `UnknownOrigin` boundary):
+/// field (matcher `UnknownOrigin` boundary):
 /// `real` | `synthetic-seeded`. That is a different layer from
 /// the v1 seed corpus index vocab (`real` | `synthetic` in
 /// `open_corpus` / `brand::Origin::wire`) — same words, different
@@ -627,7 +627,7 @@ struct GoldCounts {
 }
 
 /// Recompute freeze-manifest v2 counts from validated cases and
-/// enforce the synthetic cap (≤20% of golds, spec §7) at freeze
+/// enforce the synthetic cap (≤20% of golds) at freeze
 /// time. Returns the counts plus the manifest fragment to pin.
 fn freeze_counts(cases: &[(Value, Value)]) -> Result<(GoldCounts, Value), ProvError> {
     let mut counts = GoldCounts::default();
@@ -699,7 +699,7 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-/// Merge-parents reconstruction (spec §3.2): for a merge commit,
+/// Merge-parents reconstruction: for a merge commit,
 /// the reviewed diff's merge-base is recomputed as
 /// `git merge-base <first-parent> <second-parent>` — base tip and
 /// head tip as of the merge.
@@ -733,7 +733,7 @@ struct AgreementReport {
     /// Cohen's kappa over joint category|severity labels.
     kappa: f64,
     /// Case ids routed to the uncertain bucket: labellers
-    /// disagree, either side recorded low confidence (§8), or
+    /// disagree, either side recorded low confidence, or
     /// the case is unpaired (labelled by only one labeller — a
     /// missing pair is never agreement). Low-confidence and
     /// unpaired routing do not enter kappa/agree, which are
@@ -741,7 +741,7 @@ struct AgreementReport {
     uncertain: Vec<String>,
 }
 
-/// Stage-B blind-pair agreement (spec §8): pairs labels by
+/// Stage-B blind-pair agreement: pairs labels by
 /// case_id, computes Cohen's kappa on joint labels, and routes
 /// disagreements plus low-confidence labels to uncertain.
 fn agreement_report(
@@ -866,7 +866,7 @@ fn gt1_mini_case(
 
 #[test]
 fn gt1_b2_provenance_v2_validates_and_agrees() {
-    // Literal vocabulary pins (gen-1 #675): GT1 expected-finding
+    // Literal vocabulary pins: GT1 expected-finding
     // origin is `real` | `synthetic-seeded` (B1 matcher vocab),
     // NOT the v1 seed index vocab `real` | `synthetic`.
     assert_eq!(provenance_origin("gt2-escape"), Some("real"));
@@ -1106,7 +1106,7 @@ fn gt1_b2_stage_b_agreement_kappa_and_gate_routing() {
 
 #[test]
 fn gt1_b2_stage_b_unpaired_labels_route_uncertain() {
-    // Gen-1 #675: a case labelled by only one labeller must
+    // A case labelled by only one labeller must
     // never read as agreement (stage_b_states would otherwise
     // emit Adjudicated for a case with no complete pair).
     let row = |id: &str| LabelRow {
@@ -1748,7 +1748,7 @@ fn harness_canonical_encoding_refuses_floats_and_hashmap_order() {
 fn harness_canonical_key_order_pinned_bytewise() {
     // Keys inserted in scrambled order, including a nested
     // object: canonical bytes must be bytewise-sorted at every
-    // level. Exact-bytes pin (#571 item 1) over the writer's
+    // level. Exact-bytes pin over the writer's
     // OUTPUT ordering. Scope note: with this build's serde_json
     // feature set (no preserve_order), Map is a BTreeMap, so
     // insertion order is discarded at construction and the
@@ -1963,7 +1963,7 @@ fn harness_blind_sheet_is_byte_identical_without_gold() {
 
 #[test]
 fn harness_blind_sheet_rows_ordered_by_case_id_not_gold() {
-    // Multi-row pin (#571 item 1): case_id order, gold order, and
+    // Multi-row pin: case_id order, gold order, and
     // input order all differ, so only a case_id sort produces
     // the pinned row sequence. The one-row pin above stays green
     // under a sort-by-gold mutation; this one goes red.

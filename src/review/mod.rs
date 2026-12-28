@@ -733,7 +733,7 @@ pub struct TokenUsage {
     /// re-stamps it from the consumed response so non-wire
     /// clients (worker/fake) record the same figure. `0` on
     /// manually constructed rows and earlier payloads. The six
-    /// T5 fields below all skip serialisation at their default
+    /// usage fields below all skip serialisation at their default
     /// so the v3 review-result wire shape is unchanged for
     /// older readers (defaults restore them on read).
     #[serde(default, skip_serializing_if = "u32_is_zero")]
@@ -792,8 +792,8 @@ pub struct TokenUsage {
     pub retry_sleep_ms: u64,
 }
 
-/// `skip_serializing_if` predicates for the T5 `TokenUsage`
-/// fields: rows at the default keep the pre-T5 wire shape.
+/// `skip_serializing_if` predicates for the `TokenUsage`
+/// fields: rows at the default keep the earlier wire shape.
 fn u32_is_zero(value: &u32) -> bool {
     *value == 0
 }
@@ -997,7 +997,7 @@ pub struct RunMeta {
     /// figure against `usage_calls_total` in the spend footer.
     #[serde(default)]
     pub billed_equiv_incomplete_n: u32,
-    /// Slice B presentation figures (serde-defaulted; `None` =
+    /// Presentation figures (serde-defaulted; `None` =
     /// migrated row, footer omits the line): exact face counted
     /// total across all stage responses.
     #[serde(default)]
@@ -1010,7 +1010,7 @@ pub struct RunMeta {
     #[serde(default)]
     pub cached_read_tokens: u64,
     /// Folded stage responses whose cache-read leg was not
-    /// reported (Slice B): the `~` marker on the cached-reads
+    /// reported: the `~` marker on the cached-reads
     /// figure derives from this count, never from the
     /// billed-equivalent incompleteness signal.
     #[serde(default)]
@@ -1086,7 +1086,7 @@ pub fn derive_verdict(findings: &[Finding]) -> Verdict {
     }
 }
 
-/// The single provisional derivation (WA-2): a run is provisional
+/// The single provisional derivation: a run is provisional
 /// iff the gate never ran or any finding persisted gate-off or
 /// verifier-error. Migrated-v1 rows are exempt (shipped legacy
 /// pin: they never carried the label).
@@ -1122,6 +1122,7 @@ pub enum RubricStratum {
 /// (`migrated_from_schema_version == Some(REVIEW_SCHEMA_VERSION_V1)`
 /// — a zero-finding migrated run carries no per-finding flag);
 /// otherwise unstamped reads `Unstamped` (v0-equivalent).
+#[doc(hidden)]
 pub fn rubric_stratum(meta: &RunMeta, findings: &[Finding]) -> RubricStratum {
     match meta.rubric_version {
         Some(version) => RubricStratum::Version(version),
@@ -1577,7 +1578,7 @@ pub fn validate_review_result(result: &ReviewResult) -> CaduceusResult<()> {
                 )));
             }
         }
-        // Gate-stratum coherence (WA-6), only when stamped.
+        // Gate-stratum coherence, only when stamped.
         match finding.gate {
             Some(GateStratum::Gated) => {
                 // Run-level cross-check: a
@@ -1693,13 +1694,6 @@ pub fn parse_review_result_any(json: &str) -> CaduceusResult<ReviewResult> {
             supported: REVIEW_SCHEMA_VERSION,
         }),
     }
-}
-
-/// Would a document with this `schema_version` be accepted by the
-/// v1 parser ([`parse_review_result_v1`])? Plumbing for the
-/// worker-result layer (this does not replace the full validator).
-pub fn review_schema_version_supported(v: u32) -> bool {
-    v == REVIEW_SCHEMA_VERSION_V1
 }
 
 /// Full validation for a [`ReviewResultV1`]: the

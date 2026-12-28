@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::review::engine::dedupe::severity_rank;
 use crate::review::engine::prep::PrepBundle;
 use crate::review::{finding_fingerprint, Category, Evidence, Finding, GateStratum, Severity};
 
@@ -30,7 +31,7 @@ pub const MAX_ADDED_LINES_SCANNED: usize = 50_000;
 const MAX_SCAN_LINE_BYTES: usize = 8 * 1024;
 
 /// Static-rule tier: A rules are exempt from the verifier
-/// gate (D-S1b); B rules downgrade in comment/test contexts.
+/// gate; B rules downgrade in comment/test contexts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
     A,
@@ -123,7 +124,7 @@ const RULES: &[RuleDef] = &[
 /// Tier of a static-lane finding, derived from its
 /// `source_finder` rule id at capture/dedupe wrap. The tier
 /// is read from the rule's own `RULES` entry, so the Tier-A
-/// catalogue (D-S1b F2, R3-confirmed) cannot drift from the
+/// catalogue cannot drift from the
 /// table the scan itself enforces. Any other `static:*` id
 /// reads Tier B — fail-safe, so an uncatalogued rule cannot
 /// silently win representative over a verified LLM row.
@@ -259,7 +260,7 @@ fn redact_pem_bodies(text: &str) -> String {
 }
 
 /// Redact matches of EVERY credential pattern in `text`,
-/// regardless of which rule fired (security B1): a line carrying
+/// regardless of which rule fired: a line carrying
 /// two different-shaped credentials must publish neither, and
 /// finder-minted snippets get the same treatment at mint time.
 /// The set is the pinned extended set:
@@ -327,7 +328,7 @@ pub(crate) fn is_test_path(path: &str) -> bool {
 /// Path-class guard for merge-conflict markers:
 /// markers in docs/test/snapshot paths are usually quoted
 /// examples, so the marker rule downgrades them to Warning
-/// instead of Blocking. Guarded ⟺ test path (SI6) or a docs
+/// instead of Blocking. Guarded ⟺ test path or a docs
 /// path (component `docs`/`doc`/`documentation` or a docs
 /// basename suffix) or a snapshot path (component containing
 /// `snapshot` or `.snap` basename). Mirrors
@@ -349,14 +350,6 @@ fn is_guarded_marker_path(path: &str) -> bool {
         || base.ends_with(".adoc")
         || base.ends_with(".txt")
         || base.ends_with(".snap")
-}
-
-fn severity_rank(severity: Severity) -> u8 {
-    match severity {
-        Severity::Blocking => 0,
-        Severity::Warning => 1,
-        Severity::Suggestion => 2,
-    }
 }
 
 /// Run the static lane over the prep bundle. Infallible by
@@ -440,7 +433,7 @@ pub fn run_static(bundle: &PrepBundle) -> StaticReport {
                 };
 
                 // Snippet comes from the scan window, redacted
-                // across ALL credential patterns (security B1) —
+                // across ALL credential patterns —
                 // a non-credential rule firing on a credential
                 // line must not republish the other credential,
                 // and dedupe unions snippets across rules.

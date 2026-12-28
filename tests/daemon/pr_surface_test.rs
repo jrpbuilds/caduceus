@@ -1,4 +1,4 @@
-//! PR-surface circuit tests for #455 (PRs-disabled / gone repos).
+//! PR-surface circuit tests (PRs-disabled / gone repos).
 //!
 //! Asserts on `circuit_state` rows and wiremock request counts — the
 //! crate has no log-capture harness. Uses the extended

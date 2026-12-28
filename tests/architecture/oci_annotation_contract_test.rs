@@ -1,6 +1,6 @@
 //! OCI manifest-annotation contract for the published worker images.
 //!
-//! Issue #857: both images published by `release-worker-image.yml`
+//! Both images published by `release-worker-image.yml`
 //! (`caduceus-worker-reference` and `caduceus-worker` v3, jobs
 //! `publish`/`publish-worker`) must carry
 //! manifest annotations so registry consumers can identify version,
@@ -58,7 +58,7 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
-/// The two #857 worker publish jobs' workflow text, concatenated.
+/// The two worker publish jobs' workflow text, concatenated.
 /// Whole-file counts span both jobs, so job-slice first.
 fn worker_jobs_text(workflow: &str) -> String {
     let mut bounds: Vec<(usize, &str)> = ["publish", "publish-worker"]

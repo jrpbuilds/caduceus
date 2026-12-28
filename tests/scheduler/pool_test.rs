@@ -54,7 +54,7 @@ async fn parallelism_limit_enforced() {
 #[tokio::test]
 async fn same_repo_default_cap_serializes_and_same_revision_refused() {
     // GIVEN worker_parallelism = 2 with the default per-repo cap of 1
-    // (#578: same-repo overlap requires raising the cap explicitly).
+    // (same-repo overlap requires raising the cap explicitly).
     let pool = Pool::new(2, drain_config());
     let repo = "owner/same-repo";
     let target_a = "repo:owner/same-repo#1@aaaa";

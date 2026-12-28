@@ -1,4 +1,4 @@
-//! Phase 2 schema v3 pins (T1–T24 matrix, W3 design): one
+//! Schema v3 pins (T1–T24 matrix, W3 design): one
 //! bump-or-additive step — distinct v3 types, v1 blobs migrated
 //! forward by `parse_review_result_any` (v2 rejected as
 //! unsupported), blob text immutability, history validation
@@ -390,7 +390,7 @@ fn t7_history_loads_mixed_versions_and_rejects_invalid_v3() {
     );
     assert!(format!("{err:?}").contains("ReviewResult"), "got: {err:?}");
 
-    // Cap violation in history (A3 m4): finder_confidence 101
+    // Cap violation in history: finder_confidence 101
     // rejects through the same branch end-to-end.
     let mut bad = native_v3();
     bad.review.as_mut().unwrap().findings[0].finder_confidence = Some(101);
@@ -530,7 +530,7 @@ fn t11_prior_findings_identical_across_versions() {
 }
 
 // ---------------------------------------------------------------------------
-// T19 (WA-6): gate coherence matrix
+// T19: gate coherence matrix
 // ---------------------------------------------------------------------------
 
 fn finding_mut(doc: &mut ReviewResult) -> &mut Finding {
@@ -584,7 +584,7 @@ fn t19_gate_coherence_rules() {
     );
 
     // StaticExempt with a verifier outcome rejects even on a
-    // static: source (A3 M1 — the last unpinned WA-6 cell).
+    // static: source (the last unpinned cell).
     let mut doc = native_v3();
     {
         let f = finding_mut(&mut doc);
@@ -654,7 +654,7 @@ fn t19_gate_coherence_rules() {
     }
     validate_review_result(&doc).expect("gate None is unconstrained");
 
-    // Acceptance-side cells (A3 m5): Gated+Uncertain at/above the
+    // Acceptance-side cells: Gated+Uncertain at/above the
     // drop band validates; GateOff may carry Blocking; a
     // VerifierError Suggestion validates (cap never promotes).
     let mut doc = native_v3();
@@ -724,7 +724,7 @@ fn t20_category_agrees_required_and_caps_blocking() {
 }
 
 // ---------------------------------------------------------------------------
-// T21: usage aggregation fixture (WA-1)
+// T21: usage aggregation fixture
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -920,7 +920,7 @@ fn prior_findings_projection_redacts_token_shapes() {
     assert!(projected[0].title.contains("«redacted»"));
 }
 
-/// #505 residual: the projection caps at MAX_PRIOR_FINDINGS (100),
+/// Residual: the projection caps at MAX_PRIOR_FINDINGS (100),
 /// keeping the first 100 findings in review order.
 #[test]
 fn prior_findings_projection_caps_at_100_in_order() {
@@ -969,7 +969,7 @@ fn prior_findings_projection_caps_at_100_in_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Barkley gen-1 pins: gate_ran cross-check (S2), blind usage counts (S1)
+// Gate_ran cross-check (S2), blind usage counts (S1)
 // ---------------------------------------------------------------------------
 
 #[test]

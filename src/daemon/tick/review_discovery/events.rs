@@ -2,7 +2,7 @@
 
 use tracing::{debug, info};
 
-// Event constants + emission shape (D2; fork-gate pattern)
+// Event constants + emission shape (fork-gate pattern)
 
 /// Discovery event: a PR row passed eligibility (may be
 /// admitted this tick, budget permitting).
@@ -33,8 +33,8 @@ pub(super) fn emit_discovered(repo: &str, pr: u64, head_sha: &str) {
     );
 }
 
-/// Emit `review_admitted` (D2: assigns this event to
-/// discovery; fired only when `enqueue_review` returned `Inserted`).
+/// Emit `review_admitted` (discovery owns this event; fired only
+/// when `enqueue_review` returned `Inserted`).
 pub(super) fn emit_admitted(repo: &str, pr: u64, head_sha: &str) {
     info!(
         target: "caduceus",

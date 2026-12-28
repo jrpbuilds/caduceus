@@ -109,7 +109,7 @@ fn default_fixture() -> (SandboxSpec, PathBuf, PathBuf, PathBuf, String) {
 /// (`:Z`): on SELinux-enforcing hosts (Fedora default) container
 /// processes are denied access to unlabeled host files, so the
 /// engine must relabel each tree for this container only — both
-/// engines, the read-only shadow included (D7 bake F2).
+/// engines, the read-only shadow included.
 #[test]
 fn bind_mounts_carry_private_selinux_relabel() {
     let (spec, worktree, output, shadow, _image) = default_fixture();
@@ -703,7 +703,7 @@ fn renders_env_files_in_slice_order() {
     );
 }
 
-// File-only transport (design D4): a supplied env file is
+// File-only transport: a supplied env file is
 // authoritative — zero `-e` tokens, so no env value reaches argv.
 
 /// OCI file-mode render emits exactly one `--env-file <path>` and
@@ -915,7 +915,7 @@ fn renders_no_host_escalation_tokens() {
 
 #[test]
 fn renders_image_last_without_entrypoint_override() {
-    // P6-4: no `--entrypoint` override and no trailing worker
+    // No `--entrypoint` override and no trailing worker
     // args — the image's own entrypoint runs (`spec.command()`
     // is empty); the image is the LAST argv element.
     let (spec, _, _, _, image) = default_fixture();

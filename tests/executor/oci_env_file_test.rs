@@ -1,5 +1,4 @@
-//! Env-file transport tests for the frozen OCI worker-env contract
-//! (spec "Env-file security and lifecycle").
+//! Env-file transport tests for the frozen OCI worker-env contract.
 //!
 //! Pinned invariants:
 //!
@@ -83,7 +82,7 @@ fn file_lives_in_the_run_dir_not_temp_dir() {
 }
 
 // ---------------------------------------------------------------------------
-// Creation: mode 0600, exclusive handle (spec "File permissions are 0600")
+// Creation: mode 0600, exclusive handle
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -104,7 +103,7 @@ fn file_mode_is_0600() {
 }
 
 // ---------------------------------------------------------------------------
-// Random unique name (spec "File name is random and non-deterministic")
+// Random unique name
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -202,7 +201,7 @@ fn bytes_are_exact_sorted_lines_with_trailing_newline() {
 }
 
 // ---------------------------------------------------------------------------
-// Deletion: Drop on every path (spec "Deletion on ... every path")
+// Deletion: Drop on every path
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -289,7 +288,7 @@ fn newline_value_rejected_before_file_creation() {
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle guard: create-failure leaves no env file (spec R5)
+// Lifecycle guard: create-failure leaves no env file
 // ---------------------------------------------------------------------------
 
 struct FakeOciRunState;

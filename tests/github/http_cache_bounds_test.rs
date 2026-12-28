@@ -1,5 +1,5 @@
 //! HTTP conditional-cache bounds: LRU eviction, coalesced writes,
-//! and self-healing open of oversized legacy files (#453).
+//! and self-healing open of oversized legacy files.
 
 use caduceus::github::{cache_key, CacheEntry, HttpCache, ACCEPT_VALUE};
 

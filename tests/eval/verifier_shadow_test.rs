@@ -1,11 +1,11 @@
-//! Verifier shadow replay harness (CAD-84 validation):
+//! Verifier shadow replay harness:
 //! replay identical verifier assemblies against two live
 //! models and compare verdicts, parse failures, latency
 //! and token usage. Inputs are assembled by the production
 //! path (`build_prep` + `verify_cluster`) over a generated
 //! fixture repo — capture records store outputs only and
 //! cannot reconstruct assemblies, so authored-through-
-//! production cases are the input source until the #570
+//! production cases are the input source until the
 //! seed corpus lands.
 //!
 //! Ignored by default. Live run:

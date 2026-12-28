@@ -318,7 +318,7 @@ fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
 
 /// One finding's table row (rendered contiguously with all
 /// other rows — an interleaved `<details>` block would
-/// terminate the GFM table after row 1, spec M11).
+/// terminate the GFM table after row 1).
 pub(super) fn render_finding_row(finding: &Finding, link: Option<(&str, &str)>) -> String {
     let location = break_long_tokens(&escape_table_cell(&finding_location_table(finding)));
     let location_cell = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
@@ -381,8 +381,7 @@ pub(super) fn render_finding_details(finding: &Finding, link: Option<(&str, &str
         block.push_str("**Evidence**\n\n");
         for evidence in &finding.evidence {
             // Evidence paths are model-cited: neutralise, and
-            // swap backticks so the code span cannot break out
-            // (security M2).
+            // swap backticks so the code span cannot break out.
             let redacted_path =
                 crate::review::engine::static_analysis::redact_all_credential_patterns(
                     &evidence.path,
@@ -483,7 +482,7 @@ pub(super) fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> Str
     }
 }
 
-/// Token figure for the footer (WA-1 display rule): partial
+/// Token figure for the footer: partial
 /// iff any per-field count is below `usage_calls_total`.
 /// Migrated rows carry `0/0` counts (denominator unknown) and
 /// keep the legacy bare rendering — native v3 writers always

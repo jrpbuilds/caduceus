@@ -31,11 +31,11 @@ use crate::worktree::GitRunner;
 ///   infrastructure, cancellation) deliberately KEEP the
 ///   quarantine: removing it on a non-terminal route would make the
 ///   retried fork claim fall back to the production-mirror path
-///   (plan — the quarantine is removed at terminal
-///   status; the production mirror is never consulted for fork
-///   runs). The quarantine is a throwaway object store (Phase
-///   2) and must not linger past the run; per plan its removal
-///   also force-removes any worktree registered to it, so a fork
+///   (the quarantine is removed at terminal status; the
+///   production mirror is never consulted for fork runs). The
+///   quarantine is a throwaway object store and must not linger
+///   past the run; its removal also force-removes any worktree
+///   registered to it, so a fork
 ///   run that lands in NeedsAttention loses the worktree files with
 ///   the quarantine (the "preserved worktree" forensic property
 ///   above applies to same-repo runs, whose worktree is registered

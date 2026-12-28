@@ -1,7 +1,6 @@
 //! Certification suite self-check: every issue checklist
 //! item must map to a named test. The mapping below is the single
 //! source of truth for the checklist→test table; it is asserted here
-//! (each mapped function name must actually exist in the suite source)
 //! and rendered in `docs/certification/oci-certification.md`.
 //!
 //! This is a PURE test — no Docker engine is needed — so it runs on
@@ -9,8 +8,7 @@
 //! introspection.
 //!
 //! Convention for `fn_name` entries: the exact `fn` name as it
-//! appears in the source file. "EXISTING" = already present before
-//!; "NEW" = added by the live certification suite.
+//! appears in the source file.
 
 /// (checklist item, test function name).
 const MAPPING: &[(&str, &str)] = &[
@@ -123,28 +121,171 @@ const MAPPING: &[(&str, &str)] = &[
 ];
 
 /// Every checklist item maps to a named test that actually exists in
-/// the suite sources (a `fn <name>(` definition, not a comment).
+/// the suite sources (a `fn <name>(` definition, not a comment), the
+/// file containing it is registered as a `[[test]]` target in
+/// Cargo.toml, and the function is marked `#[test]` or
+/// `#[tokio::test]` without an unconditional `#[ignore]` or
+/// `#[ignore = ...]`. Conditional `cfg_attr` ignores for env-gated
+/// live tests are acceptable — they run in CI with the env var set.
 #[test]
 fn every_checklist_item_maps_to_a_named_test() {
     // include_str! needs literal paths; SUITE_FILES is documentation.
     let sources = [
-        include_str!("oci_isolation_live_test.rs").replace("\r\n", "\n"),
-        include_str!("../integration/oci_env_live_test.rs").replace("\r\n", "\n"),
-        include_str!("credential_leak_test.rs").replace("\r\n", "\n"),
-        include_str!("oci_image_verify_test.rs").replace("\r\n", "\n"),
-        include_str!("oci_lifecycle_stub_test.rs").replace("\r\n", "\n"),
+        (
+            "oci_isolation_live_test",
+            include_str!("oci_isolation_live_test.rs").replace("\r\n", "\n"),
+        ),
+        (
+            "oci_env_live_test",
+            include_str!("../integration/oci_env_live_test.rs").replace("\r\n", "\n"),
+        ),
+        (
+            "credential_leak_test",
+            include_str!("credential_leak_test.rs").replace("\r\n", "\n"),
+        ),
+        (
+            "oci_image_verify_test",
+            include_str!("oci_image_verify_test.rs").replace("\r\n", "\n"),
+        ),
+        (
+            "oci_lifecycle_stub_test",
+            include_str!("oci_lifecycle_stub_test.rs").replace("\r\n", "\n"),
+        ),
     ];
 
+    let cargo_toml = include_str!("../../Cargo.toml");
+
     for (item, fn_name) in MAPPING {
-        let defined = sources
-            .iter()
-            .any(|src| src.contains(&format!("fn {fn_name}(")));
+        let mut found_in: Option<(&str, &str)> = None;
+        for (target_name, src) in &sources {
+            if src.contains(&format!("fn {fn_name}(")) {
+                found_in = Some((target_name, src));
+                break;
+            }
+        }
+        let Some((target_name, src)) = found_in else {
+            panic!(
+                "checklist item {item:?} maps to {fn_name} which is not defined \
+                 as `fn {fn_name}(` in any suite file"
+            );
+        };
         assert!(
-            defined,
-            "checklist item {item:?} maps to {fn_name} which is not defined \
-             as `fn {fn_name}(` in any suite file"
+            cargo_toml.contains(&format!("name = \"{target_name}\"")),
+            "checklist item {item:?} maps to {fn_name} in {target_name}.rs, \
+             but {target_name} is not registered as a [[test]] target in Cargo.toml"
+        );
+
+        let lines: Vec<&str> = src.lines().collect();
+        let fn_idx = lines
+            .iter()
+            .position(|line| line.contains(&format!("fn {fn_name}(")))
+            .expect("fn found");
+        let preamble = own_preamble_lines(&lines, fn_idx).join("\n");
+        let attrs = attributes_in(&preamble);
+        assert!(
+            attrs.iter().any(|attr| attr_is_test(attr)),
+            "checklist item {item:?} maps to {fn_name} which is not marked \
+             #[test] or #[tokio::test]"
+        );
+        assert!(
+            !attrs.iter().any(|attr| attr_is_unconditional_ignore(attr)),
+            "checklist item {item:?} maps to {fn_name} which carries an \
+             unconditional #[ignore] and never runs"
         );
     }
+}
+
+/// Attribute, comment, and blank lines that belong to `fn_idx`.
+/// Stops at the first other code line or a closing `}`. Multi-line
+/// attributes are included in full so a reasoned `#[ignore = ...]`
+/// cannot hide on a continuation line.
+fn own_preamble_lines<'a>(lines: &'a [&'a str], fn_idx: usize) -> Vec<&'a str> {
+    let mut collected = Vec::new();
+    let mut in_multiline_attr = false;
+    let mut i = fn_idx;
+    while i > 0 {
+        i -= 1;
+        let trimmed = lines[i].trim();
+        if in_multiline_attr {
+            collected.push(lines[i]);
+            if trimmed.starts_with("#[") {
+                in_multiline_attr = false;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            collected.push(lines[i]);
+            continue;
+        }
+        if trimmed.starts_with("#[") {
+            collected.push(lines[i]);
+            continue;
+        }
+        if trimmed == "]" || trimmed == ")]" || trimmed.ends_with(")]") {
+            collected.push(lines[i]);
+            in_multiline_attr = true;
+            continue;
+        }
+        break;
+    }
+    collected.reverse();
+    collected
+}
+
+fn attributes_in(preamble: &str) -> Vec<String> {
+    let chars: Vec<char> = preamble.chars().collect();
+    let mut attrs = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '#' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            let start = i;
+            let mut depth = 0;
+            let mut in_str = false;
+            let mut escape = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if c == '\\' {
+                        escape = true;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                } else if c == '"' {
+                    in_str = true;
+                } else if c == '[' {
+                    depth += 1;
+                } else if c == ']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        attrs.push(chars[start..=i].iter().collect());
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    attrs
+}
+
+fn attr_compact(attr: &str) -> String {
+    attr.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn attr_is_test(attr: &str) -> bool {
+    let compact = attr_compact(attr);
+    compact == "#[test]"
+        || compact.starts_with("#[test]")
+        || compact == "#[tokio::test]"
+        || compact.starts_with("#[tokio::test]")
+}
+
+fn attr_is_unconditional_ignore(attr: &str) -> bool {
+    let compact = attr_compact(attr);
+    compact == "#[ignore]" || compact.starts_with("#[ignore=")
 }
 
 /// Every mapped name uses the `_live` suffix for engine-driven cases

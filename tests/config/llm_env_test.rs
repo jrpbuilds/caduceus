@@ -1,5 +1,5 @@
-//! Phase 0.4 LLM env scaffolding (R04/R05): env capture into
-//! `Config.llm`, permissive Phase 0 load, never-YAML /
+//! LLM env capture into
+//! `Config.llm`, permissive load, never-YAML /
 //! never-serialised guarantees, scrub + logging redaction, deny
 //! fixtures, and the no-effort-env pin.
 
@@ -107,7 +107,7 @@ fn require_model_is_phase1_enforcement_not_load() {
     };
     assert_eq!(configured.require_model().expect("model present"), "m");
 
-    // Phase 0 load stays permissive with no LLM env at all.
+    // Load stays permissive with no LLM env at all.
     let dir = tempfile::tempdir().expect("tempdir");
     let path = minimal_config(dir.path());
     let cfg = Config::load_from(&path).expect("minimal config loads without LLM env");
@@ -453,7 +453,7 @@ fn require_verifier_model_rider_gates_the_resolved_value() {
 
 #[test]
 fn captured_load_populates_llm_and_dry_run_from_env() {
-    // #547: Config::load_from_captured resolves an explicit
+    // Config::load_from_captured resolves an explicit
     // config file together with a captured process env, so the
     // env-only LLM surface (and dry-run) survives the explicit
     // -config CLI paths instead of silently blanking.
@@ -489,7 +489,7 @@ fn captured_load_populates_llm_and_dry_run_from_env() {
 
 #[test]
 fn load_from_still_ignores_llm_env_seam() {
-    // #547 seam pin: the token-only Config::load_from stays
+    // Seam pin: the token-only Config::load_from stays
     // env-blind for the LLM surface (diagnostics callers that
     // load this way must not observe env-populated LLM config).
     let dir = tempfile::tempdir().expect("tempdir");
@@ -514,7 +514,7 @@ fn load_from_still_ignores_llm_env_seam() {
 
 #[test]
 fn canonical_load_populates_llm_env() {
-    // #547 parity pin: the canonical Config::load chain (the
+    // Parity pin: the canonical Config::load chain (the
     // CLI helper's no-explicit-path arm) populates the same
     // env LLM surface from the same process env.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -541,7 +541,7 @@ fn canonical_load_populates_llm_env() {
 
 #[test]
 fn load_for_cli_populates_llm_from_explicit_env_path() {
-    // #554 Barkley W1: the single CLI seam resolves the
+    // The single CLI seam resolves the
     // explicit $CADUCEUS_CONFIG file together with the process
     // env — the wiring every CLI load site now goes through.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -565,7 +565,7 @@ fn load_for_cli_populates_llm_from_explicit_env_path() {
 
 #[test]
 fn captured_load_expands_tilde_and_rejects_missing_file() {
-    // #554 Barkley W2: load_from_captured mirrors the canonical
+    // load_from_captured mirrors the canonical
     // explicit branch — leading-tilde expansion and a hard
     // is_file error naming the missing path.
     let home = tempfile::tempdir().expect("tempdir");

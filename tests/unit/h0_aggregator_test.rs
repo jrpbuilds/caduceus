@@ -1,4 +1,4 @@
-//! H0-AGG builder acceptance pins (design §9) over synthetic
+//! H0-AGG builder acceptance pins over synthetic
 //! capture JSON fixtures, plus segmentation/gate pins for the
 //! Jake 2026-12-21 rulings (min-N 20, CI-bound rule, H2 trigger,
 //! HV prerequisite cap, diet plateau sub-axis). The aggregator
@@ -242,7 +242,7 @@ fn cell<'a>(report: &'a Report, engine: &str) -> &'a h0_aggregator::CellReport {
         .expect("cell present")
 }
 
-// --- Design §9 pin 1: subset reconciliation -------------------------------
+// --- Pin 1: subset reconciliation -------------------------------
 
 #[test]
 fn pin1_subset_reconciliation_and_anomaly() {
@@ -287,7 +287,7 @@ fn pin1_subset_reconciliation_and_anomaly() {
     assert!(report.cells[0].flags.iter().any(|f| f == "ratio_anomaly"));
 }
 
-// --- Design §9 pin 2: blind rows ------------------------------------------
+// --- Pin 2: blind rows ------------------------------------------
 
 #[test]
 fn pin2_blind_rows_and_first_send() {
@@ -310,7 +310,7 @@ fn pin2_blind_rows_and_first_send() {
     assert!(approx(lane.blind_first_rate.expect("rate"), 1.0));
 }
 
-// --- Design §9 pin 3: batch-1 counterexample ------------------------------
+// --- Pin 3: batch-1 counterexample ------------------------------
 
 #[test]
 fn pin3_batch1_high_share_zero_saving_declines_b3() {
@@ -339,7 +339,7 @@ fn pin3_batch1_high_share_zero_saving_declines_b3() {
     assert_eq!(b3.verdict, "decline", "evidence: {}", b3.evidence);
 }
 
-// --- Design §9 pin 4: wall-weighting ---------------------------------------
+// --- Pin 4: wall-weighting ---------------------------------------
 
 #[test]
 fn pin4_wall_weighting_ratio_of_sums() {
@@ -371,7 +371,7 @@ fn pin4_wall_weighting_ratio_of_sums() {
     assert!(approx(est.median_share_descriptive.expect("median"), 0.525));
 }
 
-// --- Design §9 pin 5: no pooling across regimes ----------------------------
+// --- Pin 5: no pooling across regimes ----------------------------
 
 #[test]
 fn pin5_no_pooling_across_regimes() {
@@ -433,7 +433,7 @@ fn pin5_no_pooling_across_regimes() {
     ));
 }
 
-// --- Design §9 pin 6: mixed model ------------------------------------------
+// --- Pin 6: mixed model ------------------------------------------
 
 #[test]
 fn pin6_mixed_model_excluded() {
@@ -457,7 +457,7 @@ fn pin6_mixed_model_excluded() {
     assert!(report.cells.is_empty());
 }
 
-// --- Design §9 pin 7: bucket edges -----------------------------------------
+// --- Pin 7: bucket edges -----------------------------------------
 
 #[test]
 fn pin7_bucket_edges_and_unstamped() {
@@ -510,7 +510,7 @@ fn pin7_bucket_edges_and_unstamped() {
     assert_eq!(counts.get("unstamped"), Some(&1));
 }
 
-// --- Design §9 pin 8: bootstrap determinism --------------------------------
+// --- Pin 8: bootstrap determinism --------------------------------
 
 #[test]
 fn pin8_bootstrap_determinism_and_exact_ci() {
@@ -564,7 +564,7 @@ const PIN8_CI_LO: f64 = 0.05;
 /// Pin-8 expected CI upper bound (see `PIN8_CI_LO`).
 const PIN8_CI_HI: f64 = 0.1;
 
-// --- Design §9 pin 9: pre-ECHO rows ----------------------------------------
+// --- Pin 9: pre-ECHO rows ----------------------------------------
 
 #[test]
 fn pin9_pre_echo_rows_measure_cache_not_timing() {
@@ -589,7 +589,7 @@ fn pin9_pre_echo_rows_measure_cache_not_timing() {
     assert_eq!(b3.reason.as_deref(), Some("no_echo"));
 }
 
-// --- Design §9 pin 10: unknown additive fields -----------------------------
+// --- Pin 10: unknown additive fields -----------------------------
 
 #[test]
 fn pin10_unknown_fields_project_fine() {
@@ -611,7 +611,7 @@ fn pin10_unknown_fields_project_fine() {
     assert_eq!(report.cells.len(), 1);
 }
 
-// --- Design §9 pin 11: accounting identity + report order ------------------
+// --- Pin 11: accounting identity + report order ------------------
 
 #[test]
 fn pin11_accounting_identity_and_report_order() {
@@ -693,7 +693,7 @@ fn pin11_accounting_identity_and_report_order() {
     assert!(accounting_at < ntable_at && ntable_at < verdicts_at);
 }
 
-// --- Design §9 pin 12: expiry splits tool-wall only -------------------------
+// --- Pin 12: expiry splits tool-wall only -------------------------
 
 #[test]
 fn pin12_expiry_tool_wall_only() {
@@ -742,7 +742,7 @@ fn pin12_expiry_tool_wall_only() {
     assert_eq!(report.cells[0].n_runs, 40);
 }
 
-/// Design §9 pin 12 companion: a cache-family boundary expires
+/// Pin 12 companion: a cache-family boundary expires
 /// only the cache estimators (H2 Δ groups), never tool-wall.
 #[test]
 fn pin12b_cache_expiry_filters_h2_groups() {
@@ -907,7 +907,7 @@ fn hv_lifts_off_prereq_cap_via_entrance_override() {
     assert_eq!(hv.n, 20);
 }
 
-// --- H2 trigger (spec rule) ----------------------------------------------------
+// --- H2 trigger ----------------------------------------------------
 
 fn h2_inputs(started: &str, later_cr: u64) -> Vec<(String, String)> {
     let mut inputs = Vec::new();
@@ -1184,8 +1184,8 @@ fn prereq_835_deployed_override(raw: Option<&str>) -> bool {
 /// dir first), optional `CADUCEUS_H0_TIMELINE` (JSON file of
 /// regime entries), `CADUCEUS_H0_BOUNDARIES` (JSON file),
 /// `CADUCEUS_H0_GATE_SHA`, `CADUCEUS_H0_CORE_PACK_TOKENS`,
-/// `CADUCEUS_H0_PREREQ_835_DEPLOYED` (set `1` once #835/S4
-/// is deployed to lift the HV prerequisite cap; unset keeps
+/// `CADUCEUS_H0_PREREQ_835_DEPLOYED` (set `1` once deadline-
+/// raced sends are deployed to lift the HV prerequisite cap; unset keeps
 /// the cap), `CADUCEUS_H0_REPORT_MD` / `CADUCEUS_H0_REPORT_JSON`
 /// outputs.
 #[test]
@@ -1231,7 +1231,7 @@ fn h0_tool_run() {
     .expect("report json written");
 }
 
-// --- PR-H5a full (AGG-1..7): provenance consumption pins ---
+// --- Provenance consumption pins ---
 // Provenance is read as stamped, never recomputed; image
 // fields cross-tabulate per cell and never key it; B3
 // verdict math is unchanged by provenance presence.

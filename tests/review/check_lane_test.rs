@@ -1,4 +1,4 @@
-//! Check-lane wiring pins (Phase 4 PR-A1c, design §11 W-A/W-D/W-E):
+//! Check-lane wiring pins:
 //! sticky-first isolation, adopt/create/complete execution,
 //! fork + flag/static gates, zombie recovery, startup sweep,
 //! and day-one render discipline. Harness mirrors
@@ -448,7 +448,7 @@ fn patch_bodies(gh: &MockGitHub, run_id: u64) -> Vec<serde_json::Value> {
 }
 
 /// Seed a Pending gen-1 row + PassClean v3 history blob (the
-/// happy-path arrangement most W-A pins vary from).
+/// happy-path arrangement most wiring pins vary from).
 fn happy_seed(label: &str) -> (ReviewStore, std::path::PathBuf, String) {
     let blob = blob_v3(Some(review_v3(vec![])), meta());
     let state = base_state(1, PublicationState::Pending);
@@ -2568,7 +2568,7 @@ async fn w_e44_patch_shape_has_no_annotations_and_title_matches_fsm() {
 }
 
 // ---------------------------------------------------------------------------
-// W-F-B/C/D pins (PR-A2): shared spend footer in the check summary.
+// Shared spend footer pins in the check summary.
 // ---------------------------------------------------------------------------
 
 const TRUNC_MARKER: &str = "\n\n… (findings truncated to fit the check output cap)";
@@ -2807,7 +2807,7 @@ async fn w_f_b2_spend_off_summary_matches_day_one() {
 
 #[tokio::test]
 async fn w_f_b3_execution_error_and_v1_blob_footers() {
-    // Execution-error seed (D-A2-4): meta in the blob, footer None.
+    // Execution-error seed: meta in the blob, footer None.
     let blob = blob_v3(None, full_meta());
     let (gh, _store, _dir, outcome) = finalize_happy("fb3a", blob, true, Some("failure")).await;
     assert_eq!(outcome, FinalizeOutcome::NoState);
@@ -2901,7 +2901,7 @@ async fn w_f_b5_meta_fuzz_shapes_no_panic() {
 
 #[tokio::test]
 async fn w_f_b6_deadline_and_cancel_carry_footer() {
-    // Deadline from queued (finalize path, D-A2-3 uniform footer).
+    // Deadline from queued (finalize path, uniform footer).
     let mut stale = full_meta();
     stale.started_at = Some(now() - Duration::seconds(7_200));
     let footer = spend_block(&stale);
@@ -2911,7 +2911,7 @@ async fn w_f_b6_deadline_and_cancel_carry_footer() {
     assert_eq!(title, "Timed out");
     assert_eq!(summary, format!("Timed out\n\n{footer}"));
 
-    // Operator-cancel from running (scan path, D-A2-3 uniform).
+    // Operator-cancel from running (scan path, uniform footer).
     let gh = MockGitHub::start().await;
     mount_pulls_open(&gh).await;
     mount_patch_run(
@@ -3111,7 +3111,7 @@ async fn w_f_c5_zero_findings_with_footer() {
 
 #[tokio::test]
 async fn w_f_c6_pathological_footer_dropped_whole() {
-    // Synthetic seed (see W-F-C4): an oversized model stamp makes
+    // Synthetic seed: an oversized model stamp makes
     // the rendered footer alone exceed the summary budget.
     let mut synthetic = full_meta();
     synthetic.finder_model = Some("x".repeat(70_000));
@@ -3443,7 +3443,7 @@ async fn w_f_d5_quota_403_retryable_bare_403_abandons() {
         Some(now() + Duration::seconds(30))
     );
 
-    // Bare 403 twin: immediate Abandoned (W-A3 shape).
+    // Bare 403 twin: immediate Abandoned.
     let gh = MockGitHub::start().await;
     mount_pulls_open(&gh).await;
     mount_sticky_create(&gh, 99).await;

@@ -202,7 +202,7 @@ async fn git_worktree_list(
 /// Remove a prior-attempt worktree so a retry can recreate from a
 /// clean slate. Uses `git worktree remove --force` and `git worktree
 /// prune`. The branch ref is intentionally preserved in the shared
-/// object store (AC).
+/// object store.
 pub(super) async fn remove_worktree_for_retry(
     runner: &GitRunner,
     main_path: &Path,

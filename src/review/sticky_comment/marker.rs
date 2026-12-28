@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::Deserialize;
 use url::Url;
 
-use crate::github::client::http_helpers::join_api_path as join_client_api_path;
+use crate::github::client::http_helpers::{join_api_path as join_client_api_path, same_origin};
 use crate::github::issue::COMMENTS_PER_PAGE;
 use crate::github::link_header::{
     last_url_from_link_header, next_url_from_link_header, synthesize_next_page_query,
@@ -275,8 +275,8 @@ pub async fn find_sticky_comment_by_marker(
     .await
 }
 
-/// Identity-filtered twin of [`find_sticky_comment_by_marker`]
-/// (S3.4a): comments whose author does not satisfy `identity`
+/// Identity-filtered twin of [`find_sticky_comment_by_marker`].
+/// Comments whose author does not satisfy `identity`
 /// are invisible to adoption (under `BotOnly`, a PAT-authored
 /// marker comment reads as absent — the create path's proof
 /// then supersedes with a fresh bot sticky). The unfiltered
@@ -481,12 +481,6 @@ fn find_exact_in_page(
                 && identity.allows_author(comment.user.as_ref().map(|u| u.login.as_str()))
         })
         .map(|comment| comment.id)
-}
-
-fn same_origin(base: &Url, candidate: &Url) -> bool {
-    base.scheme() == candidate.scheme()
-        && base.host_str() == candidate.host_str()
-        && base.port_or_known_default() == candidate.port_or_known_default()
 }
 
 /// The final page number from a response's same-origin

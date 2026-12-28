@@ -414,6 +414,7 @@ pub fn leg_weight_factor_milli(finder_read_milli: u64) -> u64 {
 /// Nominal factor for the stage in force. Reference only:
 /// production walls convert at the resolved effective
 /// factor in run_engine, never this nominal factor.
+#[doc(hidden)]
 pub fn leg_stage_factor_milli() -> u64 {
     leg_weight_factor_milli(LEG_WEIGHT_STAGE.nominal_finder_read_milli())
 }
@@ -642,6 +643,7 @@ impl FinderPool {
     }
 
     /// Sum of floors currently held back from borrowing.
+    #[doc(hidden)]
     pub fn floors_held(&self) -> u64 {
         self.floor_held
             .iter()
@@ -1487,6 +1489,7 @@ pub struct LabCallTap {
 pub type LabTapSink = Arc<Mutex<Vec<LabCallTap>>>;
 
 /// A fresh empty [`LabTapSink`] for one lab run.
+#[doc(hidden)]
 pub fn new_lab_tap_sink() -> LabTapSink {
     Arc::new(Mutex::new(Vec::new()))
 }
@@ -2602,7 +2605,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         }
         // A completed tool round resets the one-shot repair
         // allowance for a later decode failure (frozen loop
-        // algorithm, spec m2).
+        // algorithm).
         if executed_calls > 0 {
             repair_used = false;
         }

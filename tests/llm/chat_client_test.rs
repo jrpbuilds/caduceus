@@ -1,4 +1,4 @@
-//! Wiremock tests for the Phase 1 LLM chat client (§1.2):
+//! Wiremock tests for the LLM chat client:
 //! request shape, retry policy, 401 terminal behaviour, the
 //! structured-output downgrade ladder, value redaction, and the
 //! 2 MiB response cap.
@@ -1291,7 +1291,7 @@ fn base_url_validation_rejects_userinfo_and_bad_schemes() {
         let err = ReqwestChatClient::new(&cfg, Duration::from_secs(5))
             .expect_err("invalid base url must be rejected");
         // Construction faults are terminal LlmApi status 0
-        // (spec M1), never Config/Infrastructure requeue.
+        // never Config/Infrastructure requeue.
         assert!(
             matches!(err, CaduceusError::LlmApi { status: 0, .. }),
             "url {bad:?}: got {err:?}"
@@ -1363,7 +1363,7 @@ fn base_url_must_not_be_the_endpoint_itself() {
     );
 }
 
-// ---- #505 residual chat-client status matrix ----
+// ---- residual chat-client status matrix ----
 
 #[tokio::test]
 async fn terminal_403_and_404_are_not_retried() {

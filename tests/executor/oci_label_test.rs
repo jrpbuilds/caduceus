@@ -151,14 +151,16 @@ fn labels_persist_in_state_row() {
     );
 }
 
-// labels_queryable_via_filter
+// labels_filter_syntax_smoke
 
-/// Labels are queryable via `docker ps --filter label=caduceus.run_id=<id>`.
-/// This test requires Docker to be running and is ignored on hosts
-/// without Docker.
+/// CLI-filter smoke: `docker ps --filter label=...` accepts the rendered
+/// `caduceus.run_id` label syntax without error. This does NOT create a
+/// labelled container or prove end-to-end label queryability — it only
+/// verifies the filter expression is well-formed. Requires Docker;
+/// ignored on hosts without it.
 #[test]
 #[ignore = "requires docker running"]
-fn labels_queryable_via_filter() {
+fn labels_filter_syntax_smoke() {
     use std::process::Command;
 
     let cfg = test_cfg();
@@ -170,40 +172,28 @@ fn labels_queryable_via_filter() {
         .find(|t| t.starts_with("caduceus.run_id="))
         .expect("must have run_id label");
 
-    // Extract the label value
     let run_id_value = run_label.strip_prefix("caduceus.run_id=").unwrap();
 
-    // Query docker for containers with this label
     let filter = format!("label=caduceus.run_id={run_id_value}");
     let output = Command::new("docker")
         .args(["ps", "-a", "--filter", &filter, "--format", "{{.ID}}"])
-        .output();
+        .output()
+        .expect("docker binary must be available when this test is run explicitly");
 
-    // If docker is available and the filter is well-formed, the command
-    // should exit successfully (0 containers found is OK — we're just
-    // testing the label filter syntax).
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                !stdout.contains("Error"),
-                "docker ps filter failed: {stdout}"
-            );
-        }
-        Err(_) => {
-            // docker not installed — the ignore annotation should
-            // prevent this test from running, but if it still does,
-            // this is not a test failure.
-            eprintln!("docker not available — skipping label filter test");
-        }
-    }
+    assert!(
+        output.status.success(),
+        "docker ps filter failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
-// Compile-time sanity: ExecutorSpec still exists untouched (the
-// daemon-facing input consumed by OciExecutor::run).
+// Compile-only check: ExecutorSpec still constructs (the daemon-facing
+// input consumed by OciExecutor::run). This test exists purely to catch
+// structural drift at compile time — it makes no runtime assertions
+// about behaviour.
 
 #[test]
-fn executor_spec_surface_intact() {
+fn executor_spec_surface_compile_only() {
     let _ = ExecutorSpec {
         self_exe: PathBuf::from("/usr/bin/caduceus"),
         target: caduceus::executor::WorkTarget::Issue(caduceus::executor::IssueWorkTarget {

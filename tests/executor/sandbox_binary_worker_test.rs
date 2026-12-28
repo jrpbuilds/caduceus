@@ -1,9 +1,9 @@
-//! #712 binary-worker sandbox pins: the read-only mirror
+//! Binary-worker sandbox pins: the read-only mirror
 //! mount shape, conditional env emission, empty command
 //! (image entrypoint), mirror-root allow-list, and the
 //! stanza signal — plus the harness shape unchanged when
 //! binary mode is off (BH-B2/BH-B7/BH-B9/BH-B10/BH-B15 at
-//! resolve level; live-image pins ride slice 4).
+//! resolve level; live-image pins ride the live suite).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -346,7 +346,7 @@ fn binary_mode_rejects_issue_targets() {
 
 #[test]
 fn harness_shape_uses_image_entrypoint_when_binary_off() {
-    // BH-B2 regression pin (P6-4 update): with binary mode off,
+    // BH-B2 regression pin: with binary mode off,
     // resolution keeps the harness mount/env shape — RW
     // worktree, shadow, no conditional keys — but the command
     // is now empty: the image entrypoint runs (there is no
@@ -394,7 +394,7 @@ fn binary_worker_mode_signal_keys_on_worker_key_and_model() {
 
 #[test]
 fn resolved_engine_kind_derives_from_single_oci_token() {
-    // #728 derive-and-strike: the single stored `oci` engine
+    // Derive-and-strike: the single stored `oci` engine
     // token selects the OCI layer; binary-worker vs harness
     // is derived from the stanza signal, at the executor
     // seam. There is no distinct `oci_in_process` token.

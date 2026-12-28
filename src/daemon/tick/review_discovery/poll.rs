@@ -160,7 +160,7 @@ pub(crate) async fn poll_review_step(
 
                     // Lazy mirror bootstrap: only when this repo
                     // has at least one candidate that passed
-                    // eligibility + budget (AC7).
+                    // eligibility + budget.
                     let mirror = match mirrors.get(repo) {
                         Some(m) => m,
                         None => {

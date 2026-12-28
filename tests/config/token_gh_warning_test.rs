@@ -1,12 +1,10 @@
-//! S3.2a (#697): the `gh auth token` rung warns on resolution.
+//! The `gh auth token` rung warns on resolution.
 //!
-//! Load-time deprecation warning per spec R27 as amended
-//! (Phase 3 Steps S3.2a): the warning names the deprecation,
+//! Load-time deprecation warning: the warning names the deprecation,
 //! never carries credential material, fires only when
 //! resolution actually lands on the `gh` rung, and adds NO
 //! doctor surface. App-configured and env paths are
-//! unaffected. (The YAML rung was deleted in S3.2b and now
-//! fails load; pinned in config_token_resolution_test.)
+//! unaffected.
 //!
 //! Capture discipline mirrors tests/tick/merge_watch_test.rs:
 //! every test is #[serial] (callsite interest is process-wide

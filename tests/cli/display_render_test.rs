@@ -10,7 +10,7 @@
 //! are pinned by the pre-existing subprocess suites (`status_test`,
 //! `review_cli_test`) plus `plain_mode_zero_esc_bytes_every_surface`
 //! here. (The issue-queue table/detail renderers were deleted with
-//! the queue store in P6-3b, #958.)
+//! the queue store.)
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

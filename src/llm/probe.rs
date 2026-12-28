@@ -91,6 +91,7 @@ pub fn judge_tiny_content(content: Option<&str>) -> bool {
 
 /// Text-tier criterion: pass ⟺ trimmed content strict-JSON parses
 /// and validates (same judge, no response_format shaping).
+#[doc(hidden)]
 pub fn judge_text_content(content: Option<&str>) -> bool {
     judge_tiny_content(content)
 }

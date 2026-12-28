@@ -548,7 +548,7 @@ fn size_rotating_writer_failed_retry_stays_latched_until_next_gate() {
 
 #[test]
 fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
-    // #474: tracing-appender's worker drives records through
+    // Tracing-appender's worker drives records through
     // `write_all`, which loops `write` until the buffer is
     // consumed. A partial `write` mid-record must suppress BOTH
     // the rotation check and the live-file resync on the next
@@ -660,7 +660,7 @@ fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
 
 #[test]
 fn size_rotating_writer_failed_rotation_emits_warn_into_log() {
-    // #470 AC1: a failed rotation must leave a structured WARN
+    // A failed rotation must leave a structured WARN
     // in processor.log itself (visible via `caduceus logs`), not
     // only the stderr line. The WARN is queued by the writer and
     // flushed after the triggering record, once per episode.

@@ -33,6 +33,7 @@ pub const PROBE_PENDING_SECONDS: i64 = 7200;
 pub const MAX_DEGRADED_PROBE_FAILURES: u32 = 3;
 
 /// Normalised origin for keying; `None` skips the gate.
+#[doc(hidden)]
 pub fn scope_id_for(base_url: Option<&str>) -> Option<String> {
     base_url.and_then(capabilities::normalise_origin)
 }
@@ -376,6 +377,7 @@ pub fn observe_failure(
 /// at/after threshold is stage 0, clamped at the last), never
 /// from the first failure. `None` below threshold or with no
 /// stages. Not yet wired into the requeue delay.
+#[doc(hidden)]
 pub fn stage_delay_seconds(
     consecutive_failures: u32,
     failure_threshold: u32,

@@ -1,4 +1,4 @@
-//! RepoTools tests (Phase 1 §1.3): path safety, secret denial,
+//! RepoTools tests: path safety, secret denial,
 //! caps, symlink handling, search/list/diff over a real mirror.
 
 use caduceus::config::Config;
@@ -66,7 +66,7 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
     std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
     // Token-named file present unchanged at base and head, so
     // file_diff exercises its no-diff notice on a
-    // credential-shaped path (#775 scan disposition).
+    // credential-shaped path (scan disposition).
     std::fs::write(
         work.join("sk-1234567890abcdef.txt"),
         "plain listing canary\n",
@@ -96,7 +96,7 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
     )
     .expect("write notes");
     // Credential-shaped filename: the list_files path-masking
-    // canary (#775). Content stays innocent so content-keyed
+    // canary. Content stays innocent so content-keyed
     // pins (search sweeps, read caps) are unaffected.
     std::fs::write(
         work.join("sk-1234567890abcdef.txt"),
@@ -105,7 +105,7 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
     .expect("write token-named file");
     // Multi-line credential shape (Bearer token split across
     // lines 1-2): read_file masking must preserve the source
-    // line numbering of following lines (#775 scan disposition).
+    // line numbering of following lines (scan disposition).
     std::fs::write(
         work.join("split-credential.txt"),
         "Authorization: Bearer\nabcdefgh12345678\nafter\n",
@@ -121,7 +121,7 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
         })
         .collect();
     std::fs::write(work.join("bulk.txt"), bulk).expect("write bulk");
-    // CAD-57 S1 marker fixtures (root level, unique strings): each
+    // Marker fixtures (root level, unique strings): each
     // file isolates one read_file cap combination.
     let many_lines: String = (1..=2000).map(|i| format!("cad57-many-{i:04}\n")).collect();
     std::fs::write(work.join("many-lines.txt"), many_lines).expect("write many-lines");
@@ -137,7 +137,7 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
     std::fs::write(work.join("exact-64k.txt"), exact_64k).expect("write exact-64k");
     let exact_400: String = (1..=400).map(|i| format!("cad57-exact-{i:04}\n")).collect();
     std::fs::write(work.join("exact-400.txt"), exact_400).expect("write exact-400");
-    // CAD-57 S2 search-completeness fixtures (root level, unique
+    // Search-completeness fixtures (root level, unique
     // needles): exactly-100 hits (complete), 101 hits, exactly-100
     // hits inside a secret path, one >300-char hit line with the
     // needle past the serve cap, and three ~40 KiB hit lines for
@@ -272,7 +272,7 @@ async fn read_file_marker_names_the_cap_that_binds() {
         "both-bind marker must name both caps"
     );
 
-    // Window semantics (#509 "within the byte cap"): 500 long lines
+    // Window semantics ("within the byte cap"): 500 long lines
     // exceed 400 lines in total, but the 64 KiB window holds only
     // ~163 of them, so the byte cap alone binds.
     let windowed = tools.read_file("long-lines.txt").await.expect("long lines");
@@ -380,7 +380,7 @@ async fn list_files_redacts_credential_shaped_paths() {
 
     // The fixture tree carries a credential-shaped filename
     // (sk-….txt): listing must mask the shape, mirroring the
-    // publication-side path redactor (#775).
+    // publication-side path redactor.
     let all = tools.list_files(None).expect("list all");
     assert!(
         !all.text.contains("sk-1234567890abcdef"),
@@ -404,7 +404,7 @@ async fn search_and_file_diff_mask_credential_shaped_paths() {
     // The token-named fixture file is unchanged between base
     // and head: search serves its hit prefix and file_diff its
     // no-diff notice — both must mask the credential-shaped
-    // path, matching list_files (#775 scan disposition).
+    // path, matching list_files (scan disposition).
     let hits = tools
         .search("plain listing canary")
         .await
@@ -638,7 +638,7 @@ async fn search_redacts_single_line_pem_hits() {
     let root = tempdir("tools-search-pem");
     let (tools, _base, _head) = setup_tools(&root).await;
 
-    // Deferred from A1 (Cluster I): BEGIN-present single-line PEM in a
+    // BEGIN-present single-line PEM in a
     // search hit — body and trailing content redacted at serving site.
     // A bare body line with no BEGIN context is NOT promised here
     // (crit.2/E4 family); this pin uses the BEGIN-present shape only.
@@ -660,7 +660,7 @@ async fn read_file_redacts_credential_patterns() {
 
     // notes.txt carries the same canary shapes the search pins
     // sweep (sk-…, ghp_…, AKIA…, Bearer token, single-line PEM):
-    // read_file must mask them identically before serving (#775).
+    // read_file must mask them identically before serving.
     let served = tools.read_file("notes.txt").await.expect("read notes");
     for canary in [
         "sk-1234567890abcdef",
@@ -788,7 +788,7 @@ async fn read_lines_slices_for_evidence_resolution() {
     assert_eq!(clamped.len(), 2);
 }
 
-/// B1 regression: pathspec magic/glob never reaches git; the
+/// Regression: pathspec magic/glob never reaches git; the
 /// `.env` hunks stay out of the prompt.
 #[tokio::test]
 async fn file_diff_rejects_pathspec_magic() {
@@ -816,7 +816,7 @@ async fn read_lines_rejects_secret_and_bad_ranges() {
     assert!(tools.read_lines("../outside.rs", 1, 1).await.is_err());
 }
 
-/// #541 leg classification: `read_lines` failures carry the
+/// Leg classification: `read_lines` failures carry the
 /// typed leg that rejected the read (never message text),
 /// and `BlobError` retains its payload at this layer only —
 /// the closed `span_read_failure` tag is all capture ever
@@ -877,7 +877,7 @@ async fn read_lines_classifies_failures_by_leg() {
     assert_eq!(blob_err.span_read_failure(), SpanReadFailure::BlobError);
 }
 
-/// #748 byte-identical serve: the blob cache retains
+/// Byte-identical serve: the blob cache retains
 /// interleaved paths (verifier evidence windows across
 /// files), so a later span on an earlier path serves from
 /// cache with no fresh subprocess. Proven by removing the
@@ -912,7 +912,7 @@ async fn blob_cache_retains_interleaved_paths() {
     assert_eq!(total, 2000);
 }
 
-/// #748: `read_file` and `read_lines` share the blob cache —
+/// `read_file` and `read_lines` share the blob cache —
 /// a path fetched by one tool serves the other with no fresh
 /// subprocess (same pinned bytes either way).
 #[tokio::test]
@@ -936,7 +936,7 @@ async fn blob_cache_shared_between_read_file_and_read_lines() {
     assert_eq!(total, 3);
 }
 
-/// #748: cache retention never bypasses validation or the
+/// Cache retention never bypasses validation or the
 /// secret deny — both reject before any cache leg, even
 /// with the mirror gone and blobs retained.
 #[tokio::test]
@@ -1066,7 +1066,7 @@ async fn renamed_from_secret_is_denied_by_all_content_tools() {
 
 #[tokio::test]
 async fn file_diff_withholds_deleted_content_and_redacts_credentials() {
-    // Barkley review residual: file_diff served the full removal
+    // File_diff served the full removal
     // diff for deleted files (every removed line, credentials
     // included) even though prep strips deletions entirely.
     // Deleted paths now serve a withheld stub, and served diff
@@ -1152,7 +1152,7 @@ async fn file_diff_withholds_deleted_content_and_redacts_credentials() {
     );
 }
 
-/// C5 argv-audit pin (#711): model-supplied paths with a
+/// C5 argv-audit pin: model-supplied paths with a
 /// leading-dash component are refused at the RepoTools gate
 /// (`path_rejection_reason`) before any git argv is built, so
 /// option injection through a path argument cannot occur.
@@ -1206,7 +1206,7 @@ async fn repeated_reads_serve_byte_identical_results() {
     assert_eq!(first, second);
 }
 
-/// Waste-ledger byte pin (#756 AC1, token-cost synthesis lever 6):
+/// Waste-ledger byte pin (token-cost synthesis lever 6):
 /// serialized tool schemas are byte-stable; a deliberate slimming
 /// updates these constants in the same commit and records the
 /// byte diff in the PR body.

@@ -82,7 +82,7 @@ pub enum UsageShape {
     Unprobed,
 }
 
-/// Thinking-mode class deposited by the manual S2 loop via
+/// Thinking-mode class deposited by the manual thinking-mode loop via
 /// `doctor --llm-probe --record-thinking`. The non-applicable
 /// value is spelled `n_a_thinking` everywhere (stored form, clap
 /// variant, JSON output).
@@ -366,8 +366,8 @@ fn fabricated_live_row(entry: &TickCapabilityEntry) -> CapabilityRow {
     }
 }
 
-/// Scope one run's strike signal to the finder-model entry
-/// only (REV524-F4): the signal describes finder decode
+/// Scope one run's strike signal to the finder-model entry only:
+/// the signal describes finder decode
 /// behaviour, so the verifier model's entry — and every other
 /// seeded entry — is forced to zero before the flush merge.
 /// The verifier row's strikes therefore never move on a
@@ -725,6 +725,7 @@ pub const SNAPSHOT_COPY_FILE_NAMES: [&str; 3] = ["config.yaml", "state.db", "sta
 /// worker env files, OCI run dirs, and capture artefacts. The
 /// capabilities file is regenerable and must never be copied
 /// into (or restored from) a snapshot.
+#[doc(hidden)]
 pub fn is_snapshot_excluded_name(name: &str) -> bool {
     name.starts_with(CAPABILITIES_FILE_NAME)
         || (name.starts_with("caduceus_env_") && name.ends_with(".env"))
@@ -736,6 +737,7 @@ pub fn is_snapshot_excluded_name(name: &str) -> bool {
 /// whose names are in [`SNAPSHOT_COPY_FILE_NAMES`], sorted. Every
 /// other entry — including every excluded class above — is left
 /// behind by construction.
+#[doc(hidden)]
 pub fn snapshot_copy_entries(state_dir: &Path) -> CaduceusResult<Vec<PathBuf>> {
     let mut entries = Vec::new();
     let read_dir = fs::read_dir(state_dir).map_err(|e| {

@@ -1,5 +1,4 @@
-//! Resolution-matrix tests for the frozen OCI `pass_env` semantics
-//! (spec R1/R3/R4/R7; design D3).
+//! Resolution-matrix tests for the frozen OCI `pass_env` semantics.
 //!
 //! The resolver MUST consult only the injected parent-environment
 //! map: present ⇒ included; absent ⇒ typed error naming the variable
@@ -56,7 +55,7 @@ fn env_map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Resolution matrix (spec R3)
+// Resolution matrix
 // ---------------------------------------------------------------------------
 
 /// Present name ⇒ its exact daemon value is included in the
@@ -97,7 +96,7 @@ fn absent_name_fails_with_typed_error_naming_the_var() {
 }
 
 /// Denied name PRESENT in the parent env ⇒ refused at resolution
-/// (defensive re-check; spec R4).
+/// (defensive re-check).
 #[test]
 fn denied_name_present_is_refused() {
     let (cfg, worktree) = base_cfg();
@@ -120,7 +119,7 @@ fn denied_name_present_is_refused() {
 }
 
 /// Denied name ABSENT from the parent env ⇒ still refused
-/// (presence-independent; spec R4).
+/// (presence-independent).
 #[test]
 fn denied_name_absent_is_refused() {
     let (cfg, worktree) = base_cfg();
@@ -178,7 +177,7 @@ fn non_utf8_value_is_refused_naming_the_var() {
 }
 
 // ---------------------------------------------------------------------------
-// Full assembled env snapshots (spec R1)
+// Full assembled env snapshots
 // ---------------------------------------------------------------------------
 
 /// Empty `pass_env` ⇒ EXACTLY the canonical 11 + `HOME`/`TMPDIR`,
@@ -294,7 +293,7 @@ fn resolve_delegates_to_std_env_snapshot() {
 /// The assembled OCI env is exactly the canonical + compat keys:
 /// no host-env inheritance semantics are imported. (The former
 /// `worker_env_allowlist` setting that this test set was deleted
-/// with TrustedHost in P6-4; there is no operator allowlist any
+/// with TrustedHost; there is no operator allowlist any
 /// more — only `sandbox.pass_env`, deny-filtered at assembly.)
 #[test]
 fn oci_env_is_canonical_plus_compat_only() {
@@ -315,7 +314,7 @@ fn oci_env_is_canonical_plus_compat_only() {
 }
 
 // ---------------------------------------------------------------------------
-// Conditional declarative keys (slice 1, #710)
+// Conditional declarative keys
 // ---------------------------------------------------------------------------
 
 fn resolve_declared(

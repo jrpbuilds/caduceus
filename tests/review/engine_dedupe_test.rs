@@ -1,4 +1,4 @@
-//! Dedupe tests (Phase 1 §1.6 + M2): primary-only merge fields,
+//! Dedupe tests: primary-only merge fields,
 //! ±5 window, no chaining, evidence union cap, deterministic
 //! shuffle-invariance, run cap after sort.
 
@@ -972,8 +972,8 @@ fn evidence_union_carries_sibling_snippet() {
 
 #[test]
 fn sort_puts_none_path_and_line_last() {
-    // G1 (#829): None path/line sort LAST within their key (step
-    // spec None-last) — present values always precede absent
+    // G1: None path/line sort LAST within their key (step
+    // None-last) — present values always precede absent
     // ones, whatever the input order. Distinct paths/lines never
     // cluster here, so output order is pure sort order.
     let with_path = finding(

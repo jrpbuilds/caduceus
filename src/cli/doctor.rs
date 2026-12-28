@@ -190,7 +190,7 @@ fn verifier_model_advisory() -> Option<String> {
         Some(_) => return None,
         None => format!(
             "CADUCEUS_LLM_MODEL_VERIFIER is not set; the verifier falls back to \
-             CADUCEUS_LLM_MODEL ({finder}) (R04), so verification runs on the finder \
+             CADUCEUS_LLM_MODEL ({finder}), so verification runs on the finder \
              model — set CADUCEUS_LLM_MODEL_VERIFIER to a distinct model for an \
              independent verification pass"
         ),

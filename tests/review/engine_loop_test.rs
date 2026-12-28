@@ -1,4 +1,4 @@
-//! Tool-loop tests (Phase 1 §1.5): multi-round tool use,
+//! Tool-loop tests: multi-round tool use,
 //! malformed-arguments recovery (B3), call/round/deadline
 //! exhaustion degrading instead of hanging (B9), and
 //! pre-cancelled tokens.
@@ -178,7 +178,7 @@ async fn harness(root: &Path) -> Harness {
     harness_inner(root, &[]).await
 }
 
-/// Shared harness setup (#598): `extra_files` are additional
+/// Shared harness setup: `extra_files` are additional
 /// unchanged files (path under the work tree, body) written
 /// before the base commit.
 async fn harness_inner(root: &Path, extra_files: &[(&str, &str)]) -> Harness {
@@ -244,19 +244,19 @@ async fn harness_inner(root: &Path, extra_files: &[(&str, &str)]) -> Harness {
 
 /// Harness variant whose repo also carries six large files
 /// (unchanged between base and head, so they never appear in
-/// `changed_files`) for the history-diet growth pin (#555).
+/// `changed_files`) for the history-diet growth pin.
 async fn harness_with_big_files(root: &Path) -> Harness {
     harness_with_big_files_inner(root, false, 1200, 0, false).await
 }
 
-/// Medium variant (CAD-66): 400 short lines per file, so a
+/// Medium variant: 400 short lines per file, so a
 /// served read is ~19 KiB numbered — several fit under the
 /// diet byte bound while the count cap still binds.
 async fn harness_with_medium_files(root: &Path) -> Harness {
     harness_with_big_files_inner(root, false, 400, 0, false).await
 }
 
-/// Changed-wide variant (#745 2a shaping pin): the wide files
+/// Changed-wide variant (append-only shaping pin): the wide files
 /// are rewritten at head, so prep ranks them (equal churn ->
 /// path ascending). Append-time winner selection then fills
 /// the byte bound by priority, so a low-priority late append
@@ -284,7 +284,7 @@ fn big_file_body(
     body
 }
 
-/// Small variant (#746 B1 retention pin): 200 short lines per
+/// Small variant (B1 retention pin): 200 short lines per
 /// file (~9 KiB served each), so six distinct reads fit under
 /// the 80 KiB diet byte bound while still exceeding the old
 /// five-key retention cap.
@@ -293,7 +293,7 @@ async fn harness_with_small_files(root: &Path) -> Harness {
 }
 
 /// `marker_first_file`: `src/big0.txt` opens with the diet
-/// marker text itself, for the marker-bypass pin (#556 A1).
+/// marker text itself, for the marker-bypass pin.
 async fn harness_with_big_files_inner(
     root: &Path,
     marker_first_file: bool,
@@ -434,7 +434,7 @@ fn correctness_lane_requests(client: &FakeClient) -> Vec<ChatRequest> {
 
 #[tokio::test]
 async fn tests_blocking_capped_in_tool_loop() {
-    // Slice-1 §3.5 shared-seam proof: the tool-loop path funnels
+    // Shared-seam proof: the tool-loop path funnels
     // through the same `resolve_candidates` conversion as
     // single-shot, so the tests-category cap fires identically.
     let root = tempdir("loop-tests-cap");
@@ -816,7 +816,7 @@ async fn round_budget_exhaustion_still_emits_final_findings() {
 
 #[tokio::test]
 async fn token_scaffold_nudge_completes_cleanly_and_keeps_tools_open() {
-    // CAD-66 §3 (supersedes the #552 rounds-left nudge): the
+    // Supersedes the rounds-left nudge: the
     // scaffold nudge keys off token spend and carries the
     // lane inventory. Control cell: the inventory text must
     // not induce premature emit — the search issued after the
@@ -887,7 +887,7 @@ async fn token_scaffold_nudge_completes_cleanly_and_keeps_tools_open() {
 
 #[tokio::test]
 async fn tool_round_requests_carry_no_response_format() {
-    // I2 (#829): tool rounds never set response_format — the
+    // I2: tool rounds never set response_format — the
     // recorded probe decision drops the param at providers
     // (probe dropped-params), so the loop shapes tool rounds
     // with tool_choice only. Pinned on the wire requests,
@@ -936,7 +936,7 @@ async fn tool_round_requests_carry_no_response_format() {
 
 #[tokio::test]
 async fn token_bound_evidence_growing_lane_survives_to_token_ceiling() {
-    // CAD-66 A6/C1: a long lane that keeps growing evidence
+    // A long lane that keeps growing evidence
     // (distinct searches with hits) is bounded by tokens, not
     // by the round backstop or the detector — it degrades via
     // the token ceiling to the forced-final pass with
@@ -997,7 +997,7 @@ async fn token_bound_evidence_growing_lane_survives_to_token_ceiling() {
 
 #[tokio::test]
 async fn duplicate_tool_call_breaks_to_forced_final() {
-    // CAD-66 (supersedes the #552 single-strike break): the
+    // Supersedes the single-strike break: the
     // identical action+observation repeating with zero
     // evidence growth earns a strike per repeat round and
     // breaks to the forced-final pass at the second strike.
@@ -1047,7 +1047,7 @@ async fn duplicate_tool_call_breaks_to_forced_final() {
         "first serve plus two struck repeats execute"
     );
     // The first strike delivers the stall scaffold with the
-    // lane inventory before the break (CAD-66 §3).
+    // lane inventory before the break.
     let lane_requests = correctness_lane_requests(&client);
     assert!(
         lane_requests.iter().any(|r| r.messages.iter().any(|m| {
@@ -1063,7 +1063,7 @@ async fn duplicate_tool_call_breaks_to_forced_final() {
 
 #[tokio::test]
 async fn evidence_growth_resets_no_progress_strikes() {
-    // CAD-66 A5: a zero-growth repeat earns a strike, a round
+    // A zero-growth repeat earns a strike, a round
     // growing evidence (a search with hits) resets it, and a
     // further repeat of the original pair — now with growth
     // since it last occurred — resets again instead of
@@ -1103,7 +1103,7 @@ async fn evidence_growth_resets_no_progress_strikes() {
 
 #[tokio::test]
 async fn alternating_zero_growth_repeats_break() {
-    // CAD-66 A2 (zero-growth cell): A/B/A reads of two files.
+    // Zero-growth cell: A/B/A reads of two files.
     // The first cycle legitimately grows evidence (each file
     // served first time), but by the third round the evidence
     // set has stopped growing while pairs keep repeating:
@@ -1148,7 +1148,7 @@ async fn alternating_zero_growth_repeats_break() {
 
 #[tokio::test]
 async fn alternating_with_growth_survives() {
-    // CAD-66 A2 (growth cell): the same A/B pattern survives
+    // Growth cell: the same A/B pattern survives
     // when each repeat follows new evidence (distinct searches
     // with hits) — the pair repeats are progress, not stuck.
     let root = tempdir("loop-alternating-growth");
@@ -1188,7 +1188,7 @@ async fn alternating_with_growth_survives() {
 
 #[tokio::test]
 async fn growth_interleaved_rereads_complete_cleanly() {
-    // Live shape (2026-12-18 #581 taps): re-reads of one file
+    // Live shape (2026-12-18 taps): re-reads of one file
     // interleaved with new searches are a progressing lane,
     // not farming — every repeat here follows new evidence,
     // so no strike is earned and the zero-growth occurrence
@@ -1235,7 +1235,7 @@ async fn growth_interleaved_rereads_complete_cleanly() {
 
 #[tokio::test]
 async fn reread_after_append_only_shaping_counts_as_repeat() {
-    // CAD-66 A1 under #745 2a shaping: six distinct reads
+    // Under append-only shaping: six distinct reads
     // fill the retained window, but append-only shaping
     // never rewrites the first big0 serve (kept verbatim at
     // its append) — re-issuing that identical read is a
@@ -1288,7 +1288,7 @@ fn correctness_stats(
         .expect("correctness lane stats row")
 }
 
-/// #581 AC2f: a clean lane still carries its stats row —
+/// AC2f: a clean lane still carries its stats row —
 /// clean lanes are the calibration denominators, and rows
 /// align 1:1 with the usage splits in lane order.
 #[tokio::test]
@@ -1333,7 +1333,7 @@ async fn loop_stats_clean_lane_row_present() {
     assert_eq!(stats.final_pass_completion_tokens, None);
 }
 
-/// #581 AC2a: round-2 bare repeat earns the first strike and
+/// AC2a: round-2 bare repeat earns the first strike and
 /// the stall nudge; the next round gathering new evidence
 /// judges the nudge complied, and the lane emits cleanly.
 #[tokio::test]
@@ -1386,7 +1386,7 @@ async fn loop_stats_repeat_then_comply() {
     assert!(!stats.final_pass_ran);
 }
 
-/// #581 AC2b: repeating again right after the nudge earns
+/// AC2b: repeating again right after the nudge earns
 /// the second strike and breaks on the strikes clause; the
 /// degraded string stays byte-identical to the pre-tap shape.
 #[tokio::test]
@@ -1493,7 +1493,7 @@ async fn loop_stats_lifetime_occurrence_cap_breaks() {
     // The breaking 8th main.rs read follows a big0 re-serve
     // (no new evidence since round 13 either way — diet-
     // excused under baseline eviction, a with-growth repeat
-    // under #745 append-only shaping), so it earns the
+    // under append-only shaping), so it earns the
     // lane's only strike on its way out — the lifetime arm,
     // not strikes, is what breaks it.
     assert_eq!(stats.strikes_earned_total, 1);
@@ -1513,7 +1513,7 @@ async fn loop_stats_lifetime_occurrence_cap_breaks() {
 /// new evidence, so no strike is earned and the zero-growth
 /// occurrence counter never advances — the lane completes
 /// clean below the lifetime cap. (Was the occurrence-cap
-/// pin; live #581 taps showed that cap breaking
+/// pin; live taps showed that cap breaking
 /// evidence-growing lanes at occ 4, rounds 6–10.)
 #[tokio::test]
 async fn loop_stats_growth_repeats_skip_occurrence_cap() {
@@ -1776,7 +1776,7 @@ async fn reformatted_duplicate_breaks_to_forced_final() {
 /// evidence-stagnation bound is what breaks the lane.
 #[tokio::test]
 async fn loop_stats_evidence_stagnation_interleaved_breaks() {
-    // F2 (#572): zero-growth repeats separated by evidence-free
+    // F2: zero-growth repeats separated by evidence-free
     // new-pair rounds (empty searches) reset the strike count
     // each time — the shape the zero-growth occurrence cap
     // used to backstop. The evidence-stagnation bound now
@@ -1822,7 +1822,7 @@ async fn loop_stats_evidence_stagnation_interleaved_breaks() {
     assert!(stats.final_pass_ran);
 }
 
-/// Gen-1 shape under #745 2a: cyclic re-reads are repeats-
+/// Shape under append-only: cyclic re-reads are repeats-
 /// with-growth (no strikes — and no diet excuse either:
 /// append-only keeps their serves verbatim), but the
 /// evidence snapshot stagnates, so the stagnation arm
@@ -1879,7 +1879,7 @@ async fn loop_stats_recovery_cycle_breaks_via_stagnation() {
     assert!(stats.final_pass_ran);
 }
 
-/// F2 (#572): rotating distinct-argument farming — every
+/// F2: rotating distinct-argument farming — every
 /// round is a brand-new pair (distinct absent patterns), so
 /// strikes and occurrence caps never see a repeat. The
 /// evidence-stagnation bound breaks the lane at round 6,
@@ -1927,10 +1927,10 @@ async fn loop_stats_rotating_absent_searches_stagnate() {
     assert!(stats.final_pass_ran);
 }
 
-/// #745 2a candidate: append-only shaping keeps the first
+/// Append-only candidate: append-only shaping keeps the first
 /// big0 serve verbatim (kept at append, never rewritten), so
 /// its re-read is a genuine repeat — counted as a repeat
-/// event, never diet-excused. (The #581 AC2d excuse now only
+/// event, never diet-excused. (The AC2d excuse now only
 /// fires for results dieted at append; was
 /// `loop_stats_diet_excuse_counted` under eviction dieting.)
 #[tokio::test]
@@ -1980,7 +1980,7 @@ async fn loop_stats_append_retained_reread_counts_as_repeat() {
     assert_eq!(stats.paths_read_distinct, 6);
 }
 
-/// F1 (#572), reshaped by #745 2a: cyclic re-reads across 6
+/// F1, reshaped by append-only: cyclic re-reads across 6
 /// paths. Append-only shaping keeps every serve verbatim,
 /// so cycle-2 re-reads are repeats-with-growth (evidence
 /// grew since each pair last occurred — no strikes, no diet
@@ -2035,8 +2035,8 @@ async fn loop_stats_cyclic_repeats_break_via_stagnation() {
     assert!(stats.final_pass_ran);
 }
 
-/// Growth-accompanied re-reads never break (#572 F1 pin,
-/// reshaped by #745 2a): big0 is re-read after each block of
+/// Growth-accompanied re-reads never break (F1 pin,
+/// reshaped by append-only): big0 is re-read after each block of
 /// 5 hit-searches (new evidence every block, so strikes
 /// reset and the zero-growth occurrence counter never
 /// advances). Append-only shaping keeps big0 verbatim — its
@@ -2106,7 +2106,7 @@ async fn loop_stats_growth_rereads_complete_clean() {
 /// verbatim, so the big0 re-read is a genuine repeat — counted,
 /// never diet-excused. Twin of `loop_stats_diet_excuse_counted`
 /// (B0/default budgets, where the re-read IS excused). Small
-/// reads (#746): six distinct results fit the 80 KiB byte
+/// reads: six distinct results fit the 80 KiB byte
 /// bound, so only the key cap distinguishes B1 from B0 here.
 #[tokio::test]
 async fn loop_stats_retained_reread_is_genuine_repeat_b1() {
@@ -2150,7 +2150,7 @@ async fn loop_stats_retained_reread_is_genuine_repeat_b1() {
     assert_eq!(stats.executed_calls, 7);
 }
 
-/// #581 AC2e: the token ceiling binds at a launch check
+/// AC2e: the token ceiling binds at a launch check
 /// (that iteration sends no prompt, so rounds_run stops at
 /// the last sent round) and the final pass's completion
 /// tokens land on the stats row.
@@ -2203,7 +2203,7 @@ async fn loop_stats_token_break_taps_final_completion() {
     assert_eq!(stats.executed_calls, 2);
 }
 
-/// #581 AC4 (engine half) + clean-follow-through: a
+/// AC4 (engine half) + clean-follow-through: a
 /// credential-shaped repeated search pattern executes
 /// twice (strike, nudge, then clean findings) while no
 /// pattern/args/result text reaches the serialized capture;
@@ -2249,7 +2249,7 @@ async fn loop_stats_capture_carries_no_payload_text() {
     }
 }
 
-/// #581 decision (i): single-shot lanes (tools off) carry a
+/// Decision (i): single-shot lanes (tools off) carry a
 /// zeroed clean stats row, keeping the 1:1 alignment total.
 #[tokio::test]
 async fn loop_stats_single_shot_zeroed_clean_rows() {
@@ -2277,8 +2277,8 @@ async fn loop_stats_single_shot_zeroed_clean_rows() {
 }
 
 /// Harness variant carrying one extra unchanged file whose
-/// content embeds a bare fence line + injected instruction
-/// (CAD-58 G-A): `read_file` serves it straight into the
+/// content embeds a bare fence line + injected instruction:
+/// `read_file` serves it straight into the
 /// next loop request as an untrusted tool result.
 async fn harness_with_payload_file(root: &Path) -> Harness {
     harness_inner(
@@ -2298,7 +2298,7 @@ still inside the string";
 }
 
 /// Extract the first tool-role message content carrying
-/// `needle` from any correctness-lane request (CAD-58 G-A).
+/// `needle` from any correctness-lane request.
 fn correctness_tool_message(client: &FakeClient, needle: &str) -> String {
     correctness_lane_requests(client)
         .iter()
@@ -2313,7 +2313,7 @@ fn correctness_tool_message(client: &FakeClient, needle: &str) -> String {
         .to_string()
 }
 
-/// CAD-58 G-A/A1: a served tool result carrying a bare
+/// A served tool result carrying a bare
 /// fence line + injected instruction must not close the
 /// `[untrusted tool result]` wrapper fence on the next
 /// request — `sanitise_fences` neutralises the payload run
@@ -2362,7 +2362,7 @@ async fn loop_tool_result_fence_escape_neutralised() {
     );
 }
 
-/// CAD-58 G-A/A2: a tool error embedding a backtick run
+/// A tool error embedding a backtick run
 /// (here via a hostile tool name in the unknown-tool error)
 /// is fence-neutralised on the `[tool error]` arm, which
 /// carries no wrapper fences of its own. Goes red if the
@@ -2468,7 +2468,7 @@ impl ChatClient for FailOnceFinalClient {
 
 #[tokio::test]
 async fn forced_final_retry_recovers_findings_after_one_transport_failure() {
-    // #552 (#479 tail): the B9 final call fails once on
+    // The B9 final call fails once on
     // transport; the single bounded retry succeeds and the
     // findings publish with the degraded reason intact —
     // never the empty PASS.
@@ -2586,7 +2586,7 @@ impl ChatClient for ScriptedFinalClient {
 
 #[tokio::test]
 async fn terminal_final_failure_is_not_retried_and_names_cause() {
-    // #553 Barkley W1: a terminal final-call failure (401)
+    // A terminal final-call failure (401)
     // degrades at once — no second send — with the cause in
     // the degraded reason.
     let root = tempdir("loop-final-terminal");
@@ -2622,7 +2622,7 @@ async fn terminal_final_failure_is_not_retried_and_names_cause() {
 
 #[tokio::test]
 async fn final_retry_stops_at_deadline_without_second_send() {
-    // #553 Barkley W2: when the deadline expires while the
+    // When the deadline expires while the
     // first final attempt is in flight, the retry loop
     // degrades without a second send.
     let root = tempdir("loop-final-deadline-retry");
@@ -2656,7 +2656,7 @@ async fn final_retry_stops_at_deadline_without_second_send() {
 
 #[tokio::test]
 async fn final_retry_cancellation_between_attempts_propagates() {
-    // #553 Barkley W2: cancellation landing between final
+    // Cancellation landing between final
     // attempts propagates as Cancelled — never a degrade.
     let root = tempdir("loop-final-cancel-retry");
     let h = harness(&root).await;
@@ -2681,7 +2681,7 @@ async fn final_retry_cancellation_between_attempts_propagates() {
 
 #[test]
 fn bucket_budgets_by_files_and_churn() {
-    // Bucket derivation (supersedes #555 file-count tiers):
+    // Bucket derivation (supersedes file-count tiers):
     // edges F<=5/C<=250, F<=15/C<=1500, F<=60/C<=6000, else
     // B3; a review takes the smallest bucket whose both
     // bounds hold. Rounds 40/56/72/96 and token walls
@@ -2706,7 +2706,7 @@ fn bucket_budgets_by_files_and_churn() {
     // Diet retention keys scale with the bucket (B0 unchanged
     // at 5, so Default==B0 keeps every pre-existing diet pin
     // on the old behaviour); the byte bound is 80 KiB in all
-    // buckets (#746 candidate — walls unchanged; the #625
+    // buckets (candidate — walls unchanged; the earlier
     // derivation assumed 160 KiB, so walls stay conservative).
     assert_eq!(b0.diet_retain_keys, 5);
     assert_eq!(LoopBudgets::tiered(0, 0).max_rounds, 40);
@@ -2781,7 +2781,7 @@ fn bucketed_recommended_matches_tiered() {
 
 #[test]
 fn bucketed_frugal_scales_geometry_preserving() {
-    // Design §6.4: rounds ×0.6 floored at measured pooled t90
+    // Frugal geometry: rounds ×0.6 floored at measured pooled t90
     // (30); tokens/calls scale by the same effective ratio;
     // tool bytes unchanged.
     let cases = [
@@ -2802,9 +2802,9 @@ fn bucketed_frugal_scales_geometry_preserving() {
 
 #[test]
 fn bucketed_frugal_token_wall_binds_after_rounds_at_p95_rate() {
-    // Geometry invariant behind the §6.4 revision: at the
+    // Geometry invariant behind the frugal revision: at the
     // measured p95 burn rate (54,472 tok/round, v8 refresh
-    // behind the #608 re-rate) the frugal token wall must
+    // behind the re-rate) the frugal token wall must
     // not bind before the rounds wall in any bucket
     // (the rejected ×0.5-tokens shape violated this at B0).
     for (files, churn) in [(5, 250), (15, 1500), (60, 6000), (500, 50_000)] {
@@ -2864,7 +2864,7 @@ fn tool_response_with_usage(
 
 #[tokio::test]
 async fn token_ceiling_breaks_to_forced_final_with_findings() {
-    // #555: crossing the token ceiling breaks to the B9
+    // Crossing the token ceiling breaks to the B9
     // forced-final pass (bounded retry path) with findings
     // intact and the spend named in the degraded reason.
     let root = tempdir("loop-token-ceiling");
@@ -2902,7 +2902,7 @@ async fn token_ceiling_breaks_to_forced_final_with_findings() {
 
 #[tokio::test]
 async fn token_nudges_fire_at_half_and_eighty_percent() {
-    // #555: 50% and 80% of the token ceiling each nudge once;
+    // 50% and 80% of the token ceiling each nudge once;
     // a model that then emits findings completes cleanly.
     let root = tempdir("loop-token-nudges");
     let h = harness(&root).await;
@@ -2971,7 +2971,7 @@ fn coverage_inventory_messages(client: &FakeClient) -> usize {
         .unwrap_or(0)
 }
 
-/// #755/#825: with `coverage_token_nudge` on, the finder loop
+/// With `coverage_token_nudge` on, the finder loop
 /// fires a one-shot coverage inventory at 35% and 65% of the
 /// lane token ceiling, each recorded in the capture tap row.
 #[tokio::test]
@@ -2979,7 +2979,7 @@ async fn coverage_token_nudges_fire_at_35_and_65_percent() {
     let root = tempdir("loop-coverage-token-nudges");
     let h = harness(&root).await;
     // Production posture: both switches default off at the
-    // config layer (rollout is opt-in until the #825 soak).
+    // config layer (rollout is opt-in until the soak).
     assert!(!caduceus::infra::config::coverage_token_nudge(&h.cfg));
     assert!(!caduceus::infra::config::saturation_clean_exit_guard(
         &h.cfg
@@ -3019,7 +3019,7 @@ async fn coverage_token_nudges_fire_at_35_and_65_percent() {
 
 #[tokio::test]
 async fn coverage_token_nudges_jump_past_both_thresholds_fire_only_65() {
-    // Gen-1 #1011 warning: a first evaluation already past 65%
+    // A first evaluation already past 65%
     // must consume the 35% threshold (mirrors the 50/80 pair);
     // otherwise the 35% inventory fires late on the next round
     // with stale "35% used" wording at >=65% actual usage.
@@ -3060,7 +3060,7 @@ async fn coverage_token_nudges_jump_past_both_thresholds_fire_only_65() {
     );
 }
 
-/// #755: the saturation guard refuses a first clean exit when
+/// The saturation guard refuses a first clean exit when
 /// coverage is under half the changed set and evidence is
 /// still growing — one inventory nudge, then the loop
 /// continues; a second volunteer exits clean.
@@ -3101,7 +3101,7 @@ async fn saturation_guard_reinvites_once_on_growing_evidence_low_coverage() {
     assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
 }
 
-/// #755: when evidence has saturated (consecutive zero-growth
+/// When evidence has saturated (consecutive zero-growth
 /// tool rounds), the guard stays silent and the first
 /// volunteer clean exit stands.
 #[tokio::test]
@@ -3140,7 +3140,7 @@ async fn saturation_guard_passes_through_when_evidence_saturated() {
     assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
 }
 
-/// L4 S2 (CAD-118): give the harness a small review token
+/// Give the harness a small review token
 /// ceiling so the shared finder pool binds below the walls.
 fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
     h.cfg.review = Some(caduceus::infra::config::ReviewConfig {
@@ -3265,7 +3265,7 @@ fn finder_pool_counter_and_c_lite_floors() {
 
 #[test]
 fn finder_pool_spend_saturates_instead_of_wrapping() {
-    // Gen-11 (PR #635): counted tokens are provider-reported
+    // Counted tokens are provider-reported
     // and untrusted (usage.total_tokens rides verbatim), so
     // the shared counter must saturate like the lane-local
     // totals — a wrapping fetch-add would roll pooled spend
@@ -3286,7 +3286,7 @@ fn finder_pool_spend_saturates_instead_of_wrapping() {
 
 #[test]
 fn finder_pool_drain_line_at_zero_borrowable() {
-    // L4 S3 (CAD-118): a lane drains exactly when its
+    // A lane drains exactly when its
     // borrowable headroom hits zero — pooled spend drawn
     // down to the other undrained lanes' held floors
     // (100k each here). The lane's own floor is spendable
@@ -3328,7 +3328,7 @@ fn finder_pool_drain_line_at_zero_borrowable() {
 
 #[test]
 fn floor_guard_registers_on_creation_and_releases_on_drop() {
-    // Gen-1 (PR #635): the RAII guard is the release
+    // The RAII guard is the release
     // mechanism on every lane exit — normal return and
     // catch-unwind panic both pass through drop, so the
     // panic-arm release is pinned here by construction
@@ -3354,7 +3354,7 @@ fn floor_guard_registers_on_creation_and_releases_on_drop() {
 
 #[test]
 fn finder_pool_floor_never_exceeds_own_borrowable_share() {
-    // Gen-2 (PR #635): the floor is min(wall/4, cap/lanes), so
+    // The floor is min(wall/4, cap/lanes), so
     // at zero spend borrowable_for never drops below the
     // lane's own floor — even when the ceiling (hence the
     // cap) sits far below the bucket wall.
@@ -3388,7 +3388,7 @@ fn finder_pool_floor_never_exceeds_own_borrowable_share() {
 
 #[tokio::test]
 async fn pool_drain_stop_labels_pool_and_preserves_run() {
-    // L4 S3 (CAD-118; supersedes the S2 advisory pin at this
+    // Supersedes the advisory pin at this
     // geometry): ceiling 400k makes P = min(400_000 −
     // 100_000, 400_000 × 3) = 300_000 (the wall term uses the
     // ceiling-clamped effective wall, 400k, not the raw 500k
@@ -3457,7 +3457,7 @@ async fn pool_drain_stop_labels_pool_and_preserves_run() {
 
 #[tokio::test]
 async fn pool_drain_stop_bounds_pooled_spend_in_flight_and_final() {
-    // L4 S3 (CAD-118): ceiling 400k → P = 300_000, floors
+    // Ceiling 400k → P = 300_000, floors
     // 100k, effective wall 400k. Every lane scripts a 350k
     // first response: a lane may land that one in-flight
     // response (its round-0 check passes before pooled
@@ -3467,7 +3467,7 @@ async fn pool_drain_stop_bounds_pooled_spend_in_flight_and_final() {
     // drain-stops into the forced final. Per-lane countable
     // spend is thus at most one in-loop scripted response
     // plus one forced-final response (token-bearing here,
-    // 10k, per gen-3 — PR #680), keeping pooled spend
+    // 10k), keeping pooled spend
     // within `P + one in-flight and one forced-final
     // response per lane`. Which lanes land their first
     // response in-loop is interleaving-dependent (a lane
@@ -3565,7 +3565,7 @@ async fn pool_drain_stop_bounds_pooled_spend_in_flight_and_final() {
 
 #[tokio::test]
 async fn pool_nudge_silent_below_three_quarters_of_pool() {
-    // L4 S2 (CAD-118): below 75% of the pool no lane records
+    // Below 75% of the pool no lane records
     // a pool nudge (same geometry as the firing pin).
     let root = tempdir("loop-pool-nudge-quiet");
     let mut h = harness(&root).await;
@@ -3626,7 +3626,7 @@ fn set_usd_ceiling(h: &mut Harness, token_ceiling: u64, usd_ceiling_micro: u64) 
 
 #[tokio::test]
 async fn pool_nudge_fires_once_per_lane() {
-    // Gen-10 (PR #635): the pool nudge is one-shot per lane.
+    // The pool nudge is one-shot per lane.
     // S3 geometry (the 400k geometry of the original pin now
     // drain-stops before any nudge can repeat): ceiling 6M
     // makes P = min(5.9M, 500k × 3) = 1.5M with 125k floors
@@ -3718,7 +3718,7 @@ async fn pool_nudge_fires_once_per_lane() {
 
 #[tokio::test]
 async fn pool_disabled_at_zero_ceiling_never_nudges() {
-    // Gen-7/9 (PR #635): ceiling 0 disables the pool at the
+    // Ceiling 0 disables the pool at the
     // launch site. The spend geometry DISCRIMINATES: pooled
     // 1.2M crosses 75% of the would-be wall-bound cap
     // (500k × 3 = 1.5M, threshold 1.125M), so a regression
@@ -3762,7 +3762,7 @@ async fn pool_disabled_at_zero_ceiling_never_nudges() {
 
 #[tokio::test]
 async fn usd_ceiling_clamps_pool_cap_so_nudge_stays_reachable() {
-    // Gen-7 (PR #635): the pool cap term sizes from the
+    // The pool cap term sizes from the
     // USD-clamped effective wall, like the floors. USD cap
     // 200k under a 500k token wall and 6M token ceiling ⇒
     // P = min(5.9M, 200k × 3) = 600k, threshold 450k. Three
@@ -3867,7 +3867,7 @@ async fn shared_pool_usd_ceiling_stops_parallel_lanes_in_loop() {
 
 #[tokio::test]
 async fn blind_gateway_never_fires_token_ceiling() {
-    // #555: responses without usage count zero — even a
+    // Responses without usage count zero — even a
     // 1-token ceiling never fires on a blind gateway.
     let root = tempdir("loop-token-blind");
     let h = harness(&root).await;
@@ -3900,7 +3900,7 @@ async fn blind_gateway_never_fires_token_ceiling() {
 
 #[tokio::test]
 async fn history_shaping_is_append_only() {
-    // #745 2a candidate (supersedes the #555 plateau pin):
+    // Append-only candidate (supersedes the plateau pin):
     // prompt construction never mutates earlier bytes — tool
     // results are shaped in final form at first append and
     // every round's request extends the previous request's
@@ -3980,7 +3980,7 @@ async fn history_shaping_is_append_only() {
         sizes[1] - sizes[0] > 8192,
         "early growth is undieted (measurement sanity)"
     );
-    // Append-only (#745 2a): each round's request extends the
+    // Append-only: each round's request extends the
     // previous round's prefix byte-for-byte — earlier
     // messages never mutate, only appends grow the prompt.
     for (prev, next) in lane_requests.windows(2).map(|w| (w[0], w[1])) {
@@ -4017,7 +4017,7 @@ async fn history_shaping_is_append_only() {
 
 #[tokio::test]
 async fn diet_restores_closing_fence_before_forced_final() {
-    // #556 A1 fence split: the diet truncates inside the
+    // Fence split: the diet truncates inside the
     // fenced body and writes the wrapper back closed, so the
     // forced-final instruction that follows the tool results
     // sits OUTSIDE the untrusted body on the wire.
@@ -4033,7 +4033,7 @@ async fn diet_restores_closing_fence_before_forced_final() {
             )
         })
         .collect();
-    // Seventh read repeats big0. Zero retention (#745 2a
+    // Seventh read repeats big0. Zero retention (append-only
     // shaping seam): every result diets at append, so a
     // dieted serve is guaranteed on the wire without relying
     // on eviction timing.
@@ -4104,10 +4104,10 @@ async fn diet_restores_closing_fence_before_forced_final() {
 
 #[tokio::test]
 async fn diet_truncates_body_containing_marker_text() {
-    // #556 A1 marker bypass: a tool body that itself contains
+    // Marker bypass: a tool body that itself contains
     // the diet-marker prefix must still be truncated when
     // shaped — the marker is an output annotation only, never
-    // an input signal. Zero-retention budgets (#745 2a
+    // an input signal. Zero-retention budgets (append-only
     // shaping seam) diet every result at append, big0 first.
     let root = tempdir("loop-diet-marker");
     let h = harness_with_big_files_inner(&root, true, 1200, 0, false).await;
@@ -4194,11 +4194,11 @@ async fn diet_truncates_body_containing_marker_text() {
 
 #[tokio::test]
 async fn diet_coverage_keeps_newest_per_path_full() {
-    // CAD-66 §2: retention is per distinct path, not plain
+    // Retention is per distinct path, not plain
     // recency. Reads f0,f1,f0,f2,f3: newest-per-path f0, f1,
     // f2, f3 all stay verbatim — under the old newest-3
     // recency window f1 would have been truncated and invited
-    // a re-read. #745 2a candidate (append-only shaping): the
+    // a re-read. Append-only candidate (append-only shaping): the
     // older f0 serve also stays verbatim — it was kept at its
     // append and already-sent bytes are never rewritten.
     let root = tempdir("loop-diet-coverage");
@@ -4390,8 +4390,8 @@ async fn diet_keeps_priority_paths_verbatim_over_newer_low_priority() {
 
 #[tokio::test]
 async fn diet_byte_bound_bites_at_append_under_shaping() {
-    // #745 2a candidate shaping (supersedes the CAD-66 §2
-    // retained-set byte-bound pin) at the #746 80 KiB bound:
+    // Append-only candidate shaping (supersedes the
+    // retained-set byte-bound pin) at the 80 KiB bound:
     // winner selection still fills the bound by prep
     // priority, but the truncation applies at append — a
     // low-priority result appended after the bound fills
@@ -4591,14 +4591,14 @@ async fn pre_cancelled_token_aborts() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate-hardening additions (tests track T-M3/T-M7, spec M3): stranded
+// Gate-hardening additions: stranded
 // tool-call answering, final-call degrade, repair lifecycle, echo
 // fidelity, mid-loop cancel, and budget-constant pins.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn default_budget_constants_match_spec() {
-    // Bucket derivation supersedes the #555 tier table; the
+    // Bucket derivation supersedes the tier table; the
     // default budgets are the B0 micro bucket.
     use caduceus::review::engine::r#loop::{BUCKET_B0, BUCKET_B1, BUCKET_B2, BUCKET_B3};
     assert_eq!(BUCKET_B0, (40, 160, 2 * 1024 * 1024, 2_200_000, 5));
@@ -4620,11 +4620,11 @@ fn default_budget_constants_match_spec() {
 
 #[tokio::test]
 async fn bucket_wall_admits_full_rounds_at_measured_p95_burn() {
-    // #608 re-rate pin: at the measured v8 p95 burn rate
+    // Re-rate pin: at the measured v8 p95 burn rate
     // (54,472 tok/round) a B0 lane spends its rounds budget
     // without the token wall forcing the final pass first;
     // at the pre-re-rate 1.3M wall this lane token-binds at
-    // ~24 rounds (sunset packet §4.2). Single-lane geometry
+    // ~24 rounds. Single-lane geometry
     // (no pool contention): multi-lane reviews share the 6M
     // ceiling, which is ceiling-bound in aggregate at the
     // re-rated walls (loop.rs derivation comment).
@@ -5067,12 +5067,12 @@ async fn list_files_non_string_prefix_is_per_call_error() {
 }
 
 // ---------------------------------------------------------------------------
-// #507: per-candidate decode isolation (tool-loop path)
+// Per-candidate decode isolation (tool-loop path)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn loop_malformed_candidate_drops_without_repair() {
-    // #507: the arranged loop path shares the single-shot
+    // The arranged loop path shares the single-shot
     // decode: one malformed item drops counted, the valid
     // finding publishes, zero repair rounds consumed.
     let root = tempdir("loop-decode-mixed");
@@ -5081,9 +5081,9 @@ async fn loop_malformed_candidate_drops_without_repair() {
     let valid_inner = FINDING_JSON
         .trim_start_matches("{\"findings\":[")
         .trim_end_matches("]}");
-    // Overflow applied to the item itself (barkley gen-1 nit:
-    // replacing inside the whole document made the item fail
-    // on the nested `findings` field instead).
+    // Overflow applied to the item itself: replacing inside
+    // the whole document made the item fail on the nested
+    // `findings` field instead.
     let malformed = valid_inner.replace("\"confidence\":80", "\"confidence\":999");
     let doc = format!("{{\"findings\":[{malformed},{valid_inner}]}}");
     let client = FakeClient::laned(
@@ -5118,7 +5118,7 @@ async fn loop_malformed_candidate_drops_without_repair() {
 
 #[tokio::test]
 async fn loop_forced_final_all_malformed_degrades_with_drops() {
-    // #507: forced-final doc with only malformed items degrades
+    // Forced-final doc with only malformed items degrades
     // through the incomplete path with drops counted.
     let root = tempdir("loop-decode-finalbad");
     let h = harness(&root).await;
@@ -5164,7 +5164,7 @@ async fn loop_forced_final_all_malformed_degrades_with_drops() {
 
 #[tokio::test]
 async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
-    // A1 major 1 + A3 m5 (arranged main path, all-malformed):
+    // Arranged main path, all-malformed:
     // 500 tiny malformed items yield a bounded repair prompt
     // (reasons truncated like single-shot), an aggregate
     // excess drop, and an exact invalid_candidate count of
@@ -5233,7 +5233,7 @@ async fn loop_many_malformed_items_bounded_drops_and_repair_prompt() {
     );
 }
 
-/// T5 telemetry (#737): per-send stamps ride the finder usage
+/// T5 telemetry: per-send stamps ride the finder usage
 /// rows (per-response tool-call counts, prime/history/schema
 /// byte hooks), the lane cache aggregates tile at assembly,
 /// and the record echoes the preset, prep diff size, and the
@@ -5357,7 +5357,7 @@ fn stamped_usage() -> Option<TokenUsage> {
     })
 }
 
-/// #764: the B9 forced-final pass stamps its usage row with
+/// The B9 forced-final pass stamps its usage row with
 /// schema bytes 0 (no tools are sent on that call) and
 /// `diet_rewrote_before_send=false` (no diet pass precedes
 /// it), over the same prime prefix as the tool rounds. The
@@ -5431,7 +5431,7 @@ async fn t5e_forced_final_stamp_schema_zero_diet_false() {
     );
 }
 
-/// #764, as amended by #745 2a: shaping is append-only —
+/// Shaping is append-only —
 /// already-sent results are final form and never rewrite —
 /// so no round stamps `diet_rewrote_before_send=true` for
 /// retained history even after the retained window
@@ -5511,7 +5511,7 @@ async fn t5e_diet_stamp_stays_false_under_append_only_shaping() {
     );
 }
 
-/// Slice B §1g presentation (#739): `run_engine` folds the
+/// Presentation: `run_engine` folds the
 /// stage responses into the meta presentation figures —
 /// exact face counted total, weighted charged (identity at
 /// the reporting stage), summed cache-read legs — stamped
@@ -5579,7 +5579,7 @@ async fn legweight_presentation_fields_fold_from_run_engine() {
     );
 }
 
-// ---------- Fetched-only USD stamps end-to-end (#824 AC1) ----------
+// ---------- Fetched-only USD stamps end-to-end ----------
 //
 // The in-process leg: a config whose ONLY rate source is the
 // gateway pricing cache (no hand-written `usd_rates`) must
@@ -5821,14 +5821,14 @@ async fn fetched_only_rates_stamp_judged_usd_in_process() {
 
 #[tokio::test]
 async fn loop_all_dropped_repair_echoes_reply_before_note() {
-    // #505 finder-echo residual, loop side: the all-dropped
+    // Finder-echo residual, loop side: the all-dropped
     // repair branch echoes the failed assistant reply
     // immediately before the user repair note — the same shape
     // the decode-error branch pin
     // (`within_budget_garbage_repairs_once_then_degrades`)
     // asserts for garbage replies. The single-shot finder
-    // echoes at parity (#829 F1; pinned in
-    // engine_slice_test.rs). #840: all three sites ride one
+    // echoes at parity (F1; pinned in
+    // engine_slice_test.rs). All three sites ride one
     // bounded, scrubbed helper (256 KiB cap, credential-pattern
     // and secret-value scrub, truncation marker) — this clean
     // short reply passes through unchanged.
@@ -5897,7 +5897,7 @@ async fn loop_all_dropped_repair_echoes_reply_before_note() {
 
 #[tokio::test]
 async fn loop_decode_repair_echo_bounds_oversized_reply() {
-    // #840 loop decode side: an oversized undecodable reply
+    // Loop decode side: an oversized undecodable reply
     // carrying the egress secret value is echoed through the
     // one bounded helper — scrubbed first, then capped at
     // 256 KiB with an explicit omission marker, so the repair
@@ -5980,7 +5980,7 @@ async fn loop_decode_repair_echo_bounds_oversized_reply() {
 
 #[tokio::test]
 async fn loop_all_dropped_repair_echo_scrubs_credential() {
-    // #840 loop all-dropped side: a dropped reply whose title
+    // Loop all-dropped side: a dropped reply whose title
     // carries a credential pattern and the egress secret value
     // is echoed scrubbed — the raw token and secret never ride
     // the repair request (and so never persist via request
@@ -6048,7 +6048,7 @@ async fn loop_all_dropped_repair_echo_scrubs_credential() {
     );
 }
 
-// --- H0-ECHO pins (CAD-191, design §6/§A.7) ---
+// H0-ECHO pins
 
 fn echo_usage() -> Option<TokenUsage> {
     Some(TokenUsage {
@@ -6577,7 +6577,7 @@ async fn e22_hash_stamps_at_prime_build_operator_excluded() {
 }
 
 // ---------------------------------------------------------------------------
-// PR-H1 batched tool execution (CAD-200/#861): ToolExecutor
+// Batched tool execution: ToolExecutor
 // fake + scheduler pins (direct) and loop pins (served bytes,
 // budgets, cancel). Flag-off identity is the pre-existing
 // suite above passing unmodified.
@@ -7169,7 +7169,7 @@ fn served_tool_texts(requests: &[ChatRequest], round: usize) -> Vec<String> {
         .collect()
 }
 
-/// In-test order digest (design §9 shape): one line per served
+/// In-test order digest: one line per served
 /// call in reply order over the assistant tool-calls zipped
 /// with their tool-result messages. In-process hash — only
 /// serial-vs-batched equality is pinned here.
@@ -7793,7 +7793,7 @@ async fn serial_real_tools_round_serves_file_content() {
 
 #[tokio::test]
 async fn slow_client_exhausts_by_wall_clock_deadline() {
-    // I1 (#829): a client slower than the wall-clock deadline
+    // I1: a client slower than the wall-clock deadline
     // exhausts the lane by Deadline at the deadline — in-flight
     // sends race the deadline (dropped at 300ms) instead of
     // each running to the 5s stub delay per round. Without

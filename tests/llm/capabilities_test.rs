@@ -1,9 +1,7 @@
-//! #503 tick seeding + coalesced live-bump/strike persistence
-//! pins (S-01…S-15, readiness amendments A1/A2/A4/A5/A6):
-//! strike apply semantics, derivation-only seeding, field-scoped
-//! merge-at-flush, cold-start live fabrication, and the real
-//! `per_review` tick entry end to end (S-01 discharges #504's
-//! P-12 tick-entry obligation).
+//! Tick seeding + coalesced live-bump/strike persistence
+//! pins: strike apply semantics, derivation-only seeding,
+//! field-scoped merge-at-flush, cold-start live fabrication,
+//! and the real `per_review` tick entry end to end.
 //!
 //! Assert messages are static text — never interpolated content.
 
@@ -113,7 +111,7 @@ fn merged_row(stored: &LoadedCapabilities, entry: &TickCapabilityEntry) -> Optio
 }
 
 // ---------------------------------------------------------------------
-// Strike apply (S-04/S-05/S-06)
+// Strike apply
 // ---------------------------------------------------------------------
 
 /// REV524-F4: a finder strike signal scopes to the finder
@@ -231,7 +229,7 @@ fn s06_strikes_saturate_at_two() {
 }
 
 // ---------------------------------------------------------------------
-// Derivation-only seeding (A5 negative pin)
+// Derivation-only seeding
 // ---------------------------------------------------------------------
 
 #[test]
@@ -264,7 +262,7 @@ fn seeded_level_resolves_by_derivation_only() {
 }
 
 // ---------------------------------------------------------------------
-// Merge-at-flush (S-07/S-10/S-11/S-13b, A1/A4/A6/A7)
+// Merge-at-flush
 // ---------------------------------------------------------------------
 
 #[test]
@@ -525,7 +523,7 @@ fn a1_cold_start_fabrication_and_source_flip() {
     let merged = merge_tick_flush(&stored, std::slice::from_ref(&idle)).expect("merge");
     assert!(merged.rows.is_empty(), "idle cold start writes no row");
 
-    // A live raise into a probe row flips provenance (A1c).
+    // A live raise into a probe row flips provenance.
     let stored = stored_loaded(vec![(row_key(ORIGIN, MODEL, "nokey"), tick_row(0, 0, T1))]);
     let bumped = tick_entry(Some(tick_row(0, 0, T1)), 2, 0, T2);
     let row = merged_row(&stored, &bumped).expect("merge produces a row");
@@ -903,7 +901,7 @@ fn seed_fixture_row(fixture: &TickFixture, ladder: u8, live: u8) {
 }
 
 // ---------------------------------------------------------------------
-// S-01 seeding through the real tick entry (discharges P-12)
+// Seeding through the real tick entry
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -996,7 +994,7 @@ async fn a5_rotated_key_tick_entry_seeds_nothing() {
 }
 
 // ---------------------------------------------------------------------
-// S-02 coalesced persist: exactly one write; second tick relearns 0
+// Coalesced persist: exactly one write; second tick relearns 0
 // ---------------------------------------------------------------------
 
 fn capture_record_count(state_dir: &Path) -> usize {
@@ -1089,7 +1087,7 @@ async fn s02_mid_run_bump_persists_once_and_reseeds() {
 }
 
 // ---------------------------------------------------------------------
-// S-09 error-path flush before infra routing returns
+// Error-path flush before infra routing returns
 // ---------------------------------------------------------------------
 
 /// Responder that cancels the run token and refuses the strict
@@ -1151,7 +1149,7 @@ async fn s09_engine_error_still_flushes_bump() {
 }
 
 // ---------------------------------------------------------------------
-// S-08 unwritable capabilities destination: warn and continue
+// Unwritable capabilities destination: warn and continue
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -1175,7 +1173,7 @@ async fn s08_unwritable_capabilities_path_never_blocks_review() {
 }
 
 // ---------------------------------------------------------------------
-// S-13 corrupt / oversize cache: tick proceeds, first flush replaces
+// Corrupt / oversize cache: tick proceeds, first flush replaces
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -1216,7 +1214,7 @@ async fn s13_corrupt_and_oversize_replace_on_first_flush() {
 }
 
 // ---------------------------------------------------------------------
-// S-12 plain readiness doctor never surfaces capabilities
+// Plain readiness doctor never surfaces capabilities
 // ---------------------------------------------------------------------
 
 #[test]
@@ -1256,7 +1254,7 @@ fn s12_plain_doctor_output_has_no_capabilities_surface() {
 }
 
 // ---------------------------------------------------------------------
-// S-14 snapshot inventory after tick activity + docs contract
+// Snapshot inventory after tick activity + docs contract
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -1312,7 +1310,7 @@ async fn s14_snapshot_inventory_after_tick_matches_single_list() {
 }
 
 // ---------------------------------------------------------------------
-// S-15 orphan temp recovery by temp-suffix shape (B1)
+// Orphan temp recovery by temp-suffix shape (B1)
 // ---------------------------------------------------------------------
 
 #[test]

@@ -1,7 +1,7 @@
 //! Task 7.2 — v1 cross-subsystem failure matrix.
 //!
 //! This file owns the **fifteen v1.0 cross-subsystem failure
-//! scenarios** that the Phase 7 acceptance gate exercises.
+//! scenarios** that the acceptance gate exercises.
 //! Each scenario asserts that a specific failure vector
 //! surfaces as a typed `CaduceusError` variant, leaves
 //! recoverable state, and never silently reports success.
@@ -226,7 +226,7 @@ async fn test_github_429_retry_persisted() {
     let reset_at = (Utc::now() + chrono::Duration::seconds(900)).timestamp() as u64;
 
     // Discovery endpoint returns 429: the surviving rate-limit
-    // surface after P6-2 deleted issue polling (tick step 5).
+    // surface after issue polling was deleted (tick step 5).
     Mock::given(method("GET"))
         .and(path("/user/repos"))
         .respond_with(rate_limit_429(reset_at, 0, 5000))
@@ -263,7 +263,7 @@ async fn test_github_5xx_network_loss_no_duplicate_effects() {
     let server = MockServer::start().await;
 
     // Discovery endpoint returns 500: the surviving first GitHub
-    // call after P6-2 deleted issue polling (tick step 5).
+    // call after issue polling was deleted (tick step 5).
     Mock::given(method("GET"))
         .and(path("/user/repos"))
         .respond_with(server_error_500())
@@ -286,7 +286,7 @@ async fn test_github_5xx_network_loss_no_duplicate_effects() {
     let counts = server.received_requests().await.unwrap_or_default();
     // The daemon MUST NOT have produced duplicate effects —
     // at most a single discovery GET (issue polling was deleted
-    // in P6-2; discovery is the surviving first GitHub call).
+    // with issue polling; discovery is the surviving first GitHub call).
     let discovery_gets = counts
         .iter()
         .filter(|r| r.method == "GET" && r.url.path().contains("/user/repos"))

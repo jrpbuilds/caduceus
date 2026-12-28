@@ -1,4 +1,4 @@
-//! H0-TAP ordered lab call taps (CAD-200/#871, Train H):
+//! H0-TAP ordered lab call taps:
 //! every executed tool call in a lab finder run records
 //! `(lane, round, tool, path argument, duration ms)` in call
 //! (serve) order at the loop's serve point, so lab executions
@@ -6,10 +6,10 @@
 //! and joint batch×duration samples.
 //!
 //! Mechanics evidence only: taps measure lab executions over
-//! the #861 delay seam (`ToolExecutor` fakes with scripted
+//! the delay seam (`ToolExecutor` fakes with scripted
 //! delays/gates). They never enter `FinderLoopStats` or the
 //! capture record and never feed a production gate —
-//! production gate evidence still comes from the #853 capture
+//! production gate evidence still comes from capture
 //! timing echoes. Every consumer surface in this file
 //! (`batch_distribution`) carries the mechanics label.
 //!
@@ -193,7 +193,7 @@ async fn prep_for(h: &Harness) -> PrepBundle {
 }
 
 // ---------------------------------------------------------------------------
-// Scripted replies + delay-seam executor (the #861 seam,
+// Scripted replies + delay-seam executor (the delay seam,
 // test-side): per-(tool, principal-arg) delays and `Notify`
 // gates, execution counts, and a completion-order log so pins
 // can prove tap order is call order, not completion order.
@@ -443,7 +443,7 @@ fn batch_sizes(taps: &[LabCallTap]) -> BTreeMap<(String, u32), usize> {
 }
 
 /// Every batch-distribution consumer output carries this
-/// label (issue #871 AC): tap-derived batch shape is lab
+/// label: tap-derived batch shape is lab
 /// mechanics, never production evidence.
 const LAB_MECHANICS_NOTE: &str =
     "lab mechanics only: tap rows measure lab executions, never production gate evidence";

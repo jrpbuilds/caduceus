@@ -334,13 +334,13 @@ fn concurrent_observer_updates_do_not_lose_fields() {
     );
     // Concurrent updates to *different* fields must not lose them.
     store
-        .update(|meta| meta.last_outcome = Some(TickOutcome::Idle304))
+        .update(|meta| meta.last_outcome = Some(TickOutcome::IdleEmpty))
         .expect("update outcome");
     store
         .update(|meta| meta.last_reaped_count = 17)
         .expect("update reap");
     let snap = store.snapshot();
-    assert_eq!(snap.last_outcome, Some(TickOutcome::Idle304));
+    assert_eq!(snap.last_outcome, Some(TickOutcome::IdleEmpty));
     assert_eq!(snap.last_reaped_count, 17);
     assert!(snap.rate_limit.is_some(), "rate limit preserved");
 }

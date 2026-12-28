@@ -454,7 +454,7 @@ def test_main_smoke_markdown(tmp_path, capsys):
 def test_maya_zone_divergence_not_pooled():
     # B5 Leg-3 divergence case: Zone A compliant (1/1), Zone B
     # examined=0 (0/1). Pooled rate is 0.500 — pooling must not
-    # let Zone B hide inside it (B6 plan §6 freeze).
+    # let Zone B hide inside it.
     rows = [
         _row(
             arm=ARM_NUDGE,

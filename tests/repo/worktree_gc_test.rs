@@ -227,7 +227,7 @@ fn gc_ignores_issue_claim_files() {
     let wt = make_worktree(&cfg, key.clone(), "run-claimed");
     backdate_to_older_than(&wt.path, 30);
     // Write a claim file referencing the worktree path.
-    // P6-3a stop-use: the issue GC no longer consults
+    // Stop-use: the issue GC no longer consults
     // `claims/` files, so the claim does not protect the
     // (fossil) worktree from age-based GC — and the claim
     // file itself is left untouched.

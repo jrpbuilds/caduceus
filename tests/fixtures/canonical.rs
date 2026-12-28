@@ -1,4 +1,4 @@
-//! Canonical JSON bytes for the eval corpus (freeze spec §3):
+//! Canonical JSON bytes for the eval corpus:
 //! sorted keys, compact separators, UTF-8, floats refused,
 //! cases sorted by `case_id`, one trailing newline on the
 //! cases index. Single shared implementation for the harness

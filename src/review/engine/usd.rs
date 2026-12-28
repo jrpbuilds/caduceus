@@ -37,7 +37,7 @@ pub enum CostSource {
 pub struct UsdAccumulator {
     pub micro_usd: u64,
     pub tokens: u64,
-    /// Leg-weighted countable sum (Slice B enforcement units)
+    /// Leg-weighted countable sum (enforcement units)
     /// at this accumulator's stage read/write milli weights.
     /// `tokens` stays the raw face sum — USD mix conversion
     /// reads it and must not drift units mid-flight.
@@ -75,7 +75,7 @@ impl Default for UsdAccumulator {
 
 impl UsdAccumulator {
     /// Accumulator weighting counted tokens at one stage's
-    /// leg read/write milli weights (Slice B).
+    /// leg read/write milli weights.
     pub fn with_leg_weights(read_milli: u32, write_milli: u32) -> Self {
         Self {
             leg_read_milli: read_milli,
@@ -385,7 +385,7 @@ pub fn billed_equivalent_tokens(
     (Some(u64::try_from(equiv).unwrap_or(u64::MAX)), incomplete)
 }
 
-/// Resolve leg weights for one run (Slice B): per stage model,
+/// Resolve leg weights for one run: per stage model,
 /// read weight = card cache-read ratio milli + stage cushion
 /// (capped at face 1000); write weight = card cache-write
 /// ratio milli. Missing card/model/zero input rate falls back

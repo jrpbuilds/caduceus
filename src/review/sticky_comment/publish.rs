@@ -25,7 +25,7 @@ pub enum StickyOutcome {
     /// finalizer must persist into `ReviewState.sticky_comment_id`.
     Published { comment_id: u64 },
     /// The rendered body was byte-identical to the existing comment;
-    /// no PATCH was sent (idempotent re-finalization, AC1). The finalizer
+    /// no PATCH was sent (idempotent re-finalization). The finalizer
     /// still persists `comment_id` — the crash-heal adoption path can
     /// return `Unchanged` for an id that was never persisted.
     Unchanged { comment_id: u64 },
@@ -34,12 +34,12 @@ pub enum StickyOutcome {
     /// id; the finalizer persists it, replacing the stale id. A crash
     /// between create and id-persist self-heals because the next
     /// `publish` run finds the marker via
-    /// [`super::marker::find_sticky_comment_by_marker`] (AC3).
+    /// [`super::marker::find_sticky_comment_by_marker`].
     CommentGoneRecreated { new_comment_id: u64 },
-    /// Gone-state B: PR lookup 404. Quiet skip; NEVER recreate (AC4).
+    /// Gone-state B: PR lookup 404. Quiet skip; NEVER recreate.
     PrNotFound,
-    /// Gone-state C: PR closed without merge. Quiet skip + event
-    /// (emitted by); the historical result remains persisted (AC4).
+    /// Gone-state C: PR closed without merge. Quiet skip + event;
+    /// the historical result remains persisted.
     PrClosedUnmerged,
     /// Gone-state D: PR merged and `cancel_on_merge` is on. Quiet
     /// skip + event; history and any prior sticky comment remain.
@@ -94,7 +94,7 @@ async fn fetch_comment_body(
 }
 
 /// Publish (or re-publish) the canonical v3 sticky comment for one
-/// review (AC1–AC4): identical gone-state/voice/marker machinery
+/// review: identical gone-state/voice/marker machinery
 /// over the canonical v3 rendered body, in [`publish_body`].
 ///
 /// * `state` is the current [`ReviewState`] (authoritative
@@ -170,7 +170,7 @@ async fn publish_body(
     // are GETs, so the explicit gate here guarantees zero network
     // traffic for a rejected body).
     check_voice_or_error(body, cfg, VoiceChannel::Comment)?;
-    // S3.4a: resolve the publishing identity once; every
+    // Resolve the publishing identity once; every
     // adoption decision below is filtered by it.
     let identity = resolve_adoption_identity(client).await?;
     let sticky_outcome = match publication_mode {
@@ -224,7 +224,7 @@ async fn publish_body(
             }
         }
         PublicationMode::Update | PublicationMode::UpdateNotifyOnChange => {
-            // S3.4a: the authoritative id is usable only when its
+            // The authoritative id is usable only when its
             // author matches the publishing identity. A
             // PAT-authored sticky under App identity is orphaned
             // by design (never adopted/edited/deleted) and falls
@@ -294,7 +294,7 @@ async fn publish_body(
                         .await?
                         {
                             Some(id) => {
-                                // Crash-heal adoption (AC3): a prior create succeeded
+                                // Crash-heal adoption: a prior create succeeded
                                 // but the id was never persisted. PATCH the adopted
                                 // id — no duplicate is created.
                                 match fetch_comment_body(client, owner, repo, id).await {

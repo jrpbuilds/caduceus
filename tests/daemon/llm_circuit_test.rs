@@ -1,12 +1,12 @@
-//! LLM-provider circuit helper tests for #615 slice 1 (CAD-121).
+//! LLM-provider circuit helper tests.
 //!
 //! Pins the `llm_circuit` recorder/admission helpers against an
 //! in-memory `circuit_state` store: admission mapping (including
-//! the Ines F3 single-flight forced-probe pin), recording at the
+//! the single-flight forced-probe pin), recording at the
 //! threshold/probing seams, scope-key parity with capability
 //! seeding (`per_review.rs` uses
 //! `base_url.as_deref().and_then(caps::normalise_origin)`), and
-//! the D3 stage-indexing rule (indexed from threshold crossing).
+//! the stage-indexing rule (indexed from threshold crossing).
 
 use std::sync::{Arc, Mutex};
 
@@ -161,7 +161,7 @@ fn admit_at_max_degraded_forces_probe_and_marks() {
     );
 }
 
-/// Ines F3 pin: once a forced probe is marked, the next admission
+/// Once a forced probe is marked, the next admission
 /// in the same tick blocks as probe-in-flight instead of
 /// stampeding every claim into a dead provider.
 #[test]
@@ -371,7 +371,7 @@ fn stage_delay_seconds_indexed_from_threshold_crossing() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 3: K consecutive failed probes → Exhausted sweep admission
+// K consecutive failed probes → Exhausted sweep admission
 // ---------------------------------------------------------------------------
 
 /// Drive one failed probe cycle: advance past the open interval

@@ -1,4 +1,4 @@
-//! Integration tests for the Phase 1 mirror reader helpers
+//! Integration tests for the mirror reader helpers
 //! (tree listing, OID blob reads, fixed-string grep, two-endpoint
 //! diff files).
 
@@ -91,7 +91,7 @@ fn init_remote_with_tree(root: &Path) -> (std::path::PathBuf, String, String) {
     std::fs::write(spaced_dir.join("a file.txt"), "world again\n").expect("write spaced");
     std::os::unix::fs::symlink("main.txt", work.join("link-to-main")).expect("symlink");
     std::fs::write(work.join(".env"), "API_KEY=supersecret\n").expect("write env");
-    // CAD-57 S2 byte-cap fixture: three ~40 KiB hit lines (needle
+    // Byte-cap fixture: three ~40 KiB hit lines (needle
     // unique to this file, so "world" counts elsewhere are exact).
     let huge: String = (1..=3)
         .map(|_| format!("cad57phantom {}\n", "x".repeat(40_000)))
@@ -313,7 +313,7 @@ async fn diff_names_and_diff_file_report_changed_paths_and_diffs() {
     assert!(text.contains("+third world line"), "diff: {text}");
 }
 
-/// C5 argv-audit pin (#711): a pattern with a leading dash is
+/// C5 argv-audit pin: a pattern with a leading dash is
 /// searched as fixed-string literal text — the `-e` guard in
 /// `BareMirror::grep` keeps git from parsing it as a flag.
 #[tokio::test]
@@ -330,7 +330,7 @@ async fn grep_dash_leading_pattern_is_fixed_literal() {
     );
 }
 
-/// C5 argv-audit pin (#711): a path containing revision-syntax
+/// C5 argv-audit pin: a path containing revision-syntax
 /// characters (`:` and a glob `*`) diffs correctly — the
 /// `:(literal)` pathspec in `BareMirror::diff_file` keeps git
 /// from parsing it as `<rev>:<path>` or glob syntax.

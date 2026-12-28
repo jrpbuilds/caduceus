@@ -272,6 +272,7 @@ impl BareMirror {
     /// the mirror. `--verify --end-of-options` makes git fail closed
     /// instead of echoing an argument it cannot interpret; rev-parse
     /// has no `--` separator of its own.
+    #[doc(hidden)]
     pub async fn rev_parse(&self, runner: &GitRunner, ref_name: &str) -> CaduceusResult<String> {
         if ref_rejection_reason(ref_name).is_some() && sha_rejection_reason(ref_name).is_some() {
             return Err(CaduceusError::Git {
@@ -397,8 +398,7 @@ impl BareMirror {
 
     /// Like [`Self::list_tree`], plus whether the listing was
     /// truncated at its byte cap: consumers surface the partial
-    /// listing instead of silently serving an incomplete tree
-    /// (spec M9 residual).
+    /// listing instead of silently serving an incomplete tree.
     pub async fn list_tree_with_truncation(
         &self,
         runner: &GitRunner,
@@ -420,7 +420,7 @@ impl BareMirror {
                 MAX_TREE_LIST_BYTES,
             )
             .await?;
-        // Degraded, not fatal (spec M9): an over-cap tree
+        // Degraded, not fatal: an over-cap tree
         // listing yields the parseable prefix (final partial
         // record dropped below) instead of failing the run —
         // tools simply cannot serve paths beyond the cap.
@@ -454,7 +454,7 @@ impl BareMirror {
             };
             if mode == "160000" {
                 // Gitlink (submodule): not a blob; listing it as
-                // a file makes later cat-file reads fail (m6).
+                // a file makes later cat-file reads fail.
                 continue;
             }
             entries.push(TreeEntry {
@@ -688,11 +688,11 @@ impl BareMirror {
     }
 
     /// Like [`Self::diff_names`], plus why the listing degraded
-    /// (byte cap or unknown status; spec M9): prep records the
+    /// (byte cap or unknown status): prep records the
     /// cause in its skip manifest and continues degraded
     /// instead of failing the run. Rename detection is forced
     /// with `--find-renames` so ambient gitconfig cannot turn
-    /// renames into delete+add pairs (spec m9).
+    /// renames into delete+add pairs.
     pub async fn diff_names_with_truncation(
         &self,
         runner: &GitRunner,
@@ -833,9 +833,9 @@ pub fn parse_diff_names_output(
         DiffListingDegradation::None
     };
     // Truncation can cut mid-path: drop the final partial
-    // record instead of minting a phantom DiffName from it
-    // (spec M9 residual). When the stream ended exactly on a
-    // NUL boundary the dropped tail is the empty token.
+    // record instead of minting a phantom DiffName from it.
+    // When the stream ended exactly on a NUL boundary the
+    // dropped tail is the empty token.
     let mut raw_tokens: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
     if listing_truncated {
         raw_tokens.pop();

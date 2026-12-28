@@ -12,7 +12,7 @@
 //!   `PrMerged` under cancel-on-merge; publishes when disabled).
 //! - Voice gate: forbidden term → error before any HTTP.
 //! - Marker search: paged scan finds the marker id; scans past
-//!   the former 20-page cap without wedging (#724).
+//!   the former 20-page cap without wedging.
 
 use caduceus::config::{Config, PublicationMode};
 use caduceus::github::merge_detect::MergeStatus;
@@ -193,7 +193,7 @@ async fn marker_search_scans_past_former_page_cap() {
     // One more page than the former cap; no page carries the marker.
     // The scan must run off the end of the Link chain and return
     // `None` — the old hard error past the cap wedged publication
-    // on long-lived PRs (#724).
+    // on long-lived PRs.
     let pages: Vec<serde_json::Value> = (0..STICKY_MARKER_SEARCH_MAX_PAGES + 1)
         .map(|p| serde_json::json!([comment_json(p as u64, &format!("page {p} without marker"))]))
         .collect();

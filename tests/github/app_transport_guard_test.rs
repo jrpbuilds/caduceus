@@ -1,5 +1,5 @@
 //! Transport credential-carriage guards under `github_app`
-//! (#689 residual paths; fake transport — no live App calls).
+//! (residual paths; fake transport — no live App calls).
 //!
 //! Round-3 production facts: client construction succeeds and
 //! the key is readable in the daemon's exact environment, yet
@@ -27,7 +27,7 @@
 //! as well as App auth. Also
 //! pins the exact production construction (`Client::with_config`)
 //! full tick sequence and the unparseable-PEM construction error
-//! (#689 acceptance; gen-3 gap from #685).
+//! (acceptance; construction-error gap).
 
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -399,7 +399,7 @@ async fn with_config_tick_sequence_every_call_carries_bearer() {
 }
 
 // ---------------------------------------------------------------------------
-// CAD-152 pagination carriage (F1 hint + F7 numeric refusal).
+// Pagination carriage (F1 hint + F7 numeric refusal).
 //
 // GitHub serializes `Link: rel="next"` for `/repos/{owner}/{repo}/…`
 // lists under `/repositories/{id}/…`, which names no owner/repo.
@@ -648,7 +648,7 @@ async fn search_repositories_path_not_refused_under_app() {
 
 #[tokio::test]
 async fn transfer_redirect_hop1_numeric_not_refused_under_app() {
-    // Hop-0-only pin (Ruth A5 / Grok): a 301 to a numeric path is
+    // Hop-0-only pin: a 301 to a numeric path is
     // the repository-transfer shape. Redirect hops send no
     // credential and must NOT trip the F7 refusal — transfer
     // detection (Skip(Transferred)) depends on it.

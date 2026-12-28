@@ -1,6 +1,6 @@
 //! Process-identity pins for the relocated identity helpers
 //! (`caduceus::state::identity`, formerly under the issue queue
-//! store deleted in P6-3b, #958).
+//! store deleted).
 
 use std::fs;
 

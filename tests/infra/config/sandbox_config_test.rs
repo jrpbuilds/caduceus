@@ -1,5 +1,5 @@
 //! Unit and regression tests for the authoritative `sandbox:` config
-//! section (sandbox-config spec scenarios).
+//! section.
 //!
 //! Two error channels are exercised:
 //!
@@ -117,7 +117,7 @@ fn explicit_full_sandbox_parses_to_given_values() {
 }
 
 // ---------------------------------------------------------------------------
-// 10.2 — sandbox.image rejections (spec scenarios)
+// sandbox.image rejections
 // ---------------------------------------------------------------------------
 
 fn assert_image_rejected(image: &str, expected_fragment: &str) {
@@ -491,7 +491,7 @@ fn legacy_upgrade_choice_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// 10.7 — legacy TrustedHost config is intercepted at load (P6-4)
+// 10.7 — legacy TrustedHost config is intercepted at load
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -509,7 +509,7 @@ fn legacy_trusted_host_config_is_rejected_at_load() {
 }
 
 // ---------------------------------------------------------------------------
-// 10.8 — OCI review without sandbox section (P6-4)
+// 10.8 — OCI review without sandbox section
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -555,7 +555,7 @@ fn test_defaults_sandbox_is_some() {
 }
 
 // ---------------------------------------------------------------------------
-// Declarative model fields (slice 1, #710)
+// Declarative model fields
 // ---------------------------------------------------------------------------
 
 fn with_model_fields(extra: &str) -> String {
@@ -645,7 +645,7 @@ fn empty_verifier_model_rejected() {
     );
 }
 
-/// Base-URL acceptance matrix (slice 1): https anywhere, http
+/// Base-URL acceptance matrix: https anywhere, http
 /// only loopback/private hosts; stored verbatim.
 #[test]
 fn base_url_acceptance_matrix() {
@@ -669,7 +669,7 @@ fn base_url_acceptance_matrix() {
     }
 }
 
-/// Base-URL refusal matrix (slice 1): public http, non-http(s),
+/// Base-URL refusal matrix: public http, non-http(s),
 /// userinfo, query, fragment, endpoint-path suffix (incl.
 /// trailing-slash variant), empty, whitespace, unparseable —
 /// every refusal names `sandbox.base_url`.
@@ -729,7 +729,7 @@ fn model_fields_roundtrip_absent_not_null() {
     assert_eq!(parsed.resolved_verifier_model(), Some("m1"));
 }
 
-/// Image-pin form is digest-only, pinned deliberately (slice 1):
+/// Image-pin form is digest-only, pinned deliberately:
 /// `name@sha256:<64hex>` loads; tag forms are load errors.
 #[test]
 fn image_pin_is_digest_only() {

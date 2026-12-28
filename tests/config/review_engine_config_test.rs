@@ -1,6 +1,6 @@
 //! Matrix for `review.engine`: absent => `in_process`
 //! (the default, needs no sandbox); explicit `oci` requires
-//! a `sandbox:` section (P6-4: OCI is the only executor);
+//! a `sandbox:` section (OCI is the only executor);
 //! unknown value => hard error; the legacy `executor_mode`
 //! key is intercepted at load.
 

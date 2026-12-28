@@ -1,5 +1,5 @@
-//! Slice-0 pure gate pins (Step D): fabricated inputs → exact
-//! `GateDecision` per the G-matrix. No I/O, no stamps (SQ-2):
+//! Pure gate pins: fabricated inputs → exact
+//! `GateDecision` per the G-matrix. No I/O, no stamps:
 //! every failure message below is static text by design.
 
 use caduceus::review::gate::{
@@ -17,7 +17,7 @@ fn outcome(verdict: Verification, confidence: u8, agrees: bool) -> Option<Verifi
     })
 }
 
-/// Default fabricated input (spec §2 intro): correctness,
+/// Default fabricated input: correctness,
 /// Verifiable, D=Blocking, finder 95, Confirmed@95 agrees,
 /// evidence {true, 1}.
 fn base_input() -> GateInput {
@@ -65,7 +65,7 @@ fn check(
 }
 
 // ---------------------------------------------------------------------------
-// §2.0 pass-through rows 1–3
+// Pass-through rows 1–3
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -163,7 +163,7 @@ fn p3_suggestion_gate_off_persists_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
-// §2.1 G1–G11, G15
+// G1–G11, G15
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -405,7 +405,7 @@ fn g15_suggestion_below_drop_band_drops() {
 }
 
 // ---------------------------------------------------------------------------
-// §2.2 G18, G20, G21 family, G22, G16/G19 gate halves
+// G18, G20, G21 family, G22, G16/G19 gate halves
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -590,7 +590,7 @@ fn g16_g19_error_grid_caps_per_severity() {
 }
 
 // ---------------------------------------------------------------------------
-// §1.5 as_str table + band constants
+// as_str table + band constants
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -637,7 +637,7 @@ fn reason_and_class_as_str_table() {
 }
 
 // ---------------------------------------------------------------------------
-// §2.4 parameterisation + swept boundary arms (also re-asserted in G17)
+// Parameterisation + swept boundary arms (also re-asserted in G17)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -723,7 +723,7 @@ fn parameterisation_cells() {
 }
 
 // ---------------------------------------------------------------------------
-// §1.6 apply_decision companions (G1, G21, G16 shapes; DV-2 bridge)
+// apply_decision companions (G1, G21, G16 shapes; severity bridge)
 // ---------------------------------------------------------------------------
 
 fn sample_finding(severity: Severity, proposed: Option<Severity>) -> Finding {
@@ -884,7 +884,7 @@ fn apply_drop_decision_omits_the_row() {
 }
 
 // ---------------------------------------------------------------------------
-// §2.3 / R-G2 G17 enumerated property: totality, I1/I2/I3′/I4,
+// G17 enumerated property: totality, I1/I2/I3′/I4,
 // category independence, error arm, boundary arms
 // ---------------------------------------------------------------------------
 
@@ -990,7 +990,7 @@ fn g17_enumerated_totality_and_invariants() {
                                         );
                                     }
                                 }
-                                // Category independence (D7-4).
+                                // Category independence.
                                 for category in categories {
                                     let mut variant = input.clone();
                                     variant.category = category;
@@ -1086,8 +1086,8 @@ fn g17_error_arm_grid() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice-1 activations: G12–G14 gate rows over post-cap D, the
-// below-seam independence cell, and the slice-0 carry-forward
+// Activations: G12–G14 gate rows over post-cap D, the
+// below-seam independence cell, and the carry-forward
 // Warning-mismatch cell (lead review N1 — pins the accepted
 // row-11 boundary choice for D=Warning).
 // ---------------------------------------------------------------------------
@@ -1168,7 +1168,7 @@ fn below_seam_gate_persists_blocking_for_tests_category() {
 
 #[test]
 fn g21f_warning_mismatch_keeps_confirmed_high_primary() {
-    // Slice-0 carry-forward (review lead N1): D=Warning over
+    // Carry-forward: D=Warning over
     // row 9 with disagreement — the cap is identity here, so
     // ConfirmedHigh stays primary and the mismatch is retained
     // as secondary (the G21c shape at Warning).
@@ -1247,7 +1247,7 @@ fn g17_boundary_arms() {
     );
 }
 
-/// #542 pin 1 · Producer predicate truth table: marker ∧
+/// Producer predicate truth table: marker ∧
 /// Blocking-proposed ∧ Warning-effective fires; each
 /// conjunct flipped does not. The final cell is the
 /// joined-stamped divergence: `proposed` here is the value

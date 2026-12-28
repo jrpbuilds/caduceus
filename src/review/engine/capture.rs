@@ -163,7 +163,7 @@ pub struct CaptureRecord {
     /// Run-level template stamp: sha256 hex over
     /// the lane-invariant template bytes (core pack ‖ schema
     /// section, exactly as assembled in `build_messages`) —
-    /// the H0-AGG no-pooling cell axis. Empty = unstamped
+    /// the no-pooling cell axis. Empty = unstamped
     /// (pre-stamp cohort; the aggregator reads it as
     /// `hash_unavailable`, never pooled with stamped rows).
     /// Lane focus and the operator instruction are excluded

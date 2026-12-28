@@ -100,7 +100,7 @@ const SECURITY_TESTS: &[(&str, &str, &str)] = &[
         "tests/integration/fork_review_lifecycle_test.rs",
         "fork_review_lifecycle_end_to_end",
     ),
-    // Phase-2 engine adversarial pins (CAD-58 G-C): verifier
+    // Engine adversarial pins: verifier
     // C-cells, capture re-scrubs, sticky hostility, synth
     // fallback shapes, and the loop-turn fence escapes.
     (

@@ -160,6 +160,7 @@ pub struct IssueEvent {
 
 impl IssueDetail {
     /// Convenience for tests: build a `CADUCEUS_CONTEXT_JSON` payload.
+    #[doc(hidden)]
     pub fn to_context_json(&self) -> CaduceusResult<String> {
         serde_json::to_string(self)
             .map_err(|err| CaduceusError::Other(format!("serialize IssueDetail: {err}")))
@@ -171,6 +172,7 @@ impl IssueDetail {
 /// and its timeline — and cancels the other two on the first
 /// error. The `trusted_comments` filter is applied here so the
 /// returned struct is the worker's authoritative view.
+#[doc(hidden)]
 pub async fn fetch_issue_detail(
     client: &Client,
     key: &IssueKey,

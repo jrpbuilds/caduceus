@@ -1,6 +1,6 @@
-//! S3.1a/S3.1b (R29): 401 refresh-retry-once for App-authenticated
-//! GET/PATCH/DELETE (S3.1a) and POST (S3.1b) at the transport
-//! level. On 401 the cached installation token is invalidated,
+//! 401 refresh-retry-once for App-authenticated GET/PATCH/DELETE
+//! and POST at the transport level. On 401 the cached
+//! installation token is invalidated,
 //! re-minted, and the request retried exactly once; a second 401
 //! surfaces as an error. POST replays only on 401 (refused
 //! before processing, so no duplicate create); 5xx is never
@@ -270,7 +270,7 @@ async fn second_401_surfaces_error_without_looping() {
 async fn refresh_mint_failure_surfaces_original_401() {
     let server = MockServer::start().await;
     // First mint succeeds; the refresh mint is refused — the
-    // mint endpoint itself is never R29-retried.
+    // mint endpoint itself is never refresh-retried.
     Mock::given(method("POST"))
         .and(path(format!(
             "/app/installations/{INSTALLATION_ID}/access_tokens"
@@ -342,7 +342,7 @@ async fn conditional_get_retry_drops_pre_refresh_cache_entry() {
         .expect("first GET seeds the conditional cache");
     assert!(String::from_utf8_lossy(&first.body).contains("\"id\":1"));
 
-    // Phase 2: the cached token is now refused. The conditional
+    // Next: the cached token is now refused. The conditional
     // replay must NOT resend the pre-refresh ETag.
     server.reset().await;
     mock_exchange_sequence(&server, &[TOKEN_2]).await;
@@ -391,8 +391,8 @@ async fn conditional_get_retry_drops_pre_refresh_cache_entry() {
         Some(format!("Bearer {TOKEN_2}").as_str())
     );
 
-    // Phase 3: the pre-refresh entry must be gone for good. The
-    // phase-2 replay carried no ETag, so nothing overwrote the
+    // Then: the pre-refresh entry must be gone for good. The
+    // previous replay carried no ETag, so nothing overwrote the
     // cache — without invalidation the stale v1 entry would
     // resurface here as a conditional request.
     server.reset().await;
@@ -492,7 +492,7 @@ async fn redirect_hop_carries_no_credential() {
 
 #[tokio::test]
 async fn post_401_refreshes_token_and_retries_once() {
-    // S3.1b: a 401 on POST refused the credential before the
+    // A 401 on POST refused the credential before the
     // create was processed, so the identical body replays
     // exactly once under the refreshed token — no duplicate
     // create is possible from the refused first attempt.
@@ -547,7 +547,7 @@ async fn post_401_refreshes_token_and_retries_once() {
 
 #[tokio::test]
 async fn post_5xx_is_never_retried() {
-    // S3.1b boundary: only 401 replays. A 5xx may mean the
+    // Boundary: only 401 replays. A 5xx may mean the
     // create was processed, so the POST is never resent.
     let server = MockServer::start().await;
     mock_exchange_sequence(&server, &[TOKEN_1, TOKEN_2]).await;
@@ -578,7 +578,7 @@ async fn post_5xx_is_never_retried() {
 
 #[tokio::test]
 async fn post_timeout_is_never_retried() {
-    // S3.1b boundary (timeout leg): a request that times out
+    // Boundary (timeout leg): a request that times out
     // may already have been processed server-side, so the
     // POST is never resent — the transport error surfaces
     // after exactly one attempt.
@@ -676,7 +676,7 @@ async fn post_second_401_surfaces_error_without_looping() {
 
 #[tokio::test]
 async fn post_refresh_mint_echoing_rejected_token_does_not_retry() {
-    // Echo-token pin (S3.1b): a refresh mint re-issuing the
+    // Echo-token pin: a refresh mint re-issuing the
     // identical token value must not replay the POST under
     // the rejected credential.
     let server = MockServer::start().await;
@@ -768,7 +768,7 @@ async fn pat_401_is_not_retried() {
         "no PAT retry on PATCH"
     );
 
-    // S3.1b: the PAT path is equally unchanged for POST — a
+    // The PAT path is equally unchanged for POST — a
     // static credential has nothing to rotate.
     let err = client
         .post(&comments_path, ACCEPT, b"{\"body\":\"hi\"}")

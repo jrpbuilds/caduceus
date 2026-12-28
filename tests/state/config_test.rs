@@ -145,7 +145,7 @@ fn log_keep_files_above_cap_is_rejected() {
 
 #[test]
 fn log_max_bytes_below_floor_is_rejected() {
-    // #472: a tiny positive log_max_bytes (e.g. 1) would make
+    // A tiny positive log_max_bytes (e.g. 1) would make
     // nearly every record pay a rotation attempt on the writer
     // thread. 0 < value < MIN_LOG_MAX_BYTES is rejected at load;
     // 0 remains the documented disable.

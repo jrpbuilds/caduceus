@@ -1,8 +1,8 @@
 //! Per-PR fork quarantine clones.
 //!
 //! Fork PR review needs the fork's head SHA, but the
-//! single-origin mirror must NEVER carry a second remote (
-//! — `src/repo/mirror.rs` is the single-origin primitive). This
+//! single-origin mirror must NEVER carry a second remote
+//! (`src/repo/mirror.rs` is the single-origin primitive). This
 //! module owns the quarantine story: a per-PR EPHEMERAL bare clone
 //! under `<state_dir>/fork-quarantine/<owner>/<repo>/<pr>@<head_sha>/`,
 //! created from the TRUSTED base repo URL, with the fork's head SHA

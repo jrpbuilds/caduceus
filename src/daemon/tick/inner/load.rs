@@ -197,8 +197,8 @@ pub(super) async fn load_state(
     // the retained JoinSet may still be supervising runs whose rows
     // read non-terminal, and reconcile would stop their containers.
     if first_iteration && cfg.sandbox.is_some() {
-        // (spec NB1) An in-process engine needs no sandbox section
-        // under default oci executor (52b4866); reconcile then has
+        // An in-process engine needs no sandbox section
+        // under default oci executor; reconcile then has
         // no engine config to run with and no containers could
         // have been created by this config — skip, never panic.
         let daemon_id = oci_daemon_id

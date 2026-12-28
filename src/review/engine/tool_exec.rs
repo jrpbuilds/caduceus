@@ -29,7 +29,7 @@ use crate::llm::types::ToolCall;
 /// Placeholder width `1`: flag-on execution is then
 /// semantically serial (order, dedupe, and freeze dispositions
 /// still exercised) so it can never overshoot contention on an
-/// underived guess. The derived value, citing the H0
+/// underived guess. The derived value, citing the
 /// contention readout (batch-size distribution, duration
 /// shapes, modelled contended wall, and the concurrent-subprocess
 /// ceiling), replaces this placeholder at the batching gate;
@@ -145,7 +145,7 @@ async fn execute_tool(
         "list_files" => {
             // Missing prefix widens to a full listing; a
             // present-but-non-string prefix is a per-call error,
-            // never a silent widen (security m2).
+            // never a silent widen.
             let prefix = match args.get("prefix") {
                 None => None,
                 Some(Value::String(text)) => Some(text.clone()),

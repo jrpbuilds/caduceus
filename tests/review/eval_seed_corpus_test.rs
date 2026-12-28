@@ -1,4 +1,4 @@
-//! Eval Slice B golden seed corpus pins (tests-only).
+//! Eval golden seed corpus pins (tests-only).
 //!
 //! The committed corpus under `tests/eval/fixtures/seed-corpus/`
 //! is generator-owned (`tests/eval/gen_seed_corpus.py`;
@@ -8,9 +8,9 @@
 //! fillers to the smoke-stratum minimums) and 20 L2 composite
 //! large-F cases (SYN-L2, gate B2: Zone A F40-150 x14 + Zone B
 //! F155-200 x6, 5 seeded defects each at rank-checked
-//! placements, 100 defect-trials/arm for the #665 soak); the
+//! placements, 100 defect-trials/arm for the soak); the
 //! real-history operator seed (enumeration, labelling, freeze
-//! acts) stays out of the repo. Canonical rules mirror freeze spec §3
+//! acts) stays out of the repo. Canonical rules mirror the freeze rules
 //! (sorted keys, compact, UTF-8, floats refused, cases sorted
 //! by `case_id`, one trailing newline); the canonical writer
 //! is shared via `tests/fixtures/canonical.rs` (GT1 B3).

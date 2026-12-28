@@ -22,6 +22,7 @@ See [AGENTS.md](../AGENTS.md) for sandbox `TMPDIR`, `--target-dir`, and `-j` bui
 | Pure OCI policy & argv | `tests/executor/policy_test.rs`, `sandbox_renderer_test.rs`, `oci_args_test.rs` | Pure `SandboxSpec` resolution and renderer; no container engine |
 | Live OCI isolation & env | `tests/executor/oci_isolation_live_test.rs`, `tests/integration/oci_env_live_test.rs` | Real Docker/Podman engine, ignored by default |
 | Live OCI image acquisition | `tests/oci_image_live_test.rs` | Real Docker/Podman engine, ignored by default (opt-in) |
+| Reference image contract smoke | `tests/oci_reference_image_smoke_test.rs` | Real Docker daemon, ignored by default |
 
 ### Transport-less LLM fake (`tests/fixtures/fake_llm.rs`)
 
@@ -53,6 +54,7 @@ required engine, digest-pinned image, or environment gate is missing.
 | `oci_isolation_live_test` | `#[ignore]` via `cfg_attr` | `CADUCEUS_RUN_ISOLATION_TESTS=1`, `CADUCEUS_LIVE_TEST_IMAGE`, `CADUCEUS_LIVE_NEUTRALITY_IMAGE` (neutrality case) | `oci-live-certification` (PR rootful Docker), `oci-live-nightly.yml`, `release.yml` |
 | `oci_env_live_test` | `#[ignore]` via `cfg_attr` | `CADUCEUS_RUN_ISOLATION_TESTS=1`, `CADUCEUS_LIVE_TEST_IMAGE` | Same as `oci_isolation_live_test` |
 | `oci_image_live_test` | `#[ignore]` | `CADUCEUS_OCI_LIVE=docker\|podman\|1`, `CADUCEUS_LIVE_TEST_IMAGE` | Opt-in local/manual only |
+| `oci_reference_image_smoke_test` | `#[ignore]` | Docker daemon | `oci-reference-image` |
 | `certification_mapping_test` | Active (pure) | None | Every CI leg + live certification |
 
 Optional engine selector: `CADUCEUS_LIVE_TEST_ENGINE=docker|podman` forces `oci_isolation_live_test`
@@ -75,6 +77,12 @@ Run the opt-in live image acquisition suite for a single engine:
 CADUCEUS_OCI_LIVE=docker \
 CADUCEUS_LIVE_TEST_IMAGE=<repo@sha256:...> \
 cargo test --test oci_image_live_test docker_tier -- --ignored
+```
+
+Run the reference-image contract smoke on a Docker host:
+
+```bash
+cargo nextest run --locked --test oci_reference_image_smoke_test --run-ignored all
 ```
 
 For the full certification matrix, engine legs, and residual-risk scope, see

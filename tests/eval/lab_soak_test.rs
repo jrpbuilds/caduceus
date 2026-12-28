@@ -1,7 +1,7 @@
-//! L2 lab soak runner (soak plan B3, CAD-111 / GH #665
-//! gate): full-engine live runs over the frozen SYN-L2
-//! composite corpus (`l2-composite` stratum, Zone A/B from
-//! B2), scored against seeded-defect gold. Extends the
+//! L2 lab soak runner (soak plan B3 gate): full-engine live
+//! runs over the frozen SYN-L2 composite corpus
+//! (`l2-composite` stratum, Zone A/B from B2), scored against
+//! seeded-defect gold. Extends the
 //! `verifier_shadow_test` pattern (env-gated live test,
 //! production assemblies over a fixture repo) from
 //! verifier-only replay to full `run_engine` passes.

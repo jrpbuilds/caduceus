@@ -54,6 +54,7 @@ impl OciExecutor {
 
     /// Construct an executor with an explicit readiness probe seam.
     /// Production callers should use [`Self::new`].
+    #[doc(hidden)]
     pub fn new_with_readiness_options(
         cfg: Config,
         disk: Arc<DiskPressureGuard>,
@@ -222,7 +223,7 @@ fn prepare_pre_container(
     //    ONLY env surface that reaches argv: the renderer emits
     //    one `--env-file` token and zero `-e` tokens. A creation
     //    failure fails the run pre-create — there is no `-e`
-    //    fallback (design D4). The lifecycle owns the deletion
+    //    fallback. The lifecycle owns the deletion
     //    guard and drops it immediately after `create` returns.
     let env_map: BTreeMap<String, String> = resolved.environment().iter().cloned().collect();
     let env_file = oci_env_file::OciEnvFile::create(run_dir, &env_map)?;

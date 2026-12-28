@@ -91,7 +91,7 @@ pub fn run() -> CaduceusResult<()> {
                 cfg.log_max_bytes,
                 cfg.log_keep_files,
             )?;
-            // S3.2a: the load-time gh-rung warning fired
+            // The load-time gh-rung warning fired
             // before the subscriber existed (config loads
             // above), so re-emit it now from the flag load
             // recorded on the Config.

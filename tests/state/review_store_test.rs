@@ -1463,7 +1463,7 @@ fn sqlite_legacy_and_future_versions_fail_closed() {
 #[test]
 fn json_review_files_ignore_legacy_issue_fossils() {
     let dir = tempdir("rv-siblings");
-    // Legacy issue-queue fossils from a pre-P6-3b binary: the review
+    // Legacy issue-queue fossils from an older binary: the review
     // store must ignore them (never read, modify, or reap).
     let claims = dir.join("claims");
     fs::create_dir_all(&claims).unwrap();

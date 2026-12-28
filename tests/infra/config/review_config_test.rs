@@ -27,7 +27,7 @@ fn sandbox_base() -> String {
 
 #[test]
 fn review_enabled_oci_without_sandbox_is_rejected() {
-    // P6-4: there is no executor mode any more — an enabled OCI
+    // There is no executor mode any more — an enabled OCI
     // review without a sandbox: section fails the sandbox-
     // required check (the old trusted-host gate is gone).
     let err = load(
@@ -149,7 +149,7 @@ fn matrix_trusted_host_key_rejected_even_with_valid_sandbox() {
 #[test]
 fn matrix_present_block_oci_missing_sandbox_errors_from_sandbox_check() {
     // Enabled OCI review with no sandbox: section fails the
-    // P6-4 sandbox-required check.
+    // sandbox-required check.
     let err = load(
         "state_dir: \"__TMP__/state\"\n\
          review:\n  engine: oci\n",
@@ -813,7 +813,7 @@ fn rerun_command_invalid_plus_enabled_oci_without_sandbox_names_both_errors() {
     assert!(msg.contains("sandbox"), "got: {msg}");
 }
 
-// USD ceiling surface (CAD-119): `usd_ceiling` + per-leg-category
+// USD ceiling surface: `usd_ceiling` + per-leg-category
 // `usd_rates` (decimal $/Mtok strings parsed exactly to integer
 // nano-USD/Mtok). Stage models arrive via RawEnv (finder
 // `llm.model`, optional verifier override); coverage validation

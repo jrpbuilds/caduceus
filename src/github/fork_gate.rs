@@ -105,6 +105,6 @@ pub fn emit_fork_gate_skip(repo: &str, pr_number: u64, head_repo: Option<&str>) 
         repo = repo,
         pr = pr_number,
         head_repo = head_repo.unwrap_or("null"),
-        "PR skipped: fork review unsupported in Phase 1"
+        "PR skipped: fork review is not supported"
     );
 }

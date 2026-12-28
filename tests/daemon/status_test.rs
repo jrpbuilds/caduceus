@@ -59,7 +59,7 @@ fn sample_heartbeat(run_id: &str, target: &str, now: DateTime<Utc>) -> Heartbeat
 /// `collect_live_workers` (`src/daemon/status.rs`); the
 /// staleness threshold comes from the published
 /// [`HEARTBEAT_STALE_SECONDS`] const so the threshold
-/// value cannot drift (#623 item 2). The production
+/// value cannot drift. The production
 /// comparison itself is pinned through the disk path by
 /// `heartbeat_boundary_pins_production_path_within_margins`.
 /// Moved from `src/daemon/status.rs`, where it carried an
@@ -458,7 +458,7 @@ fn heartbeat_freshness_boundary_uses_published_stale_const() {
     // The fresh/stale boundary is exactly the published
     // `HEARTBEAT_STALE_SECONDS` const: age == const is
     // fresh, age == const + 1s is stale. Pins the const
-    // as the single threshold source (#623 item 2) — no
+    // as the single threshold source — no
     // literal threshold duplicated in this test file.
     let now = Utc::now();
     let at_boundary = sample_heartbeat(
@@ -625,7 +625,7 @@ fn build_report_from_state_handles_synthetic_snapshot() {
 
 #[test]
 fn disk_and_synthetic_reports_agree_on_shared_fields() {
-    // #623 item 1 pin: the disk path (`build_report`) and
+    // The disk path (`build_report`) and
     // the synthetic seam (`build_report_from_state`) over
     // the SAME snapshots must agree on every field the
     // synthetic core derives. Disk-only fields (readiness,
@@ -809,8 +809,8 @@ fn status_exit_1_for_corrupt_state() {
 }
 
 /// Shell-level test: `caduceus status` ignores a corrupt
-/// legacy `state.json`. The issue queue store was removed in
-/// P6-3b (#958); `state.json` is an inert fossil that status
+/// legacy `state.json`. The issue queue store was removed;
+/// `state.json` is an inert fossil that status
 /// never reads, so a corrupt one must not fail the command.
 #[test]
 fn status_ignores_corrupt_legacy_state_json() {
@@ -864,7 +864,7 @@ fn report_json_includes_app_version_from_cargo_pkg_version() {
 
 #[test]
 fn status_renderers_neutralize_control_chars_in_state_derived_text() {
-    // #884: queue/meta strings reach the terminal verbatim from
+    // Queue/meta strings reach the terminal verbatim from
     // both human renderers. An OSC title sequence + BEL + an
     // embedded newline in `last_error` must not survive either
     // renderer (no escape injection, no line spoofing); the
@@ -1062,7 +1062,7 @@ fn status_renderers_neutralize_control_chars_in_state_derived_text() {
 
 #[test]
 fn status_disk_classes_label_matches_across_renderers() {
-    // #884 label drift: interactive said "disk classes", plain
+    // Label drift: interactive said "disk classes", plain
     // says "disk classes (bytes):" — the interactive label now
     // matches the plain one.
     let dir = tempdir().expect("tempdir");

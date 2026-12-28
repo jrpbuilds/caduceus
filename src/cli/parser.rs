@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use caduceus::llm::ThinkingClass;
 
 /// Thinking-mode class recorded by
-/// `doctor --llm-probe --record-thinking` (the manual S2 loop's
-/// deposit). Stored spelling of the last variant is
+/// `doctor --llm-probe --record-thinking` (the manual thinking-mode
+/// loop's deposit). Stored spelling of the last variant is
 /// `n_a_thinking` everywhere.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "snake_case")]

@@ -321,7 +321,7 @@ fn ci_failed_event_emits_structured_line() {
 
 #[tokio::test]
 async fn failure_persists_then_rechecks_and_retains() {
-    // #874: a durable rejection no longer short-circuits later
+    // A durable rejection no longer short-circuits later
     // polls before the CI gate — check runs mutate on rerun, so
     // each poll re-fetches. Still red: skipped as CI-failed again
     // (not already-complete) and the record is retained.
@@ -360,7 +360,7 @@ async fn failure_persists_then_rechecks_and_retains() {
 
 #[tokio::test]
 async fn rejected_head_rerun_green_clears_and_admits() {
-    // #874 acceptance: the head was durably rejected under an
+    // The head was durably rejected under an
     // earlier (cancelled/transient) verdict; the same SHA's rerun
     // is green. The recheck must clear the record and admit.
     let h = GateHarness::start("ci-recheck-green").await;
@@ -387,7 +387,7 @@ async fn rejected_head_rerun_green_clears_and_admits() {
 
 #[tokio::test]
 async fn cancelled_first_attempt_admits_without_rejection() {
-    // #874 (option a), the #873 shape end-to-end: first attempt
+    // Cancelled-first-attempt shape end-to-end: first attempt
     // cancelled within seconds of ready while a sibling check is
     // still running. The rollup is Pending (transient), which
     // admits — and crucially records no durable rejection.
@@ -773,7 +773,7 @@ async fn rate_limit_on_ci_aborts_without_write() {
 
 #[tokio::test]
 async fn w_b11_own_check_failure_only_admits_without_rejection() {
-    // PR-A1c self-exclusion: Caduceus's own failed check run must
+    // Self-exclusion: Caduceus's own failed check run must
     // never reach the gate — admitted, no durable rejection.
     let h = GateHarness::start("ci-own-failure").await;
     h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])

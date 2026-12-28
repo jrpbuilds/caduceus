@@ -1,6 +1,6 @@
 //! Pre-container abort must leave no `oci-runs/<run_id>/` debris.
 //!
-//! Pins the secondary half of #452: the engine probe creates the
+//! Pins the secondary half: the engine probe creates the
 //! run dir before pass_env validation, so a dispatch that aborts
 //! before the container starts must remove that dir on the way
 //! out. Covers the two abort classes the fix targets:

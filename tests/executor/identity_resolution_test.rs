@@ -1,4 +1,4 @@
-//! Dynamic identity resolution tests (design D2/D3).
+//! Dynamic identity resolution tests.
 //!
 //! Two layers, both pure and ungated:
 //!
@@ -32,7 +32,7 @@ fn rendered_for(engine: SandboxEngine, mode: EngineMode) -> (Config, Vec<String>
 }
 
 // ---------------------------------------------------------------------------
-// 4-case identity matrix (design D2)
+// 4-case identity matrix
 // ---------------------------------------------------------------------------
 
 /// Docker rootful ⇒ `--user <owner-uid>:<owner-gid>`, no userns.
@@ -118,7 +118,7 @@ fn identity_never_assumes_1000() {
 }
 
 // ---------------------------------------------------------------------------
-// Engine-mode parsing (design D2)
+// Engine-mode parsing
 // ---------------------------------------------------------------------------
 
 fn parse(engine: SandboxEngine, stdout: &str) -> Result<(EngineMode, bool), CaduceusError> {

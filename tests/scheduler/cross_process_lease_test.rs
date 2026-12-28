@@ -12,7 +12,7 @@
 //!
 //! Per the design (DEC-1, DEC-5), lease keys use the synthetic
 //! `repo:` prefix so the row is self-documenting in `sqlite3`
-//! inspection. Since #578 the production tick keys leases per
+//! inspection. The production tick keys leases per
 //! target (`repo:<owner>/<repo>#<pr>@<head_sha>` for reviews,
 //! `repo:<owner>/<repo>#<issue>` for issues); the tests below
 //! deliberately reuse the IDENTICAL key across pools, which is

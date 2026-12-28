@@ -1,4 +1,4 @@
-//! Mockup A (verdict-first, #723) pins for the canonical v3
+//! Mockup A (verdict-first) pins for the canonical v3
 //! sticky renderer: emoji verdict heading with counts, muted
 //! meta line, degraded alert placement, three-column findings
 //! table with category/confidence in the details summaries, no
@@ -423,7 +423,7 @@ fn stage_usage(total: u64) -> TokenUsage {
 
 #[test]
 fn footer_stage_legs_render_per_row_tokens_and_usd() {
-    // #682 pin 1: populated per-stage legs render numbers in
+    // Pin 1: populated per-stage legs render numbers in
     // the stage rows (tokens grouped, USD at cents level).
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
@@ -485,7 +485,7 @@ fn footer_absent_stage_legs_render_dash_never_zero() {
 
 #[test]
 fn footer_stage_cached_marked_partial_when_coverage_incomplete() {
-    // Gen-1 #815 warning: stage cached sums share the pooled
+    // Stage cached sums share the pooled
     // coverage signal — when any response lacked a cache-read
     // leg, stage cells are `~`-marked exactly like the Total
     // cell, never exact-looking partial sums.
@@ -509,7 +509,7 @@ fn footer_stage_cached_marked_partial_when_coverage_incomplete() {
 
 #[test]
 fn footer_totals_identical_with_and_without_stage_legs() {
-    // #682 pin 3: stage legs never move the pooled totals —
+    // Pin 3: stage legs never move the pooled totals —
     // Total row and judged-spend line are identical with and
     // without legs stamped.
     let review = pass_review(vec![finding("w", Severity::Warning)]);
@@ -566,8 +566,8 @@ fn footer_totals_identical_with_and_without_stage_legs() {
 
 #[test]
 fn footer_stage_leg_without_total_renders_qualified_parts() {
-    // Gen-1 #802 warning pin, qualified per gen-3 (option
-    // C): a stage leg whose aggregate total was dropped at
+    // Warning pin, qualified (option C): a stage leg whose
+    // aggregate total was dropped at
     // build (subset sum) renders its prompt/completion
     // parts with the partial qualifier, never a bare
     // figure that looks complete.
@@ -587,7 +587,7 @@ fn footer_stage_leg_without_total_renders_qualified_parts() {
 
 #[test]
 fn footer_disjoint_stage_leg_renders_qualified_parts() {
-    // Gen-3 #802 warning pin (option C): the disjoint
+    // Warning pin (option C): the disjoint
     // shape — a blind total-only response (total 10) mixed
     // with a parts-only response (prompt 10, completion
     // 5) — aggregates at build to a parts-only leg whose
@@ -836,7 +836,7 @@ fn spend_enabled_groups_token_and_usd_figures() {
 
 #[test]
 fn long_titles_truncate_in_table_and_summary_but_not_body() {
-    // #733 reconciliation (Ruth §4.3 budgets): table title cells
+    // Reconciliation (budget table): table title cells
     // truncate ~80 chars, expander summaries ~90, both at word
     // boundaries with `…`; the full title survives verbatim at
     // the expander body top. Emoji lives in the table only.
@@ -907,7 +907,7 @@ fn long_titles_truncate_in_table_and_summary_but_not_body() {
 
 #[test]
 fn bolded_synth_summary_survives_renderer_verbatim() {
-    // #731 renderer pin: synth-emitted `**bold**` passes the
+    // Renderer pin: synth-emitted `**bold**` passes the
     // summary path (redact + neutralise) byte-for-byte.
     let mut review = pass_review(vec![finding("leased conn", Severity::Warning)]);
     review.summary = "**0 blocking · 1 warning** across 1 changed file; 0 skipped.\n\n\
@@ -926,7 +926,7 @@ fn bolded_synth_summary_survives_renderer_verbatim() {
 
 #[test]
 fn table_cells_break_long_tokens_and_show_basename() {
-    // Ruth S-spec (email fixed-layout squeeze): >20-char tokens
+    // Email fixed-layout squeeze: >20-char tokens
     // get ZWSP after `_`/`/` in table cells; the location cell
     // displays the basename only (href + expander keep the
     // full path).
@@ -960,7 +960,7 @@ fn table_cells_break_long_tokens_and_show_basename() {
     );
 }
 
-// ---------- Footer judged USD from fetched-only meta (#824 AC4) ----------
+// ---------- Footer judged USD from fetched-only meta ----------
 //
 // The run-shaped leg: meta comes from a real in-process
 // `run_engine` under a cache-seeded config (no `usd_rates`

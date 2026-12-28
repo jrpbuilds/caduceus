@@ -404,6 +404,7 @@ impl Pool {
     }
 
     /// Exclusion keys currently retained (tests pin map bounding).
+    #[doc(hidden)]
     pub fn exclusion_len(&self) -> usize {
         self.excl_map.len()
     }

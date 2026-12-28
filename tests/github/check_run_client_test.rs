@@ -1,5 +1,5 @@
 //! C01–C36 wiremock pins for the Check Runs client
-//! (`src/github/check_run.rs`, PR-A1b).
+//! (`src/github/check_run.rs`).
 //!
 //! Harnesses are copied per-file (repo precedent): the
 //! static-token `client_for` from `ci_status_test.rs` and the
@@ -855,7 +855,7 @@ async fn c16_adopt_filter_mix_pv07_pv08() {
 }
 
 /// PV-07 (settled 2026-12-21): Link pagination carries the credential to
-/// numeric-URL pages via the identity hint (CAD-152 lane).
+/// numeric-URL pages via the identity hint.
 #[tokio::test]
 async fn c17_adopt_pagination_keeps_auth_pv07() {
     let server = MockServer::start().await;
@@ -1637,8 +1637,8 @@ async fn c34_every_request_carries_canonical_headers() {
 
 /// PV-09 (still provisional: real fork probe unrun): the client
 /// surfaces the fork-head outcome faithfully either way (422 →
-/// Validation, 201 → Ok); the fork-gate decision itself is A1c
-/// wiring.
+/// Validation, 201 → Ok); the fork-gate decision itself is
+/// separate wiring.
 #[tokio::test]
 async fn c35_fork_sha_surface_pv09() {
     {

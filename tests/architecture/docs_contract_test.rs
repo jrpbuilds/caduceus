@@ -120,7 +120,7 @@ fn extract_daemon_config_fields(source: &str) -> BTreeSet<String> {
 /// only requirement is that every emitted name appears somewhere in
 /// the file as a quoted literal.
 fn extract_daemon_worker_env_names() -> BTreeSet<String> {
-    // P6-4: canonical worker env emission moved from the
+    // Canonical worker env emission moved from the
     // supervisor sanitizer (`worker_contract`) into the OCI
     // sandbox-spec environment assembly (+ renderer PR-target
     // override). Scan all three emission sites.
@@ -328,7 +328,7 @@ fn path_fixtures_do_not_cross_contaminate() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 — denied env names (P6-4: the default allowlist died with
+// Test 3 — denied env names (the default allowlist died with
 // the supervisor env sanitizer; the denied-name core rules in
 // worker_contract::denied_name survive and stay pinned against
 // the canonical fixture list.)

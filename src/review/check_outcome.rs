@@ -31,7 +31,7 @@ fn verdict_word(verdict: Verdict) -> String {
 }
 
 /// Severity counts over one finding set: `(blocking, warning,
-/// suggestion)`. G-4a (adopted): the warning count is every
+/// suggestion)`. The warning count is every
 /// persisted non-blocking finding (Warning + Suggestion), so a
 /// `PassClean` title of "0 findings" is always truthful.
 fn severity_counts(severities: impl Iterator<Item = Severity>) -> (usize, usize, usize) {
@@ -71,8 +71,8 @@ pub fn derive_check_outcome(
         return (CheckOutcome::Fail { blocking }, true);
     }
     // 3. Degraded — any persisted degraded reason, including the
-    //    USD-coverage-note-only subcase (G-4c adopted: sticky
-    //    already surfaces every degraded_reason as Incomplete).
+    //    USD-coverage-note-only subcase (sticky already surfaces
+    //    every degraded_reason as Incomplete).
     if meta.degraded_reason.is_some() {
         return (
             CheckOutcome::Degraded {

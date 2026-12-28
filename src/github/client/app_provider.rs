@@ -153,13 +153,14 @@ impl GitHubAppProvider {
     }
 
     /// Resolve a fresh installation token after the server
-    /// refused `rejected` with 401 (R29/S3.1a): evict the cached
+    /// refused `rejected` with 401: evict the cached
     /// token only when it is still the rejected one — a
     /// different, still-valid cached value means a concurrent
     /// caller already rotated it, and that value is returned
     /// as-is without a second exchange. Never returns
     /// `rejected`. Also drops the owner→installation cache so a
     /// reinstall is visible without waiting out the TTL.
+    #[doc(hidden)]
     pub async fn token_for_repo_after_rejection(
         &self,
         repo: &RepositoryId,
@@ -217,7 +218,7 @@ impl GitHubAppProvider {
     /// Bot login (`<slug>[bot]`) derived from the active App
     /// credentials: JWT-authenticated `GET /app`, whose `slug`
     /// names the bot account GitHub attributes App-authored
-    /// content to (S3.4a bot-hygiene identity source — never
+    /// content to (bot-hygiene identity source — never
     /// derived from comment text). Cached for the provider's
     /// lifetime. Failures are `Err`, never a guessed login:
     /// callers under App identity fail closed rather than

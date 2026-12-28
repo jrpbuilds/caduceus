@@ -486,7 +486,7 @@ async fn transport_without_pin_resolves_installation_from_repo_url() {
     assert_eq!(auth, format!("Bearer {MOCK_TOKEN}"));
 }
 
-// Git credential pipe (slice 3): per-invocation credential-
+// Git credential pipe: per-invocation credential-
 // helper delivery of the provider-resolved (username, token)
 // to git transport.
 

@@ -1,5 +1,5 @@
 //! Shared scripted `ChatClient` for the review-engine test
-//! homes (Eval Slice A, cell C1/F1/F2).
+//! homes (eval core, cell C1/F1/F2).
 //!
 //! One in-process fake absorbs the five previously local
 //! fakes (`engine_loop_test`, `engine_slice_test`,
@@ -16,15 +16,14 @@
 //! The fake serves a queue and records requests verbatim —
 //! it implements no repair, decode, or retry logic of its
 //! own (the engine owns those; per-candidate decode
-//! isolation post-#507 is scripted by queueing consecutive
+//! isolation is scripted by queueing consecutive
 //! responses, one per `complete()` call). It has no
 //! transport: no socket, HTTP client, model endpoint, or
 //! provider-key read exists in this file.
 
-// Module-level allow retained per #623 item-3 decision
-// (2026-12-18): shared fixture compiled into multiple test
-// binaries; items unused in a given binary are normal. See
-// `tests/fixtures/mod.rs` for the standing policy.
+// Module-level allow retained: shared fixture compiled into
+// multiple test binaries; items unused in a given binary are
+// normal. See `tests/fixtures/mod.rs` for the standing policy.
 #![allow(dead_code)]
 
 use caduceus::infra::error::{CaduceusError, CaduceusResult};

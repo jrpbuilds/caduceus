@@ -5,7 +5,7 @@
 //! and, after the container exits, intakes the result
 //! envelope as **untrusted input**.
 //!
-//! Intake invariants (security review C2, enumerated):
+//! Intake invariants (enumerated):
 //! - the result file is size-capped *before* parse
 //!   ([`MAX_ENVELOPE_FILE_BYTES`], read via the shared
 //!   `O_NOFOLLOW` capped reader) — an oversize envelope is
@@ -27,7 +27,7 @@
 //!   in-process bounded constructors;
 //! - capture text fields are re-scrubbed with the host
 //!   secret before persist (the container runs with
-//!   `secret: None` under the C1 omit-and-disclose ruling,
+//!   `secret: None` under the omit-and-disclose ruling,
 //!   so producer-side scrubs must be re-applied host-side
 //!   to restore `in_process` parity);
 //! - a missing/partial/hostile envelope is a typed
@@ -486,12 +486,11 @@ pub fn parse_worker_output_envelope_file(
         }
     }
 
-    // Slice-3 F5 intake decision: the producer's capture
-    // rides as a `Value` passthrough; the host tail parses
-    // it into the typed record here so every row is
-    // coherence-checked before persist. A capture that
-    // does not deserialize is a shape rejection, exactly
-    // like a malformed envelope field.
+    // The producer's capture rides as a `Value` passthrough; the
+    // host tail parses it into the typed record here so every row
+    // is coherence-checked before persist. A capture that does not
+    // deserialize is a shape rejection, exactly like a malformed
+    // envelope field.
     let mut capture: CaptureRecord = serde_json::from_value(envelope.capture).map_err(|err| {
         envelope_worker_error(
             "validate",

@@ -8,7 +8,7 @@
 //! - Untrusted author → ignored with the skip event, never enqueued,
 //!   and never even fetches the current PR (AC2 security posture).
 //! - Bot-authored trigger (`user.type == "Bot"`) → ignored with the
-//!   bot-skip event even when the bot login is allowlisted (S3.4b);
+//!   bot-skip event even when the bot login is allowlisted;
 //!   a bot trigger does not shadow an older operator trigger.
 //! - Same-SHA re-review after completion appends a SECOND history row
 //!   without migration (AC3).
@@ -269,7 +269,7 @@ impl StepHarness {
     }
 
     /// A comment row carrying the GitHub account `type` — required
-    /// to exercise the S3.4b bot-author exclusion.
+    /// to exercise the bot-author exclusion.
     fn comment_typed(author: &str, account_type: &str, body: &str) -> serde_json::Value {
         serde_json::json!({
             "id": 1,
@@ -384,7 +384,7 @@ async fn untrusted_author_ignored_with_event() {
 
 #[tokio::test]
 async fn bot_authored_trigger_ignored_even_when_allowlisted() {
-    // S3.4b: bot-authored comments never count as operator rerun
+    // Bot-authored comments never count as operator rerun
     // triggers — even with the bot login ON the allowlist (the
     // publishing bot's own sticky must never self-trigger).
     let h = StepHarness::start(&["alice", "caduceus-review[bot]"]).await;
@@ -420,7 +420,7 @@ async fn bot_authored_trigger_ignored_even_when_allowlisted() {
 
 #[tokio::test]
 async fn bot_trigger_does_not_shadow_older_operator_trigger() {
-    // S3.4b: a newer bot trigger is skipped (bot event, not the
+    // A newer bot trigger is skipped (bot event, not the
     // untrusted event) and the older explicit-User operator
     // trigger still fires.
     let h = StepHarness::start(&["alice"]).await;

@@ -215,8 +215,8 @@ pub fn emit_review_mutation_violation(target: &ReviewTarget, worktree: &Path, de
     );
 }
 
-/// Composed terminal route for a mutation violation (
-///; AC3/AC4). Emits the event FIRST (the violation
+/// Composed terminal route for a mutation violation. Emits the
+/// event FIRST (the violation
 /// was observed regardless of whether routing succeeds), then routes
 /// the review queue entry to `NeedsAttention` with
 /// `blocked_recovery_hint` pointing at the preserved worktree.

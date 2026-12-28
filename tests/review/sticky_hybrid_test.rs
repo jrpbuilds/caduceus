@@ -1,4 +1,4 @@
-//! Hybrid publication mode (`update_notify_on_change`, #724)
+//! Hybrid publication mode (`update_notify_on_change`)
 //! transport-level pins: recorded requests (PATCH vs create
 //! counts per scenario), banner rendering, exactly-once in both
 //! lanes, mode-flip adoption, and the >cap-page marker search.
@@ -360,7 +360,7 @@ async fn hybrid_crash_heal_creates_only_the_missing_notify() {
 
 #[tokio::test]
 async fn hybrid_adopts_latest_gen_from_new_comment_history() {
-    // Migration pin (#394 zero-migration): a PR that ran under
+    // Migration pin (zero-migration): a PR that ran under
     // new_comment flips to hybrid; the latest-gen comment becomes
     // the sticky, history is untouched, same verdict = no notify.
     let gh = MockGitHub::start().await;
@@ -625,7 +625,7 @@ async fn hybrid_notify_lane_recreates_deleted_notify() {
 }
 
 // -----------------------------------------------------------------------
-// Marker search past the former page cap (#724 wedge fix)
+// Marker search past the former page cap (wedge fix)
 // -----------------------------------------------------------------------
 
 #[tokio::test]
@@ -744,7 +744,7 @@ async fn generation_search_absent_beyond_cap_returns_none_not_error() {
 #[tokio::test]
 async fn notify_generation_search_skips_sticky_marker() {
     // The sticky carrying gen=2 must not satisfy the notify
-    // lane's gen=2 search (distinct markers, #724 exactly-once).
+    // lane's gen=2 search (distinct markers, exactly-once).
     let gh = MockGitHub::start().await;
     gh.mount_paged(
         LIST_PATH,

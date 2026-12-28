@@ -1,7 +1,7 @@
-//! Slice B leg-weight enforcement pins (#739): counting
+//! Leg-weight enforcement pins: counting
 //! ladder, stage factors and conversions, weights resolution,
 //! reporting-stage identity (zero behaviour change pre-flip),
-//! S1 pool geometry, and the #811 compact tokens line (face
+//! S1 pool geometry, and the compact tokens line (face
 //! Input/Output sums + stamped cached reads).
 
 use caduceus::config::PublicationMode;
@@ -80,7 +80,7 @@ fn legweight_stage_defaults_to_reporting_no_flip() {
 
 #[test]
 fn legweight_reporting_identity_is_face_value() {
-    // Face weights reproduce the pre-Slice-B totals exactly:
+    // Face weights reproduce the pre-weighting totals exactly:
     // total-preferred, else prompt+completion, blind = 0.
     let cases = [
         (reconciled(), 10_700),
@@ -137,7 +137,7 @@ fn legweight_ladder_reconciled_partial_and_blind_rungs() {
     // Haiku-class write premium flows through rung 1:
     // write leg at 1250 milli instead of 1000 -> +250.
     assert_eq!(weighted_countable_tokens(&reconciled(), 100, 1250), 3_750);
-    // Prompt absent but every leg reported (gen-1 #750): the
+    // Prompt absent but every leg reported: the
     // legs reconcile without a prompt total — 1000 uncached +
     // 8000 read at 500 milli + 1000 write = 6_000_000 milli.
     let prompt_absent = usage(
@@ -204,7 +204,7 @@ fn legweight_bucketed_walls_identity_at_reporting() {
 
 #[test]
 fn legweight_bucket_wall_converts_at_resolved_not_nominal_factor() {
-    // Gen-2 #750: bucketed() walls stay face-value; the engine
+    // Bucketed() walls stay face-value; the engine
     // converts once at the RESOLVED finder factor. A finder
     // card at 100‰ read ratio resolves S1 read to 580 milli
     // (646_780 per-million), not the nominal 500 (579_500) —
@@ -229,7 +229,7 @@ fn legweight_bucket_wall_converts_at_resolved_not_nominal_factor() {
 
 #[test]
 fn legweight_resolve_write_absent_card_uses_input_rate() {
-    // Gen-3 #750: a present card with cache_write_nano absent
+    // A present card with cache_write_nano absent
     // prices writes at the input rate (1000 milli), matching
     // effective_rates and leg_weight_stamp — not the 1250
     // catalogue fallback (that is for absent cards only).
@@ -245,9 +245,9 @@ fn legweight_resolve_write_absent_card_uses_input_rate() {
 
 #[test]
 fn legweight_stage_stamp_validator_closed_set() {
-    // Gen-3 #750: leg_weight_stage is container-supplied on
+    // Leg_weight_stage is container-supplied on
     // the OCI path, so the v3 validator accepts only the
-    // closed stamp set (empty on pre-Slice-B rows), tying
+    // closed stamp set (empty on unstamped rows), tying
     // the validator literals to LegWeightStage::stamp().
     let result_for = |stage: &str| ReviewResult {
         schema_version: REVIEW_SCHEMA_VERSION,
@@ -466,9 +466,9 @@ fn render(meta: &RunMeta) -> String {
 
 #[test]
 fn legweight_tokens_line_s1_reporting_and_migrated() {
-    // #811 compact tokens line: face Input/Output per-field
+    // Compact tokens line: face Input/Output per-field
     // sums from the pooled usage plus the stamped cached
-    // reads. The old §1g counted/weighted/pool line is gone
+    // reads. The old counted/weighted/pool line is gone
     // (weighting is accounting-internal now; the face sums
     // shown directly cannot be hidden by it).
     let s1 = meta_with(Some(2_970_000), 2_470_000, Some(540_000), "s1-k500", 0, 0);
@@ -478,7 +478,7 @@ fn legweight_tokens_line_s1_reporting_and_migrated() {
         "S1 tokens line present:\n{out}"
     );
     // Reporting stage: unreported cache-read legs mark the
-    // cached figure approximate (gen-4 #750: from the
+    // cached figure approximate (from the
     // dedicated count, never the billed-equivalent signal).
     let reporting = meta_with(
         Some(2_970_000),
@@ -528,7 +528,7 @@ fn legweight_tokens_line_s1_reporting_and_migrated() {
 
 #[test]
 fn legweight_tokens_line_untracked_fields_render_dash() {
-    // Gen-2 #815 warning: pooled usage present but a field
+    // Pooled usage present but a field
     // untracked renders `—` for that segment — never a
     // synthesized zero — while tracked segments and the
     // stamped Cached segment still render.

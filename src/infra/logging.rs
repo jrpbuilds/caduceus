@@ -673,6 +673,7 @@ macro_rules! caduceus_error {
 
 /// Test-only: check whether [`init`] has been called in this
 /// process. Useful for asserting that a guard drop clears the flag.
+#[doc(hidden)]
 pub fn is_initialised() -> bool {
     GLOBAL_INITIALISED.load(Ordering::SeqCst)
 }

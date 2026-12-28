@@ -12,7 +12,7 @@
 //! The harness previously drove the real
 //! `caduceus __worker-supervisor` subprocess through
 //! `ReleaseBinary::locate()`; the supervisor and the
-//! host worker command setting were deleted in P6-4 (#959), so
+//! host worker command setting were deleted, so
 //! the transport is now this fake — dispatch, finalizer, store,
 //! and publication still run the real production code.
 
@@ -231,7 +231,7 @@ impl Executor for FakeExecutor {
     }
 }
 
-/// The six fixed-order prompt section headings (DAR §7), mirroring
+/// The six fixed-order prompt section headings, mirroring
 /// the former `review_harness.py` assertion.
 const SECTION_HEADINGS: &[&str] = &[
     "## 1. Daemon instructions and review policy",
@@ -726,7 +726,7 @@ impl LifecycleHarness {
         outcome
     }
 
-    /// Phase 3/6: finalizer poll via `poll_publication_step_for_tests`.
+    /// Finalizer poll via `poll_publication_step_for_tests`.
     pub async fn drive_finalize(
         &self,
     ) -> caduceus::daemon::tick::review_finalize_step::PublicationStats {

@@ -1,4 +1,4 @@
-//! Static-lane tests (Phase 1 §1.1 companion): rule hits, tier
+//! Static-lane tests: rule hits, tier
 //! handling, redaction, caps, and determinism.
 
 use caduceus::review::engine::prep::{AddedLine, ChangedFile, PrepBundle};
@@ -343,7 +343,7 @@ fn budget_exhaustion_reports_unreached_files() {
     assert_eq!(report.files_over_budget, 1, "c never entered");
 }
 
-/// Security B1 / spec B1 (static half): a line carrying two
+/// Static half: a line carrying two
 /// DIFFERENT credential shapes fires both rules; each finding's
 /// snippet must redact BOTH shapes, not only its own rule's.
 #[test]
@@ -405,7 +405,7 @@ fn merge_marker_line_with_trailing_credential_redacts_it() {
 }
 
 // ---------------------------------------------------------------------------
-// A1(a) extended redaction at minting: PEM body + token shapes
+// Extended redaction at minting: PEM body + token shapes
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -515,7 +515,7 @@ fn extended_redactor_strips_token_shapes() {
     // Short lookalikes are prose, not credentials.
     let out = redact_all_credential_patterns("a sk- short mention and ghp_x");
     assert!(out.contains("sk- short"), "short prose kept:\n{out}");
-    // Boundary (A3 m2): 7-char payloads survive, 8-char redact.
+    // Boundary: 7-char payloads survive, 8-char redact.
     for (kept, gone) in [
         ("sk-1234567", "sk-12345678"),
         ("ghp_1234567", "ghp_12345678"),
@@ -545,7 +545,7 @@ fn extended_redactor_unquoted_assignment_guard() {
         !out.contains("hunter2longvalue"),
         "lowercase db_password= leaked"
     );
-    // Quoted but prefixed: assert explicitly (checklist A2.3). The quoted
+    // Quoted but prefixed: assert explicitly. The quoted
     // rule's `\b` misses inside DB_PASSWORD; the unquoted arm's `\S{8,}`
     // swallows the quoted value. Either arm redacting satisfies this pin.
     let out = redact_all_credential_patterns("cfg DB_PASSWORD=\"hunter2long\" end");
@@ -602,7 +602,7 @@ fn extended_redactor_unquoted_assignment_guard() {
 
 #[test]
 fn static_snippet_redacts_token_shapes_at_minting() {
-    // A1(a): the extended set applies at finder/static snippet
+    // The extended set applies at finder/static snippet
     // minting, not only verifier assembly. A Tier-A marker line
     // carrying a token shape must publish neither.
     let bundle = bundle_with(
@@ -767,9 +767,9 @@ fn cat_static_catalogue_outside_capped_categories() {
     }
 }
 
-// ---- #505 residual static-lane pins ----
+// ---- residual static-lane pins ----
 
-/// Lane cap (#505): 40 findings across 8 files (5 per file, so no
+/// Lane cap: 40 findings across 8 files (5 per file, so no
 /// per-rule-per-file drops) truncate to the lane-wide 25 after the
 /// deterministic sort; the 15 excess are counted in hits_dropped,
 /// never silent. Survivors are the sort-first 25 (all Blocking, so
@@ -826,7 +826,7 @@ fn lane_cap_25_truncates_after_sort_and_counts_drops() {
     );
 }
 
-/// Scan window (#505): rule matching runs on at most the first
+/// Scan window: rule matching runs on at most the first
 /// 8 KiB of a line. An unanchored credential-assignment hit near
 /// the start of a >8 KiB line still fires; the same hit beginning
 /// past byte 8192 is outside the window and never seen. (The
@@ -918,7 +918,7 @@ fn high_confidence_prefix_fires_on_comment_lines() {
     );
 }
 
-/// Snippet window (#505): a hit located past the 2048-byte
+/// Snippet window: a hit located past the 2048-byte
 /// snippet budget (but inside the 8 KiB scan window) still
 /// produces a finding that names its true line in both the
 /// finding and the evidence span; only the snippet text is
@@ -946,9 +946,9 @@ fn hit_past_snippet_window_still_names_its_line() {
     );
 }
 
-// ---- #809 PGP private-key detection ----
+// ---- PGP private-key detection ----
 
-/// Static surface (#809): the OpenPGP header variant mints the
+/// Static surface: the OpenPGP header variant mints the
 /// same Blocking finding as a PEM header, and the snippet
 /// redacts the header instead of republishing it.
 #[test]
@@ -973,7 +973,7 @@ fn pgp_private_key_block_is_blocking_and_header_redacted() {
     );
 }
 
-/// Redactor surface (#809): OpenPGP block bodies strip exactly
+/// Redactor surface: OpenPGP block bodies strip exactly
 /// like PEM bodies — multi-line, same-line completion,
 /// unterminated fail-closed, and the escaped-single-line shape.
 #[test]
@@ -1033,7 +1033,7 @@ fn extended_redactor_strips_pgp_block_shapes() {
     );
 }
 
-/// Exact scan-window edges (#505 retro, from #808 review): the
+/// Exact scan-window edges: the
 /// 8 KiB window pin previously bracketed the bound only loosely
 /// (hit at ~4000 fires, hit at ~9000 does not). A credential
 /// assignment whose match ends exactly at byte 8192 fires; the

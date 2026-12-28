@@ -1,11 +1,10 @@
-//! Config-time `sandbox.pass_env` deny validation (spec
-//! "Config-time pass_env deny validation", design D2).
+//! Config-time `sandbox.pass_env` deny validation.
 //!
 //! Every rejection is PRESENCE-INDEPENDENT: a denied credential name,
 //! a reserved canonical/compat key, or a malformed name fails config
 //! load whether or not the variable exists in the daemon process
 //! environment. Allowed names load fine (resolution behavior is a
-//! separate concern, spec R3).
+//! separate concern).
 //!
 //! Error channel: `Config::from_raw` aggregation →
 //! `CaduceusError::Config` carrying the per-entry error lines.
@@ -56,7 +55,7 @@ impl Drop for VarGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Presence-independent rejection of denied credential names (spec R4)
+// Presence-independent rejection of denied credential names
 // ---------------------------------------------------------------------------
 
 /// Denied name with the variable PRESENT in the daemon env — refused.
@@ -103,7 +102,7 @@ fn caduceus_internal_marker_names_rejected() {
     assert_rejected_with(&with_pass_env("\"CADUCEUS_MY_TOKEN\""), "CADUCEUS_MY_TOKEN");
 }
 
-/// Case-insensitive deny (#829 G4): lowercase/mixed-case variants
+/// Case-insensitive deny: lowercase/mixed-case variants
 /// of denied names are refused exactly like the canonical forms —
 /// the deny still wins because validation runs on the pass_env
 /// entry itself, before any allowlist matching.
@@ -124,7 +123,7 @@ fn denied_names_rejected_case_insensitively() {
 }
 
 // ---------------------------------------------------------------------------
-// Reserved-key collisions (design D2 item 3)
+// Reserved-key collisions
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -145,7 +144,7 @@ fn compat_reserved_keys_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// Name charset (design D2 item 4)
+// Name charset
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -162,7 +161,7 @@ fn malformed_charset_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// Allowed names load (spec scenario)
+// Allowed names load
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -183,7 +182,7 @@ fn empty_pass_env_loads() {
 }
 
 // ---------------------------------------------------------------------------
-// Conditional reserved keys + worker-key route (slice 1, #710)
+// Conditional reserved keys + worker-key route
 // ---------------------------------------------------------------------------
 
 /// The three conditional canonical names are reserved in

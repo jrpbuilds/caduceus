@@ -18,19 +18,19 @@
 //! - step-level: rate limit + review-store write errors return
 //!   `Err` so the call site can classify and fold the error into
 //!   the tick's `last_error` - the tick NEVER returns early from
-//!   the PR step (AC3).
+//!   the PR step.
 //!
 //! Admission: lazy mirror bootstrap per repo, SHA-
 //! anchored fetch of head + base SHA (`fetch_sha`),
 //! merge-base computed through the mirror and persisted on
 //! `ReviewTarget`, then the atomic
 //! `ReviewStore::enqueue_review` (generation + queue write).
-//! Nothing changed = no mirror work at all (AC7). The per-tick
+//! Nothing changed = no mirror work at all. The per-tick
 //! admission budget `max_reviews_per_tick` bounds admissions
-//! tick-wide and is checked BEFORE any git work (AC6).
+//! tick-wide and is checked BEFORE any git work.
 //!
 //! Discovery NEVER touches the queue/state files directly and
-//! never fetches diffs or context (rate-limit discipline, D4).
+//! never fetches diffs or context (rate-limit discipline).
 
 use std::future::Future;
 use std::pin::Pin;

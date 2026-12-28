@@ -117,7 +117,7 @@ fn readiness_diagnostics_populated() {
     let readiness = report.readiness.expect("readiness should be Some");
     assert!(readiness.contains_key("worker"), "worker key missing");
     assert!(readiness.contains_key("provider"), "provider key missing");
-    // No host worker command exists any more (P6-4): not applicable.
+    // No host worker command exists any more: not applicable.
     assert_eq!(
         readiness.get("worker").map(String::as_str),
         Some("not-applicable")

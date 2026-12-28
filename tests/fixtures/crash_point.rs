@@ -14,10 +14,9 @@
 //! * **CI-004** — the supervisor's signal handling is exercised
 //!   through `CrashPoint`'s marker-driven kill/abort/term paths.
 
-// Module-level allow retained per #623 item-3 decision
-// (2026-12-18): shared fixture compiled into multiple test
-// binaries; items unused in a given binary are normal. See
-// `tests/fixtures/mod.rs` for the standing policy.
+// Module-level allow retained: shared fixture compiled into
+// multiple test binaries; items unused in a given binary are
+// normal. See `tests/fixtures/mod.rs` for the standing policy.
 #![allow(dead_code)]
 
 use std::fs;
@@ -160,7 +159,7 @@ impl SignalAction {
 
 /// NOTE: as_nanos() here is a process-id nonce for script
 /// filenames, NOT a tempdir path uniqueness source — see the
-/// issue #269 plan (tempdir-uniqueness).
+/// tempdir-uniqueness contract.
 /// Do not "fix" this as part of a tempdir-uniqueness sweep.
 fn rand_id() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};

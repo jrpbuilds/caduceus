@@ -93,7 +93,7 @@ pub struct RenderInput<'a> {
 }
 
 /// Spend & tokens block shared by the sticky footer and the
-/// check-run summary (PR-A2): heading, stage table, cost line,
+/// check-run summary: heading, stage table, cost line,
 /// pooled tokens line. No provenance line, no leading separator —
 /// callers own their separators. Rendered whenever called; the
 /// `show_spend` gate stays with callers (sticky parity).
@@ -236,7 +236,7 @@ pub fn render_spend_block(meta: &RunMeta) -> String {
     // usage, plus the stamped cached reads (`~` when
     // read coverage was incomplete). Untracked
     // fields render `—`; the Cached segment appears
-    // only when the Slice B stamp exists (migrated
+    // only when the presentation stamp exists (migrated
     // rows omit it rather than fabricate a zero).
     let mut segments: Vec<String> = Vec::new();
     if let Some(usage) = &meta.usage {

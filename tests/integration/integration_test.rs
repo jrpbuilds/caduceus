@@ -91,7 +91,7 @@ impl WiremockServer {
 // Fixture: WorkerScript.
 // ---------------------------------------------------------------------------
 
-// Retained as fixture scaffolding (P6-4: no host worker
+// Retained as fixture scaffolding (no host worker
 // command consumes it any more).
 #[allow(dead_code)]
 struct WorkerScript {
@@ -183,8 +183,8 @@ impl IsolatedState {
     }
 
     /// Seed a fossil `state.json` queue file (ignored by the daemon
-    /// since P6-3b). Retained per #623 item-3 decision (2026-12-18)
-    /// as this harness's canonical fossil seeder; sibling binaries
+    /// after the queue store removal). Retained as this harness's
+    /// canonical fossil seeder; sibling binaries
     /// carry their own. Unused until a scenario needs it.
     #[allow(dead_code)]
     fn seed_queued(&self, owner: &str, repo: &str, number: u64) -> String {
@@ -462,15 +462,15 @@ async fn scenario_two_concurrent_binaries_only_one_makes_http_calls() {
 
 // ---------------------------------------------------------------------------
 // Scenario 3: second idle invocation — persisted ETags cause
-// `Idle304`. The wiremock server's first response carries an
+// the cached-response path. The wiremock server's first response carries an
 // `ETag` header; the daemon records it. On the second tick
 // the daemon issues a conditional GET with `If-None-Match`,
 // the mock replies `304`, and the daemon records the
-// `Idle304` outcome.
+// outcome.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn scenario_idle_304_after_cached_etag() {
+async fn scenario_idle_after_cached_etag() {
     let server = WiremockServer::start().await;
 
     // The mock replies 200 with an ETag on every request
@@ -581,7 +581,7 @@ async fn scenario_dry_run_does_not_mutate_git_or_github() {
 // Compile-time guard: ensure the fixture surface stays wired
 // to the canonical types so future scenarios can compose
 // without forgetting the schema-level fields.
-// Retained per #623 item-3 decision (2026-12-18): intentional
+// Retained: intentional
 // compile-existence pin for the shared fixture surface — the
 // anchor of the fixtures-compile policy, not a dead helper.
 // ---------------------------------------------------------------------------

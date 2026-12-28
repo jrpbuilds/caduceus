@@ -242,7 +242,7 @@ fn lease_exists(dir: &std::path::Path, key: &str) -> bool {
     found.is_some()
 }
 
-/// #580 AC1 · Age rule boundary: with `now = 10_000` and
+/// Age rule boundary: with `now = 10_000` and
 /// grace `3600`, the cutoff is `6400` — rows below it are
 /// deleted under every state label, the row exactly at the
 /// cutoff and above it survive.
@@ -278,7 +278,7 @@ fn gc_expired_boundary_pin() {
     assert_eq!(lease_row_count(dir.path()), 2);
 }
 
-/// #580 AC2 · A held, unexpired row is never deleted and
+/// A held, unexpired row is never deleted and
 /// still contends exactly as before the GC existed.
 #[test]
 fn gc_expired_keeps_live_held_row_contended() {
@@ -300,7 +300,7 @@ fn gc_expired_keeps_live_held_row_contended() {
     );
 }
 
-/// #580 AC3 · Zombie-token safety. Deletion recycles the
+/// Zombie-token safety. Deletion recycles the
 /// fencing token (fresh insert = 1). The hazard: a
 /// same-owner zombie guard from incarnation 1 drops after
 /// recycling and CAS-matches `(owner, token=1)`, releasing
@@ -372,7 +372,7 @@ fn gc_expired_zombie_recycle_unreachable_within_grace() {
         .expect("zombie CAS matches recycled row (hazard exists past bound)");
 }
 
-/// #580 AC4/AC6 · Bounded growth: thousands of aged-out
+/// Bounded growth: thousands of aged-out
 /// per-revision rows are swept to the live + in-grace set
 /// (the batched loop deletes every aged row; the batch
 /// LIMIT bounds each statement, not the sweep total).
@@ -435,7 +435,7 @@ fn gc_expired_huge_grace_deletes_nothing() {
     assert!(lease_exists(dir.path(), "gc/huge"), "row survives");
 }
 
-/// #580 AC5 (store seam) · A GC failure surfaces as an
+/// Store seam: a GC failure surfaces as an
 /// error the tick's best-effort wrapper logs and continues
 /// past — never a panic or abort.
 #[test]

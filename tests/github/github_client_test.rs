@@ -428,7 +428,7 @@ async fn non_success_statuses_map_to_typed_github_api_errors() {
     }
 }
 
-// Rate-limit typing (#801): GitHub reports secondary
+// Rate-limit typing: GitHub reports secondary
 // limits as 403s; with a Retry-After header or a
 // secondary/abuse-detection message they must type as
 // RateLimited (numbers only, never the body), as must a

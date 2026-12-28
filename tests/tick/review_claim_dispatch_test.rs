@@ -206,7 +206,7 @@ fn add_big_blob_commit(path: &Path, parent: &str, bytes: usize) -> String {
 }
 
 /// Tier-A static trigger line (private-key rule fires on any
-/// added line), mirroring the lanes_test WA-3 cells. Split
+/// added line), mirroring the lanes_test deadline cells. Split
 /// literal: header text only, no key material.
 const STATIC_TRIGGER_LINE: &str = concat!(
     "const KEY: &str = \"-----BEGIN RSA PRIVATE ",
@@ -1594,10 +1594,10 @@ async fn execution_failed_and_retry_scheduled_capture_on_retry() {
         !body.contains(REVIEW_PASSED_EVENT),
         "pass leaked into the execution-failed path: {body}"
     );
-    // CAD-161: the execution_failed line carries the failure cause
+    // The execution_failed line carries the failure cause
     // (the unreadable result path from the parse error) —
     // diagnosable from the retained log alone. (The former
-    // `executor_mode` log field died with the mode in P6-4.)
+    // `executor_mode` log field died with the mode.)
     assert!(
         body.contains("does-not-exist.result.json"),
         "failure cause missing from execution_failed line: {body}"
@@ -1926,7 +1926,7 @@ async fn fork_retry_reuses_quarantine_production_mirror_never_consulted() {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 1 wiring: in-process engine dispatch
+// In-process engine dispatch
 // ---------------------------------------------------------------------------
 
 /// With `engine: in_process` the claim runs the daemon-side
@@ -2031,7 +2031,7 @@ async fn in_process_missing_model_is_terminal() {
     fixture.cfg.llm.model = None;
 
     let mut guard = fixture.new_guard();
-    // #547: the terminal route must name the fault in the log
+    // The terminal route must name the fault in the log
     // (event review_model_unavailable) — previously silent.
     let capture_dir = tempfile::tempdir().expect("capture tempdir");
     let capture = capture_dir.path().join("events.log");
@@ -2062,7 +2062,7 @@ async fn in_process_missing_model_is_terminal() {
 }
 
 // ---------------------------------------------------------------------------
-// #615 slice 2: LLM circuit recording at the in-process engine arms
+// LLM circuit recording at the in-process engine arms
 // ---------------------------------------------------------------------------
 
 fn in_process_llm(fixture: &mut ClaimFixture) {
@@ -2182,7 +2182,7 @@ fn mount_llm_status(server: &MockServer, status: u16) -> impl Future<Output = ()
         .mount(server)
 }
 
-/// Slice 2 success pin: a completing in-process engine run
+/// Success pin: a completing in-process engine run
 /// resets a seeded failure streak (observe_success at the Ok arm).
 #[tokio::test]
 #[serial_test::serial]
@@ -2218,7 +2218,7 @@ async fn llm_circuit_success_resets_failure_streak() {
     assert_eq!(row.opened_at, None);
 }
 
-/// Slice 2 failure pin: provider 503 exhaustion classifies
+/// Failure pin: provider 503 exhaustion classifies
 /// Infrastructure at the engine arm and records — the third
 /// consecutive failure opens the circuit (run still requeues,
 /// attempts untouched).
@@ -2300,7 +2300,7 @@ async fn llm_circuit_static_only_zero_ok_keeps_success_route() {
     assert_eq!(row.state, CircuitState::Closed);
 }
 
-/// Slice 2 non-recording pin (Terminal): a deterministic 400
+/// Non-recording pin (Terminal): a deterministic 400
 /// classifies Terminal at the engine arm and leaves the LLM
 /// row untouched.
 #[tokio::test]
@@ -2338,7 +2338,7 @@ async fn llm_circuit_terminal_error_not_recorded() {
     assert_eq!(after.last_failure_at, before.last_failure_at);
 }
 
-/// Slice 2 non-recording pin (wrong site): a GitHub PR-fetch
+/// Non-recording pin (wrong site): a GitHub PR-fetch
 /// 500 is Infrastructure-classed by the handler but arises
 /// before the engine — the LLM row must stay untouched
 /// (site-based attribution).
@@ -2382,7 +2382,7 @@ async fn llm_circuit_github_fetch_failure_not_recorded() {
     assert_eq!(row.state, CircuitState::Closed);
 }
 
-/// Slice 2 probe pin: a probing claim's engine failure reopens
+/// Probe pin: a probing claim's engine failure reopens
 /// via the probe path (opened_at refreshed) AND emits the
 /// transition audit event even though the row stays Open
 /// (Open→Open was silent in the pr-surface precedent).

@@ -1,4 +1,4 @@
-//! Same-repo parallel reviews (#578): the per-repo concurrency cap
+//! Same-repo parallel reviews: the per-repo concurrency cap
 //! (`per_repo_parallelism`, default 1) plus per-target lease keying.
 //!
 //! Two operator knobs bound dispatch independently:

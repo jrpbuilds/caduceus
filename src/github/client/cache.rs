@@ -204,12 +204,14 @@ impl HttpCache {
     }
 
     /// Approximate cached byte weight (test seam).
+    #[doc(hidden)]
     pub fn weight_bytes(&self) -> usize {
         let guard = self.state.lock().expect("http cache lock poisoned");
         total_weight(&guard)
     }
 
     /// Whether the in-memory map has unflushed mutations (test seam).
+    #[doc(hidden)]
     pub fn is_dirty(&self) -> bool {
         let guard = self.state.lock().expect("http cache lock poisoned");
         guard.dirty
@@ -268,7 +270,7 @@ impl HttpCache {
     /// Remove the entry for *key*, if any, marking the cache
     /// dirty only when an entry was actually dropped. The
     /// 401-refresh lane invalidates the pre-refresh conditional
-    /// entry so the retry never replays against it (R29/S3.1a).
+    /// entry so the retry never replays against it.
     pub fn invalidate(&self, key: &str) {
         let mut guard = self.state.lock().expect("http cache lock poisoned");
         if guard.by_key.remove(key).is_some() {

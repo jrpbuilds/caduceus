@@ -1,7 +1,7 @@
 //! Task 7.1 canonical end-to-end integration suite.
 //!
 //! This file owns the **ten canonical production-path scenarios**
-//! the v1.0 Phase 7 acceptance gate exercises. Each scenario
+//! the acceptance gate exercises. Each scenario
 //! runs the real `caduceus` binary against a hermetic state
 //! directory with a wiremock-backed GitHub API, then asserts on
 //! observable state and mutation counts.
@@ -754,14 +754,13 @@ async fn test_scenario_6_worker_timeout_invocates_real_worker() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 7: leftover issue entry ignored under stop-use (P6-3a).
+// Scenario 7: leftover issue entry ignored under stop-use.
 //
 // We seed a queue entry in `AwaitingReview` phase directly and
-// run the daemon. P6-3a stop-use: the tick no longer opens the
+// run the daemon. Stop-use: the tick no longer opens the
 // issue queue store or dispositions leftover entries, so the
 // entry is ignored and survives the tick round-trip untouched
-// (a pre-stop-use binary would disposition it — the P6-2
-// expectation before this slice).
+// (a pre-stop-use binary would disposition it).
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -786,7 +785,7 @@ async fn test_scenario_7_finalization_awaiting_review_entry() {
     state.seed_past_tick();
 
     // Seed a fossil queue entry in AwaitingReview. The daemon
-    // ignores it entirely since P6-3b; the bytes must survive the
+    // ignores it entirely; the bytes must survive the
     // tick untouched.
     let key = "octocat/hello-world#1".to_string();
     let mut entries = serde_json::Map::new();
@@ -1007,7 +1006,7 @@ async fn test_scenario_10_schema_v1_idempotent() {
 
 // ---------------------------------------------------------------------------
 // Compile-time guard: the banned tokens must remain zero hits.
-// Retained per #623 item-3 decision (2026-12-18): AC11 guard
+// Retained: AC11 guard
 // scaffolding for the token scan below, not a dead helper.
 // ---------------------------------------------------------------------------
 

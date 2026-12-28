@@ -26,6 +26,7 @@ impl GitRunner {
 
     /// Owner-free [`run_in_raw`] for callers holding no `Config`
     /// (bare-mirror readers); same handling.
+    #[doc(hidden)]
     pub async fn run_args_raw<I, S>(
         &self,
         operation: &'static str,

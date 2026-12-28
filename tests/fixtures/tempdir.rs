@@ -1,4 +1,4 @@
-//! Shared tempdir helper for the test suite (issue #269).
+//! Shared tempdir helper for the test suite.
 //!
 //! Every test that needs a scratch directory under `std::env::temp_dir()`
 //! must use one of these helpers instead of rolling its own. The old
@@ -6,9 +6,9 @@
 //! `SystemTime::now().duration_since(UNIX_EPOCH).as_nanos()`, which
 //! collides on the coarse-clock macOS runner (~1 us resolution): two
 //! parallel tests observe the same nanosecond, produce the same path,
-//! and race on the same directory (proven torn git trees in PR #254).
+//! and race on the same directory (proven torn git trees).
 //!
-//! Cleanup (#752): every dir created through `tempdir` is registered
+//! Cleanup: every dir created through `tempdir` is registered
 //! in a process-wide list removed at process exit via `libc::atexit`
 //! (runs on normal test-harness exit and panic-unwind exit; SIGKILL
 //! cannot be covered by any in-process hook). A lockfile-guarded
@@ -202,7 +202,7 @@ fn pid_alive(pid: i32) -> bool {
 /// is collision-free within a process and across parallel test
 /// binaries (different pids).
 ///
-/// Cleanup (#752): the dir is registered for removal at process
+/// Cleanup: the dir is registered for removal at process
 /// exit (atexit drain) and stale dead-pid dirs are swept on first
 /// use — no call-site changes needed vs the historical no-cleanup
 /// shape.
@@ -224,7 +224,7 @@ pub fn tempdir(label: &str) -> PathBuf {
 /// Uniqueness same as `tempdir(label)`; the `TempDir` owns the
 /// directory and removes it on drop. The parent (created via
 /// `tempdir`) is registered for exit cleanup like every
-/// `tempdir` dir (#752), so the empty parent does not linger.
+/// `tempdir` dir, so the empty parent does not linger.
 pub fn tempdir_owned(label: &str) -> tempfile::TempDir {
     let parent = tempdir(label);
     tempfile::TempDir::new_in(parent).expect("TempDir new_in")

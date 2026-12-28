@@ -5,7 +5,7 @@
 //! * `uuid` is a persistent UUID v4 stored in
 //!   `<state_dir>/daemon-identity`;
 //! * `epoch` is the platform boot-time epoch; and
-//! * `start_ticks` is the per-process start value supplied by the P1
+//! * `start_ticks` is the per-process start value supplied by the
 //!   [`ProcessIdentity`] provider.
 //!
 //! The UUID file is never rotated. After a reboot, old claims are therefore
@@ -383,15 +383,6 @@ pub(crate) fn parse_starttime_from_stat(stat: &str) -> Option<u64> {
     starttime.parse::<u64>().ok()
 }
 
-/// Test seam: re-export the synthetic-stat parser so integration
-/// tests can assert the field-22 contract without owning a runtime.
-/// Identical to the private [`parse_starttime_from_stat`].
-#[cfg(all(target_os = "linux", feature = "test-seams"))]
-#[doc(hidden)]
-pub fn parse_starttime_from_stat_for_tests(stat: &str) -> Option<u64> {
-    parse_starttime_from_stat(stat)
-}
-
 #[cfg(target_os = "linux")]
 fn read_proc_starttime_impl(pid: i32) -> Option<u64> {
     let body = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -402,6 +393,7 @@ fn read_proc_starttime_impl(pid: i32) -> Option<u64> {
 /// field 22. Returns `None` if the process no longer exists or the
 /// stat file cannot be read.
 #[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub fn read_proc_starttime(pid: i32) -> Option<u64> {
     IDENTITY.start_ticks(pid)
 }

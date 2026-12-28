@@ -5,7 +5,7 @@
 //! green because the host is not configured for caduceus — while
 //! still failing loudly on a malformed or contract-breaking report.
 //!
-//! P6-1/L10: re-keyed from the deleted Python doctor's verbose text
+//! Re-keyed from the deleted Python doctor's verbose text
 //! categories to the Rust `doctor --json` report
 //! (`caduceus::readiness::ReadinessReport`). The Rust contract is:
 //!

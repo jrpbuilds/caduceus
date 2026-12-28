@@ -31,11 +31,10 @@ use crate::worktree::GitRunner;
 
 /// `read_file` content cap in bytes (before line numbering).
 pub const MAX_READ_FILE_BYTES: usize = 64 * 1024;
-/// `read_file` served-line cap per call (m1).
+/// `read_file` served-line cap per call.
 pub const MAX_READ_FILE_LINES: usize = 400;
 /// Hard cap on owned lines materialised by one `read_lines`
-/// call (security S-B3 residual): counting continues past the
-/// cap, allocation does not.
+/// call: counting continues past the cap, allocation does not.
 pub const MAX_READ_LINES_COLLECTED: usize = 512;
 /// `search` hit cap per call.
 pub const MAX_SEARCH_HITS: usize = 100;
@@ -130,11 +129,11 @@ pub struct RepoTools {
     renamed_from_secret: std::collections::HashSet<String>,
     /// Paths deleted between merge base and head (status 'D'):
     /// prep strips their diffs entirely, so file_diff must not
-    /// re-serve removed-side content through the tool (barkley
-    /// review residual — egress parity with prep).
+    /// re-serve removed-side content through the tool (egress
+    /// parity with prep).
     deleted_paths: std::collections::HashSet<String>,
-    /// Path -> tree index for O(1) lookup (security B3: the
-    /// tree listing may hold 100k+ entries per span otherwise).
+    /// Path -> tree index for O(1) lookup: the tree listing may
+    /// hold 100k+ entries per span otherwise.
     tree_index: std::collections::HashMap<String, usize>,
     /// Tree listing hit its byte cap: listings
     /// served by `list_files` are a prefix of the real tree.
@@ -193,7 +192,7 @@ impl RepoTools {
     ) -> CaduceusResult<Self> {
         let (tree, tree_listing_truncated) =
             mirror.list_tree_with_truncation(&runner, head_sha).await?;
-        // Fail closed (security B2): if the rename deny-set
+        // Fail closed: if the rename deny-set
         // cannot be built, construction fails rather than
         // silently disarming the deny. Degraded listings also fail
         // closed: a prefix-only deny-set would leave
@@ -415,7 +414,7 @@ impl RepoTools {
             let total = bytes.len();
             let window = &bytes[..total.min(MAX_READ_FILE_BYTES)];
             let raw = String::from_utf8_lossy(window);
-            // m1: cap served lines as well as bytes, so many tiny
+            // Cap served lines as well as bytes, so many tiny
             // lines cannot inflate the numbered output unboundedly.
             let line_count = raw.lines().count();
             // Mask credential shapes before the text reaches the
@@ -484,15 +483,14 @@ impl RepoTools {
         // Stream lines over the byte slice (`str::lines` semantics:
         // LF, optional CR stripped, no trailing empty line) —
         // counting every line but allocating only the requested
-        // range (security B3: a 16 MiB newline blob must not
-        // materialise millions of owned Strings).
+        // range: a 16 MiB newline blob must not materialise
+        // millions of owned Strings.
         let text = String::from_utf8_lossy(&bytes);
         let mut slice: Vec<String> = Vec::new();
         let mut total: u32 = 0;
         for line in text.lines() {
             total += 1;
-            // Collection cap (security S-B3 residual): a
-            // model-supplied end of u32::MAX must never
+            // Collection cap: a model-supplied end of u32::MAX must never
             // materialise the whole blob as owned Strings.
             // Counting continues (cheap &str iteration); only
             // allocation stops. Callers needing a window read
@@ -513,7 +511,7 @@ impl RepoTools {
         // A trailing slash is directory-prefix syntax, not a
         // path component; normalise before validating/matching,
         // and match on component boundaries so "src" cannot
-        // leak "srcfoo/..." (m5).
+        // leak "srcfoo/...".
         let prefix = prefix.map(|p| p.trim_end_matches('/'));
         if let Some(prefix) = prefix {
             if !prefix.is_empty() {

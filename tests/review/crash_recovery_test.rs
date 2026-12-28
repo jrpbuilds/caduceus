@@ -124,7 +124,7 @@ fn mock_client(gh: &MockGitHub, dir: &std::path::Path) -> (Client, Config) {
 /// re-claimable. The failure was the Honesty-Clause evidence; the
 /// fix is the `reap_stale_review_claims` pass (moved to
 /// `src/state/review/reaper.rs` when the issue queue store was
-/// deleted in P6-3b), which this test drives the way the tick does.
+/// deleted), which this test drives the way the tick does.
 #[tokio::test]
 async fn container_kill_then_restart_reaps_orphan_claim() {
     let dir = tempdir("crash-mid-run");
@@ -217,7 +217,7 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
     // finds it and publish adopts it (byte-identical → Unchanged → no
     // duplicate create, no PATCH).
     // The seeded v1 row now publishes through the canonical v3
-    // renderer via in-memory migration (#517); the adoption
+    // renderer via in-memory migration; the adoption
     // byte-compare target is that migrated body.
     let migrated =
         parse_review_result_any(&result_json(Some(sample_review()))).expect("sample migrates");

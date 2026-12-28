@@ -84,7 +84,7 @@ fn config_load_resolves_env_token() {
 #[test]
 #[serial]
 fn config_load_rejects_yaml_github_token() {
-    // S3.2b: the YAML rung is deleted — a config still carrying
+    // The YAML rung is deleted — a config still carrying
     // a `github_token` value fails load with the migration
     // message (never the value), even when env/gh could resolve.
     let root = tempdir("yaml-rejected");
