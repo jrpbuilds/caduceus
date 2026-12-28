@@ -877,7 +877,14 @@ pub fn build_report(dirs: &[PathBuf]) -> Result<Report, String> {
             bootstrap_interval: "percentile [2.5%, 97.5%]",
         },
         inputs: InputsReport {
-            dirs: dirs.iter().map(|d| d.display().to_string()).collect(),
+            dirs: dirs
+                .iter()
+                .map(|d| {
+                    d.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| d.display().to_string())
+                })
+                .collect(),
             files,
             parsed,
             unparseable,
