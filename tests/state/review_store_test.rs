@@ -19,11 +19,12 @@ use caduceus::review::{
     ReviewV1, Verdict, REVIEW_SCHEMA_VERSION_V1,
 };
 use caduceus::state::review::{
-    parse_review_history, parse_review_queue_state, parse_review_state_map, review_queue_key,
-    review_state_key, serialize_review_history, serialize_review_queue_state,
+    parse_review_history, parse_review_queue_state, parse_review_state_map, review_claim_digest,
+    review_queue_key, review_state_key, serialize_review_history, serialize_review_queue_state,
     serialize_review_state_map, EnqueueReason, ReviewEnqueueOutcome, ReviewHistoryFile,
     ReviewHistoryRow, ReviewPhase, ReviewQueueState, ReviewStateMap, ReviewStore,
-    REVIEW_HISTORY_FILE_VERSION, REVIEW_QUEUE_FILE_VERSION, REVIEW_STATE_FILE_VERSION,
+    REVIEW_HISTORY_FILE_VERSION, REVIEW_QUEUE_FILE_VERSION, REVIEW_STATE_FILENAME,
+    REVIEW_STATE_FILE_VERSION,
 };
 use chrono::{TimeZone, Utc};
 #[path = "../fixtures/mod.rs"]
@@ -1564,5 +1565,123 @@ fn review_persist_replaces_planted_target_symlink_without_following() {
     );
     let reopened = ReviewStore::open(&dir).unwrap();
     assert_eq!(reopened.review_queue_snapshot().unwrap().entries.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acquire_recovers_orphan_claim_for_queued_entry() {
+    // Crash residue: claim file synced, queue rewrite never
+    // landed, entry still `Queued`. The next acquire must recover
+    // the orphan and claim the entry, not skip it forever.
+    let dir = tempdir("rv-orphan-claim-recovery");
+    let store = ReviewStore::open(&dir).unwrap();
+    store.enqueue_review(&sample_target()).unwrap();
+
+    let digest = review_claim_digest(&review_queue_key(&sample_target()));
+    let claim_path = store.claims_dir().join(format!("{digest}.claim"));
+    let orphan = serde_json::json!({
+        "version": 1,
+        "target": sample_target(),
+        "run_id": "orphan-run",
+        "pid": 999_999,
+        "process_start_identity": "dead",
+        "started_at": Utc::now(),
+        "worktree_path": null,
+    });
+    fs::write(&claim_path, orphan.to_string()).unwrap();
+
+    let claimed = store
+        .acquire_next_review("run-new", std::process::id(), Utc::now())
+        .unwrap()
+        .expect("orphan claim must not block the queued entry");
+    assert_eq!(claimed.entry.phase, ReviewPhase::InProgress);
+    assert_eq!(claimed.claim.run_id(), "run-new");
+
+    let body: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&claim_path).unwrap()).unwrap();
+    assert_eq!(
+        body["run_id"], "run-new",
+        "claim file rewritten by recovery"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_reconciles_json_state_generation_to_queue_commit_point() {
+    // Crash between the JSON queue rename (commit point) and the
+    // state-map rename leaves the state row at the old generation
+    // with stale publication. Reopen must align it forward.
+    let dir = tempdir("rv-json-generation-reconcile");
+    let store = ReviewStore::open(&dir).unwrap();
+    store.enqueue_review(&sample_target()).unwrap();
+    let claimed = store
+        .acquire_next_review("run-gen1", std::process::id(), Utc::now())
+        .unwrap()
+        .expect("claim gen1");
+    store.complete_review(claimed.claim).unwrap();
+    store.enqueue_review(&target_with_sha(SHA_B)).unwrap();
+    let fresh = store
+        .review_state(&sample_repository(), PR)
+        .unwrap()
+        .expect("state row");
+    assert_eq!(fresh.review_generation, 2);
+
+    // Rewind the on-disk state row to the pre-crash shape.
+    let state_path = dir.join(REVIEW_STATE_FILENAME);
+    let mut states = parse_review_state_map(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    for state in states.states.values_mut() {
+        state.review_generation = 1;
+        state.publication_state = PublicationState::Published;
+    }
+    fs::write(&state_path, serialize_review_state_map(&states).unwrap()).unwrap();
+
+    let reopened = ReviewStore::open(&dir).unwrap();
+    let reconciled = reopened
+        .review_state(&sample_repository(), PR)
+        .unwrap()
+        .expect("state row after reconcile");
+    assert_eq!(
+        reconciled.review_generation, 2,
+        "aligned to the queue entry"
+    );
+    assert_eq!(
+        reconciled.publication_state,
+        PublicationState::Pending,
+        "publication re-armed for the recovered generation"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_review_drops_orphan_state_when_entries_already_gone() {
+    // Crash shape from entries-first removal: queue entries are
+    // gone but the sidecar remains and would block re-admission.
+    // A retried remove drops the orphan instead of erroring.
+    let dir = tempdir("rv-remove-orphan-state");
+    let store = ReviewStore::open(&dir).unwrap();
+    store.enqueue_review(&sample_target()).unwrap();
+
+    let queue_path = dir.join("review_queue.json");
+    let mut queue = parse_review_queue_state(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+    queue.entries.clear();
+    fs::write(&queue_path, serialize_review_queue_state(&queue).unwrap()).unwrap();
+
+    let outcome = store
+        .remove_review(&sample_repository(), PR, false)
+        .unwrap();
+    assert!(outcome.dropped_state);
+    assert!(outcome.removed_queue_keys.is_empty());
+    assert!(
+        store
+            .review_state(&sample_repository(), PR)
+            .unwrap()
+            .is_none(),
+        "orphan sidecar dropped"
+    );
+
+    // With neither entry nor sidecar left, remove errors again.
+    assert!(store
+        .remove_review(&sample_repository(), PR, false)
+        .is_err());
     let _ = fs::remove_dir_all(&dir);
 }

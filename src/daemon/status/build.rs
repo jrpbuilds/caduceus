@@ -101,11 +101,13 @@ fn load_status_meta(state_dir: &Path, state_backend: &str) -> CaduceusResult<(St
         }
         let store = MetaStore::open_sqlite(state_dir)?;
         let corrupt = store.is_corrupt();
-        return Ok((store.snapshot(), corrupt));
+        // Checked reload: a stale cache must surface as corrupt
+        // state here, never present as the current meta.
+        return Ok((store.snapshot_checked()?, corrupt));
     }
     let store = MetaStore::open(state_dir)?;
     let corrupt = store.is_corrupt();
-    Ok((store.snapshot(), corrupt))
+    Ok((store.snapshot_checked()?, corrupt))
 }
 
 fn empty_report(state_dir: &Path) -> StatusReport {

@@ -10,9 +10,10 @@
 //! one:
 //!
 //! 1. Load + validate config, initialise structured logging.
-//! 2. Probe `scheduler.lock` (`LeaderToken`, held only during short
-//!    state-mutation transactions, never the whole tick). On
-//!    contention return [`TickOutcome::SkippedConcurrent`] / exit 0.
+//! 2. Take `scheduler.lock` (`LeaderToken`, held for the whole
+//!    tick so vacuum/migration cannot rename `state.db` under a
+//!    live tick). On contention return
+//!    [`TickOutcome::SkippedConcurrent`] / exit 0.
 //! 3. Open [`MetaStore`], [`CadenceGate`], and enforce the rate-limit
 //!    and cadence gates; persist `last_tick_started` and the gated
 //!    outcome. On the first iteration, reconcile OCI containers while
@@ -44,8 +45,10 @@
 //!    `max_reviews_per_tick`; fold finished tasks. Spawn the
 //!    worker through the canonical supervisor and classify
 //!    every error into a [`FailureClass`]; teardown always runs.
-//! 7. Persist `last_tick_finished` and the final outcome
-//!    ([`TickOutcome::IdleEmpty`] when nothing was processed).
+//! 7. Persist `last_tick_finished` and the final outcome: the
+//!    folded worker outcome (`Processed`/`Failed`/`Cancelled`/
+//!    `RateLimited` by precedence), else
+//!    [`TickOutcome::IdleEmpty`] when nothing was processed.
 
 // Submodule declarations and re-exports.
 
@@ -72,7 +75,10 @@ pub use self::awaiting_review::exit_code_for;
 #[cfg(feature = "test-seams")]
 pub use self::awaiting_review::{
     exit_code_for_tests, extract_http_status_for_tests, outcome_for_class_for_tests,
+    outcome_for_fold_for_tests,
 };
+#[cfg(feature = "test-seams")]
+pub use self::run::fold_joined_for_tests;
 
 /// Recovery hint persisted for the terminal/unknown
 /// NeedsAttention fallbacks (issue router, review router,

@@ -153,6 +153,40 @@ async fn lease_released_on_drop_with_panic_safety() {
 }
 
 #[tokio::test]
+async fn live_admission_renews_lease_past_original_ttl() {
+    // A run may outlive one TTL, so a held admission renews: past
+    // the original 1s expiry a peer pool must still be refused,
+    // and only the holder's drop frees the target.
+    let dir = temp_state_dir();
+    let path: PathBuf = dir.path().to_path_buf();
+    let store1 = Arc::new(Mutex::new(open_store(&path)));
+    let store2 = Arc::new(Mutex::new(open_store(&path)));
+    // TTL is 3s rather than 1s: lease expiry is stored at
+    // whole-second granularity, so a 1s TTL can lapse in under
+    // 100ms of real time and flake the renewal race.
+    let pool1 = Pool::new(2, drain_config()).with_lease_store(store1, Duration::from_secs(3));
+    let pool2 = Pool::new(2, drain_config()).with_lease_store(store2, Duration::from_secs(3));
+
+    let repo = "owner/repo";
+    let key = lease_key(repo);
+    let admit1 = pool1.admit(&key, repo).await.expect("first admit");
+
+    tokio::time::sleep(Duration::from_millis(3400)).await;
+    let denied = pool2.admit(&key, repo).await;
+    assert!(
+        matches!(denied, Err(CaduceusError::PoolSaturated { .. })),
+        "renewed lease must still exclude a peer past the original TTL, got {:?}",
+        denied
+    );
+
+    drop(admit1);
+    let _admit2 = pool2
+        .admit(&key, repo)
+        .await
+        .expect("peer admits after the holder drops its admission");
+}
+
+#[tokio::test]
 async fn pool_with_lease_store_dir_does_not_create_state_db_until_first_admit() {
     // Regression for the SIGINT-idle-tick failure: building a Pool
     // with `with_lease_store_dir(path, ttl)` must NOT call

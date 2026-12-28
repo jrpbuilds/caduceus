@@ -20,7 +20,9 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::orchestration::Services;
-use crate::daemon::tick::awaiting_review::{extract_http_status, finish_tick_outcome};
+use crate::daemon::tick::awaiting_review::{
+    extract_http_status, finish_tick_outcome, outcome_for_fold,
+};
 use crate::github::Client;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -54,25 +56,18 @@ pub async fn tick_inner(
 
     load::bootstrap(&mut cfg, &services, &cancellation, first_iteration).await?;
 
-    let (meta, gate, now, use_sqlite) = match load::load_state(
-        &cfg,
-        &services,
-        &state_dir,
-        &cancellation,
-        first_iteration,
-    )
-    .await?
-    {
+    // `_tick_leader` binds at fn scope so the scheduler lock is
+    // held until this tick returns; binding it inside the match
+    // arm would drop leadership before the first phase runs.
+    let load::LoadedState {
+        meta,
+        gate,
+        now,
+        use_sqlite,
+        tick_leader: _tick_leader,
+    } = match load::load_state(&cfg, &services, &state_dir, &cancellation, first_iteration).await? {
         load::LoadOutcome::Done(outcome) => return Ok(outcome),
-        load::LoadOutcome::Ready(loaded) => {
-            let load::LoadedState {
-                meta,
-                gate,
-                now,
-                use_sqlite,
-            } = *loaded;
-            (meta, gate, now, use_sqlite)
-        }
+        load::LoadOutcome::Ready(loaded) => *loaded,
     };
 
     reap::reap(&cfg, &services, &state_dir, use_sqlite).await;
@@ -152,16 +147,10 @@ fn persist(
     folded_outcome: TickOutcome,
 ) -> CaduceusResult<TickOutcome> {
     // 7. Persist the final tick outcome. A tick with nothing
-    //    to fold reports IdleEmpty. Worker- or step-observed
-    //    RateLimited arms the cadence gate via this outcome.
-    let outcome = if folded_outcome == TickOutcome::RateLimited
-        || last_error
-            .is_some_and(|err| matches!(err.source_error(), CaduceusError::RateLimited { .. }))
-    {
-        TickOutcome::RateLimited
-    } else {
-        TickOutcome::IdleEmpty
-    };
+    //    to fold reports IdleEmpty; folded worker results
+    //    (`Processed`/`Failed`/`Cancelled`/`RateLimited`)
+    //    survive so one-shot exits reflect review work.
+    let outcome = outcome_for_fold(folded_outcome, last_error);
     finish_tick_outcome(
         gate,
         meta,

@@ -1,7 +1,7 @@
 //! Process-level lock-race test for `migrate-state --to-sqlite`.
 //!
-//! The migration subprocess is started with a large JSON metadata
-//! file so it
+//! The migration subprocess is started with large valid JSON
+//! sidecars so it
 //! holds the daemon lock for a measurable window. The parent polls
 //! `DaemonLock::try_acquire` until it observes `None`, proving the
 //! lock guard covers the migration I/O, then kills the child and
@@ -27,19 +27,42 @@ fn caduceus_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_caduceus"))
 }
 
-fn write_huge_meta(state_dir: &Path, count: usize) {
-    // `state_meta.json` is the JSON input `--to-sqlite` still
-    // imports (the issue `state.json` import was deleted in
-    // P6-3b); a large one keeps the locked I/O window observable.
-    let mut entries = String::from("{");
-    for i in 0..count {
-        if i > 0 {
-            entries.push(',');
-        }
-        entries.push_str(&format!("\"key-{i}\":\"value-{i}\""));
-    }
-    entries.push('}');
-    fs::write(state_dir.join("state_meta.json"), entries).unwrap();
+fn write_large_valid_fixtures(state_dir: &Path, count: usize) {
+    // Valid inputs only: migration rejects unknown `state_meta`
+    // fields before any SQLite I/O, so the locked window must
+    // come from importing a large valid `review_history.json`.
+    fs::write(
+        state_dir.join("state_meta.json"),
+        r#"{"version":1,"last_outcome":"idle_empty"}"#,
+    )
+    .unwrap();
+
+    let sha = "a".repeat(40);
+    let rows: Vec<caduceus::state::review::ReviewHistoryRow> = (0..count)
+        .map(|i| caduceus::state::review::ReviewHistoryRow {
+            review_run_id: format!("hist-{i}"),
+            repository: caduceus::review::RepositoryId {
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            },
+            pull_request: 42,
+            head_sha: sha.clone(),
+            review_generation: 1,
+            completed_at: chrono::Utc::now(),
+            // Opaque older-version blob: carries an integer
+            // schema_version, so row validation accepts it.
+            result_json: "{\"schema_version\":999}".to_string(),
+        })
+        .collect();
+    let file = caduceus::state::review::ReviewHistoryFile {
+        version: caduceus::state::review::REVIEW_HISTORY_FILE_VERSION,
+        rows,
+    };
+    fs::write(
+        state_dir.join(caduceus::state::review::REVIEW_HISTORY_FILENAME),
+        caduceus::state::review::serialize_review_history(&file).unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -47,7 +70,7 @@ fn migration_holds_daemon_lock_across_subprocess_io() {
     let root = tempdir("lock-race");
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
-    write_huge_meta(&state_dir, 200_000);
+    write_large_valid_fixtures(&state_dir, 120_000);
 
     let config_path = root.join("config.yaml");
     fs::write(

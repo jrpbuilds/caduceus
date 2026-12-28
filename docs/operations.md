@@ -14,18 +14,18 @@ comment and advisory check run, and finalizes. Polling is pull-only; there
 is no webhook or HTTP surface.
 
 Exit contract: `0` for processed, idle, concurrent, cadence-gated,
-rate-limited, or cancelled ticks; `1` for configuration, corruption, or
-unrecovered pipeline failures. Overlapping schedules do not duplicate
-work — there is no whole-tick lock: `scheduler.lock` guards short
-state-mutation transactions (a contended tick exits `0` as concurrent),
+rate-limited, or cancelled ticks; `1` for failed, configuration, corruption,
+or unrecovered pipeline failures. Overlapping schedules do not duplicate
+work — a tick holds `scheduler.lock` for its whole run (a contended tick
+exits `0` as concurrent, and vacuum/migration refuse while it is held; a
+long-lived loop also holds `loop.lock` between iterations),
 `daemon.lock` guards brief recovery/GC/vacuum passes, `publish.lock` plus
 an atomic publication CAS serialize sticky-comment finalization, per-run
 `lifecycle.lock` flocks protect active OCI containers from peer startup
 reconciliation, and per-target leases (`worker_lease_ttl_seconds`) prevent
-duplicate review runs. `CadenceGate` paces ticks from `last_tick_finished`,
-so overlapping cron ticks can still run concurrently until an earlier tick
-finishes; prefer `caduceus run --loop` (or wrap cron in `flock -n`) for
-strict single-process pacing. SIGINT/SIGTERM drain in-flight reviews
+duplicate review runs. `CadenceGate` paces successive ticks from
+`last_tick_finished`; prefer `caduceus run --loop` (or wrap cron in
+`flock -n`) for strict single-process pacing. SIGINT/SIGTERM drain in-flight reviews
 (`drain_timeout_seconds`, default 30) and exit `0`. A crash mid-tick leaves
 no orphan: stale claims are reaped (`stale_run_hours`) and OCI containers
 reconciled on later ticks.

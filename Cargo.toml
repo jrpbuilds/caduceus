@@ -381,6 +381,10 @@ name = "tick_test"
 path = "tests/daemon/tick_test.rs"
 
 [[test]]
+name = "tick_outcome_fold_test"
+path = "tests/daemon/tick_outcome_fold_test.rs"
+
+[[test]]
 name = "status_test"
 path = "tests/daemon/status_test.rs"
 

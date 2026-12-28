@@ -236,3 +236,32 @@ fn helper_holds_then_releases() {
     let after = DaemonLock::try_acquire(lock_path.parent().unwrap()).expect("after");
     assert!(after.is_some(), "lock released after helper exit");
 }
+
+#[test]
+fn loop_shared_acquire_blocks_on_exclusive_then_succeeds_after_drop() {
+    // Vacuum/migration hold `loop.lock` exclusively; a starting
+    // loop's shared acquire must block behind it (never enter
+    // unlocked) and proceed once the exclusive guard drops.
+    let dir = tempdir("loop-shared-blocks");
+    let exclusive = caduceus::state::LoopLock::try_acquire(&dir)
+        .expect("exclusive try")
+        .expect("exclusive lock free");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir_clone = dir.clone();
+    let waiter = thread::spawn(move || {
+        let shared = caduceus::state::LoopLock::acquire_shared(&dir_clone).expect("shared acquire");
+        tx.send(shared).expect("report shared lock");
+    });
+
+    assert!(
+        rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "shared acquire must block while the exclusive lock is held"
+    );
+
+    drop(exclusive);
+    let _shared = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shared acquire must succeed after the exclusive guard drops");
+    waiter.join().expect("waiter thread");
+}

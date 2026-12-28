@@ -32,6 +32,9 @@ pub(super) struct LoadedState {
     pub(super) gate: CadenceGate,
     pub(super) now: DateTime<Utc>,
     pub(super) use_sqlite: bool,
+    // Held for the whole tick: vacuum/migration refuse while it is
+    // held, so `state.db` is never renamed under a live tick.
+    pub(super) tick_leader: LeaderToken,
 }
 
 pub(super) async fn bootstrap(
@@ -130,43 +133,37 @@ pub(super) async fn load_state(
     cancellation: &CancellationToken,
     first_iteration: bool,
 ) -> CaduceusResult<LoadOutcome> {
-    // 1. Check scheduler leadership. If another tick holds the
-    //    scheduler lock, skip (concurrent). Unlike the old
-    //    whole-tick DaemonLock, the scheduler lock is held only
-    //    during short state-mutation transactions, not the
-    //    entire tick.
-    let _leader_guard = match LeaderToken::try_acquire(state_dir)? {
+    // 1. Take scheduler leadership for the whole tick. Contention
+    //    skips (concurrent). Holding it to tick end is what lets
+    //    vacuum/migration safely rename `state.db`: they require
+    //    this same lock, so they refuse while any tick is live.
+    //    Inner sections must therefore not re-acquire it — they
+    //    run under this guard (see `review_dispatch`).
+    let tick_leader = match LeaderToken::try_acquire(state_dir)? {
         Some(token) => token,
         None => {
             info!("concurrent tick holds scheduler lock; skipping");
             return Ok(LoadOutcome::Done(TickOutcome::SkippedConcurrent));
         }
     };
-    // Drop the leader token immediately — we only checked for
-    // contention. State-mutation sections below acquire the
-    // lock again via `LeaderToken::with_lock`.
-    drop(_leader_guard);
 
     // 2. Open the metadata + state stores and enforce the
     //    rate-limit and cadence gates.
     let use_sqlite = cfg.state_backend == "sqlite";
-    let (meta, oci_daemon_id) = LeaderToken::with_lock(state_dir, || {
-        let meta = if use_sqlite {
-            MetaStore::open_sqlite(state_dir)?
-        } else {
-            MetaStore::open(state_dir)?
-        };
-        // Establish the installation identity during daemon initialization,
-        // before any OCI executor can render labels or create a container.
-        // Keep generation under the scheduler lock so concurrent daemon
-        // starts cannot replace the persisted identity between read/write.
-        let daemon_id = Some(meta.get_or_create_installation_uuid()?);
-        Ok((meta, daemon_id))
-    })?;
+    let meta = if use_sqlite {
+        MetaStore::open_sqlite(state_dir)?
+    } else {
+        MetaStore::open(state_dir)?
+    };
+    // Establish the installation identity during daemon initialization,
+    // before any OCI executor can render labels or create a container.
+    // Generation under the tick-held scheduler lock so concurrent
+    // daemon starts cannot replace the persisted identity read/write.
+    let oci_daemon_id = Some(meta.get_or_create_installation_uuid()?);
     let gate = if use_sqlite {
         CadenceGate::open_with_store(MetaStore::open_sqlite(state_dir)?)
     } else {
-        LeaderToken::with_lock(state_dir, || CadenceGate::open(state_dir))?
+        CadenceGate::open(state_dir)?
     };
     let now = services.clock.now();
     gate.record_tick_started(now)?;
@@ -228,5 +225,6 @@ pub(super) async fn load_state(
         gate,
         now,
         use_sqlite,
+        tick_leader,
     })))
 }

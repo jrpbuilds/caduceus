@@ -177,10 +177,13 @@ impl ReviewRunGuard {
     /// moves to `Done`. The worktree is torn down (the result is
     /// durably in history; nothing to preserve).
     pub async fn finish_done(&mut self) -> CaduceusResult<()> {
-        self.teardown_worktree_if_attached().await;
-        self.teardown_quarantine_if_attached().await;
+        // Store first: a failed terminal write must leave the
+        // quarantine clone in place for the retry, never strand
+        // the entry `InProgress` with its clone already removed.
         let claim = self.take_claim();
         self.store.complete_review(claim)?;
+        self.teardown_worktree_if_attached().await;
+        self.teardown_quarantine_if_attached().await;
         self.mark_finished().await;
         Ok(())
     }
@@ -190,9 +193,9 @@ impl ReviewRunGuard {
     /// terminal `Failed` (Worker row). The new phase is
     /// returned so the orchestrator can log without re-reading state.
     pub async fn finish_retry(&mut self, error: &str, budget: u32) -> CaduceusResult<ReviewPhase> {
-        self.teardown_worktree_if_attached().await;
         let claim = self.take_claim();
         let new_phase = self.store.retry_or_fail_review(claim, error, budget)?;
+        self.teardown_worktree_if_attached().await;
         // Terminal-only quarantine teardown (plan):
         // a requeued retry (`Queued`) must KEEP the quarantine clone
         // so the next claim reuses it instead of falling back to the
@@ -206,13 +209,13 @@ impl ReviewRunGuard {
     }
 
     /// Quiet-skip transition (skip rows: unavailable head
-    /// SHA, gone PR, oversized diff). The worktree is torn down
-    /// before the claim is released.
+    /// SHA, gone PR, oversized diff). Store commits before any
+    /// teardown, as in [`finish_done`](Self::finish_done).
     pub async fn finish_skip(&mut self, reason: &str) -> CaduceusResult<()> {
-        self.teardown_worktree_if_attached().await;
-        self.teardown_quarantine_if_attached().await;
         let claim = self.take_claim();
         self.store.skip_review(claim, reason)?;
+        self.teardown_worktree_if_attached().await;
+        self.teardown_quarantine_if_attached().await;
         self.mark_finished().await;
         Ok(())
     }
@@ -230,10 +233,10 @@ impl ReviewRunGuard {
         error: &str,
         not_before: chrono::DateTime<chrono::Utc>,
     ) -> CaduceusResult<()> {
-        self.teardown_worktree_if_attached().await;
         let claim = self.take_claim();
         self.store
             .requeue_infrastructure_review(claim, error, not_before)?;
+        self.teardown_worktree_if_attached().await;
         self.mark_finished().await;
         Ok(())
     }
@@ -250,10 +253,10 @@ impl ReviewRunGuard {
         source: &str,
         recovery_hint: &str,
     ) -> CaduceusResult<()> {
-        self.teardown_quarantine_if_attached().await;
         let claim = self.take_claim();
         self.store
             .route_review_to_needs_attention(claim, error, source, recovery_hint)?;
+        self.teardown_quarantine_if_attached().await;
         self.mark_finished().await;
         Ok(())
     }
@@ -268,7 +271,6 @@ impl ReviewRunGuard {
         &mut self,
         err: &crate::infra::error::CaduceusError,
     ) -> CaduceusResult<()> {
-        self.teardown_quarantine_if_attached().await;
         let claim = self.take_claim();
         crate::repo::review_integrity::finish_mutation_violation(
             self.store.as_ref(),
@@ -276,6 +278,7 @@ impl ReviewRunGuard {
             &self.target,
             err,
         )?;
+        self.teardown_quarantine_if_attached().await;
         self.mark_finished().await;
         Ok(())
     }
@@ -287,11 +290,11 @@ impl ReviewRunGuard {
     /// KEPT (plan): the requeue is non-terminal, so
     /// the retried fork claim must still find and reuse the clone.
     pub async fn finish_cancelled(&mut self) -> CaduceusResult<()> {
-        self.teardown_worktree_if_attached().await;
         let now = chrono::Utc::now();
         let claim = self.take_claim();
         self.store
             .requeue_infrastructure_review(claim, "operator cancellation", now)?;
+        self.teardown_worktree_if_attached().await;
         self.mark_finished().await;
         Ok(())
     }

@@ -221,7 +221,9 @@ pub fn tick_freshness_report(cfg: &Config) -> Option<TickFreshnessReport> {
     } else {
         crate::state::meta::MetaStore::open(&cfg.state_dir).ok()?
     };
-    let snapshot = meta.snapshot();
+    // Checked reload omits the section on failure rather than
+    // presenting a stale cache as the current tick timestamps.
+    let snapshot = meta.snapshot_checked().ok()?;
     Some(tick_freshness_at(
         snapshot.last_tick_started,
         snapshot.last_tick_finished,

@@ -36,6 +36,29 @@ pub(crate) fn quiet_skip_kind(err: &CaduceusError) -> Option<QuietSkipKind> {
     }
 }
 
+/// Decide the persisted tick outcome from the folded worker outcome
+/// and any step-level error. `RateLimited` keeps its cadence-gate
+/// meaning; a folded `Failed`/`Cancelled`/`Processed` survives so a
+/// one-shot tick whose only review failed records `Failed` (exit 1)
+/// instead of `IdleEmpty` (exit 0). A non-rate-limit `last_error`
+/// alone (PR-step or admission requeue) does not fabricate a
+/// `Failed` outcome — worker failures reach here folded already.
+pub(crate) fn outcome_for_fold(
+    folded: TickOutcome,
+    last_error: Option<&CaduceusError>,
+) -> TickOutcome {
+    if folded == TickOutcome::RateLimited
+        || last_error
+            .is_some_and(|err| matches!(err.source_error(), CaduceusError::RateLimited { .. }))
+    {
+        return TickOutcome::RateLimited;
+    }
+    match folded {
+        TickOutcome::Failed | TickOutcome::Cancelled | TickOutcome::Processed => folded,
+        _ => TickOutcome::IdleEmpty,
+    }
+}
+
 pub(crate) fn outcome_for_class(class: FailureClass) -> TickOutcome {
     match class {
         FailureClass::RateLimit { .. } => TickOutcome::RateLimited,
@@ -201,6 +224,14 @@ pub fn exit_code_for_tests(outcome: &TickOutcome) -> u8 {
 #[cfg(feature = "test-seams")]
 pub fn outcome_for_class_for_tests(class: FailureClass) -> TickOutcome {
     outcome_for_class(class)
+}
+
+#[cfg(feature = "test-seams")]
+pub fn outcome_for_fold_for_tests(
+    folded: TickOutcome,
+    last_error: Option<&CaduceusError>,
+) -> TickOutcome {
+    outcome_for_fold(folded, last_error)
 }
 
 /// Test seam: re-export the HTTP-status extraction so integration

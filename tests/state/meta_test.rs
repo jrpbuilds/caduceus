@@ -508,3 +508,33 @@ fn rate_limit_observation_timestamp_serializes_as_rfc3339_utc() {
     assert!(json.contains("2026-07-13T14:00:00"), "got: {json}");
     assert!(json.contains("Z"), "got: {json}");
 }
+
+#[test]
+fn snapshot_checked_surfaces_sqlite_reload_failure() {
+    let root = tempdir("snapshot-checked");
+    let store = MetaStore::open_sqlite(&root).expect("open sqlite");
+    store
+        .update(|m| m.last_outcome = Some(TickOutcome::Processed))
+        .expect("store meta");
+
+    // Break the reload path with an undecodable row: the
+    // checked snapshot must error, while the cache-fallback
+    // snapshot still serves the cache the cadence gate relies on.
+    let conn = caduceus::store::open_in(&root).expect("open raw conn");
+    conn.execute(
+        "UPDATE state_meta SET value = ?1 WHERE key = 'last_outcome'",
+        rusqlite::params![r#"{"bogus":1}"#],
+    )
+    .expect("corrupt meta row");
+    drop(conn);
+
+    assert!(
+        store.snapshot_checked().is_err(),
+        "checked snapshot must surface the reload failure"
+    );
+    assert_eq!(
+        store.snapshot().last_outcome,
+        Some(TickOutcome::Processed),
+        "fallback snapshot serves the cache for the tick gate"
+    );
+}

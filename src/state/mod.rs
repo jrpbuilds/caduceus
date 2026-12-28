@@ -27,7 +27,7 @@ pub mod store;
 
 // The daemon lock is reached through the crate root
 // (`caduceus::DaemonLock`) by the CLI and the lock helper binary.
-pub use daemon_lock::{DaemonLock, PublishLock};
+pub use daemon_lock::{DaemonLock, LoopLock, PublishLock};
 
 // Explicit re-exports of the review stores' canonical surface.
 pub use crate::state::review::{
