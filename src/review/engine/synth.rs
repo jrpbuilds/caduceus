@@ -21,6 +21,9 @@ use crate::review::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Output-token cap for synthesis stage requests.
+pub const SYNTH_MAX_OUTPUT_TOKENS: u32 = 4_096;
+
 /// Provenance only, never a calibration-stratum input.
 pub const ENGINE_VERSION: &str = "caduceus-engine-3";
 
@@ -657,6 +660,7 @@ pub async fn run_synth_with_deadline<C: ChatClient>(
         ],
     );
     request.reasoning_effort = Some(ReasoningEffort::Low);
+    request.max_tokens = Some(SYNTH_MAX_OUTPUT_TOKENS);
     // Exactly one resend after a transient provider failure,
     // so a recovering gateway does not cost the run its summary.
     // Deterministic errors and refusals template at once.

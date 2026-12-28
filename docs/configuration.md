@@ -40,18 +40,23 @@ loads only if a `sandbox:` section is present (see
 | `max_attempts_per_review` | `3` | Per-review retry budget. |
 | `retry_backoff_seconds` | `300` | Spacing between retries. |
 | `dry_run` | `false` | Skip the review pipeline (see below). |
-| `worker_parallelism` | `1` | Global concurrent-review cap. Must be > 0. |
-| `per_repo_parallelism` | `1` | Same-repo concurrency cap. |
+| `worker_parallelism` | `1` | Global concurrent-review cap (`1..=64`). |
+| `per_repo_parallelism` | `1` | Same-repo concurrency cap (`1..=64`). |
 | `max_reviews_per_tick` | `parallelism × 4` | New heads admitted per tick. |
 | `feedback_author_allowlist` | `[]` | Trusted rerun-command authors. |
 | `comment_forbidden_strings` | `[]` | Outbound text reject list. |
-| `api_base` | `https://api.github.com` | GitHub.com or GHES (`https`). |
-| `repo_storage_root` | `<state_dir>/repos` | Mirrors and worktrees. |
+| `api_base` | `https://api.github.com` | GitHub.com/GHES (`https`; loopback `http://` local). |
+| `repo_storage_root` | `<state_dir>/repos` | Mirrors and worktrees (absolute after `~`). |
 
 - An empty `watched_repos` discovers the credentials' repos: GitHub App
-  installations first, else `/user/repos`. No repos found ends the tick idle.
-- `state_dir` must not be a symlink. It holds the review store, `state.db`,
-  `repos/` mirrors, `processor.log`, and run artifacts.
+  installations first, else `/user/repos`. Explicit `null` on operator-critical
+  keys (such as `watched_repos`, allowlists, paths, and `sandbox`) fails load;
+  omit a key to use its default.
+- `state_dir`, `log_path`, `repo_storage_root`, and `github_app.private_key_path`
+  must be absolute after leading-`~` expansion. `state_dir` must not be a symlink.
+- `discovery_max_pages` is bounded `1..=1000`; `worker_parallelism` and
+  `per_repo_parallelism` are `1..=64`; `api_base` allows loopback `http://`
+  (`localhost`, `127.0.0.0/8`, `::1`) without path checks for local mocks.
 - `state_backend` selects the store; `caduceus migrate-state --to-sqlite`
   flips it — see [recovery.md](recovery.md).
 - `run_timeout_seconds` replaces the 2.x `worker_timeout_seconds`.
@@ -199,12 +204,12 @@ at all. Not required (and unused) by the in-process engine.
   `memory_mb`/`pids`/`tmpfs_mb`/`shm_mb` ≤ 1048576.
 - `network: none` is loopback-only; `unrestricted` is the engine's isolated
   bridge (NAT egress). Host networking is unrepresentable.
-- `pass_env` matches exact names; credential names are refused at load.
-  Binary-worker review (`caduceus worker-run`) needs
-  `pass_env: [CADUCEUS_WORKER_LLM_API_KEY]` for the in-container LLM key
-  — an unset worker key copies the host `CADUCEUS_LLM_API_KEY` value from
-  the daemon env — beside `sandbox.model` and `sandbox.base_url`. No
-  GitHub credential or host `CADUCEUS_LLM_*` variable is passed through.
+- `pass_env` is an explicit operator allowlist matching exact names: GitHub
+  and `CADUCEUS_*` credential names are refused at load, while any other
+  operator-listed variable (such as worker LLM or cloud keys) is trusted and
+  forwarded. Binary-worker review (`caduceus worker-run`) needs
+  `pass_env: [CADUCEUS_WORKER_LLM_API_KEY]` (copying `CADUCEUS_LLM_API_KEY`
+  when unset) beside `sandbox.model` and `sandbox.base_url`.
 
 ## Environment variables
 

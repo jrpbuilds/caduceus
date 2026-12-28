@@ -73,6 +73,7 @@ fn seed_recent_tick(state_dir: &Path) {
 fn run_binary(config: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_caduceus"))
         .env("CADUCEUS_CONFIG", config)
+        .env("CADUCEUS_GITHUB_TOKEN", "ghp_run_logging_test_token")
         .env_remove("RUST_LOG")
         .arg("run")
         .stdin(Stdio::null())
@@ -141,4 +142,87 @@ fn run_honours_configured_log_path_over_default() {
         !dir.join("processor.log").exists(),
         "default processor.log must NOT be created when log_path is overridden",
     );
+}
+
+#[test]
+fn run_resolves_pat_and_allows_app_auth_without_pat() {
+    // 1. PAT config with no token and no `gh` on PATH must fail closed at `caduceus run` load.
+    let pat_dir = tempdir("run-auth-pat-missing");
+    let pat_config = write_config(&pat_dir, None);
+    seed_recent_tick(&pat_dir);
+    let missing = Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .env("CADUCEUS_CONFIG", &pat_config)
+        .env("PATH", "")
+        .env_remove("CADUCEUS_GITHUB_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("RUST_LOG")
+        .arg("run")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn caduceus run without token");
+    assert!(
+        !missing.status.success(),
+        "PAT config without token must fail closed on `caduceus run`; stdout: {}",
+        String::from_utf8_lossy(&missing.stdout)
+    );
+
+    // 2. Same Run load path (`Config::load_with_context`) populates `github_token` from PAT env.
+    temp_env::with_vars(
+        [
+            ("CADUCEUS_GITHUB_TOKEN", Some("ghp_run_chain_token_123")),
+            ("GITHUB_TOKEN", None),
+        ],
+        || {
+            let env = caduceus::config::RawEnv {
+                caduceus_config: Some(pat_config.display().to_string()),
+                ..caduceus::config::RawEnv::default()
+            };
+            let loaded = caduceus::config::Config::load_with_context(&env)
+                .expect("Config::load_with_context resolves PAT");
+            assert_eq!(
+                loaded.github_token.as_deref(),
+                Some("ghp_run_chain_token_123"),
+                "Run load path must populate github_token for GitRunner and daemon auth"
+            );
+        },
+    );
+
+    // 3. App-auth config succeeds on `caduceus run` with NO PAT and NO `gh` on PATH.
+    let app_dir = tempdir("run-auth-app");
+    let app_yaml = format!(
+        "state_dir: \"{}\"\npoll_interval_seconds: 3600\nwatched_repos: []\ngithub_app:\n  app_id: 42\n  private_key_env: CADUCEUS_GITHUB_APP_PRIVATE_KEY\nreview:\n  engine: in_process\n",
+        app_dir.display()
+    );
+    let app_config = app_dir.join("config.yaml");
+    fs::write(&app_config, app_yaml).expect("write app config");
+    seed_recent_tick(&app_dir);
+
+    // Provide only `git` (never `gh`) on PATH so preflight passes while `gh` is absent.
+    let bin_dir = app_dir.join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    #[cfg(unix)]
+    {
+        let git_path = which::which("git").expect("git on host PATH");
+        std::os::unix::fs::symlink(git_path, bin_dir.join("git")).expect("symlink git");
+    }
+
+    let app_out = Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .env("CADUCEUS_CONFIG", &app_config)
+        .env("PATH", &bin_dir)
+        .env(
+            "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+            fixtures::test_private_key_pem(),
+        )
+        .env_remove("CADUCEUS_GITHUB_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("RUST_LOG")
+        .arg("run")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn caduceus run with app auth");
+    assert_exit_zero(&app_out);
 }

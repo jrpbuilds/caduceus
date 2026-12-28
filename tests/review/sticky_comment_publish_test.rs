@@ -31,6 +31,17 @@ mod fixtures;
 use fixtures::{tempdir, MockGitHub};
 
 const TEST_TOKEN: &str = "ghp_testtoken_value_xyz";
+const TEST_LOGIN: &str = "caduceus-test";
+
+async fn mount_user(gh: &MockGitHub) {
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": TEST_LOGIN })),
+        )
+        .mount(gh.server())
+        .await;
+}
 
 fn mock_client(gh: &MockGitHub) -> (Client, Config) {
     let state_dir = tempdir("sticky-publish");
@@ -128,7 +139,7 @@ fn nc_render_input<'a>(r: &'a Review, generation: u64) -> RenderInput<'a> {
 }
 
 fn comment_json(id: u64, body: &str) -> serde_json::Value {
-    serde_json::json!({ "id": id, "body": body })
+    serde_json::json!({ "id": id, "body": body, "user": { "login": TEST_LOGIN } })
 }
 
 // -----------------------------------------------------------------------
@@ -603,6 +614,7 @@ async fn first_publish_creates_comment() {
 #[tokio::test]
 async fn update_by_id_patches_when_body_differs() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let r = review();
     let new_body = render_sticky_comment(&render_input(&r));
     gh.mount_status(
@@ -645,6 +657,7 @@ async fn update_by_id_patches_when_body_differs() {
 #[tokio::test]
 async fn identical_body_is_unchanged_without_patch() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let r = review();
     let body = render_sticky_comment(&render_input(&r));
     gh.mount_status(
@@ -687,6 +700,7 @@ async fn stale_id_404_recreates_via_marker() {
     // sticky_comment_id points at a deleted comment. Marker search
     // finds comment 99 → adopt via PATCH (no duplicate create).
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let r = review();
     let body = render_sticky_comment(&render_input(&r));
     gh.mount_status(
@@ -787,6 +801,7 @@ async fn crash_heal_adopts_orphaned_marker_comment() {
     // but the marker comment exists on GitHub. publish must adopt it
     // (PATCH) and NOT create a duplicate.
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let r = review();
     let body = render_sticky_comment(&render_input(&r));
     gh.mount_paged(
@@ -840,6 +855,7 @@ async fn crash_heal_identical_body_is_unchanged() {
     // Crash-heal where the orphaned comment already carries the exact
     // body: adoption returns Unchanged, no mutation at all.
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let r = review();
     let body = render_sticky_comment(&render_input(&r));
     gh.mount_status(
@@ -1102,6 +1118,7 @@ async fn new_comment_gen2_creates_second_comment_without_patching_history() {
 #[tokio::test]
 async fn new_comment_byte_identical_republish_is_unchanged() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let r = review();
     let gen2_body = render_sticky_comment(&nc_render_input(&r, 2));
     gh.mount_paged(
@@ -1146,6 +1163,7 @@ async fn new_comment_crash_heal_adopts_gen_comment_via_marker() {
     // points at the gen-1 comment. The gen-2 marker search must adopt
     // the gen-2 comment — no duplicate, no history PATCH.
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let r = review();
     let gen2_body = render_sticky_comment(&nc_render_input(&r, 2));
     gh.mount_paged(
@@ -1238,6 +1256,7 @@ async fn update_flip_adopts_latest_gen_when_id_lost() {
     // flipped to update; sticky_comment_id was lost (crash). The
     // Latest search must adopt gen-3, NOT the first (gen-1) comment.
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let r = review();
     gh.mount_paged(
         "/repos/octocat/hello-world/issues/42/comments",

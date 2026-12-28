@@ -794,6 +794,14 @@ async fn crashed_publishing_claim_resumes_and_publishes() {
     )
     .await;
     let body = rendered_body();
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "login": "caduceus-test" })),
+        )
+        .mount(gh.server())
+        .await;
     gh.mount_paged(
         &format!("/repos/{OWNER}/{REPO}/issues/{PR}/comments"),
         vec![serde_json::json!([serde_json::json!({
@@ -804,6 +812,7 @@ async fn crashed_publishing_claim_resumes_and_publishes() {
             // returns the freshly-rendered body — the byte-identical
             // compare target.
             "body": format!("an older review body\n{REVIEW_MARKER}"),
+            "user": { "login": "caduceus-test" },
         })])],
     )
     .await;
@@ -811,7 +820,7 @@ async fn crashed_publishing_claim_resumes_and_publishes() {
         "GET",
         &format!("/repos/{OWNER}/{REPO}/issues/comments/99"),
         200,
-        serde_json::json!({ "id": 99, "body": body }),
+        serde_json::json!({ "id": 99, "body": body, "user": { "login": "caduceus-test" } }),
     )
     .await;
     let (client, cfg) = mock_client(&gh);
@@ -851,11 +860,20 @@ async fn crash_after_publish_before_mark_never_duplicates() {
         serde_json::json!({ "state": "open", "merged": false }),
     )
     .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "login": "caduceus-test" })),
+        )
+        .mount(gh.server())
+        .await;
     gh.mount_paged(
         &format!("/repos/{OWNER}/{REPO}/issues/{PR}/comments"),
         vec![serde_json::json!([serde_json::json!({
             "id": 55,
             "body": format!("an older review body\n{REVIEW_MARKER}"),
+            "user": { "login": "caduceus-test" },
         })])],
     )
     .await;
@@ -863,7 +881,7 @@ async fn crash_after_publish_before_mark_never_duplicates() {
         "GET",
         &format!("/repos/{OWNER}/{REPO}/issues/comments/55"),
         200,
-        serde_json::json!({ "id": 55, "body": "an older review body" }),
+        serde_json::json!({ "id": 55, "body": "an older review body", "user": { "login": "caduceus-test" } }),
     )
     .await;
     gh.mount_status(

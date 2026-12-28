@@ -681,3 +681,40 @@ async fn final_url_survives_one_redirect_for_transfer_detection() {
         response.final_url
     );
 }
+
+#[tokio::test]
+async fn mutation_transport_refuses_cross_origin_urls() {
+    let gh = MockGitHub::start().await;
+    let evil = MockGitHub::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(evil.server())
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(evil.server())
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(evil.server())
+        .await;
+
+    let (client, _dir) = client_for(&gh, Some(TEST_TOKEN));
+    let cross_origin = url::Url::parse(&format!("{}/repos/a/b/issues/1/comments", evil.uri()))
+        .expect("parse cross-origin url");
+
+    for res in [
+        client.post_url(&cross_origin, ACCEPT_VALUE, b"{}").await,
+        client.patch_url(&cross_origin, ACCEPT_VALUE, b"{}").await,
+        client.delete_url(&cross_origin, ACCEPT_VALUE).await,
+    ] {
+        let err = res.expect_err("cross-origin mutation must be refused");
+        assert!(
+            err.to_string().contains("cross-origin"),
+            "expected cross-origin refusal, got: {err}"
+        );
+    }
+}

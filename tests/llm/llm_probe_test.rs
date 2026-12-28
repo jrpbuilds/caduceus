@@ -2364,7 +2364,11 @@ fn run_config_check(
 ) -> std::process::Output {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("clean.yaml");
-    std::fs::write(&config_path, "watched_repos: []\n").expect("write clean config");
+    std::fs::write(
+        &config_path,
+        "watched_repos: []\nreview:\n  engine: in_process\n",
+    )
+    .expect("write clean config");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
     cmd.args(["doctor", "--config-check", "--config"])
         .arg(&config_path)

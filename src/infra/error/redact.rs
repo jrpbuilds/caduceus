@@ -62,12 +62,76 @@ pub fn scrub(value: &str) -> String {
     }
     // Env-file path first: the daemon-private env file's path is never loggable.
     let mut scrubbed = redact_env_file_paths(value);
-    // Value pass first: a bare echoed secret must go before name-based redaction.
+    // Value pass next: a bare echoed secret must go before name-based redaction.
     scrubbed = redact_registered_values(&scrubbed);
+    // PEM bodies before needle assignments so a `KEY=-----BEGIN ...` prefix
+    // cannot break the BEGIN marker before its body lines are stripped.
+    scrubbed = redact_pem_bodies_with_marker(&scrubbed, "<redacted>");
     for needle in SCRUB_NEEDLES {
         scrubbed = redact_needle_assignments(&scrubbed, needle);
     }
     redact_token_shapes(&scrubbed)
+}
+
+/// Redact PEM / OpenPGP private-key body lines and same-line remainders
+/// with `marker`. Shared with the publication redactor.
+pub(crate) fn redact_pem_bodies_with_marker(text: &str, marker: &str) -> String {
+    if !text.contains("PRIVATE KEY") {
+        return text.to_string();
+    }
+    let is_begin = |line: &str| {
+        line.contains("-----BEGIN")
+            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
+    };
+    let is_end = |line: &str| {
+        line.contains("-----END")
+            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
+    };
+    let marker_end = |line: &str| -> usize {
+        if let Some(i) = line.find("PRIVATE KEY BLOCK-----") {
+            i + "PRIVATE KEY BLOCK-----".len()
+        } else {
+            line.find("PRIVATE KEY-----")
+                .map(|i| i + "PRIVATE KEY-----".len())
+                .unwrap_or(line.len())
+        }
+    };
+    let mut in_body = false;
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        if in_body {
+            if is_end(line) {
+                in_body = false;
+                let start = line.find("-----END").unwrap_or(0);
+                let end = marker_end(line);
+                let mut rendered = String::new();
+                if !line[..start].trim().is_empty() {
+                    rendered.push_str(marker);
+                }
+                rendered.push_str(&line[start..end]);
+                if !line[end..].trim().is_empty() {
+                    rendered.push_str(marker);
+                }
+                out.push(rendered);
+            } else {
+                out.push(marker.to_string());
+            }
+        } else if is_begin(line) {
+            let end = marker_end(line);
+            if line[end..].trim().is_empty() {
+                in_body = true;
+                out.push(line.to_string());
+            } else if is_end(&line[end..]) {
+                out.push(format!("{}{marker}", &line[..end]));
+            } else {
+                in_body = true;
+                out.push(format!("{}{marker}", &line[..end]));
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
 }
 
 fn redact_needle_assignments(input: &str, needle: &str) -> String {
@@ -110,23 +174,32 @@ fn redact_needle_assignments(input: &str, needle: &str) -> String {
     scrubbed
 }
 
-/// Bare token shapes and URL userinfo survive name-based scrub when
-/// they appear under a non-credential key (git stderr, result output).
+/// Bare token shapes, PEM headers, generic credential assignments, and URL
+/// userinfo survive name-based scrub when they appear under a non-credential
+/// key (git stderr, result output). Aligned with the publication redactor.
 fn redact_token_shapes(text: &str) -> String {
     static SHAPES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
     let shapes = SHAPES.get_or_init(|| {
         [
+            r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
             r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}",
             r"github_pat_[A-Za-z0-9_]{8,}",
             r"glpat-[A-Za-z0-9_-]{8,}",
             r"sk-[A-Za-z0-9_-]{8,}",
             r"sk_live_[A-Za-z0-9]{8,}",
+            r"rk_live_[A-Za-z0-9]{8,}",
+            r"whsec_[A-Za-z0-9]{8,}",
             r"AIza[0-9A-Za-z_-]{8,}",
+            r"npm_[A-Za-z0-9]{8,}",
+            r"pypi-[A-Za-z0-9_-]{8,}",
+            r"hf_[A-Za-z0-9]{8,}",
             r"AKIA[0-9A-Z]{16}",
             r"ASIA[0-9A-Z]{16}",
+            r"AGE-SECRET-KEY-1[A-Z0-9]+",
             r"xox[baprs]-[A-Za-z0-9-]{10,}",
             r"xoxe\.[A-Za-z0-9-]{10,}",
             r"xapp-[A-Za-z0-9-]{10,}",
+            r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
             r"(?i)\bBearer\s+\S{8,}",
             r"(?i)\bAuthorization\s*:\s*Basic\s+\S{8,}",
         ]
@@ -134,9 +207,25 @@ fn redact_token_shapes(text: &str) -> String {
         .map(|pattern| regex::Regex::new(pattern).expect("scrub token shape must compile"))
         .collect()
     });
+    static ASSIGNMENTS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let assignments = ASSIGNMENTS.get_or_init(|| {
+        [
+            r#"(?i)("(?:password|passwd|secret|api[_-]?key|token|aws_secret_access_key)"\s*:\s*)"[^"]{8,}""#,
+            r#"(?i)(\b\w*(?:password|passwd|secret|apikey|api[_-]key)\w*\s*[:=]\s*)(?:'[^']{8,}'|"[^"]{8,}")"#,
+            r"(?i)(\w*(?:password|passwd|secret|apikey|api[_-]key)\w*\s*[:=]\s*)\S{8,}",
+        ]
+        .iter()
+        .map(|pattern| regex::Regex::new(pattern).expect("scrub assignment shape must compile"))
+        .collect()
+    });
     let mut out = text.to_string();
     for shape in shapes {
         out = replace_regex_with_marker(&out, shape, "<redacted>");
+    }
+    for assign in assignments {
+        if assign.is_match(&out) {
+            out = assign.replace_all(&out, "${1}<redacted>").into_owned();
+        }
     }
     redact_url_userinfo(&out, "<redacted>")
 }

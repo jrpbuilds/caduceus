@@ -20,7 +20,18 @@ mod fixtures;
 use fixtures::{tempdir, MockGitHub};
 
 const TEST_TOKEN: &str = "ghp_testtoken_value_xyz";
+const TEST_LOGIN: &str = "caduceus-test";
 const LIST_PATH: &str = "/repos/octocat/hello-world/issues/42/comments";
+
+async fn mount_user(gh: &MockGitHub) {
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": TEST_LOGIN })),
+        )
+        .mount(gh.server())
+        .await;
+}
 
 fn mock_client(gh: &MockGitHub) -> (Client, Config) {
     let state_dir = tempdir("sticky-hybrid");
@@ -96,7 +107,7 @@ fn hybrid_input<'a>(r: &'a Review, generation: u64) -> RenderInput<'a> {
 }
 
 fn comment_json(id: u64, body: &str) -> serde_json::Value {
-    serde_json::json!({ "id": id, "body": body })
+    serde_json::json!({ "id": id, "body": body, "user": { "login": TEST_LOGIN } })
 }
 
 fn single_path(id: u64) -> String {
@@ -164,6 +175,7 @@ async fn hybrid_first_publication_creates_sticky_and_notify() {
 #[tokio::test]
 async fn hybrid_same_verdict_patches_sticky_only() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     gh.mount_status("GET", &single_path(901), 200, comment_json(901, "stale"))
         .await;
     gh.mount_status("PATCH", &single_path(901), 200, comment_json(901, ""))
@@ -199,6 +211,7 @@ async fn hybrid_same_verdict_patches_sticky_only() {
 #[tokio::test]
 async fn hybrid_verdict_flip_patches_and_notifies() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     gh.mount_paged(LIST_PATH, vec![serde_json::json!([])]).await;
     gh.mount_status("GET", &single_path(901), 200, comment_json(901, "stale"))
         .await;
@@ -233,6 +246,7 @@ async fn hybrid_verdict_flip_patches_and_notifies() {
 #[tokio::test]
 async fn hybrid_flip_back_to_pass_notifies() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     gh.mount_paged(LIST_PATH, vec![serde_json::json!([])]).await;
     gh.mount_status("GET", &single_path(901), 200, comment_json(901, "stale"))
         .await;
@@ -263,6 +277,7 @@ async fn hybrid_flip_back_to_pass_notifies() {
 #[tokio::test]
 async fn hybrid_identical_republish_neither_patches_nor_renotifies() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
@@ -309,6 +324,7 @@ async fn hybrid_identical_republish_neither_patches_nor_renotifies() {
 #[tokio::test]
 async fn hybrid_crash_heal_creates_only_the_missing_notify() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
@@ -348,6 +364,7 @@ async fn hybrid_adopts_latest_gen_from_new_comment_history() {
     // new_comment flips to hybrid; the latest-gen comment becomes
     // the sticky, history is untouched, same verdict = no notify.
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     gh.mount_paged(
         LIST_PATH,
         vec![serde_json::json!([
@@ -429,6 +446,7 @@ async fn update_mode_after_hybrid_never_notifies() {
     // Rollback pin: flipping the config back to `update` leaves
     // hybrid artifacts alone and publishes sticky-only.
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     gh.mount_status("GET", &single_path(901), 200, comment_json(901, "stale"))
         .await;
     gh.mount_status("PATCH", &single_path(901), 200, comment_json(901, ""))
@@ -476,6 +494,7 @@ async fn hybrid_notify_reads_last_published_not_completion_verdict() {
     // against `last_published_verdict` (previous published
     // generation), never `last_verdict`.
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     gh.mount_paged(LIST_PATH, vec![serde_json::json!([])]).await;
     gh.mount_status("GET", &single_path(901), 200, comment_json(901, "stale"))
         .await;
@@ -511,6 +530,7 @@ async fn hybrid_notify_reads_last_published_not_completion_verdict() {
 #[tokio::test]
 async fn hybrid_notify_lane_patches_differing_existing_notify() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));
@@ -562,6 +582,7 @@ async fn hybrid_notify_lane_patches_differing_existing_notify() {
 #[tokio::test]
 async fn hybrid_notify_lane_recreates_deleted_notify() {
     let gh = MockGitHub::start().await;
+    mount_user(&gh).await;
     let (client, cfg) = mock_client(&gh);
     let review = review_with(Verdict::Fail);
     let state = state_with(Some(901), Some(Verdict::Pass));

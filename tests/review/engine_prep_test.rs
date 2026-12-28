@@ -51,6 +51,20 @@ fn secret_paths_cover_key_and_credential_files() {
         "app/aws-credentials.json",
         "secrets.yaml",
         "config/secrets.yml",
+        "secrets.json",
+        "config/secrets.toml",
+        "secret.json",
+        "prod.env",
+        "deploy/app.env",
+        "APP.ENV",
+        "terraform.tfstate",
+        "infra/terraform.tfstate.backup",
+        "infra/prod.tfvars",
+        "keys/access.ppk",
+        "vpn/client.ovpn",
+        "android/release.keystore",
+        "credentials",
+        "config/credentials",
     ] {
         assert!(is_secret_path(path), "expected secret path: {path}");
     }

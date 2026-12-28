@@ -124,7 +124,7 @@ impl UsdAccumulator {
             // Unavailable here never carries one) — names the
             // absent card rather than absent/basis-less usage.
             let rateless = usage.is_some_and(|usage| {
-                usage.upstream_micro_usd.is_none()
+                trusted_upstream_micro(usage).is_none()
                     && (usage.prompt_tokens.is_some()
                         || usage.completion_tokens.is_some()
                         || usage.total_tokens.is_some())
@@ -142,6 +142,76 @@ impl UsdAccumulator {
     }
 }
 
+/// Maximum usage-less (blind) responses permitted in a finder lane
+/// when a token ceiling is active (no USD ceiling) before the lane
+/// stops with a disclosure.
+pub const MAX_BLIND_RESPONSES_PER_LANE: usize = 32;
+
+/// Tighter blind-response bound in a finder lane when a USD ceiling
+/// is active so blind gateways cannot bypass dollar caps.
+pub const MAX_BLIND_RESPONSES_WITH_USD_CEILING: usize = 4;
+
+/// Maximum usage-less (blind) responses permitted in the verifier
+/// cluster loop when a token or USD ceiling is active before remaining
+/// clusters publish `BudgetExhausted`.
+pub const MAX_BLIND_RESPONSES_VERIFIER: usize = 4;
+
+/// True when a response carries no usable token or trusted upstream
+/// cost basis for ceiling enforcement.
+pub fn is_blind_usage(usage: Option<&TokenUsage>) -> bool {
+    match usage {
+        None => true,
+        Some(u) => {
+            trusted_upstream_micro(u).is_none()
+                && u.prompt_tokens.is_none()
+                && u.completion_tokens.is_none()
+                && u.total_tokens.is_none()
+        }
+    }
+}
+
+/// Rung-1 upstream cost when trustworthy: BYOK or `$0` upstream cost
+/// on a token-bearing response falls back to the standard rate card
+/// instead of silently defeating the USD ceiling.
+fn trusted_upstream_micro(usage: &TokenUsage) -> Option<u64> {
+    let upstream = usage.upstream_micro_usd?;
+    let zero_untrusted = upstream == 0
+        && (usage.is_byok == Some(true) || super::r#loop::countable_tokens(usage) > 0);
+    if zero_untrusted {
+        None
+    } else {
+        Some(upstream)
+    }
+}
+
+/// Uncached input quantity for pricing: uses explicit `input_uncached`,
+/// else subtracts reported cache legs from `prompt_tokens`, else
+/// infers uncached input from `total_tokens` minus reported output and
+/// cache legs so missing `prompt_tokens` never prices uncached input
+/// at `$0`.
+fn inferred_input_uncached(usage: &TokenUsage) -> u64 {
+    if let Some(uncached) = usage.input_uncached {
+        return uncached;
+    }
+    if let Some(prompt) = usage.prompt_tokens {
+        return prompt
+            .saturating_sub(usage.cache_read.unwrap_or(0))
+            .saturating_sub(usage.cache_write.unwrap_or(0));
+    }
+    if let Some(total) = usage.total_tokens {
+        let output_side = usage
+            .output_visible
+            .unwrap_or_else(|| usage.completion_tokens.unwrap_or(0))
+            .saturating_add(usage.reasoning.unwrap_or(0));
+        let cache_side = usage
+            .cache_read
+            .unwrap_or(0)
+            .saturating_add(usage.cache_write.unwrap_or(0));
+        return total.saturating_sub(output_side.saturating_add(cache_side));
+    }
+    0
+}
+
 /// Judge one response: first applicable rung wins, never sum
 /// two sources for the same response. Returns (judged
 /// micro-USD, source rung, legs-complete flag).
@@ -153,10 +223,9 @@ pub fn judge_response(
         return (0, CostSource::Unavailable, false);
     };
     // Rung 1: upstream-undiscounted reported cost judges
-    // directly; operator rates are not consulted for this
-    // response (validation still required them at load for the
-    // fallback rungs and divergence cross-checks).
-    if let Some(upstream) = usage.upstream_micro_usd {
+    // directly unless it is an untrusted BYOK/$0-with-tokens figure,
+    // which falls back to standard rates below.
+    if let Some(upstream) = trusted_upstream_micro(usage) {
         return (upstream, CostSource::Upstream, usage.legs_complete);
     }
     let Some(rates) = rates else {
@@ -175,10 +244,9 @@ fn judge_from_work(usage: &TokenUsage, rates: &UsdRates) -> (u64, CostSource, bo
         // blind for judging purposes, counted missing.
         return (0, CostSource::Unavailable, false);
     }
+    let input_qty = inferred_input_uncached(usage);
     let billable_input = usage.prompt_tokens.unwrap_or_else(|| {
-        usage
-            .input_uncached
-            .unwrap_or(0)
+        input_qty
             .saturating_add(usage.cache_read.unwrap_or(0))
             .saturating_add(usage.cache_write.unwrap_or(0))
     });
@@ -202,12 +270,9 @@ fn judge_from_work(usage: &TokenUsage, rates: &UsdRates) -> (u64, CostSource, bo
     // Rungs 2–3: known legs exact; unknown legs price at the
     // nearest superset quantity (unknown cache leg: its tokens
     // remain inside the prompt quantity at the input rate;
-    // unknown reasoning split: all completion at output rate —
-    // the adapter already folds completion into output_visible
-    // in that case).
-    let input_qty = usage
-        .input_uncached
-        .unwrap_or_else(|| usage.prompt_tokens.unwrap_or(0));
+    // missing prompt_tokens infers uncached input from total_tokens
+    // minus known legs; unknown reasoning split: all completion at
+    // output rate).
     let output_qty = usage
         .output_visible
         .unwrap_or_else(|| usage.completion_tokens.unwrap_or(0));
@@ -265,13 +330,12 @@ pub fn billed_equivalent_tokens(
     let has_token_basis = usage.prompt_tokens.is_some()
         || usage.completion_tokens.is_some()
         || usage.total_tokens.is_some();
-    if !has_token_basis && usage.upstream_micro_usd.is_none() {
+    if !has_token_basis && trusted_upstream_micro(usage).is_none() {
         return (None, true);
     }
+    let input_qty = inferred_input_uncached(usage);
     let billable_input = usage.prompt_tokens.unwrap_or_else(|| {
-        usage
-            .input_uncached
-            .unwrap_or(0)
+        input_qty
             .saturating_add(usage.cache_read.unwrap_or(0))
             .saturating_add(usage.cache_write.unwrap_or(0))
     });
@@ -283,7 +347,7 @@ pub fn billed_equivalent_tokens(
     // The reported figure needs no leg reconstruction, so the
     // conversion is exact (incomplete = false); only the
     // declared-free fallback below reconstructs at par.
-    if let Some(upstream) = usage.upstream_micro_usd {
+    if let Some(upstream) = trusted_upstream_micro(usage) {
         if input_rate == 0 {
             return (Some(super::r#loop::countable_tokens(usage)), incomplete);
         }
@@ -304,9 +368,6 @@ pub fn billed_equivalent_tokens(
         let equiv = total * input_rate.max(output_rate) as u128 / input_rate as u128;
         return (Some(u64::try_from(equiv).unwrap_or(u64::MAX)), incomplete);
     }
-    let input_qty = usage
-        .input_uncached
-        .unwrap_or_else(|| usage.prompt_tokens.unwrap_or(0));
     let output_qty = usage
         .output_visible
         .unwrap_or_else(|| usage.completion_tokens.unwrap_or(0));

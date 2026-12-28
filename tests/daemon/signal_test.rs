@@ -123,6 +123,7 @@ fn seed_recent_tick(state_dir: &Path) {
 fn spawn_daemon(config: &Path, args: &[&str]) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_caduceus"))
         .env("CADUCEUS_CONFIG", config)
+        .env("CADUCEUS_GITHUB_TOKEN", "ghp_signal_test_token")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

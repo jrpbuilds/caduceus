@@ -11,6 +11,7 @@ use std::path::PathBuf;
 mod format;
 mod redact;
 pub use self::format::{store_version_guidance, VoiceError};
+pub(crate) use self::redact::redact_pem_bodies_with_marker;
 pub use self::redact::{redact_registered_values, register_secret_value, scrub};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

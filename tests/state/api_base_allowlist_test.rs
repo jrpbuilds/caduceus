@@ -128,3 +128,12 @@ fn rejects_api_base_userinfo() {
         "error message leaks userinfo: {err}"
     );
 }
+
+#[test]
+fn rejects_non_http_scheme_even_on_loopback() {
+    let err = validate_api_base("ftp://localhost/").unwrap_err();
+    assert!(
+        err.contains("scheme must be https"),
+        "ftp://localhost/ must be rejected, got: {err}"
+    );
+}

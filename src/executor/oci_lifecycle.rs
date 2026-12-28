@@ -539,7 +539,9 @@ async fn capture_engine_logs(
             return None;
         }
     };
-    let mut child = match Command::new(&adapter.binary)
+    let mut logs_cmd = Command::new(&adapter.binary);
+    crate::executor::oci_engine::apply_scrubbed_engine_env(&mut logs_cmd);
+    let mut child = match logs_cmd
         .args(["logs", container_id])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -769,6 +771,7 @@ async fn bounded_command(
 /// the engine container.
 async fn command_output(argv: &[String], step: &'static str) -> CaduceusResult<String> {
     let mut command = Command::new(&argv[0]);
+    crate::executor::oci_engine::apply_scrubbed_engine_env(&mut command);
     command.args(&argv[1..]).kill_on_drop(true);
     match command.output().await {
         Ok(output) if output.status.success() => {
@@ -791,6 +794,7 @@ async fn bounded_command_with_status(
         ));
     }
     let mut command = Command::new(&argv[0]);
+    crate::executor::oci_engine::apply_scrubbed_engine_env(&mut command);
     command.args(&argv[1..]).kill_on_drop(true);
     let result = tokio::time::timeout(limit, command.output()).await;
     let output = match result {

@@ -9,7 +9,7 @@ pub(super) fn run_migrate_state_to_sqlite(dry_run: bool) -> CaduceusResult<()> {
     let cfg_path = resolve_config_path_for_write();
     let config = match cfg_path.as_ref() {
         Some(path) => Config::load_from_captured(path, &RawEnv::from_process_env())?,
-        None => Config::load()?,
+        None => Config::load_for_cli()?,
     };
     let state_dir = config.state_dir.clone();
     let report = caduceus::migrate_to_sqlite::migrate_to_sqlite(

@@ -66,12 +66,15 @@ fn max_reviews_per_tick_zero_is_unbounded_not_rejected() {
 
 #[test]
 fn max_reviews_per_tick_saturates_instead_of_overflowing() {
-    let cfg = load(&format!(
+    let err = load(&format!(
         "{}worker_parallelism: 4294967295\n",
         sandbox_base()
     ))
-    .expect("saturating_mul must not panic");
-    assert_eq!(cfg.max_reviews_per_tick, u32::MAX);
+    .expect_err("worker_parallelism above ceiling must fail cleanly without panicking");
+    assert!(
+        err.to_string().contains("worker_parallelism must be <="),
+        "got: {err}"
+    );
 }
 
 // --- OCI-required validation matrix ---

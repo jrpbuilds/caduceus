@@ -758,3 +758,60 @@ fn doctor_canary_clears_pass_env_and_forces_network_none() {
         "doctor canary must force sandbox.network to none"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn readiness_engine_probe_does_not_inherit_daemon_secrets() {
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    let (dir, config, mut options) = ready_fixture(false, false);
+    let env_dump = dir.path().join("probe-env.txt");
+    let script = format!(
+        "#!/bin/sh\nenv >> \"{}\"\necho '{{\"ServerVersion\":\"27.0.0\"}}'\n",
+        env_dump.display()
+    );
+    let stub = write_executable_script(dir.path(), "stub-engine", &script);
+    options.engine_binary = Some(stub);
+
+    let vars: [(&'static str, &str); 5] = [
+        ("CADUCEUS_GITHUB_TOKEN", "ghp_readiness_secret_a"),
+        ("GITHUB_TOKEN", "ghp_readiness_secret_b"),
+        ("CADUCEUS_LLM_API_KEY", "sk-readiness-secret-c"),
+        ("CADUCEUS_GITHUB_APP_PRIVATE_KEY", "pem-readiness-secret-d"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000-readiness-preserve"),
+    ];
+    let saved = vars
+        .iter()
+        .map(|(k, _)| (*k, std::env::var_os(k)))
+        .collect::<Vec<_>>();
+    let _guard = EnvRestore(saved);
+    for (k, v) in vars {
+        std::env::set_var(k, v);
+    }
+
+    let _report = run_live_with_options(&config, &options).await;
+    drop(_guard);
+
+    let captured = std::fs::read_to_string(&env_dump).expect("stub engine dumped env");
+    for (name, secret) in &vars[..4] {
+        assert!(
+            !captured.contains(secret) && !captured.contains(&format!("{name}=")),
+            "readiness engine probe must not inherit {name}: {captured}"
+        );
+    }
+    assert!(
+        captured.contains("XDG_RUNTIME_DIR=/run/user/1000-readiness-preserve"),
+        "readiness engine probe must preserve rootless session vars: {captured}"
+    );
+}

@@ -13,23 +13,28 @@ use caduceus::readiness::{self, DiagnosticCanary, DiagnosticStatus, ReadinessVer
 use super::ThinkingArg;
 
 /// `doctor --config-check`: validate the flat 3.0 YAML config schema
-/// and emit LLM configuration advisories without requiring live GitHub
+/// using the same `Config::from_raw` validation as daemon load, and
+/// emit LLM configuration advisories without requiring live GitHub
 /// tokens, state dirs, readiness checks, or canary runs.
-/// Resolution/read/parse/schema errors propagate as `CaduceusError`
+/// Resolution/read/parse/validation errors propagate as `CaduceusError`
 /// (exit 1 via `main`).
 pub(super) fn run_config_check(
     json: bool,
     config: Option<std::path::PathBuf>,
 ) -> CaduceusResult<()> {
+    let env = caduceus::config::RawEnv::from_process_env();
     let (path, raw) = match config {
         Some(p) => {
-            let raw = caduceus::config::load::load_raw_from(&p)?;
-            (p, raw)
+            let expanded = caduceus::config::expand_leading_tilde(p);
+            let raw = caduceus::config::load::load_raw_from(&expanded)?;
+            (expanded, raw)
         }
-        None => {
-            caduceus::config::load::load_raw_from_env(&caduceus::config::RawEnv::from_process_env())?
-        }
+        None => caduceus::config::load::load_raw_from_env(&env)?,
     };
+    let mut cfg = Config::from_raw(raw, &caduceus::config::LoadContext { env: env.clone() })?;
+    if let Some(ref value) = env.caduceus_dry_run {
+        cfg.apply_dry_run_env(value)?;
+    }
 
     let mut warnings: Vec<String> = Vec::new();
     let model_configured = std::env::var("CADUCEUS_LLM_MODEL")
@@ -41,13 +46,10 @@ pub(super) fn run_config_check(
                 .to_string(),
         );
     }
-    // Engine-specific advisory: with `review.engine: in_process`
-    // (the default when `engine` is omitted inside `review:`),
-    // `CADUCEUS_LLM_MODEL` is required at engine entry.
-    let engine_in_process = match raw.review.as_ref() {
-        Some(review) => !matches!(review.engine.as_deref().map(str::trim), Some("oci")),
-        None => false,
-    };
+    let engine_in_process = matches!(
+        cfg.review.as_ref().map(|review| review.engine),
+        Some(ReviewEngine::InProcess)
+    );
     if engine_in_process && !model_configured {
         warnings.push(
             "review.engine is in_process but CADUCEUS_LLM_MODEL is not set: in-process reviews will fail terminally until it is configured"
@@ -286,6 +288,12 @@ async fn run_canary(
                     .to_string(),
         };
     };
+    if let Err(reason) = caduceus::config::validate_digest_image("canary_image", &image) {
+        return DiagnosticCanary {
+            status: DiagnosticStatus::Failure,
+            detail: format!("invalid canary image: {reason}"),
+        };
+    }
     if report.verdict != ReadinessVerdict::Ready {
         return DiagnosticCanary {
             status: DiagnosticStatus::Skip,

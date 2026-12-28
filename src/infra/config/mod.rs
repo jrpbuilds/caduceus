@@ -89,7 +89,16 @@ impl GitHubAppConfig {
             .private_key_path
             .as_ref()
             .filter(|p| !p.as_os_str().is_empty())
-            .cloned();
+            .cloned()
+            .map(expand_leading_tilde);
+        if let Some(ref path) = private_key_path {
+            if !path.is_absolute() {
+                errors.push(format!(
+                    "github_app.private_key_path must be an absolute path: {}",
+                    path.display()
+                ));
+            }
+        }
         let private_key_env = raw
             .private_key_env
             .as_deref()
@@ -283,6 +292,7 @@ pub const DEFAULT_RETRY_BACKOFF_SECONDS: u64 = 300;
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_WORKER_PARALLELISM: u32 = 1;
+pub const MAX_WORKER_PARALLELISM: u32 = 64;
 /// Default per-repository concurrency cap. `1` preserves the
 /// one-worker-per-repo bound; raise it (together with
 /// `worker_parallelism`) to overlap distinct same-repo targets.
@@ -292,6 +302,7 @@ pub const DEFAULT_WORKER_PARALLELISM: u32 = 1;
 /// host-wide (per-target leases still prevent the identical
 /// revision running twice).
 pub const DEFAULT_PER_REPO_PARALLELISM: u32 = 1;
+pub const MAX_PER_REPO_PARALLELISM: u32 = 64;
 /// Multiplier applied to `worker_parallelism` to derive the default
 /// `max_reviews_per_tick` admission budget.
 pub const DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER: u32 = 4;
@@ -305,6 +316,11 @@ pub const DEFAULT_CIRCUIT_BACKOFF_SECONDS: &[u64] = &[30, 120, 600];
 pub const DEFAULT_CIRCUIT_OPEN_INTERVAL_SECONDS: u64 = 1800;
 pub const DEFAULT_CIRCUIT_MAX_DEGRADED_SECONDS: u64 = 86400;
 pub const DEFAULT_DISCOVERY_MAX_PAGES: u32 = 20;
+pub const MAX_DISCOVERY_MAX_PAGES: u32 = 1_000;
+pub const MAX_EXPERT_ROUNDS: u64 = 500;
+pub const MAX_EXPERT_CALLS: u64 = 2_000;
+pub const MAX_EXPERT_TOKENS: u64 = 100_000_000;
+pub const MAX_EXPERT_TOOL_BYTES: u64 = 64 * 1024 * 1024;
 /// Default trusted-comment re-review trigger.
 pub const DEFAULT_RERUN_COMMAND: &str = "/caduceus review";
 /// Default: cancel a review whose PR merged (pre-dispatch, in-flight,
@@ -433,6 +449,7 @@ pub struct RawSandboxConfig {
     pub pull_policy: Option<OciPullPolicy>,
     pub resources: Option<RawSandboxResources>,
     pub network: Option<SandboxNetwork>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub pass_env: Option<Vec<String>>,
     pub model: Option<String>,
     pub base_url: Option<String>,
@@ -808,12 +825,18 @@ impl ForkPolicy {
 pub struct RawReviewConfig {
     pub instruction: Option<String>,
     pub draft_pull_requests: Option<bool>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub rerun_command: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub fork_policy: Option<RawForkPolicy>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub publication_mode: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub engine: Option<String>,
     pub min_display_confidence: Option<u64>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub require_ci_pass: Option<bool>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub cancel_if_merged: Option<bool>,
     pub show_spend: Option<bool>,
     pub tool_batching: Option<bool>,
@@ -821,11 +844,17 @@ pub struct RawReviewConfig {
     pub saturation_clean_exit_guard: Option<bool>,
     pub checks_enabled: Option<bool>,
     pub merge_poll_interval_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub token_ceiling: Option<u64>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub budget_preset: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub limits: Option<RawExpertLimits>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub usd_ceiling: Option<f64>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub usd_pricing_lookup: Option<bool>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub usd_rates: Option<std::collections::BTreeMap<String, RawUsdRates>>,
 }
 
@@ -871,6 +900,7 @@ pub struct RawExpertLimits {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawForkPolicy {
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub allow_fork_prs: Option<Vec<String>>,
 }
 
@@ -1160,6 +1190,23 @@ impl LlmConfig {
     }
 }
 
+/// Reject explicit YAML `null` on operator-critical optional keys so
+/// `watched_repos: null` cannot silently switch to discover-all or
+/// clear an allowlist; omitting the key still takes `#[serde(default)]`.
+fn de_reject_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::de::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)?
+        .ok_or_else(|| {
+            serde::de::Error::custom(
+                "explicit null is not allowed for this key; omit the key to use the default",
+            )
+        })
+        .map(Some)
+}
+
 /// Presence-tracking deserializer for removed-key carriers:
 /// absent stays `None` (via `#[serde(default)]` at the field), while
 /// an explicitly present key maps to `Some(...)` even when its value
@@ -1270,12 +1317,17 @@ pub fn worktree_gc_days_supported(days: u64) -> bool {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawConfig {
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub poll_interval_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub state_dir: Option<PathBuf>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub state_backend: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub log_path: Option<PathBuf>,
     pub log_max_bytes: Option<u64>,
     pub log_keep_files: Option<u32>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub watched_repos: Option<Vec<String>>,
     pub run_timeout_seconds: Option<u64>,
     pub http_timeout_seconds: Option<u64>,
@@ -1290,9 +1342,12 @@ pub struct RawConfig {
     pub stale_run_hours: Option<u64>,
     pub worktree_gc_older_than_days: Option<u64>,
     pub worktree_gc_disabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub max_attempts_per_review: Option<u32>,
     pub retry_backoff_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub feedback_author_allowlist: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub comment_forbidden_strings: Option<Vec<String>>,
     /// Deleted YAML token rung: retained only so a
     /// config still carrying the key fails load with the
@@ -1305,11 +1360,16 @@ pub struct RawConfig {
     /// present and fails validation instead of disabling App auth.
     #[serde(default, deserialize_with = "de_presence_github_app")]
     pub github_app: Option<RawGitHubAppConfig>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub api_base: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub dry_run: Option<bool>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub worker_parallelism: Option<u32>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub per_repo_parallelism: Option<u32>,
     pub max_reviews_per_tick: Option<u32>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub discovery_max_pages: Option<u32>,
     pub scheduler_lease_ttl_seconds: Option<u64>,
     pub worker_lease_ttl_seconds: Option<u64>,
@@ -1320,10 +1380,12 @@ pub struct RawConfig {
     pub circuit_backoff_seconds: Option<Vec<u64>>,
     pub circuit_open_interval_seconds: Option<u64>,
     pub circuit_max_degraded_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub repo_storage_root: Option<PathBuf>,
 
     /// Optional in the raw layer — absent means `Config.sandbox` is
     /// `None` (valid only for the in-process review engine).
+    #[serde(default, deserialize_with = "de_reject_null")]
     pub sandbox: Option<RawSandboxConfig>,
     /// Optional in the raw layer — absent means `Config.review`
     /// is `None` (review disabled); a bare `review:` counts as
@@ -1398,15 +1460,6 @@ pub struct SetupReport {
     pub mode: u32,
 }
 
-/// Drop guard that removes a temporary file on panic or early return.
-struct TmpGuard(PathBuf);
-
-impl Drop for TmpGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// Generate minimal non-secret configuration atomically.
 ///
 /// Writes a standalone `config.yaml` under `config_dir`. Refuses when
@@ -1414,9 +1467,8 @@ impl Drop for TmpGuard {
 /// authoritative path. An existing file is left untouched. Creates
 /// `config_dir` (including parents) when it does not exist yet.
 ///
-/// Uses a mode-`0600` temporary file in the same directory, atomic
-/// [`std::fs::rename`], and a [`TmpGuard`] that cleans the temp file on
-/// every error path.
+/// Uses [`crate::infra::install::atomic_write_0600`] (randomized temp
+/// name with `create_new`, mode `0600`, `sync_all`, atomic rename).
 pub fn setup_config(config_dir: &Path, dry_run: bool) -> CaduceusResult<SetupReport> {
     if std::env::var_os("CADUCEUS_CONFIG").is_some() {
         return Err(CaduceusError::Config(
@@ -1445,6 +1497,7 @@ pub fn setup_config(config_dir: &Path, dry_run: bool) -> CaduceusResult<SetupRep
 
     // An existing configuration is authoritative: never overwrite it.
     if config_path.is_file() {
+        use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&config_path)
             .ok()
             .map(|m| m.permissions().mode() & 0o777)
@@ -1486,30 +1539,8 @@ review:
     std::fs::create_dir_all(config_dir)
         .map_err(|e| CaduceusError::Config(format!("failed to create config directory: {e}")))?;
 
-    // Write temp file in the same directory.
-    let tmp_path = config_path.with_file_name("config.yaml.tmp");
-    let mut _guard = TmpGuard(tmp_path.clone());
-
-    // Remove any leftover tmp from a previous interrupted run.
-    let _ = std::fs::remove_file(&tmp_path);
-
-    // Write atomically.
-    use std::io::Write;
-    let mut f = std::fs::File::create(&tmp_path)
-        .map_err(|e| CaduceusError::Config(format!("failed to create temp config: {e}")))?;
-    f.write_all(yaml_body.as_bytes())
-        .map_err(|e| CaduceusError::Config(format!("failed to write temp config: {e}")))?;
-    use std::os::unix::fs::PermissionsExt;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| CaduceusError::Config(format!("failed to set temp config mode: {e}")))?;
-    drop(f);
-
-    // Rename.
-    std::fs::rename(&tmp_path, &config_path)
-        .map_err(|e| CaduceusError::Config(format!("failed to rename config: {e}")))?;
-
-    // Release the guard since rename succeeded.
-    let _ = std::mem::take(&mut _guard.0);
+    crate::infra::install::atomic_write_0600(&config_path, yaml_body.as_bytes())
+        .map_err(|e| CaduceusError::Config(format!("failed to write config atomically: {e}")))?;
 
     Ok(SetupReport {
         path: config_path,
@@ -1574,6 +1605,12 @@ impl Config {
             Some(p) => expand_leading_tilde(p),
             None => state_dir.join("processor.log"),
         };
+        if log_path.as_os_str().is_empty() || !log_path.is_absolute() {
+            errors.push(format!(
+                "log_path must be an absolute path: {}",
+                log_path.display()
+            ));
+        }
         let log_max_bytes = raw.log_max_bytes.unwrap_or(DEFAULT_LOG_MAX_BYTES);
         let log_keep_files = raw.log_keep_files.unwrap_or(DEFAULT_LOG_KEEP_FILES);
         if log_keep_files > MAX_LOG_KEEP_FILES {
@@ -1686,8 +1723,10 @@ impl Config {
         let discovery_max_pages = raw
             .discovery_max_pages
             .unwrap_or(DEFAULT_DISCOVERY_MAX_PAGES);
-        if discovery_max_pages == 0 {
-            errors.push("discovery_max_pages must be > 0".to_string());
+        if discovery_max_pages == 0 || discovery_max_pages > MAX_DISCOVERY_MAX_PAGES {
+            errors.push(format!(
+                "discovery_max_pages must be > 0 and <= {MAX_DISCOVERY_MAX_PAGES}, got {discovery_max_pages}"
+            ));
         }
 
         // Sandbox section. Documented invariant (3.0 review is
@@ -1715,7 +1754,7 @@ impl Config {
                 }
                 None
             }
-            Some(raw_sb) => Some(resolve_sandbox(raw_sb, &mut errors)),
+            Some(raw_sb) => Some(resolve_sandbox(raw_sb, &ctx.env, &mut errors)),
         };
 
         // The App private-key env var must never be worker-visible
@@ -1861,12 +1900,27 @@ impl Config {
                         ExpertLimits::default()
                     } else {
                         ExpertLimits {
-                            rounds: expert_limit_usize(raw_limits.rounds, "rounds", &mut errors),
-                            calls: expert_limit_usize(raw_limits.calls, "calls", &mut errors),
-                            tokens: expert_limit_positive(raw_limits.tokens, &mut errors),
+                            rounds: expert_limit_usize(
+                                raw_limits.rounds,
+                                "rounds",
+                                MAX_EXPERT_ROUNDS,
+                                &mut errors,
+                            ),
+                            calls: expert_limit_usize(
+                                raw_limits.calls,
+                                "calls",
+                                MAX_EXPERT_CALLS,
+                                &mut errors,
+                            ),
+                            tokens: expert_limit_positive(
+                                raw_limits.tokens,
+                                MAX_EXPERT_TOKENS,
+                                &mut errors,
+                            ),
                             tool_bytes: expert_limit_usize(
                                 raw_limits.tool_bytes,
                                 "tool_bytes",
+                                MAX_EXPERT_TOOL_BYTES,
                                 &mut errors,
                             ),
                         }
@@ -2044,6 +2098,10 @@ impl Config {
         let worker_parallelism = raw.worker_parallelism.unwrap_or(DEFAULT_WORKER_PARALLELISM);
         if worker_parallelism == 0 {
             errors.push("worker_parallelism must be > 0".to_string());
+        } else if worker_parallelism > MAX_WORKER_PARALLELISM {
+            errors.push(format!(
+                "worker_parallelism must be <= {MAX_WORKER_PARALLELISM}, got {worker_parallelism}"
+            ));
         }
         // Per-repo concurrency cap. Default 1 = today's
         // one-worker-per-repo behaviour. Unlike the tick-budget
@@ -2055,6 +2113,10 @@ impl Config {
             .unwrap_or(DEFAULT_PER_REPO_PARALLELISM);
         if per_repo_parallelism == 0 {
             errors.push("per_repo_parallelism must be > 0".to_string());
+        } else if per_repo_parallelism > MAX_PER_REPO_PARALLELISM {
+            errors.push(format!(
+                "per_repo_parallelism must be <= {MAX_PER_REPO_PARALLELISM}, got {per_repo_parallelism}"
+            ));
         }
         let max_reviews_per_tick = raw
             .max_reviews_per_tick
@@ -2536,36 +2598,25 @@ impl Config {
     }
 
     /// Load configuration from the OS environment via the canonical
-    /// resolution chain. Accepts a pre-captured [`RawEnv`] so tests can
-    /// drive the loader deterministically without mutating process state.
-    pub fn load_with_context(env: &RawEnv) -> CaduceusResult<Self> {
-        // 1. Resolve $CADUCEUS_CONFIG
-        let env_path: Option<PathBuf> = env.caduceus_config.as_deref().map(PathBuf::from);
-
-        // 2. Build standalone path ~/.config/caduceus/config.yaml via shellexpand
-        let standalone_path: Option<PathBuf> = {
-            let expanded = shellexpand::full("~/.config/caduceus/config.yaml")
-                .map_err(|e| CaduceusError::Config(format!("cannot expand config path: {e}")))?;
-            let p = PathBuf::from(expanded.as_ref());
-            Some(p)
-        };
-
-        // 3. Resolve sources with the existing infrastructure
-        let sources = resolve_sources(env_path.as_deref(), standalone_path.as_deref())?;
+    /// resolution chain without running GitHub token resolution.
+    pub fn load_with_context_no_token(env: &RawEnv) -> CaduceusResult<Self> {
+        let sources = sources_from_env(env)?;
         let raw = load_raw_from_candidates(&sources)?;
-
-        // 4. Build Config from Raw with the LoadContext
         let mut config = Config::from_raw(raw, &LoadContext { env: env.clone() })?;
-
-        // 5. Resolve the GitHub token using the environment chain when
-        //    the YAML did not supply one.
-        resolve_if_missing(&mut config, &crate::infra::config::token::OsEnv)?;
-
-        // 6. Apply CADUCEUS_DRY_RUN
         if let Some(ref value) = env.caduceus_dry_run {
             apply_dry_run_env(&mut config, value)?;
         }
+        Ok(config)
+    }
 
+    /// Load configuration from the OS environment via the canonical
+    /// resolution chain. Accepts a pre-captured [`RawEnv`] so tests can
+    /// drive the loader deterministically without mutating process state.
+    pub fn load_with_context(env: &RawEnv) -> CaduceusResult<Self> {
+        let mut config = Self::load_with_context_no_token(env)?;
+        // Resolve the GitHub token using the environment chain when
+        // neither a token nor a `github_app` block is configured.
+        resolve_if_missing(&mut config, &crate::infra::config::token::OsEnv)?;
         Ok(config)
     }
 
@@ -2633,21 +2684,14 @@ impl Config {
         Ok(config)
     }
 
-    /// CLI load seam: capture the process environment
-    /// once, then resolve the explicit `$CADUCEUS_CONFIG` file
-    /// when set (with the captured env, so env-only LLM config
-    /// survives instead of silently blanking) or fall through
-    /// to the canonical [`Config::load`] chain otherwise. All
-    /// CLI config load sites go through here so the wiring is
-    /// grep-visible in one place.
+    /// CLI load seam: capture the process environment once and resolve
+    /// the config chain (`$CADUCEUS_CONFIG` authoritative, else
+    /// `~/.config/caduceus/config.yaml`) without requiring a GitHub token.
+    /// Commands that talk to GitHub resolve auth via `resolve_auth_plan`
+    /// at client construction.
     pub fn load_for_cli() -> CaduceusResult<Self> {
-        match std::env::var_os("CADUCEUS_CONFIG") {
-            Some(path) => {
-                let env = RawEnv::from_process_env();
-                Self::load_from_captured(Path::new(&path), &env)
-            }
-            None => Self::load(),
-        }
+        let env = RawEnv::from_process_env();
+        Self::load_with_context_no_token(&env)
     }
 
     /// Test-only entry point. Loads a standalone config from *path*
@@ -3115,12 +3159,23 @@ fn resolve_usd_rates(
     resolved
 }
 
-/// Resolve one expert `usize` limit: absent stays absent, zero
-/// is a load error (same posture as `token_ceiling`).
-fn expert_limit_usize(value: Option<u64>, field: &str, errors: &mut Vec<String>) -> Option<usize> {
+/// Resolve one expert `usize` limit: absent stays absent, zero or
+/// above `max` is a load error.
+fn expert_limit_usize(
+    value: Option<u64>,
+    field: &str,
+    max: u64,
+    errors: &mut Vec<String>,
+) -> Option<usize> {
     let value = value?;
     if value == 0 {
         errors.push(format!("review.limits.{field} must be > 0"));
+        return None;
+    }
+    if value > max {
+        errors.push(format!(
+            "review.limits.{field} must be <= {max}, got {value}"
+        ));
         return None;
     }
     match usize::try_from(value) {
@@ -3133,11 +3188,17 @@ fn expert_limit_usize(value: Option<u64>, field: &str, errors: &mut Vec<String>)
 }
 
 /// Resolve the expert token limit (already `u64`): absent stays
-/// absent, zero is a load error.
-fn expert_limit_positive(value: Option<u64>, errors: &mut Vec<String>) -> Option<u64> {
+/// absent, zero or above `max` is a load error.
+fn expert_limit_positive(value: Option<u64>, max: u64, errors: &mut Vec<String>) -> Option<u64> {
     let value = value?;
     if value == 0 {
         errors.push("review.limits.tokens must be > 0".to_string());
+        return None;
+    }
+    if value > max {
+        errors.push(format!(
+            "review.limits.tokens must be <= {max}, got {value}"
+        ));
         return None;
     }
     Some(value)
@@ -3149,7 +3210,7 @@ fn expert_limit_positive(value: Option<u64>, errors: &mut Vec<String>) -> Option
 /// `Option`, consistent with the rest of the config). Each rejection
 /// pushes an error naming its field into the shared `errors` vec; the
 /// caller aggregates them into `CaduceusError::Config`.
-fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxConfig {
+fn resolve_sandbox(raw: RawSandboxConfig, env: &RawEnv, errors: &mut Vec<String>) -> SandboxConfig {
     let image = validate_digest_image_ref("sandbox.image", raw.image, errors);
 
     // engine — serde rejects unknown variants at YAML-parse time;
@@ -3235,10 +3296,17 @@ fn resolve_sandbox(raw: RawSandboxConfig, errors: &mut Vec<String>) -> SandboxCo
         .iter()
         .any(|name| name == crate::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV)
     {
-        let worker_key = std::env::var(crate::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV)
-            .unwrap_or_default();
-        let host_key = std::env::var("CADUCEUS_LLM_API_KEY").unwrap_or_default();
-        if worker_key.is_empty() && host_key.is_empty() {
+        let worker_key = env
+            .caduceus_worker_llm_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let host_key = env
+            .caduceus_llm_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if worker_key.is_none() && host_key.is_none() {
             errors.push(
                 "sandbox.pass_env CADUCEUS_WORKER_LLM_API_KEY requires \
                  CADUCEUS_WORKER_LLM_API_KEY or CADUCEUS_LLM_API_KEY to be \
@@ -3356,8 +3424,8 @@ fn resolve_if_missing_with_runner(
     env: &dyn TokenEnv,
     runner: &dyn GhRunner,
 ) -> CaduceusResult<()> {
-    if cfg.github_token.is_some() {
-        // Already resolved; do not consult the chain.
+    if cfg.github_token.is_some() || cfg.github_app.is_some() {
+        // Already resolved or App-auth configured; do not consult the static PAT chain.
         return Ok(());
     }
     let resolved = resolve_token_chain(cfg, env, runner)?;

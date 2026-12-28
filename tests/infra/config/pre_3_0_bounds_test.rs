@@ -149,3 +149,121 @@ fn sandbox_resource_ceilings_are_rejected() {
         assert!(msg.contains(needle), "{snippet} => got: {msg}");
     }
 }
+
+#[test]
+fn explicit_null_on_operator_critical_keys_is_rejected() {
+    for key in [
+        "watched_repos: null\n",
+        "watched_repos:\n",
+        "feedback_author_allowlist: null\n",
+        "comment_forbidden_strings: null\n",
+        "state_dir: null\n",
+        "api_base: null\n",
+        &format!("sandbox:\n  image: \"{VALID_IMAGE}\"\n  pass_env: null\n"),
+    ] {
+        let yaml = format!("state_dir: \"__TMP__/state\"\nreview:\n  engine: in_process\n{key}");
+        // Replace duplicate state_dir when testing state_dir: null directly.
+        let yaml = if key.starts_with("state_dir:") {
+            format!("review:\n  engine: in_process\n{key}")
+        } else {
+            yaml
+        };
+        let err = load(&yaml).expect_err(&format!("explicit null `{key}` must fail load"));
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("null"),
+            "error for `{key}` should mention null; got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn relative_state_log_storage_and_key_paths_are_rejected() {
+    for (snippet, needle) in [
+        ("state_dir: relative/state\n", "state_dir"),
+        ("log_path: relative.log\n", "log_path"),
+        ("repo_storage_root: relative/repos\n", "repo_storage_root"),
+        (
+            "github_app:\n  app_id: 1\n  private_key_path: relative/key.pem\n",
+            "private_key_path",
+        ),
+    ] {
+        let base = if snippet.starts_with("state_dir:") {
+            format!("sandbox:\n  image: \"{VALID_IMAGE}\"\n")
+        } else {
+            sandbox_base()
+        };
+        let err = load(&format!("{base}{snippet}"))
+            .expect_err(&format!("relative path `{snippet}` must fail"));
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(needle) && msg.contains("absolute"),
+            "{snippet} => got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn discovery_parallelism_and_expert_limit_ceilings_are_enforced() {
+    for (snippet, needle) in [
+        ("discovery_max_pages: 1001\n", "discovery_max_pages"),
+        ("worker_parallelism: 65\n", "worker_parallelism"),
+        ("per_repo_parallelism: 65\n", "per_repo_parallelism"),
+        (
+            "review:\n  engine: in_process\n  budget_preset: expert\n  limits:\n    rounds: 501\n",
+            "review.limits.rounds",
+        ),
+        (
+            "review:\n  engine: in_process\n  budget_preset: expert\n  limits:\n    calls: 2001\n",
+            "review.limits.calls",
+        ),
+        (
+            "review:\n  engine: in_process\n  budget_preset: expert\n  limits:\n    tokens: 100000001\n",
+            "review.limits.tokens",
+        ),
+        (
+            "review:\n  engine: in_process\n  budget_preset: expert\n  limits:\n    tool_bytes: 67108865\n",
+            "review.limits.tool_bytes",
+        ),
+    ] {
+        let err = load(&format!("{}{snippet}", sandbox_base())).expect_err(needle);
+        let msg = format!("{err}");
+        assert!(msg.contains(needle), "{snippet} => got: {msg}");
+    }
+}
+
+#[test]
+fn feedback_author_allowlist_requires_valid_github_logins() {
+    for bad in [
+        "\"-leading\"",
+        "\"trailing-\"",
+        "\"double--hyphen\"",
+        "\"has space\"",
+        "\"bad@char\"",
+        "\"1234567890123456789012345678901234567890\"",
+    ] {
+        let err = load(&format!(
+            "{}feedback_author_allowlist: [{bad}]\n",
+            sandbox_base()
+        ))
+        .expect_err(&format!("invalid GitHub login {bad} must fail"));
+        assert!(err.to_string().contains("feedback_author_allowlist"));
+    }
+    load(&format!(
+        "{}feedback_author_allowlist: [\"octocat\", \"my-org-1\", \"dependabot[bot]\"]\n",
+        sandbox_base()
+    ))
+    .expect("valid GitHub logins must load");
+}
+
+#[test]
+fn canary_digest_validator_rejects_mutable_tags() {
+    assert!(caduceus::infra::config::validate_digest_image("canary_image", VALID_IMAGE).is_ok());
+    assert!(
+        caduceus::infra::config::validate_digest_image("canary_image", "alpine:latest").is_err()
+    );
+    assert!(
+        caduceus::infra::config::validate_digest_image("canary_image", "alpine@sha256:short")
+            .is_err()
+    );
+}

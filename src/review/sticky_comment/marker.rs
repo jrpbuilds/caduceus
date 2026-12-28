@@ -97,13 +97,17 @@ pub(super) struct MarkerUserWire {
 /// auth only the bot's own comments are adoptable; under
 /// static/PAT auth only the authenticated user's own comments
 /// are adoptable (preventing third-party commenters from forging
-/// a marker to DoS publication). `AnyAuthor` applies only when
-/// unauthenticated or when `/user` is unavailable for the token.
+/// a marker to hijack or DoS publication). When a static token's
+/// `/user` lookup fails with 403/404, adoption fails closed
+/// (`DenyAll`) instead of falling back to `AnyAuthor`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdoptionIdentity {
-    /// Unauthenticated publisher (or `/user`-unavailable
-    /// fallback): adopt by marker only.
+    /// Unauthenticated test client: adopt by marker only.
     AnyAuthor,
+    /// Authenticated identity could not be resolved (e.g. PAT
+    /// `GET /user` returned 403/404): refuse to adopt any comment
+    /// so forged markers can never be adopted.
+    DenyAll,
     /// App publisher: adopt only this bot login's comments.
     BotOnly(String),
     /// Static/PAT publisher: adopt only this authenticated
@@ -114,10 +118,11 @@ pub enum AdoptionIdentity {
 impl AdoptionIdentity {
     /// Whether a comment authored by `login` may be adopted.
     /// Unprovable authorship (`None` or empty) fails closed
-    /// under `BotOnly` and `UserOnly`.
+    /// under `BotOnly` and `UserOnly`; `DenyAll` rejects every author.
     pub fn allows_author(&self, login: Option<&str>) -> bool {
         match self {
             AdoptionIdentity::AnyAuthor => true,
+            AdoptionIdentity::DenyAll => false,
             AdoptionIdentity::BotOnly(expected) | AdoptionIdentity::UserOnly(expected) => {
                 !expected.is_empty()
                     && login.is_some_and(|author| author.eq_ignore_ascii_case(expected))
@@ -152,7 +157,7 @@ async fn resolve_static_user_login(client: &Client) -> CaduceusResult<Option<Str
         }) => {
             tracing::warn!(
                 status,
-                "authenticated user lookup unavailable; falling back to unfiltered adoption"
+                "authenticated user lookup unavailable; refusing sticky adoption (fail-closed)"
             );
             return Ok(None);
         }
@@ -192,7 +197,7 @@ pub async fn resolve_adoption_identity(client: &Client) -> CaduceusResult<Adopti
     }
     match resolve_static_user_login(client).await? {
         Some(login) => Ok(AdoptionIdentity::UserOnly(login)),
-        None => Ok(AdoptionIdentity::AnyAuthor),
+        None => Ok(AdoptionIdentity::DenyAll),
     }
 }
 

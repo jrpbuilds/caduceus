@@ -215,7 +215,12 @@ hold):
 - **Ceiling and exhaustion behaviour:** `token_ceiling` is enforced at stage launch points. If
   cumulative spend reaches it, verifier and synth stages are skipped and the review publishes
   partial coverage rather than hard-failing. A lane that hits any loop wall runs one forced-final
-  pass over gathered evidence.
+  pass over gathered evidence; that single forced-final pass is intentionally outside the loop
+  token/USD ceiling (so cumulative spend may overshoot by at most one forced-final call per
+  exhausted lane, still bounded by the wall-clock deadline and per-request `max_tokens`).
+  Production stage requests set output-token caps (`16,384` for finder/verifier, `4,096` for
+  synthesis). Responses that omit usage are bounded per lane and verifier stage under active
+  ceilings with a disclosure so blind gateways cannot bypass token or USD ceilings.
 - **Tool batching (`review.tool_batching`, default `false`):** when `true`, multi-tool finder
   replies route through the batched execution path (ordering, dedupe, and freeze accounting) in
   both `in_process` and `oci` (`caduceus worker-run`) modes; the current shipped batch width is 1

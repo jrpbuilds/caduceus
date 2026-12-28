@@ -77,12 +77,11 @@ pub fn run() -> CaduceusResult<()> {
             runtime.block_on(caduceus::review::engine::worker_run::run_worker_run())
         }
         Some(Command::Run { loop_mode }) => {
-            // Resolve the config through the same env-aware
-            // chain the other subcommands use. Cron never sets
-            // `CADUCEUS_CONFIG`, so a missing env var still
-            // falls through to `Config::load()` and surfaces
-            // a configuration error.
-            let cfg = Config::load_for_cli()?;
+            // Daemon execution resolves GitHub auth via the canonical
+            // `Config::load()` chain (PAT chain when static auth is
+            // used; App-auth configs skip PAT resolution). Local CLI
+            // subcommands stay on `Config::load_for_cli()`.
+            let cfg = Config::load()?;
             // Initialise the structured log stream before any tick work
             // so every subsequent event lands in
             // `<state_dir>/processor.log`. Mirrors the documented order

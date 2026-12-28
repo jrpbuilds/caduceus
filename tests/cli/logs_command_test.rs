@@ -258,3 +258,71 @@ fn default_state_dir_is_standalone_xdg_state() {
         "default must leave the Hermes tree; got: {stdout}"
     );
 }
+
+#[test]
+fn logs_rejects_zero_lines() {
+    let dir = tempdir("logs-zero");
+    let config = write_config(&dir, Some(&dir));
+    seed_log(&dir, 5);
+
+    let output = run_logs(&config, &["--lines", "0"]);
+    assert!(
+        !output.status.success(),
+        "--lines 0 must fail; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--lines"),
+        "error should mention --lines; got: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_follow_detects_rotation_by_file_identity_even_when_larger() {
+    let dir = tempdir("logs-follow-rotate-ino");
+    let config = write_config(&dir, Some(&dir));
+    let log = seed_log(&dir, 2);
+
+    let out_path = dir.join("follow-rotate-out.txt");
+    let out_file = fs::File::create(&out_path).expect("create stdout file");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .env("CADUCEUS_CONFIG", &config)
+        .env_remove("RUST_LOG")
+        .args(["logs", "--lines", "2", "--follow"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn caduceus logs --follow");
+
+    std::thread::sleep(Duration::from_millis(600));
+    // Rotate by renaming the old file away and creating a brand-new inode
+    // whose size is LARGER than the old file's offset so size-only detection
+    // would miss the first lines of the rotated file.
+    let archived = dir.join("processor.log.1");
+    fs::rename(&log, &archived).expect("rename log");
+    let mut new_content = String::from("rotated-first-line\n");
+    for i in 1..=20 {
+        new_content.push_str(&format!("rotated-pad-{i:03}\n"));
+    }
+    fs::write(&log, &new_content).expect("write rotated log");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = String::new();
+    while Instant::now() < deadline {
+        seen = fs::read_to_string(&out_path).unwrap_or_default();
+        if seen.contains("rotated-first-line") && seen.contains("rotated-pad-020") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        seen.contains("rotated-first-line") && seen.contains("rotated-pad-020"),
+        "follow must detect inode rotation even when new file is larger; got: {seen}"
+    );
+}

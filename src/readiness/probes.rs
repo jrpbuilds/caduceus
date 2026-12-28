@@ -420,18 +420,18 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let output = tokio::time::timeout(
-        CHECK_TIMEOUT,
-        tokio::process::Command::new(binary.unwrap_or_else(|| Path::new(engine.binary_name())))
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output(),
-    )
-    .await
-    .map_err(|_| "engine command timed out".to_string())?
-    .map_err(|err| format!("engine command could not start: {err}"))?;
+    let mut command =
+        tokio::process::Command::new(binary.unwrap_or_else(|| Path::new(engine.binary_name())));
+    crate::executor::oci_engine::apply_scrubbed_engine_env(&mut command);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(CHECK_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "engine command timed out".to_string())?
+        .map_err(|err| format!("engine command could not start: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
