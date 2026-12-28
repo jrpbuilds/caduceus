@@ -1,7 +1,7 @@
 //! Prime trim pins: large-diff (B2/B3-edge) preps stub
 //! prime diff sections past `PRIME_TRIM_BUDGET_BYTES`; B0/B1
-//! primes assemble unchanged. Candidate pending the
-//! paired-replay adoption gate.
+//! primes assemble unchanged. The trim is live in v3, not a
+//! gated candidate.
 
 use caduceus::review::engine::finder::build_messages;
 use caduceus::review::engine::lanes::CORRECTNESS_LANE;
