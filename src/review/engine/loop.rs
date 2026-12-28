@@ -162,8 +162,9 @@ pub struct LoopBudgets {
     /// Default `false`.
     pub saturation_clean_exit_guard: bool,
     /// Execution-only batching switch: when true, one
-    /// reply's independent calls execute concurrently behind
-    /// the run-owned semaphore and serve in call order
+    /// reply's independent calls launch through the batched
+    /// path behind the run-owned semaphore (shipped width 1, so
+    /// still serial) and serve in call order
     /// (byte-identical to serial given same results).
     /// Default `false`; production sets it only from
     /// `review.tool_batching` at engine entry, lab tests

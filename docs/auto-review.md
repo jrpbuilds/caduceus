@@ -302,7 +302,8 @@ contains:
    cost line (`Cost $X.XX / $Y.YY` when `usd_ceiling` is set, or `Cost $X.XX` when spend was
    recorded without a ceiling), and a pooled `Input ... · Output ... · Cached ...` line. When
    `show_spend` is `false`, token, tool-call, and USD figures remain in logs and capture only.
-6. Provenance line (`Engine <version> · N tool calls · ⏱ <duration>`), always rendered.
+6. Provenance line (`Engine <version> · N tool calls`), always rendered. The `· ⏱ <duration>` tail
+   is omitted when either start or finish stamp is absent or the span is negative.
 
 ### Publication modes (`review.publication_mode`)
 

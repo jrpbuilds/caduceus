@@ -275,8 +275,9 @@ pub const DEFAULT_CAPTURE_BYTES_CEILING: u64 = 512 * 1024 * 1024;
 /// Default byte ceiling for terminal OCI run directories under
 /// `<state_dir>/oci-runs/`. `0` disables.
 pub const DEFAULT_OCI_RUN_BYTES_CEILING: u64 = 2 * 1024 * 1024 * 1024;
-/// Default byte ceiling for archived failed-run worktrees under
-/// `<state_dir>/attic/`. `0` disables.
+/// Default byte ceiling for `<state_dir>/attic/` archives.
+/// Reserved: parsed and validated only — no sweep enforces it.
+/// `0` disables.
 pub const DEFAULT_ATTIC_BYTES_CEILING: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_ATTEMPTS_PER_REVIEW: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF_SECONDS: u64 = 300;
@@ -511,8 +512,10 @@ pub struct ReviewConfig {
     pub min_display_confidence: Option<u8>,
     /// Hold back auto-review admission for heads whose CI is
     /// already known-red. Default `true`: a head with failed CI
-    /// is rejected durably (never re-reviewed); pending or absent
-    /// CI admits immediately. `false` admits every head,
+    /// is recorded as a CI rejection and skipped; later polls
+    /// re-check it and admit the same head once its CI is no
+    /// longer red (no new commit needed). Pending or absent CI
+    /// admits immediately. `false` admits every head,
     /// including known-red ones.
     pub require_ci_pass: bool,
     /// Cancel a review when its PR merges (pre-dispatch skip,
@@ -525,12 +528,13 @@ pub struct ReviewConfig {
     /// provenance line renders either way.
     #[serde(default)]
     pub show_spend: bool,
-    /// Execution-only tool batching: when true, independent
-    /// calls in one finder reply execute concurrently
-    /// (prompts, schemas, and budgets unchanged) and serve in
-    /// call order. Default `false` (serial dispatch); rollback
-    /// is flipping this off — the serial path is byte-identical
-    /// and no state migrates.
+    /// Execution-only tool batching: when true, multi-tool finder
+    /// replies route through the batched dispatch path (prompts,
+    /// schemas, and budgets unchanged) and serve in call order.
+    /// The shipped batch width is 1, so execution remains
+    /// semantically serial. Default `false` (serial dispatch);
+    /// rollback is flipping this off — the serial path is
+    /// byte-identical and no state migrates.
     #[serde(default)]
     pub tool_batching: bool,
     /// Token-keyed coverage inventory nudges at 35%/65% of
@@ -911,7 +915,8 @@ pub struct Config {
     /// Byte ceiling for `<state_dir>/oci-runs/` directories. `0`
     /// disables.
     pub oci_run_bytes_ceiling: u64,
-    /// Byte ceiling for `<state_dir>/attic/` archives. `0`
+    /// Byte ceiling for `<state_dir>/attic/` archives. Reserved:
+    /// parsed and validated only — no sweep enforces it. `0`
     /// disables.
     pub attic_bytes_ceiling: u64,
     pub stale_run_hours: u64,
@@ -994,8 +999,10 @@ pub struct Config {
     /// Number of consecutive infrastructure failures before the circuit
     /// opens. Default 3.
     pub circuit_failure_threshold: u32,
-    /// Exponential backoff stages in seconds for circuit breaker retry.
-    /// Default [30, 120, 600].
+    /// Backoff stages in seconds for the circuit breaker.
+    /// Reserved: parsed and validated (non-empty, entries > 0)
+    /// but read by no admission path; retry timing comes from
+    /// `circuit_open_interval_seconds` alone. Default [30, 120, 600].
     pub circuit_backoff_seconds: Vec<u64>,
     /// Seconds after which an open circuit transitions to half-open for
     /// a probe. Default 1800 (30 min).
@@ -1690,15 +1697,13 @@ impl Config {
             errors.push("discovery_max_pages must be > 0".to_string());
         }
 
-        // Sandbox section. Documented invariant (3.0 review is
-        // OCI-only): the `sandbox:` section is REQUIRED with a
-        // valid `sandbox.image`, except for the in-process review
-        // engine, which never executes the sandbox worker; only
-        // an explicit `oci` engine keeps the requirement. An
-        // absent engine key inside a present block resolves
-        // in-process (the flipped default), matching the
-        // resolver below. With no block at all the requirement
-        // stands unless the engine is in-process.
+        // Sandbox section. The `sandbox:` section is REQUIRED with a
+        // valid `sandbox.image` unless `review.engine` resolves
+        // in-process (the shipped default): an absent engine key
+        // inside a present block resolves `in_process`, matching the
+        // resolver below. Only an explicit `oci` engine keeps the
+        // requirement inside a present block, and with no `review:`
+        // block at all the requirement stands.
         let engine_in_process = raw.review.is_some()
             && matches!(
                 raw.review.as_ref().and_then(|ar| ar.engine.as_deref()),
@@ -1709,7 +1714,8 @@ impl Config {
                 if !engine_in_process {
                     errors.push(
                         "`sandbox:` section with a valid `sandbox.image` \
-                         (name@sha256:<64 hex>) is required (3.0 review is OCI-only)"
+                         (name@sha256:<64 hex>) is required (the in-process \
+                         review engine is the only exemption)"
                             .to_string(),
                     );
                 }

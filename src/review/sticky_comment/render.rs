@@ -415,9 +415,9 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     // the cost budget at cents level and one pooled
     // Input/Output/Cached tokens line.
     // Rendered only when `input.show_spend` (config, default
-    // off — figures stay in logs/capture); the
-    // Engine/tool-calls/duration provenance line below renders
-    // either way.
+    // off — figures stay in logs/capture). The provenance line
+    // below needs only `input.meta`; its duration tail is
+    // appended only when `format_duration` returns `Some`.
     let footer = input.meta.map(|meta| {
         let mut footer = String::new();
         if input.show_spend {

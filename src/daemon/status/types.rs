@@ -44,7 +44,8 @@ pub struct StatusReport {
     /// the metadata file. The CLI refuses to start a tick in
     /// that mode; the operator must clear the marker.
     pub state_corrupt: bool,
-    /// Readiness diagnostics: worker-argument/provider status.
+    /// Readiness diagnostics: `worker` and `provider` keys, both
+    /// always `not-applicable` (retained for schema stability).
     pub readiness: Option<BTreeMap<String, String>>,
     /// Pool state: "idle", "active(n)", "saturated", or "draining".
     pub pool_state: Option<String>,
@@ -111,9 +112,10 @@ pub struct LiveWorker {
 /// shape: no issue-queue surfaces (`phases`, `next_head`,
 /// `next_head_earliest_eligibility`, `blocked_issues`, and
 /// the `CorruptQueue` diagnostic are gone with the issue
-/// queue store); readiness keys are `worker`
-/// (`present`/`missing`/`not-applicable`) for the configured
-/// worker argv[1]; the informational `doctor` block carries
+/// queue store); readiness keys are `worker` and `provider`,
+/// both unconditionally `not-applicable` (the worker script
+/// probe is gone with the host worker setting; the keys stay
+/// for schema stability); the informational `doctor` block carries
 /// `disk_classes` (per-class artefact bytes) and
 /// `processor_log_degraded`; `review_phases` surfaces
 /// zero-filled auto-review queue counts so status shows
