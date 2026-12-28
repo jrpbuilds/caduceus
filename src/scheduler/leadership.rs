@@ -1,8 +1,10 @@
 //! Leader-election primitive.
 //!
 //! [`LeaderToken`] is acquired via an OS-level exclusive file lock
-//! on `<state_dir>/scheduler.lock`. The lock is held only during
-//! short state-mutation transactions, not for the whole tick.
+//! on `<state_dir>/scheduler.lock`. A daemon tick holds it for its
+//! whole run so the live `state.db` can never be renamed under it
+//! (see `rebuild_incremental_vacuum`); other callers hold it only
+//! for short state-mutation transactions via [`LeaderToken::with_lock`].
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -53,11 +55,10 @@ impl LeaderToken {
     ///
     /// Contention is retried briefly before failing: on macOS, APFS
     /// flock release can lag a closed descriptor by a scheduling
-    /// quantum, so the tick's immediate drop-then-reacquire sequence
-    /// (probe → MetaStore → CadenceGate) can transiently observe
-    /// `WouldBlock` from its own prior descriptor. A genuine
-    /// long-held concurrent lock still errors out after the bounded
-    /// retry window.
+    /// quantum, so an immediate drop-then-reacquire sequence can
+    /// transiently observe `WouldBlock` from its own prior
+    /// descriptor. A genuine long-held concurrent lock (e.g. a
+    /// live tick) still errors out after the bounded retry window.
     pub fn with_lock<T>(
         state_dir: &Path,
         f: impl FnOnce() -> CaduceusResult<T>,

@@ -257,7 +257,72 @@ impl ReviewStore {
         store.load_state_map(&ReviewConn::Json)?;
         store.load_history(&ReviewConn::Json)?;
         store.load_ci_rejections(&ReviewConn::Json)?;
+        store.reconcile_json_generation_drift()?;
         Ok(store)
+    }
+
+    // JSON pair-write recovery: enqueue/reprocess persist the
+    // queue first (commit point) and the state map second, so a
+    // crash between the renames leaves the per-PR state row
+    // missing or at an older generation than the newest queue
+    // entry. Align the state row forward to that generation
+    // (re-arming publication and the check lane exactly as the
+    // interrupted write would have). Idempotent; no write when
+    // generations already agree. SQLite needs no reconcile —
+    // its pair writes commit in one transaction.
+    fn reconcile_json_generation_drift(&self) -> CaduceusResult<()> {
+        self.with_exclusive(|store, conn| {
+            let queue = store.load_queue(conn)?;
+            let mut states = store.load_state_map(conn)?;
+            let mut newest: BTreeMap<String, (u64, RepositoryId, u64)> = BTreeMap::new();
+            for entry in queue.entries.values() {
+                let state_key =
+                    review_state_key(&entry.target.repository, entry.target.pull_request);
+                let slot = newest.entry(state_key).or_insert((
+                    0,
+                    entry.target.repository.clone(),
+                    entry.target.pull_request,
+                ));
+                if entry.review_generation > slot.0 {
+                    *slot = (
+                        entry.review_generation,
+                        entry.target.repository.clone(),
+                        entry.target.pull_request,
+                    );
+                }
+            }
+            let mut repaired: Vec<String> = Vec::new();
+            for (state_key, (generation, repository, pull_request)) in newest {
+                match states.states.get_mut(&state_key) {
+                    None => {
+                        states.states.insert(
+                            state_key.clone(),
+                            ReviewState::new(repository, pull_request, generation),
+                        );
+                        repaired.push(state_key);
+                    }
+                    Some(state) if state.review_generation < generation => {
+                        state.review_generation = generation;
+                        state.publication_state = crate::review::PublicationState::Pending;
+                        state.publication_attempt_count = 0;
+                        state.next_publish_at = None;
+                        state.last_publish_error = None;
+                        crate::review::CheckFields::reset_for_generation(generation)
+                            .apply_to(state);
+                        repaired.push(state_key);
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !repaired.is_empty() {
+                tracing::warn!(
+                    repaired = ?repaired,
+                    "reconciled JSON review state generations to the queue commit point"
+                );
+                store.persist_state_map(conn, &states)?;
+            }
+            Ok(())
+        })
     }
 
     /// Open a SQLite-backed store. Ensures the database schema
@@ -522,11 +587,14 @@ impl ReviewStore {
     /// or failed entry in place (generation bump + `attempts: 0`
     /// reset); recovery is reset / reprocess / explicit request.
     ///
-    /// The queue entry and the state row always carry the SAME
-    /// `review_generation`: both writes happen inside one exclusive
-    /// section (one flock / one transaction), so a crash between the
-    /// two writes is impossible. This is the load-bearing invariant
-    /// for the stale-publication guard.
+    /// The queue entry and the state row carry the SAME
+    /// `review_generation` whenever both writes complete. SQLite
+    /// commits them in one transaction; JSON persists queue first
+    /// (the commit point), then state — a crash between the two
+    /// renames leaves the state row behind, and
+    /// [`Self::open`] reconciles it forward to the queue entry's
+    /// generation on the next open. This is the load-bearing
+    /// invariant for the stale-publication guard.
     ///
     /// This method is also the integration seam for future GitHub App
     /// re-run controls: an App webhook handler calls it with
@@ -587,9 +655,10 @@ impl ReviewStore {
                     // from generation N would permanently block
                     // generation N+1's publication, and retry debt from
                     // the old generation would be stale. The reset is
-                    // inside the same exclusive section as the bump, so
-                    // the queue entry's generation and the reset are
-                    // atomic together.
+                    // inside the same exclusive section as the bump;
+                    // on JSON the queue rename commits first and
+                    // `open` reconciles this reset forward if a
+                    // crash lands between the renames.
                     existing_state.publication_state = crate::review::PublicationState::Pending;
                     existing_state.publication_attempt_count = 0;
                     existing_state.next_publish_at = None;
@@ -643,8 +712,11 @@ impl ReviewStore {
     /// created first with `O_CREAT | O_EXCL` under
     /// `review-claims/`, then the entry is marked `InProgress` with
     /// `last_run_id` set. If the queue rewrite fails the claim file
-    /// is removed so the entry can be re-claimed. Returns `None`
-    /// when no eligible entry exists.
+    /// is removed so the entry can be re-claimed. A claim file
+    /// already present for a still-`Queued` entry is crash residue
+    /// (the exclusive section excludes a live peer mid-claim): it
+    /// is removed and the claim retried once, never skipped
+    /// silently. Returns `None` when no eligible entry exists.
     pub fn acquire_next_review(
         &self,
         run_id: &str,
@@ -681,18 +753,50 @@ impl ReviewStore {
             for (key, mut entry) in eligible {
                 let digest = super::review_claim_digest(&key);
                 let claim_path = store.claims_dir.join(format!("{digest}.claim"));
-                let claim_file = match OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&claim_path)
-                {
-                    Ok(f) => f,
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        // Race-loss: another process claimed this
-                        // entry; try the next FIFO candidate.
-                        continue;
+                // `O_EXCL` create, with one orphan recovery: a
+                // pre-existing claim file here is residue from a
+                // crash between claim sync and the queue rewrite
+                // below (this section is exclusive, so no live
+                // peer can own it). Remove it and retry once;
+                // a second collision means a writer outside the
+                // section is racing us, so move on.
+                let mut claim_file_opt: Option<std::fs::File> = None;
+                let mut recovered_orphan = false;
+                for _ in 0..2 {
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&claim_path)
+                    {
+                        Ok(f) => {
+                            claim_file_opt = Some(f);
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if recovered_orphan {
+                                break;
+                            }
+                            recovered_orphan = true;
+                            tracing::warn!(
+                                path = %claim_path.display(),
+                                key = %key,
+                                "removing orphan review claim for still-queued entry"
+                            );
+                            match fs::remove_file(&claim_path) {
+                                Ok(()) => {
+                                    if let Err(sync_err) = sync_dir(&store.claims_dir) {
+                                        tracing::debug!(error = %sync_err, "review claim dir sync");
+                                    }
+                                }
+                                Err(rm_err) if rm_err.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(rm_err) => return Err(rm_err.into()),
+                            }
+                        }
+                        Err(err) => return Err(err.into()),
                     }
-                    Err(err) => return Err(err.into()),
+                }
+                let Some(claim_file) = claim_file_opt else {
+                    continue;
                 };
                 let body = ReviewClaimFileBody {
                     version: REVIEW_CLAIM_FILE_VERSION,
@@ -1294,6 +1398,14 @@ impl ReviewStore {
     /// relaxes the phase guard only. An active claim file is always
     /// refused. After removal the PR is eligible again on the next
     /// discovery pass (`is_active_or_reviewed` no longer sees state).
+    ///
+    /// The sidecar drops first: on JSON the two renames cannot be
+    /// atomic together, and entries-first would leave an orphan
+    /// sidecar that blocks re-admission with no entry left to
+    /// remove. A crash after the sidecar delete leaves the
+    /// entries in place, so a retried remove completes. An orphan
+    /// sidecar with no matching entry (older crash shape) is
+    /// likewise dropped instead of erroring.
     pub fn remove_review(
         &self,
         repo: &RepositoryId,
@@ -1308,10 +1420,24 @@ impl ReviewStore {
                 .filter(|(_, entry)| entry_matches_pr(entry, repo, pr))
                 .map(|(key, _)| key.clone())
                 .collect();
+            let state_key = review_state_key(repo, pr);
             if matching_keys.is_empty() {
-                return Err(CaduceusError::Queue {
-                    context: "remove",
-                    stderr: format!("no entry for {}#{pr}", display_repo(repo)),
+                // Orphan sidecar (crash between the old
+                // entries-first renames): drop it so re-admission
+                // is not blocked by state with no entry to remove.
+                let mut states = store.load_state_map(conn)?;
+                if states.states.remove(&state_key).is_none() {
+                    return Err(CaduceusError::Queue {
+                        context: "remove",
+                        stderr: format!("no entry for {}#{pr}", display_repo(repo)),
+                    });
+                }
+                drop_state_row(store, conn, &mut states, repo, pr, &state_key)?;
+                return Ok(ReviewRemoveOutcome {
+                    key: format!("{}#{pr}", display_repo(repo)),
+                    phase: "orphan_state".to_string(),
+                    dropped_state: true,
+                    removed_queue_keys: Vec::new(),
                 });
             }
 
@@ -1337,34 +1463,19 @@ impl ReviewStore {
                 .get(&primary_key)
                 .map(|e| e.phase.as_str().to_string())
                 .expect("primary present");
+
+            // Sidecar first (see the method doc): a crash here
+            // leaves the entries in place for a retried remove.
+            let mut states = store.load_state_map(conn)?;
+            let dropped_state = states.states.remove(&state_key).is_some();
+            if dropped_state {
+                drop_state_row(store, conn, &mut states, repo, pr, &state_key)?;
+            }
+
             for key in &matching_keys {
                 queue.entries.remove(key);
             }
             store.persist_queue(conn, &queue)?;
-
-            let state_key = review_state_key(repo, pr);
-            let mut states = store.load_state_map(conn)?;
-            let dropped_state = states.states.remove(&state_key).is_some();
-            // SQLite persist is upsert-only — delete the row explicitly
-            // so a removed sidecar cannot linger and block re-admission.
-            match conn {
-                ReviewConn::Json => store.persist_state_map(conn, &states)?,
-                ReviewConn::Sqlite(sqlite) => {
-                    sqlite
-                        .execute(
-                            "DELETE FROM review_state WHERE owner = ?1 AND repo = ?2 AND pull_request = ?3",
-                            params![
-                                repo.owner.to_lowercase(),
-                                repo.repo.to_lowercase(),
-                                pr as i64,
-                            ],
-                        )
-                        .map_err(|e| CaduceusError::StateCorrupt {
-                            path: store.state_dir.join(crate::state::store::DB_FILENAME),
-                            message: format!("cannot delete review state {state_key}: {e}"),
-                        })?;
-                }
-            }
 
             Ok(ReviewRemoveOutcome {
                 key: format!("{}#{pr}", display_repo(repo)),
@@ -1650,6 +1761,38 @@ impl ReviewStore {
                 sync_dir(&self.state_dir)
             }
             ReviewConn::Sqlite(conn) => persist_ci_rejections_sqlite(conn, file),
+        }
+    }
+}
+
+// Persist a removed per-PR sidecar: JSON rewrites the map
+// without the key; SQLite deletes the row explicitly because
+// its persist is upsert-only.
+fn drop_state_row(
+    store: &ReviewStore,
+    conn: &ReviewConn,
+    states: &mut ReviewStateMap,
+    repo: &RepositoryId,
+    pr: u64,
+    state_key: &str,
+) -> CaduceusResult<()> {
+    match conn {
+        ReviewConn::Json => store.persist_state_map(conn, states),
+        ReviewConn::Sqlite(sqlite) => {
+            sqlite
+                .execute(
+                    "DELETE FROM review_state WHERE owner = ?1 AND repo = ?2 AND pull_request = ?3",
+                    params![
+                        repo.owner.to_lowercase(),
+                        repo.repo.to_lowercase(),
+                        pr as i64
+                    ],
+                )
+                .map_err(|e| CaduceusError::StateCorrupt {
+                    path: store.state_dir.join(crate::state::store::DB_FILENAME),
+                    message: format!("cannot delete review state {state_key}: {e}"),
+                })?;
+            Ok(())
         }
     }
 }

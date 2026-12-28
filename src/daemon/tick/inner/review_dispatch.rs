@@ -21,7 +21,7 @@ use crate::github::Client;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::scheduler::circuit::{AdmissionResult, CircuitState, CircuitStore};
-use crate::scheduler::{LeaderToken, Pool};
+use crate::scheduler::Pool;
 use crate::state::meta::TickOutcome;
 
 #[allow(clippy::too_many_arguments)]
@@ -85,14 +85,18 @@ pub(super) async fn dispatch_reviews(
             if max_reviews_per_tick != 0 && processed_review >= max_reviews_per_tick {
                 break 'review_dispatch;
             }
-            // 6.5a.1. Acquire the next eligible review entry under
-            //         the scheduler lock.
+            // 6.5a.1. Acquire the next eligible review entry. The
+            //         caller (`tick_inner`) holds `scheduler.lock`
+            //         for the whole tick, so no re-acquire here;
+            //         the store's own exclusive section serialises
+            //         the claim against peer processes.
             let run_id_candidate = Ulid::generate().to_string();
-            let store_clone = Arc::clone(&review_store);
             let clock_now = services.clock.now();
-            let claimed = match LeaderToken::with_lock(state_dir, || {
-                store_clone.acquire_next_review(&run_id_candidate, std::process::id(), clock_now)
-            })? {
+            let claimed = match review_store.acquire_next_review(
+                &run_id_candidate,
+                std::process::id(),
+                clock_now,
+            )? {
                 Some(c) => c,
                 None => break 'review_dispatch,
             };

@@ -53,7 +53,7 @@ fn migrate_skip_does_not_need_lock_and_succeeds() {
     fs::create_dir_all(&state_dir).unwrap();
     fs::write(
         state_dir.join("state_meta.json"),
-        r#"{"last_outcome":"idle"}"#,
+        r#"{"last_outcome":"idle_empty"}"#,
     )
     .unwrap();
 
@@ -93,7 +93,7 @@ fn migrate_empty_state_is_already_current() {
 fn migrate_dry_run_reports_count() {
     let dir = state_dir();
     let state_body = serde_json::json!({
-        "last_outcome": "idle"
+        "last_outcome": "idle_empty"
     })
     .to_string();
     write_state_json(&dir, &state_body);
@@ -114,7 +114,7 @@ fn migrate_dry_run_reports_count() {
 fn migrate_populated_state_creates_sqlite_store() {
     let dir = state_dir();
     let state_body = serde_json::json!({
-        "last_outcome": "idle",
+        "last_outcome": "idle_empty",
         "last_http_status": 200
     })
     .to_string();
@@ -134,7 +134,22 @@ fn migrate_populated_state_creates_sqlite_store() {
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM state_meta", [], |row| row.get(0))
         .expect("count meta rows");
-    assert_eq!(count, 2, "must have 2 metadata rows in SQLite");
+    assert!(
+        count > 2,
+        "full validated envelope must be persisted, got {count} rows"
+    );
+    drop(conn);
+
+    // The migrated partial file must open through the strict
+    // SQLite envelope reader (no defaults on decode).
+    let meta = caduceus::meta::MetaStore::open_sqlite(&dir).expect("open migrated meta");
+    let snapshot = meta.snapshot();
+    assert_eq!(
+        snapshot.last_outcome,
+        Some(caduceus::meta::TickOutcome::IdleEmpty)
+    );
+    assert_eq!(snapshot.last_http_status, Some(200));
+    assert_eq!(snapshot.version, caduceus::meta::META_VERSION);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -155,7 +170,7 @@ fn migrate_preserves_json_state_files() {
     })
     .to_string();
     fs::write(dir.join("state.json"), &state_body).expect("write legacy state.json");
-    write_state_json(&dir, r#"{"last_outcome":"idle"}"#);
+    write_state_json(&dir, r#"{"last_outcome":"idle_empty"}"#);
 
     migrate_to_sqlite(&dir, false, LockPolicy::Skip, None).expect("migrate");
     assert!(
@@ -408,5 +423,260 @@ fn rebuild_refuses_while_leadership_held() {
 
     let report = store::store_report(&dir).expect("report after refusal");
     assert_eq!(report.auto_vacuum_mode, "none", "store untouched");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuild_refuses_while_tick_connection_is_open() {
+    // A live tick holds `scheduler.lock` and keeps the store open;
+    // the rebuild must refuse rather than rename `state.db` under
+    // that connection (the tick would keep writing the old inode).
+    let dir = seeded_sqlite_store();
+    let _leader = caduceus::scheduler::LeaderToken::try_acquire(&dir)
+        .expect("acquire leadership")
+        .expect("no one else holds leadership");
+    let tick_conn = store::open_in(&dir).expect("tick-equivalent connection opens");
+
+    let err = rebuild_incremental_vacuum(&dir, false)
+        .expect_err("rebuild must refuse while a tick-equivalent connection is open");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("scheduler.lock"), "got: {msg}");
+
+    // The live path still names the seeded store with its rows.
+    assert!(dir.join(store::DB_FILENAME).is_file());
+    let history_count: i64 = tick_conn
+        .query_row("SELECT COUNT(*) FROM review_history", [], |row| row.get(0))
+        .expect("count history rows on the tick connection");
+    assert_eq!(history_count, 10);
+    drop(tick_conn);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuild_backup_preserves_prior_rows_at_backup_path() {
+    let dir = seeded_sqlite_store();
+    let report = rebuild_incremental_vacuum(&dir, false).expect("rebuild");
+    let VacuumRebuildOutcome::Rebuilt { backup_path, .. } = report.outcome else {
+        panic!("expected Rebuilt, got {:?}", report.outcome);
+    };
+    // The backup is a readable copy of the prior store, so a
+    // post-install mismatch can be detected against it and an
+    // operator can roll back to it.
+    let conn = rusqlite::Connection::open(&backup_path).expect("open backup store");
+    let history_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM review_history", [], |row| row.get(0))
+        .expect("count backup history rows");
+    assert_eq!(history_count, 10);
+    drop(conn);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuild_refuses_while_loop_lock_held() {
+    // A `run --loop` process holds loop.lock between iterations
+    // (tick lock dropped, store connections still open), so the
+    // rebuild must refuse even with no tick running.
+    let dir = seeded_sqlite_store();
+    let _loop = caduceus::state::LoopLock::try_acquire(&dir)
+        .expect("acquire loop lock")
+        .expect("no one else holds loop lock");
+
+    let err = rebuild_incremental_vacuum(&dir, false)
+        .expect_err("rebuild must refuse while loop.lock is held");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("loop.lock"), "got: {msg}");
+
+    let report = store::store_report(&dir).expect("report after refusal");
+    assert_eq!(report.auto_vacuum_mode, "none", "store untouched");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuild_refuses_when_wal_checkpoint_is_busy() {
+    // A reader holding a WAL snapshot blocks TRUNCATE; the
+    // rebuild hard-links only state.db and unlinks -wal, so it
+    // must refuse instead of stranding uncheckpointed frames.
+    let dir = seeded_sqlite_store();
+    let reader = store::open_in(&dir).expect("reader conn");
+    reader.execute_batch("BEGIN;").expect("reader txn");
+    let seen: i64 = reader
+        .query_row("SELECT COUNT(*) FROM review_history", [], |row| row.get(0))
+        .expect("reader snapshot");
+    assert_eq!(seen, 10);
+
+    let writer = store::open_in(&dir).expect("writer conn");
+    writer
+        .execute(
+            "INSERT INTO review_history
+             (review_run_id, owner, repo, pull_request, head_sha,
+              review_generation, completed_at, result_json)
+             VALUES ('hist-busy', 'owner', 'r', 42, ?1, 1, '2026-01-01T00:00:00Z', '{}')",
+            params!["a".repeat(40)],
+        )
+        .expect("writer row lands in WAL");
+
+    let err = rebuild_incremental_vacuum(&dir, false)
+        .expect_err("rebuild must refuse while WAL truncation is busy");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("WAL checkpoint incomplete"), "got: {msg}");
+
+    assert!(
+        dir.join(store::DB_FILENAME).is_file(),
+        "live store untouched"
+    );
+    drop(writer);
+    reader.execute_batch("ROLLBACK;").expect("reader rollback");
+    drop(reader);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrate_rejects_unvalidated_state_meta_without_flipping_backend() {
+    // Unknown keys, wrong envelope versions, and non-object
+    // metadata must reject before any SQLite store is created.
+    for body in [
+        r#"{"bogus_key":1}"#,
+        r#"{"version":99}"#,
+        r#"["not","an","object"]"#,
+        r#"{"last_outcome":123}"#,
+        // Legacy pre-split outcome name: rejected, never imported
+        // into a store the strict envelope reader cannot decode.
+        r#"{"last_outcome":"idle"}"#,
+    ] {
+        let dir = state_dir();
+        write_state_json(&dir, body);
+        let err = migrate_to_sqlite(&dir, false, LockPolicy::Skip, None)
+            .expect_err("invalid state_meta must reject migration");
+        assert!(
+            format!("{err:?}").contains("state_meta") || format!("{err:?}").contains("metadata"),
+            "error must name the metadata problem, got: {err:?}"
+        );
+        assert!(
+            !dir.join(store::DB_FILENAME).exists(),
+            "rejected migration must not create the SQLite store for body {body}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn migrate_refuses_while_meta_lock_held() {
+    use fs2::FileExt;
+    let dir = state_dir();
+    write_state_json(&dir, r#"{"last_outcome":"idle_empty"}"#);
+    let lock_path = dir.join("state_meta.json.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open meta lock file");
+    lock_file.lock_exclusive().expect("hold meta lock");
+
+    let err = migrate_to_sqlite(&dir, false, LockPolicy::Acquire, None)
+        .expect_err("migration must refuse while the meta writer lock is held");
+    assert!(
+        format!("{err:?}").contains("state_meta.json.lock"),
+        "got: {err:?}"
+    );
+    lock_file.unlock().expect("release meta lock");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn hold_wal_reader(dir: &Path) -> (rusqlite::Connection, rusqlite::Connection) {
+    let reader = store::open_in(dir).expect("reader conn");
+    reader.execute_batch("BEGIN;").expect("reader txn");
+    let seen: i64 = reader
+        .query_row("SELECT COUNT(*) FROM review_history", [], |row| row.get(0))
+        .expect("reader snapshot");
+    assert_eq!(seen, 10);
+    let writer = store::open_in(dir).expect("writer conn");
+    writer
+        .execute(
+            "INSERT INTO review_history
+             (review_run_id, owner, repo, pull_request, head_sha,
+              review_generation, completed_at, result_json)
+             VALUES ('hist-busy', 'owner', 'r', 42, ?1, 1, '2026-01-01T00:00:00Z', '{}')",
+            params!["a".repeat(40)],
+        )
+        .expect("writer row lands in WAL");
+    (reader, writer)
+}
+
+#[test]
+fn full_vacuum_refuses_when_wal_checkpoint_is_busy() {
+    let dir = seeded_sqlite_store();
+    let (reader, writer) = hold_wal_reader(&dir);
+
+    let err = full_vacuum(&dir, false).expect_err("full vacuum must refuse on busy WAL");
+    assert!(
+        format!("{err:?}").contains("WAL checkpoint incomplete"),
+        "got: {err:?}"
+    );
+
+    drop(writer);
+    reader.execute_batch("ROLLBACK;").expect("reader rollback");
+    drop(reader);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vacuum_dry_runs_refuse_while_loop_lock_held() {
+    let dir = seeded_sqlite_store();
+    let _loop = caduceus::state::LoopLock::try_acquire(&dir)
+        .expect("acquire loop lock")
+        .expect("no one else holds loop lock");
+
+    let rebuild_err = rebuild_incremental_vacuum(&dir, true)
+        .expect_err("rebuild dry-run must refuse under loop.lock");
+    assert!(
+        format!("{rebuild_err:?}").contains("loop.lock"),
+        "got: {rebuild_err:?}"
+    );
+    let vacuum_err =
+        full_vacuum(&dir, true).expect_err("full vacuum dry-run must refuse under loop.lock");
+    assert!(
+        format!("{vacuum_err:?}").contains("loop.lock"),
+        "got: {vacuum_err:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrate_dry_run_refuses_while_meta_lock_held() {
+    use fs2::FileExt;
+    let dir = state_dir();
+    write_state_json(&dir, r#"{"last_outcome":"idle_empty"}"#);
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("state_meta.json.lock"))
+        .expect("open meta lock file");
+    lock_file.lock_exclusive().expect("hold meta lock");
+
+    let err = migrate_to_sqlite(&dir, true, LockPolicy::Acquire, None)
+        .expect_err("dry-run migration must refuse while the meta lock is held");
+    assert!(
+        format!("{err:?}").contains("state_meta.json.lock"),
+        "got: {err:?}"
+    );
+    lock_file.unlock().expect("release meta lock");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrate_dry_run_refuses_while_loop_lock_held() {
+    let dir = state_dir();
+    write_state_json(&dir, r#"{"last_outcome":"idle_empty"}"#);
+    let _loop = caduceus::state::LoopLock::try_acquire(&dir)
+        .expect("acquire loop lock")
+        .expect("no one else holds loop lock");
+
+    let err = migrate_to_sqlite(&dir, true, LockPolicy::Acquire, None)
+        .expect_err("dry-run migration must refuse while loop.lock is held");
+    assert!(format!("{err:?}").contains("loop.lock"), "got: {err:?}");
     let _ = fs::remove_dir_all(&dir);
 }

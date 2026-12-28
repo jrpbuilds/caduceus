@@ -25,6 +25,8 @@ use caduceus::daemon::tick::per_review::{
 };
 use caduceus::infra::error::CaduceusError;
 use caduceus::infra::logging::build_test_subscriber;
+use caduceus::repo::fork_quarantine::fork_quarantine_root;
+use caduceus::repo::ForkQuarantine;
 use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::state::meta::TickOutcome;
 use caduceus::state::review::{
@@ -171,9 +173,7 @@ async fn assert_terminal_route(
     );
 }
 
-// ---------------------------------------------------------------------------
 // Terminal/unknown fallbacks: recovery hint distinct from error text
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn terminal_unknown_router_hint_differs_from_error() {
@@ -292,9 +292,7 @@ async fn zero_ok_infrastructure_persist_failure_propagates() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Terminal route: mutation violation → NeedsAttention (worktree KEPT)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[serial_test::serial]
@@ -311,9 +309,7 @@ async fn mutation_violation_is_terminal_needs_attention_no_burn() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
 // Quiet-skip routes: head SHA gone / PR gone → Skipped
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[serial_test::serial]
@@ -357,10 +353,8 @@ async fn pr_merged_is_skip_no_burn() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
 // Oversized diff: direct finish_skip (the prompt-builder seam; the
 // route never enters handle_review_infra_or_retry — per_review.rs:442)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[serial_test::serial]
@@ -411,5 +405,70 @@ async fn oversized_diff_is_skip_no_burn() {
     assert!(
         body.contains("review_skipped_oversized_pr"),
         "oversized event missing: {body}"
+    );
+}
+
+// Terminal-before-teardown: a failed `finish_done` store write must
+// leave the fork quarantine clone in place for the retry.
+
+#[tokio::test]
+#[serial_test::serial]
+async fn failed_finish_done_keeps_fork_quarantine_for_retry() {
+    let dir = tempdir("terminal-fork-quarantine-kept");
+    let cfg = Config::test_defaults(&dir);
+    let (store, claimed) = seed_claimed(&dir);
+    let store = Arc::new(store);
+    let target = claimed.entry.target.clone();
+
+    let quarantine_path = fork_quarantine_root(&dir)
+        .join(OWNER)
+        .join(REPO)
+        .join(format!("{PR}@{}", "a".repeat(40)));
+    std::fs::create_dir_all(&quarantine_path).expect("quarantine dir");
+    std::fs::write(quarantine_path.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+
+    let mut guard = guard_for(&cfg, Arc::clone(&store), &claimed);
+    guard
+        .attach_quarantine(ForkQuarantine {
+            path: quarantine_path.clone(),
+            quarantine_root: fork_quarantine_root(&dir),
+            marker: None,
+        })
+        .await;
+
+    // Inject the store failure: the queue file no longer parses,
+    // so the terminal transition fails before any teardown.
+    let queue_path = dir.join(caduceus::state::review::REVIEW_QUEUE_FILENAME);
+    let backup = std::fs::read(&queue_path).expect("queue file exists after claim");
+    std::fs::write(&queue_path, b"not json").expect("corrupt queue file");
+
+    let result = guard.finish_done().await;
+    assert!(
+        result.is_err(),
+        "finish_done must surface the store failure"
+    );
+
+    assert!(
+        quarantine_path.join("HEAD").exists(),
+        "failed terminal write must not tear down the fork quarantine"
+    );
+    assert!(
+        ForkQuarantine::find_for_target(&dir, &target).is_some(),
+        "retry must still find the quarantine clone"
+    );
+
+    std::fs::write(&queue_path, &backup).expect("restore queue file");
+    let entry = store
+        .review_queue_snapshot()
+        .expect("load queue")
+        .entries
+        .values()
+        .next()
+        .expect("entry exists")
+        .clone();
+    assert_eq!(
+        entry.phase,
+        ReviewPhase::InProgress,
+        "entry stays InProgress for the reaper when the terminal write fails"
     );
 }

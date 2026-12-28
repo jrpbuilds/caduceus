@@ -80,7 +80,9 @@ Reference keys (defaults): `log_path` `<state_dir>/processor.log`,
 `backpressure_budget_ms` 5000, `circuit_failure_threshold` 3,
 `circuit_backoff_seconds` `[30, 120, 600]`, `circuit_open_interval_seconds`
 1800, `circuit_max_degraded_seconds` 86400. A `0` byte-ceiling disables that
-ceiling; a `0` retention or GC age is rejected. `worker_lease_ttl_seconds`,
+ceiling; a `0` retention or GC age is rejected. `worker_lease_ttl_seconds`
+(effective floor `max(worker_lease_ttl_seconds, run_timeout_seconds + 60)`;
+live admissions renew at third-TTL intervals),
 `drain_timeout_seconds`, and `backpressure_budget_ms` must be > 0.
 Reserved (parsed, unused): `transcript_max_bytes`, `attic_bytes_ceiling`,
 `scheduler_lease_ttl_seconds`, `scheduler_transaction_budget_ms`,

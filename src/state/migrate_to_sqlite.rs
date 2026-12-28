@@ -140,6 +140,103 @@ impl Drop for ReviewLock {
     }
 }
 
+// Non-blocking exclusive flock on `<state_dir>/state_meta.json.lock`,
+// the same lock `MetaStore::update` (JSON backend) holds across
+// its reload-through-rename cycle. Migration holds it across the
+// metadata snapshot so a concurrent JSON meta writer cannot
+// change the file mid-read.
+struct MetaLock {
+    file: File,
+}
+
+impl MetaLock {
+    fn try_acquire(state_dir: &Path) -> CaduceusResult<Option<Self>> {
+        if !state_dir.exists() {
+            std::fs::create_dir_all(state_dir)?;
+        }
+        let lock_path = state_dir.join(format!("{}.lock", crate::state::meta::META_FILENAME));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+impl Drop for MetaLock {
+    fn drop(&mut self) {
+        if let Err(err) = self.file.unlock() {
+            tracing::debug!(error = %err, "meta lock unlock failed; OS will reap");
+        }
+    }
+}
+
+// Validate a decoded `state_meta.json` object before import:
+// merged onto the empty envelope (partial legacy files stay
+// importable), unknown keys and wrong value types reject via
+// `StateMeta`'s `deny_unknown_fields`, and the envelope version
+// must match the shipped constants. Returns the merged envelope
+// — the caller persists it whole, because `load_sqlite`
+// deserializes without defaults and a partial row set would
+// brick the SQLite open. Runs before any SQLite write, so a
+// rejected file never flips the backend.
+fn validate_state_meta_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    meta_path: &Path,
+) -> CaduceusResult<crate::state::meta::StateMeta> {
+    let corrupt = |message: String| CaduceusError::StateCorrupt {
+        path: meta_path.to_path_buf(),
+        message,
+    };
+    let mut merged = serde_json::to_value(crate::state::meta::StateMeta::empty())
+        .map_err(|e| corrupt(format!("cannot build empty state metadata: {e}")))?;
+    let merged_obj = merged
+        .as_object_mut()
+        .ok_or_else(|| corrupt("empty state metadata is not an object".to_string()))?;
+    for (key, value) in obj {
+        merged_obj.insert(key.clone(), value.clone());
+    }
+    let meta: crate::state::meta::StateMeta = serde_json::from_value(merged).map_err(|e| {
+        corrupt(format!(
+            "state metadata does not match the v{} envelope: {e}",
+            crate::state::meta::META_VERSION
+        ))
+    })?;
+    if meta.version != crate::state::meta::META_VERSION {
+        return Err(corrupt(format!(
+            "unsupported metadata version: got {}, expected {}",
+            meta.version,
+            crate::state::meta::META_VERSION
+        )));
+    }
+    Ok(meta)
+}
+
+// Full-envelope `state_meta` rows for the validated merge,
+// encoded exactly as `save_sqlite` writes them.
+fn state_meta_rows(meta: &crate::state::meta::StateMeta) -> Vec<(String, String)> {
+    let value = serde_json::to_value(meta).unwrap_or(serde_json::Value::Null);
+    value
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.clone(), serde_json::to_string(v).unwrap_or_default()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn table_row_count(
     conn: &rusqlite::Connection,
     state_dir: &Path,
@@ -156,9 +253,9 @@ fn table_row_count(
 
 /// Migrate the JSON state in `state_dir` to the SQLite store.
 ///
-/// 1. Acquires the scheduler, daemon, and review locks (unless
-///    `lock_policy` is `Skip`).
-/// 2. Reads the current JSON queue state, metadata, and review sidecars.
+/// 1. Acquires the scheduler, daemon, review, JSON-meta, and loop
+///    locks (unless `lock_policy` is `Skip`; dry-run acquires too).
+/// 2. Reads and validates the current JSON metadata and review sidecars.
 /// 3. Opens the SQLite store (creates schema if needed).
 /// 4. Imports queue entries, metadata, and review tables in one transaction.
 ///    Tables that already contain rows are skipped (JSON state
@@ -180,7 +277,9 @@ pub fn migrate_to_sqlite(
     let _leader;
     let _lock;
     let _review_lock;
-    if lock_policy == LockPolicy::Acquire && !dry_run {
+    let _meta_lock;
+    let _loop_lock;
+    if lock_policy == LockPolicy::Acquire {
         _leader = Some(
             crate::scheduler::LeaderToken::try_acquire(state_dir)?.ok_or_else(|| {
                 CaduceusError::Queue {
@@ -204,10 +303,28 @@ pub fn migrate_to_sqlite(
                     stderr: "another process holds review.lock; refusing to migrate".to_string(),
                 })?,
             );
+        _meta_lock =
+            Some(
+                MetaLock::try_acquire(state_dir)?.ok_or_else(|| CaduceusError::Queue {
+                    context: "migrate-to-sqlite",
+                    stderr: "another process holds state_meta.json.lock; refusing to migrate"
+                        .to_string(),
+                })?,
+            );
+        _loop_lock = Some(
+            crate::state::LoopLock::try_acquire(state_dir)?.ok_or_else(|| {
+                CaduceusError::Queue {
+                    context: "migrate-to-sqlite",
+                    stderr: "a long-lived loop holds loop.lock; refusing to migrate".to_string(),
+                }
+            })?,
+        );
     } else {
         _leader = None;
         _lock = None;
         _review_lock = None;
+        _meta_lock = None;
+        _loop_lock = None;
     }
 
     // Issue-queue JSON import is gone with the issue queue
@@ -225,14 +342,20 @@ pub fn migrate_to_sqlite(
                 path: meta_path.clone(),
                 message: format!("cannot parse state metadata JSON: {e}"),
             })?;
-        parsed
+        let obj = parsed
             .as_object()
-            .map(|obj| {
-                obj.iter()
-                    .map(|(k, v)| (k.clone(), serde_json::to_string(v).unwrap_or_default()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+            .ok_or_else(|| CaduceusError::StateCorrupt {
+                path: meta_path.clone(),
+                message: "state metadata must be a JSON object".to_string(),
+            })?;
+        let meta = validate_state_meta_object(obj, &meta_path)?;
+        // An empty object carries no metadata to import; a
+        // partial file imports as the full merged envelope.
+        if obj.is_empty() {
+            Vec::new()
+        } else {
+            state_meta_rows(&meta)
+        }
     } else {
         Vec::new()
     };
@@ -473,16 +596,21 @@ pub struct FullVacuumReport {
     pub freelist_pages_after: u64,
 }
 
-/// Locks held for the duration of a vacuum operation. A tick
-/// holds the scheduler leadership lock (`scheduler.lock`, via
-/// `LeaderToken`) for its whole run and takes `daemon.lock`
-/// only briefly inside individual steps, so the rebuild — which
-/// renames `state.db` — must exclude both to never swap the
-/// file under a live tick. Both are try-acquired: contention
-/// refuses the operation instead of blocking.
+// Locks held for the duration of a vacuum operation. A tick
+// holds the scheduler leadership lock (`scheduler.lock`, via
+// `LeaderToken`) for its whole run and takes `daemon.lock`
+// only briefly inside individual steps; a long-lived loop
+// process additionally holds `loop.lock` between iterations,
+// when the tick-scoped leadership lock is dropped but its
+// workers and cached lease-store connection still have the
+// store open. The rebuild — which renames `state.db` — must
+// exclude all three to never swap the file under a live
+// store user. All are try-acquired: contention refuses the
+// operation instead of blocking.
 struct VacuumLocks {
     _leader: crate::scheduler::LeaderToken,
     _daemon: crate::state::DaemonLock,
+    _loop: crate::state::LoopLock,
 }
 
 fn vacuum_lock(state_dir: &Path, action: &'static str) -> CaduceusResult<VacuumLocks> {
@@ -498,9 +626,16 @@ fn vacuum_lock(state_dir: &Path, action: &'static str) -> CaduceusResult<VacuumL
             stderr: "another tick holds daemon.lock; refusing to vacuum the SQLite store"
                 .to_string(),
         })?;
+    let loop_lock =
+        crate::state::LoopLock::try_acquire(state_dir)?.ok_or_else(|| CaduceusError::Queue {
+            context: action,
+            stderr: "a long-lived loop holds loop.lock; refusing to vacuum the SQLite store"
+                .to_string(),
+        })?;
     Ok(VacuumLocks {
         _leader: leader,
         _daemon: daemon,
+        _loop: loop_lock,
     })
 }
 
@@ -591,28 +726,66 @@ fn verify_rebuilt_store(
     Ok(())
 }
 
+// Fold the WAL fully into the main file, refusing when a reader
+// blocks truncation. The rebuild hard-links only `state.db` and
+// unlinks `-wal`, so any frame still in the WAL at that point
+// would be lost — including from the preserved backup if a
+// later verification failure restores it.
+fn checkpoint_truncate_complete(state_dir: &Path) -> CaduceusResult<()> {
+    let db_path = state_dir.join(store::DB_FILENAME);
+    let conn = store::open_in(state_dir)?;
+    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("wal_checkpoint(TRUNCATE) failed: {e}"),
+        })?;
+    if busy != 0 || checkpointed_frames < log_frames {
+        return Err(CaduceusError::StateCorrupt {
+            path: db_path,
+            message: format!(
+                "WAL checkpoint incomplete (busy={busy}, checkpointed {checkpointed_frames}/{log_frames} frames); \
+                 a reader blocks truncation — refusing vacuum operation"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Retrofit `auto_vacuum=INCREMENTAL` onto an existing store by
 /// rebuilding it with `VACUUM INTO` (the pragma set on the source
 /// connection before the copy becomes the destination file
 /// format) and swapping the rebuilt file in.
 ///
-/// Neither the scheduler leadership lock nor the daemon lock
-/// may be held by another process — either one refuses the
-/// rebuild, so the file swap never runs against a live tick
-/// (a tick holds the leadership lock for its whole run and
-/// `daemon.lock` only briefly per step; see [`vacuum_lock`]).
-/// The prior file is renamed to
-/// `state.db.backup-<ts>.pre-vacuum` before the swap (the
-/// operator-backup class the retention sweeps never prune), and
-/// any failed install — including the post-install row-count
-/// verification — renames it back. Row counts for every user
-/// table plus a `quick_check` are verified on the rebuilt file
-/// before the swap and again after it.
+/// Neither the scheduler leadership lock, the loop lock, nor
+/// the daemon lock may be held by another process — any of them
+/// refuses the rebuild, so the file swap never runs against a
+/// live tick or loop process (a tick holds the leadership lock
+/// for its whole run, `daemon.lock` only briefly per step, and
+/// a loop holds `loop.lock` shared between iterations; see
+/// [`vacuum_lock`]).
+/// The prior inode is hard-linked to
+/// `state.db.backup-<ts>.<pid>.pre-vacuum` (the operator-backup class
+/// the retention sweeps never prune) and the rebuilt file is
+/// renamed over the live path, so the live path is never
+/// missing and no opener can create a fresh empty database in
+/// a rename gap. Any failed install — including the
+/// post-install row-count verification, which compares against
+/// the preserved backup rather than the pre-swap snapshot —
+/// renames the backup back over the live path. Row counts for
+/// every user table plus a `quick_check` are verified on the
+/// rebuilt file before the swap and again after it.
 pub fn rebuild_incremental_vacuum(
     state_dir: &Path,
     dry_run: bool,
 ) -> CaduceusResult<VacuumRebuildReport> {
     let db_path = require_store(state_dir, "rebuild")?;
+
+    // Dry-run takes the same locks as the real swap: its report
+    // must not come from a store a live tick/loop is mid-write on.
+    let _lock = vacuum_lock(state_dir, "vacuum-rebuild")?;
 
     if dry_run {
         let report = store::store_report(state_dir)?;
@@ -622,8 +795,6 @@ pub fn rebuild_incremental_vacuum(
             },
         });
     }
-
-    let _lock = vacuum_lock(state_dir, "vacuum-rebuild")?;
 
     let before = store::store_report(state_dir)?;
     if before.auto_vacuum_mode == "incremental" {
@@ -667,34 +838,42 @@ pub fn rebuild_incremental_vacuum(
         return Err(e);
     }
 
-    // Fold the WAL into the main file, then release the source
-    // connection so the rename below cannot strand frames.
-    store::checkpoint_wal(state_dir)?;
+    // Release the source connection, then fold the WAL fully
+    // into the main file before the hard-link/swap below.
     drop(conn);
+    if let Err(e) = checkpoint_truncate_complete(state_dir) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
 
     let backup_path = state_dir.join(format!(
-        "state.db.backup-{}.pre-vacuum",
-        Utc::now().timestamp()
+        "state.db.backup-{}.{}.pre-vacuum",
+        Utc::now().timestamp(),
+        std::process::id()
     ));
-    std::fs::rename(&db_path, &backup_path).map_err(|e| CaduceusError::StateCorrupt {
-        path: db_path.clone(),
-        message: format!("cannot preserve prior store before vacuum swap: {e}"),
-    })?;
+    // Preserve the prior inode at the backup name (hard-link,
+    // copy only if the filesystem refuses) instead of renaming
+    // it away: the rename below then atomically replaces the
+    // live path, which is never missing in between.
+    if std::fs::hard_link(&db_path, &backup_path).is_err()
+        && std::fs::copy(&db_path, &backup_path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: "cannot preserve prior store before vacuum swap".to_string(),
+        });
+    }
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(state_dir.join(format!("{}{suffix}", store::DB_FILENAME)));
     }
     if let Err(e) = std::fs::rename(&tmp_path, &db_path) {
-        let restored = std::fs::rename(&backup_path, &db_path).is_ok();
+        // Rename is atomic: on failure the live path still names
+        // the prior inode, so only the redundant backup goes.
+        let _ = std::fs::remove_file(&backup_path);
         return Err(CaduceusError::StateCorrupt {
             path: db_path.clone(),
-            message: format!(
-                "cannot install rebuilt store: {e}; prior database {}",
-                if restored {
-                    "restored in place".to_string()
-                } else {
-                    format!("preserved at {}", backup_path.display())
-                }
-            ),
+            message: format!("cannot install rebuilt store: {e}; prior database still in place"),
         });
     }
     #[cfg(unix)]
@@ -709,12 +888,23 @@ pub fn rebuild_incremental_vacuum(
     let post_install: CaduceusResult<()> = (|| {
         let conn = store::open_in(state_dir)?;
         let counts_after = user_table_counts(&conn, state_dir)?;
-        if counts_after != counts_before {
+        // Compare against the preserved backup inode, not the
+        // pre-swap snapshot: a write that landed on the old inode
+        // during the window is present in the backup and so is
+        // detected instead of silently lost.
+        let backup_conn =
+            rusqlite::Connection::open(&backup_path).map_err(|e| CaduceusError::StateCorrupt {
+                path: backup_path.clone(),
+                message: format!("cannot open preserved backup for verification: {e}"),
+            })?;
+        let counts_backup = user_table_counts(&backup_conn, state_dir)?;
+        if counts_after != counts_backup {
             return Err(CaduceusError::StateCorrupt {
                 path: db_path.clone(),
-                message: "installed store row counts differ from source".to_string(),
+                message: "installed store row counts differ from preserved backup".to_string(),
             });
         }
+        drop(backup_conn);
         Ok(())
     })();
     if let Err(cause) = post_install {
@@ -751,11 +941,13 @@ pub fn rebuild_incremental_vacuum(
 
 /// Run a full in-place `VACUUM` (plus `PRAGMA optimize`) on the
 /// store, reclaiming the entire freelist immediately on any
-/// `auto_vacuum` mode. Operator-opt-in: requires both vacuum
+/// `auto_vacuum` mode. Operator-opt-in: requires all three vacuum
 /// locks free (see [`vacuum_lock`]), like
 /// [`rebuild_incremental_vacuum`].
 pub fn full_vacuum(state_dir: &Path, dry_run: bool) -> CaduceusResult<FullVacuumReport> {
     let db_path = require_store(state_dir, "vacuum")?;
+    // Dry-run takes the same locks as the real vacuum (see rebuild).
+    let _lock = vacuum_lock(state_dir, "full-vacuum")?;
     let before = store::store_report(state_dir)?;
     if dry_run {
         return Ok(FullVacuumReport {
@@ -767,9 +959,9 @@ pub fn full_vacuum(state_dir: &Path, dry_run: bool) -> CaduceusResult<FullVacuum
         });
     }
 
-    let _lock = vacuum_lock(state_dir, "full-vacuum")?;
+    checkpoint_truncate_complete(state_dir)?;
     let conn = store::open_in(state_dir)?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;")
+    conn.execute_batch("VACUUM; PRAGMA optimize;")
         .map_err(|e| CaduceusError::StateCorrupt {
             path: db_path.clone(),
             message: format!("full VACUUM failed: {e}"),

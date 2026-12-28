@@ -234,12 +234,16 @@ impl Pool {
                     Err(e) => return Err(e),
                 }
             };
-            Some(LeaseGuard::new(
+            let mut guard = LeaseGuard::new(
                 Arc::clone(&store_arc),
                 lease.issue_key,
                 lease.owner_id,
                 lease.fencing_token,
-            ))
+            );
+            // A live admission renews its lease, so the TTL need
+            // not exceed the run timeout on its own.
+            guard.start_renewal(self.worker_lease_ttl);
+            Some(guard)
         } else {
             None
         };

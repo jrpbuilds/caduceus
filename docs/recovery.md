@@ -8,7 +8,7 @@ the CLI commands below so locks and atomic writes hold. That includes:
   `review_history.json`, `review_ci_rejections.json`, and `review-claims/`
 - Metadata: `state_meta.json`
 - Run artifacts: `runs/`, `capture/`, `oci-runs/`, and the lock files
-  `scheduler.lock`, `daemon.lock`, and `review.lock`
+  `scheduler.lock`, `daemon.lock`, `review.lock`, and `loop.lock`
 
 `state.json` and `claims/` are inert 2.x fossils — no code reads them; see
 [migration.md](migration.md). `state_backend` selects where state lives:
@@ -76,7 +76,7 @@ Notes that decide real recoveries:
   already hold rows are skipped.
 - `migrate-state --rebuild-incremental-vacuum` retrofits
   `auto_vacuum=INCREMENTAL` onto an existing store; the prior database is
-  preserved as `state.db.backup-<ts>.pre-vacuum`.
+  preserved as `state.db.backup-<ts>.<pid>.pre-vacuum`.
 - `migrate-state --full-vacuum` reclaims the SQLite freelist immediately.
 - Every mode takes `--dry-run` and refuses while a tick holds the lock.
 

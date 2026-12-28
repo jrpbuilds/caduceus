@@ -53,16 +53,20 @@ pub fn run() -> CaduceusResult<u8> {
 /// from [`run_blocking`] so the config-to-pool wiring is pinned
 /// by a test rather than duplicated in test code.
 pub fn build_worker_pool(cfg: &Config) -> Arc<Pool> {
+    // The lease TTL must cover a full run even if renewal stalls,
+    // so the effective TTL floors at the run timeout; live
+    // admissions renew at third-TTL intervals on top of that.
+    let lease_ttl = std::time::Duration::from_secs(
+        cfg.worker_lease_ttl_seconds
+            .max(cfg.run_timeout_seconds.saturating_add(60)),
+    );
     Arc::new(
         Pool::new(
             cfg.worker_parallelism,
             DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
         )
         .with_per_repo_parallelism(cfg.per_repo_parallelism)
-        .with_lease_store_dir(
-            cfg.state_dir.clone(),
-            std::time::Duration::from_secs(cfg.worker_lease_ttl_seconds),
-        ),
+        .with_lease_store_dir(cfg.state_dir.clone(), lease_ttl),
     )
 }
 
@@ -304,6 +308,15 @@ pub async fn run_with_config_and_clock(
     // dispatches keep flowing while earlier reviews are still
     // running (bounded by the same pool permits and per-repo cap).
     // One-shot callers/tests use `tick`, which drains fully.
+    // Shared `loop.lock` held until this process returns: between
+    // iterations the tick-scoped scheduler lock drops while
+    // in-flight workers and the pool's cached lease-store
+    // connection keep `state.db` open, and vacuum/migration
+    // refuse while any loop holds it shared. Overlapping loops
+    // (rolling restarts) coexist under the shared flock; the
+    // blocking acquire waits out a running vacuum instead of
+    // entering unlocked, and I/O failure aborts startup.
+    let _loop_lock = crate::state::LoopLock::acquire_shared(&cfg.state_dir)?;
     let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
     let mut first = true;
     let mut error_streak_start: Option<chrono::DateTime<chrono::Utc>> = None;
@@ -322,6 +335,27 @@ pub async fn run_with_config_and_clock(
         match outcome {
             Ok(TickOutcome::Cancelled) => break Ok(TickOutcome::Cancelled),
             Ok(_) if cancellation.is_cancelled() => break Ok(TickOutcome::Cancelled),
+            // A `Failed` outcome is a failed tick that returned
+            // `Ok`, so it must feed the same wall-clock streak
+            // bound as an `Err` instead of resetting it.
+            Ok(TickOutcome::Failed) => {
+                if cancellation.is_cancelled() {
+                    break Ok(TickOutcome::Cancelled);
+                }
+                let now = services.clock.now();
+                let streak_start = *error_streak_start.get_or_insert(now);
+                let streak_secs = now.signed_duration_since(streak_start).num_seconds();
+                if streak_secs >= MAX_CONSECUTIVE_ERROR_WINDOW_SECS as i64 {
+                    break Err(CaduceusError::Other(
+                        "tick reported Failed outcome continuously; exiting long-lived loop"
+                            .to_string(),
+                    ));
+                }
+                tracing::warn!(
+                    streak_secs,
+                    "tick reported Failed outcome; continuing long-lived loop"
+                );
+            }
             Ok(_) => {
                 error_streak_start = None;
             }
@@ -414,10 +448,11 @@ pub async fn run_with_config_and_clock(
             } else {
                 LeaderToken::with_lock(&state_dir, || CadenceGate::open(&state_dir))?
             };
-            let outcome = if folded_outcome == TickOutcome::RateLimited {
-                TickOutcome::RateLimited
-            } else {
-                result.as_ref().map(|o| *o).unwrap_or(TickOutcome::Failed)
+            let outcome = match folded_outcome {
+                TickOutcome::RateLimited | TickOutcome::Failed | TickOutcome::Cancelled => {
+                    folded_outcome
+                }
+                _ => result.as_ref().map(|o| *o).unwrap_or(TickOutcome::Failed),
             };
             finish_tick_outcome(
                 &gate,
@@ -449,8 +484,32 @@ pub async fn run_with_config_and_clock(
     result
 }
 
+// Precedence between folded worker outcomes: a later success
+// never downgrades an earlier failure, and rate-limiting keeps
+// the top slot so the cadence gate still arms.
+fn fold_rank(outcome: TickOutcome) -> u8 {
+    match outcome {
+        TickOutcome::IdleEmpty | TickOutcome::Idle304 => 0,
+        TickOutcome::Processed => 1,
+        TickOutcome::Cancelled => 2,
+        TickOutcome::Failed => 3,
+        TickOutcome::RateLimited => 4,
+        // Skip outcomes are tick-level, never worker results.
+        TickOutcome::SkippedConcurrent | TickOutcome::SkippedCadence => 0,
+    }
+}
+
+fn fold_worker_outcome(folded: &mut TickOutcome, incoming: TickOutcome) {
+    if fold_rank(incoming) > fold_rank(*folded) {
+        *folded = incoming;
+    }
+}
+
 /// Fold one finished dispatch task's result into the tick's
-/// `http_status` / `last_error` slots (first-writer-wins).
+/// `http_status` / `last_error` slots (first-writer-wins) and its
+/// outcome into `folded_outcome` by [`fold_rank`] precedence. A
+/// worker `Err` folds by failure class, a panicked task as
+/// `Failed`, so a failed-only tick no longer persists `IdleEmpty`.
 pub(super) fn fold_joined(
     joined: Result<(CaduceusResult<TickOutcome>, Option<u16>), tokio::task::JoinError>,
     http_status: &mut Option<u16>,
@@ -459,18 +518,11 @@ pub(super) fn fold_joined(
     join_error_prefix: &str,
 ) {
     match joined {
-        Ok((Ok(outcome), Some(status))) => {
+        Ok((Ok(outcome), status_opt)) => {
             if http_status.is_none() {
-                *http_status = Some(status);
+                *http_status = status_opt;
             }
-            if outcome == TickOutcome::RateLimited {
-                *folded_outcome = TickOutcome::RateLimited;
-            }
-        }
-        Ok((Ok(outcome), None)) => {
-            if outcome == TickOutcome::RateLimited {
-                *folded_outcome = TickOutcome::RateLimited;
-            }
+            fold_worker_outcome(folded_outcome, outcome);
         }
         Ok((Err(err), status_opt)) => {
             if let Some(s) = status_opt {
@@ -478,14 +530,20 @@ pub(super) fn fold_joined(
                     *http_status = Some(s);
                 }
             }
-            if matches!(err.source_error(), CaduceusError::RateLimited { .. }) {
-                *folded_outcome = TickOutcome::RateLimited;
-            }
+            fold_worker_outcome(
+                folded_outcome,
+                match classify_error(&err) {
+                    FailureClass::RateLimit { .. } => TickOutcome::RateLimited,
+                    FailureClass::Cancellation => TickOutcome::Cancelled,
+                    _ => TickOutcome::Failed,
+                },
+            );
             if last_error.is_none() {
                 *last_error = Some(err);
             }
         }
         Err(join_err) => {
+            fold_worker_outcome(folded_outcome, TickOutcome::Failed);
             if last_error.is_none() {
                 *last_error = Some(CaduceusError::Other(format!(
                     "{join_error_prefix}: {join_err}"
@@ -493,6 +551,23 @@ pub(super) fn fold_joined(
             }
         }
     }
+}
+
+#[cfg(feature = "test-seams")]
+pub fn fold_joined_for_tests(
+    joined: Result<(CaduceusResult<TickOutcome>, Option<u16>), tokio::task::JoinError>,
+    http_status: &mut Option<u16>,
+    last_error: &mut Option<CaduceusError>,
+    folded_outcome: &mut TickOutcome,
+    join_error_prefix: &str,
+) {
+    fold_joined(
+        joined,
+        http_status,
+        last_error,
+        folded_outcome,
+        join_error_prefix,
+    )
 }
 
 /// The canonical per-tick controller. Takes ownership of the

@@ -6,6 +6,7 @@
 //! of truth across restarts.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -430,6 +431,8 @@ pub struct LeaseGuard {
     issue_key: String,
     owner_id: String,
     fencing_token: u64,
+    stop_renewal: Arc<AtomicBool>,
+    renewal: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl LeaseGuard {
@@ -445,12 +448,69 @@ impl LeaseGuard {
             issue_key,
             owner_id,
             fencing_token,
+            stop_renewal: Arc::new(AtomicBool::new(false)),
+            renewal: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Spawn the background renewal loop for this lease. A run may
+    /// outlive one TTL (default run timeout exceeds the default
+    /// lease TTL), so while the admission lives the loop verifies
+    /// the fencing token and renews at third-TTL intervals; a
+    /// failed verify/renew stops the loop (the lease is lost and
+    /// the claim-before-lease ordering remains the duplicate-run
+    /// guard). No-op outside a tokio runtime — production admits
+    /// always run inside one.
+    pub fn start_renewal(&mut self, ttl: Duration) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let interval = (ttl / 3).max(Duration::from_millis(50));
+        let store = Arc::clone(&self.store);
+        let issue_key = self.issue_key.clone();
+        let owner_id = self.owner_id.clone();
+        let fencing_token = self.fencing_token;
+        let stop = Arc::clone(&self.stop_renewal);
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let outcome: CaduceusResult<()> = (|| {
+                    let mut store = store.lock().expect("lease store lock");
+                    store.verify_fencing_token(&issue_key, &owner_id, fencing_token)?;
+                    store.renew(&issue_key, &owner_id, ttl)
+                })();
+                if let Err(err) = outcome {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tracing::warn!(
+                        error = %err,
+                        issue_key = %issue_key,
+                        "lease renewal failed; host-wide exclusion for this target lapses"
+                    );
+                    break;
+                }
+            }
+        });
+        if let Ok(mut slot) = self.renewal.lock() {
+            *slot = Some(handle);
         }
     }
 }
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
+        // Stop renewal before releasing so the loop can never
+        // extend a lease this guard no longer owns.
+        self.stop_renewal.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.renewal.lock() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
         // Best-effort release. A failure here (stale token because
         // a prior holder already released, or I/O error) is not
         // fatal — the lease TTL still bounds the worst-case leak.

@@ -299,7 +299,11 @@ impl MetaStore {
         }
     }
 
-    /// Borrow the metadata without modifying it.
+    /// Borrow the metadata without modifying it. SQLite reload
+    /// failure falls back to the in-memory cache (the cadence
+    /// gate must not fail a tick on a transient reload error);
+    /// consumers that present metadata as current (status,
+    /// readiness) must use [`Self::snapshot_checked`] instead.
     pub fn snapshot(&self) -> StateMeta {
         match &self.backend {
             MetaStoreBackend::Json { .. } => {
@@ -313,6 +317,21 @@ impl MetaStore {
                     .unwrap_or_else(|_| self.inner.lock().expect("meta mutex poisoned").clone())
             }
         }
+    }
+
+    /// Reload the metadata and surface any failure instead of
+    /// falling back to the cache. On success the cache is
+    /// refreshed so later [`Self::snapshot`] calls stay current.
+    pub fn snapshot_checked(&self) -> CaduceusResult<StateMeta> {
+        let meta = match &self.backend {
+            MetaStoreBackend::Json { meta_path, .. } => read_active(meta_path)?,
+            MetaStoreBackend::Sqlite(state_dir) => {
+                let conn = crate::state::store::open_in(state_dir)?;
+                load_sqlite(&conn, state_dir)?
+            }
+        };
+        *self.inner.lock().expect("meta mutex poisoned") = meta.clone();
+        Ok(meta)
     }
 
     /// True when the corrupt marker is present. Always `false` for

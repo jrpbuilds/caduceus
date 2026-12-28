@@ -285,13 +285,14 @@ are mutually exclusive, and `--dry-run` applies to whichever is chosen.
 Retrofit `auto_vacuum=INCREMENTAL` onto an existing SQLite store via a
 verified `VACUUM INTO` rebuild: every user table's row count and a
 `quick_check` are compared before and after the swap, the prior
-database is preserved as `state.db.backup-<ts>.pre-vacuum` (the backup
+database is preserved as `state.db.backup-<ts>.<pid>.pre-vacuum` (the backup
 class retention never prunes), and a failed install — including the
 post-install verification — restores it. Afterwards the tick's
 incremental vacuum returns pages freed by retention
 deletions to the operating system instead of leaving them on the
-freelist. Refuses to run while a tick holds either the scheduler
-leadership lock or `daemon.lock`. `--dry-run` reports the current
+freelist. Refuses to run while a tick holds the scheduler leadership
+lock, a loop process holds `loop.lock`, or `daemon.lock` is held.
+`--dry-run` reports the current
 `auto_vacuum` mode without changing anything. A store that already
 uses `INCREMENTAL` is reported as current.
 

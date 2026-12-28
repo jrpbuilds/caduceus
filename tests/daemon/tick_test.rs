@@ -1396,6 +1396,136 @@ async fn run_with_config_long_lived_cancels_promptly_when_idle() {
     assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }
 
+async fn wait_for_loop_lock_refusal(state_dir: &std::path::Path, budget_secs: u64) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+    while tokio::time::Instant::now() < deadline {
+        if let Err(err) = caduceus::migrate_to_sqlite::rebuild_incremental_vacuum(state_dir, false)
+        {
+            if format!("{err:?}").contains("loop.lock") {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn live_loops_exclude_vacuum_rebuild_via_shared_loop_lock() {
+    // Shared `loop.lock`: a live `run --loop` process excludes
+    // vacuum rebuild between iterations too (when the tick-scoped
+    // scheduler lock is dropped), a second overlapping loop
+    // coexists under the shared flock, and the rebuild proceeds
+    // only after every loop has exited.
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-liveloop-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .expect("tempdir");
+    let root = base.path();
+    let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
+    cfg.poll_interval_seconds = 30;
+    std::fs::create_dir_all(&cfg.state_dir).expect("state dir");
+    {
+        let conn = caduceus::store::open_in(&cfg.state_dir).expect("seed store");
+        drop(conn);
+    }
+
+    let server = MockServer::start().await;
+    mount_empty_issue_list(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    cfg.api_base = server.uri();
+
+    let state_dir = cfg.state_dir.clone();
+    let make_pool = |cfg: &Config| {
+        Arc::new(
+            Pool::new(
+                2,
+                DrainConfig::from_seconds_and_ms(
+                    cfg.drain_timeout_seconds,
+                    cfg.backpressure_budget_ms,
+                ),
+            )
+            .with_lease_store_dir(
+                cfg.state_dir.clone(),
+                Duration::from_secs(cfg.worker_lease_ttl_seconds),
+            ),
+        )
+    };
+    let cfg_loop = cfg.clone();
+    let state_dir_loop = state_dir.clone();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let state_dir = &state_dir_loop;
+            let token1 = CancellationToken::new();
+            let loop1 = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg_loop.clone(),
+                make_pool(&cfg_loop),
+                token1.clone(),
+                true,
+            ));
+            // Let the spawned loop take its shared lock before the
+            // first rebuild attempt; the poll below absorbs the
+            // scheduler-held first tick.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                wait_for_loop_lock_refusal(state_dir, 15).await,
+                "live loop must exclude rebuild via loop.lock between iterations"
+            );
+
+            // Second overlapping loop (rolling restart) shares the flock.
+            let token2 = CancellationToken::new();
+            let loop2 = tokio::task::spawn_local(caduceus::tick::run_with_config(
+                cfg_loop.clone(),
+                make_pool(&cfg_loop),
+                token2.clone(),
+                true,
+            ));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                wait_for_loop_lock_refusal(state_dir, 5).await,
+                "overlapping loops must still exclude rebuild"
+            );
+
+            // The first loop exits while the second outlives it:
+            // the remaining loop's shared lock alone must still
+            // exclude the rebuild.
+            token1.cancel();
+            let joined1 = tokio::time::timeout(Duration::from_secs(10), loop1)
+                .await
+                .expect("first loop must return after cancellation")
+                .expect("first loop task did not panic");
+            assert!(matches!(joined1, Ok(TickOutcome::Cancelled)), "{joined1:?}");
+
+            assert!(
+                wait_for_loop_lock_refusal(state_dir, 5).await,
+                "remaining live loop must still exclude rebuild"
+            );
+
+            token2.cancel();
+            let joined2 = tokio::time::timeout(Duration::from_secs(10), loop2)
+                .await
+                .expect("second loop must return after cancellation")
+                .expect("second loop task did not panic");
+            assert!(matches!(joined2, Ok(TickOutcome::Cancelled)), "{joined2:?}");
+        })
+        .await;
+
+    let report = caduceus::migrate_to_sqlite::rebuild_incremental_vacuum(&state_dir, false)
+        .expect("rebuild proceeds after every loop exits");
+    assert!(
+        matches!(
+            report.outcome,
+            caduceus::migrate_to_sqlite::VacuumRebuildOutcome::Rebuilt { .. }
+        ),
+        "expected Rebuilt, got {:?}",
+        report.outcome
+    );
+}
+
 #[test]
 fn tick_error_exits_only_for_terminal_class() {
     // Gen-1 warning pin: transient tick errors warn-and-
