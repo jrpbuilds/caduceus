@@ -447,3 +447,97 @@ fn concurrent_open_to_half_open_has_one_winner() {
         .count();
     assert_eq!(winners, 1, "exactly one Open→HalfOpen winner: {results:?}");
 }
+
+#[test]
+fn half_open_record_failure_reopens_circuit() {
+    let (store, clock) = circuit_store();
+    for _ in 0..3 {
+        let _ = store
+            .record_failure("repository", "owner/repo", &clock)
+            .unwrap();
+    }
+    clock.advance(1800);
+    let _ = store.try_admit("repository", "owner/repo", &clock).unwrap();
+    let record = store
+        .record_failure("repository", "owner/repo", &clock)
+        .unwrap();
+    assert_eq!(record.state, CircuitState::Open);
+}
+
+#[test]
+fn release_probe_does_not_clear_a_newer_mark() {
+    let (store, clock) = circuit_store();
+    for _ in 0..3 {
+        let _ = store
+            .record_failure("repository", "owner/repo", &clock)
+            .unwrap();
+    }
+    clock.advance(1800);
+    let _ = store.try_admit("repository", "owner/repo", &clock).unwrap();
+    let first = store
+        .get_record("repository", "owner/repo")
+        .unwrap()
+        .unwrap()
+        .last_probe_at
+        .expect("probe stamped");
+    clock.advance(HALF_OPEN_PROBE_SECONDS + 1);
+    let _ = store.try_admit("repository", "owner/repo", &clock).unwrap();
+    let second = store
+        .get_record("repository", "owner/repo")
+        .unwrap()
+        .unwrap()
+        .last_probe_at
+        .expect("newer probe stamped");
+    assert_ne!(first, second);
+    store
+        .release_probe("repository", "owner/repo", first)
+        .unwrap();
+    let after = store
+        .get_record("repository", "owner/repo")
+        .unwrap()
+        .unwrap()
+        .last_probe_at;
+    assert_eq!(
+        after,
+        Some(second),
+        "stale release must not clear newer mark"
+    );
+}
+
+#[test]
+fn forced_probe_claim_refuses_closed_row() {
+    let (store, clock) = circuit_store();
+    store
+        .record_failure("repository", "owner/repo", &clock)
+        .expect("closed-row seed");
+    let before = store
+        .get_record("repository", "owner/repo")
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.state, CircuitState::Closed);
+    let claim = store
+        .try_claim_forced_probe("repository", "owner/repo", &clock, HALF_OPEN_PROBE_SECONDS)
+        .expect("claim");
+    assert!(!claim.won, "Closed row must not win a forced-probe claim");
+    assert_eq!(claim.stamped_at, None);
+    let after = store
+        .get_record("repository", "owner/repo")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, CircuitState::Closed);
+    assert_eq!(after.last_probe_at, None);
+}
+
+#[test]
+fn forced_probe_claim_refuses_missing_row() {
+    let (store, clock) = circuit_store();
+    let claim = store
+        .try_claim_forced_probe("repository", "owner/repo", &clock, HALF_OPEN_PROBE_SECONDS)
+        .expect("claim");
+    assert!(!claim.won);
+    assert_eq!(claim.stamped_at, None);
+    assert!(store
+        .get_record("repository", "owner/repo")
+        .unwrap()
+        .is_none());
+}

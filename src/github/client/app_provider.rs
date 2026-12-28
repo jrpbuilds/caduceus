@@ -560,14 +560,18 @@ impl GitHubAppProvider {
     /// user-scoped endpoint that rejects App credentials, so it
     /// can never answer discovery under App auth.
     async fn list_accessible_repos(&self, max_pages: usize) -> CaduceusResult<Option<Vec<String>>> {
+        let mut remaining = max_pages;
         let installation_ids = match self.pinned_installation {
             Some(id) => vec![id],
-            None => self.list_installation_ids(max_pages).await?,
+            None => {
+                self.list_installation_ids(&mut remaining, max_pages)
+                    .await?
+            }
         };
         let mut full_names = Vec::new();
         for installation_id in installation_ids {
             full_names.extend(
-                self.list_installation_repositories(installation_id, max_pages)
+                self.list_installation_repositories(installation_id, &mut remaining, max_pages)
                     .await?,
             );
         }
@@ -576,17 +580,26 @@ impl GitHubAppProvider {
 
     /// Every installation id this App is installed on, via
     /// `GET /app/installations` under a fresh JWT (paginated).
-    async fn list_installation_ids(&self, max_pages: usize) -> CaduceusResult<Vec<u64>> {
+    async fn list_installation_ids(
+        &self,
+        remaining: &mut usize,
+        max_pages: usize,
+    ) -> CaduceusResult<Vec<u64>> {
         let mut next = Some(self.discovery_url("/app/installations")?);
         let mut ids = Vec::new();
-        let mut pages = 0usize;
+        let mut visited = std::collections::HashSet::new();
         while let Some(url) = next.take() {
-            if pages >= max_pages {
+            crate::github::link_header::remember_page_url(
+                &mut visited,
+                &url,
+                "github app installations listing",
+            )?;
+            if *remaining == 0 {
                 return Err(CaduceusError::Other(format!(
                     "github app installations listing exceeded {max_pages} pages"
                 )));
             }
-            pages += 1;
+            *remaining -= 1;
             let (body, following) = self.jwt_get_page(&url).await?;
             let installations = body.as_array().ok_or_else(|| {
                 CaduceusError::Other(
@@ -617,20 +630,26 @@ impl GitHubAppProvider {
     async fn list_installation_repositories(
         &self,
         installation_id: u64,
+        remaining: &mut usize,
         max_pages: usize,
     ) -> CaduceusResult<Vec<String>> {
         let start = format!("/app/installations/{installation_id}/repositories");
         let mut next = Some(self.discovery_url(&start)?);
         let mut full_names = Vec::new();
-        let mut pages = 0usize;
+        let mut visited = std::collections::HashSet::new();
         while let Some(url) = next.take() {
-            if pages >= max_pages {
+            crate::github::link_header::remember_page_url(
+                &mut visited,
+                &url,
+                &format!("github app repositories listing for installation {installation_id}"),
+            )?;
+            if *remaining == 0 {
                 return Err(CaduceusError::Other(format!(
                     "github app repositories listing for installation {installation_id} \
                      exceeded {max_pages} pages"
                 )));
             }
-            pages += 1;
+            *remaining -= 1;
             let (body, following) = self.jwt_get_page(&url).await?;
             let repositories = body
                 .get("repositories")
@@ -702,12 +721,6 @@ impl GitHubAppProvider {
                 ))
             })?;
         let status = response.status().as_u16();
-        let next = response
-            .headers()
-            .get(reqwest::header::LINK)
-            .and_then(|value| value.to_str().ok())
-            .and_then(crate::github::link_header::next_url_from_link_header)
-            .and_then(|raw| Url::parse(&raw).ok());
         if !(200..300).contains(&status) {
             return Err(provider_rejection(
                 response,
@@ -718,6 +731,19 @@ impl GitHubAppProvider {
             )
             .await);
         }
+        let next = match response
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::github::link_header::next_url_from_link_header)
+        {
+            Some(raw) => Some(Url::parse(&raw).map_err(|err| {
+                CaduceusError::Other(format!(
+                    "github app discovery pagination Link rel=next URL is unparseable: {err}"
+                ))
+            })?),
+            None => None,
+        };
         // The next-page URL is server-supplied: never carry the
         // App JWT off-origin (same credential-scoping rule the
         // transport enforces on redirects and pagination).

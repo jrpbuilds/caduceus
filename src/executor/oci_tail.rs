@@ -1255,9 +1255,15 @@ pub fn validate_capture_coherence(
             .filter_map(|usage| usage.as_ref())
             .map(countable_tokens)
             .fold(0u64, u64::saturating_add);
-        lane_tokens
-            .entry(lane_usage.lane.as_str())
-            .or_insert(tokens);
+        if lane_tokens
+            .insert(lane_usage.lane.as_str(), tokens)
+            .is_some()
+        {
+            return Err(coherence_err(format!(
+                "duplicate lane {:?} in finder_lane_usage_responses",
+                lane_usage.lane
+            )));
+        }
         pooled = pooled.saturating_add(tokens);
         let beats = match &dominant {
             None => true,

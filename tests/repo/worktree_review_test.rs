@@ -654,3 +654,71 @@ async fn review_gc_removes_orphan_without_registration() {
     assert_eq!(removed2, 0, "symlinks must not be removed");
     assert!(link.exists(), "symlink must remain on disk");
 }
+
+#[tokio::test]
+async fn review_gc_refuses_detached_registration_outside_review_root() {
+    let root = tempdir("rv-gc-escape");
+    let remote_dir = root.join("remote.git");
+    let (a, b) = init_bare_remote_with_feature(&remote_dir);
+    let cfg = review_gc_config(&root);
+    let runner = GitRunner::new(&cfg);
+    let mirror = ensure_mirror(&runner, &cfg, &remote_dir, "rvrepo").await;
+
+    let review_repo_dir = cfg
+        .repo_storage_root
+        .join("worktrees")
+        .join("review")
+        .join("rvowner")
+        .join("rvrepo");
+    std::fs::create_dir_all(&review_repo_dir).expect("review dir");
+
+    let escaped = root.join("operator-detached");
+    run_command(Command::new("git").current_dir(&mirror.path).args([
+        "worktree",
+        "add",
+        "--detach",
+        escaped.to_str().expect("utf8"),
+        &a,
+    ]));
+    backdate_to_older_than(&escaped, 30);
+
+    let removed = caduceus::repo::review_worktree::gc_review_worktrees(&cfg, &runner, 7, false)
+        .await
+        .expect("gc");
+    assert_eq!(removed, 0, "out-of-root registration must not be swept");
+    assert!(escaped.exists(), "operator worktree must survive GC");
+    let _ = b;
+}
+
+#[tokio::test]
+async fn review_worktree_remove_fails_when_git_remove_fails() {
+    let root = tempdir("rv-remove-fail");
+    let remote_dir = root.join("remote.git");
+    let (a, b) = init_bare_remote_with_feature(&remote_dir);
+    let cfg = review_config(&root);
+    let runner = GitRunner::new(&cfg);
+    let mut mirror = ensure_mirror(&runner, &cfg, &remote_dir, "rvrepo").await;
+
+    let target = target_for("rvrepo", 13, &b, &a, &a);
+    let wt = RepoReviewWorktree::create_review(&runner, &mirror, "run-remove-fail", &target)
+        .await
+        .expect("create_review");
+
+    let bogus = root.join("not-a-mirror");
+    std::fs::create_dir_all(&bogus).expect("bogus");
+    mirror.path = bogus;
+    let mut broken = wt.clone();
+    broken.mirror = mirror;
+
+    let err = RepoReviewWorktree::remove(&runner, &broken)
+        .await
+        .expect_err("non-zero git remove must fail");
+    assert!(
+        matches!(err, CaduceusError::Worktree { .. }),
+        "got: {err:?}"
+    );
+    assert!(
+        broken.path.exists(),
+        "failed git remove must not delete the tree"
+    );
+}

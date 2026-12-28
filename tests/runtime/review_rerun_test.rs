@@ -129,8 +129,8 @@ fn trusted_author_exact_match() {
     assert!(is_trusted_author("bob", &allowlist));
     assert!(is_trusted_author("carol", &allowlist));
     assert!(!is_trusted_author("alice", &allowlist));
-    // Exact match — no case folding, no prefix matching.
-    assert!(!is_trusted_author("BOB", &allowlist));
+    // GitHub logins compare case-insensitively; prefixes do not match.
+    assert!(is_trusted_author("BOB", &allowlist));
     assert!(!is_trusted_author("b", &allowlist));
 }
 

@@ -363,6 +363,82 @@ async fn discovery_rejects_cross_origin_pagination() {
 }
 
 #[tokio::test]
+async fn discovery_rejects_unparseable_next_link() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([{"id": BARKWAY_INSTALLATION}]))
+                .insert_header("link", "<not a url>; rel=\"next\""),
+        )
+        .mount(&server)
+        .await;
+
+    let (client, cfg) = app_client(&server.uri(), None, "app-discovery-bad-next");
+    let err = discover_watched_repos(&client, &cfg)
+        .await
+        .expect_err("unparseable rel=next must fail closed");
+    assert!(
+        err.to_string().contains("unparseable"),
+        "error names the unparseable Link: {err}"
+    );
+}
+
+#[tokio::test]
+async fn discovery_shares_page_budget_across_installations_and_repositories() {
+    let server = MockServer::start().await;
+    mock_installations(&server).await;
+    let repos_path = format!("/app/installations/{BARKWAY_INSTALLATION}/repositories");
+    let page2 = format!("{}{repos_path}?page=2", server.uri());
+    Mock::given(method("GET"))
+        .and(path(&repos_path))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 2,
+            "repositories": [{"full_name": "Barkway/two", "archived": false}],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(&repos_path))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "total_count": 2,
+                    "repositories": [{"full_name": "Barkway/one", "archived": false}],
+                }))
+                .insert_header("link", format!("<{page2}>; rel=\"next\"")),
+        )
+        .mount(&server)
+        .await;
+    mock_installation_repositories(
+        &server,
+        JRPBUILDS_INSTALLATION,
+        serde_json::json!({"total_count": 0, "repositories": []}),
+    )
+    .await;
+
+    let (client, mut cfg) = app_client(&server.uri(), None, "app-discovery-shared-budget");
+    // One installations page + one repositories page consume the
+    // budget; the repositories next page must not get a fresh cap.
+    cfg.discovery_max_pages = 2;
+
+    let err = discover_watched_repos(&client, &cfg)
+        .await
+        .expect_err("shared budget is exhausted before repositories page 2");
+    assert!(
+        err.to_string().contains("exceeded 2 pages"),
+        "error names the shared budget: {err}"
+    );
+    assert_eq!(
+        request_count(&server, &repos_path).await,
+        1,
+        "the over-budget repositories page is never fetched"
+    );
+}
+
+#[tokio::test]
 async fn discovery_honours_configured_page_budget() {
     let server = MockServer::start().await;
     let page2 = format!("{}/app/installations?page=2", server.uri());

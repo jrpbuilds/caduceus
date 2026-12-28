@@ -2100,12 +2100,12 @@ fn seed_llm_failures(store: &Arc<std::sync::Mutex<CircuitStore>>, origin: &str, 
 fn llm_binding(
     store: &Arc<std::sync::Mutex<CircuitStore>>,
     origin: &str,
-    probing: bool,
+    probe_at: Option<i64>,
 ) -> caduceus::daemon::tick::llm_circuit::LlmProbeBinding {
     caduceus::daemon::tick::llm_circuit::LlmProbeBinding::new(
         Arc::clone(store),
         origin.to_string(),
-        probing,
+        probe_at,
     )
 }
 
@@ -2203,7 +2203,7 @@ async fn llm_circuit_success_resets_failure_streak() {
 
     let mut guard = fixture.new_guard();
     let outcome =
-        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, None))
             .await
             .expect("claim runs");
     assert_eq!(outcome, TickOutcome::Processed);
@@ -2241,7 +2241,7 @@ async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
 
     let mut guard = fixture.new_guard();
     let outcome =
-        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, None))
             .await
             .expect("claim routes, not Err");
     assert_eq!(
@@ -2283,7 +2283,7 @@ async fn llm_circuit_static_only_zero_ok_keeps_success_route() {
 
     let mut guard = fixture.new_guard();
     let outcome =
-        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, None))
             .await
             .expect("claim routes, not Err");
     assert_eq!(
@@ -2323,7 +2323,7 @@ async fn llm_circuit_terminal_error_not_recorded() {
 
     let mut guard = fixture.new_guard();
     let _outcome =
-        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, None))
             .await
             .expect("claim routes");
     assert_eq!(
@@ -2367,7 +2367,7 @@ async fn llm_circuit_github_fetch_failure_not_recorded() {
 
     let mut guard = fixture.new_guard();
     let _outcome =
-        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, false))
+        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, None))
             .await
             .expect("claim routes");
     let entry = queue_entry(&fixture.store);
@@ -2430,9 +2430,13 @@ async fn llm_circuit_probe_failure_reopens_and_audit_emits() {
     let outcome = {
         let _log_guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
-        run_claim_with_llm_binding(&fixture, &mut guard, llm_binding(&store, &origin, true))
-            .await
-            .expect("claim routes")
+        run_claim_with_llm_binding(
+            &fixture,
+            &mut guard,
+            llm_binding(&store, &origin, Some(seeded_opened_at + 100)),
+        )
+        .await
+        .expect("claim routes")
     };
     tracing::callsite::rebuild_interest_cache();
     assert_eq!(

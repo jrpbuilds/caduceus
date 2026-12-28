@@ -347,7 +347,14 @@ pub async fn list_check_runs_for_head(
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let mut collected: Vec<CheckRunDetail> = Vec::new();
     let mut pages = 0usize;
+    let mut visited = std::collections::HashSet::new();
     while let Some(url) = next.take() {
+        crate::github::link_header::remember_page_url(
+            &mut visited,
+            &url,
+            &format!("check-runs list for {owner}/{repo}@{head_sha}"),
+        )
+        .map_err(CheckClientError::Transport)?;
         pages += 1;
         let response = client
             .get_url_with_identity(&url, ACCEPT_VALUE, hint.as_ref())

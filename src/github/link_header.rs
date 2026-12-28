@@ -6,6 +6,8 @@
 //! [`parse_next_link`] additionally refuses a next URL whose scheme,
 //! host, or effective port differs from the client's `api_base`.
 
+use std::collections::HashSet;
+
 use url::Url;
 
 use crate::github::client::http_helpers::same_origin;
@@ -71,6 +73,31 @@ pub fn last_url_from_link_header(header: &str) -> Option<String> {
     url_for_rel(header, "last")
 }
 
+/// True when the query string has a `page` parameter. `per_page=`
+/// must not count: a naive `contains("page=")` matches that key.
+pub(crate) fn query_has_page_param(url: &str) -> bool {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    query.split('&').any(|pair| {
+        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        key == "page"
+    })
+}
+
+/// Record *url* in *visited*. A repeat is a pagination cycle.
+pub(crate) fn remember_page_url(
+    visited: &mut HashSet<String>,
+    url: &Url,
+    label: &str,
+) -> CaduceusResult<()> {
+    if visited.insert(url.as_str().to_string()) {
+        Ok(())
+    } else {
+        Err(CaduceusError::Other(format!(
+            "{label}: cyclic pagination Link at {url}"
+        )))
+    }
+}
+
 /// Keep *next_url* when it already names a page; otherwise append
 /// `page=` / `per_page=` so fixtures that omit a query still paginate.
 pub(crate) fn synthesize_next_page_query(
@@ -78,7 +105,7 @@ pub(crate) fn synthesize_next_page_query(
     next_page_number: u32,
     per_page: u32,
 ) -> String {
-    if next_url.contains("page=") {
+    if query_has_page_param(next_url) {
         return next_url.to_string();
     }
     let (path, query) = next_url.split_once('?').unwrap_or((next_url, ""));

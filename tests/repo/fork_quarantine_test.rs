@@ -1119,3 +1119,76 @@ async fn adopted_quarantine_survives_failed_readmission_and_refreshes_base() {
         "freshly created clone is removed on failure"
     );
 }
+
+#[tokio::test]
+async fn option_shaped_shas_are_rejected_before_git() {
+    let f = fork_remote_fixture("q-sha-reject");
+    let cfg = runner_cfg(&f.root);
+    let runner = GitRunner::new(&cfg);
+    let hostile = "--upload-pack=touch pwned";
+
+    let create_err = ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "owner",
+        "repo",
+        7,
+        hostile,
+        &f.base_sha,
+        &f.base_url,
+        "attacker/fork",
+    )
+    .await
+    .expect_err("option-shaped head SHA must be refused");
+    let create_msg = format!("{create_err:?}");
+    assert!(
+        create_msg.contains("rejected sha") || create_msg.contains("hex"),
+        "create error names the SHA rejection: {create_msg}"
+    );
+    assert!(
+        !fork_quarantine_root(&cfg.state_dir).exists(),
+        "rejected create must not clone"
+    );
+
+    let q = ForkQuarantine::create(
+        &runner,
+        &cfg.state_dir,
+        "owner",
+        "repo",
+        7,
+        &f.fork_head,
+        &f.base_sha,
+        &f.base_url,
+        "attacker/fork",
+    )
+    .await
+    .expect("create");
+
+    let fetch_err = q
+        .fetch_fork_sha(
+            &runner,
+            &f.fork_url,
+            hostile,
+            &RepositoryId {
+                owner: "attacker".to_string(),
+                repo: "fork".to_string(),
+            },
+        )
+        .await
+        .expect_err("option-shaped fetch SHA must be refused");
+    let fetch_msg = format!("{fetch_err:?}");
+    assert!(
+        fetch_msg.contains("rejected sha") || fetch_msg.contains("hex"),
+        "fetch error names the SHA rejection: {fetch_msg}"
+    );
+
+    let merge_err = q
+        .merge_base(&runner, hostile, &f.fork_head)
+        .await
+        .expect_err("option-shaped merge-base SHA must be refused");
+    let merge_msg = format!("{merge_err:?}");
+    assert!(
+        merge_msg.contains("rejected sha") || merge_msg.contains("hex"),
+        "merge-base error names the SHA rejection: {merge_msg}"
+    );
+}

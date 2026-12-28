@@ -77,7 +77,8 @@ reports `Unavailable` — verify that path with `--config-check` and
   worktrees; omitting the flag uses `worktree_gc_older_than_days`
   (default 1). It takes the daemon lock and refuses while a tick runs.
   The tick also GCs automatically at that same age;
-  `worktree_gc_disabled: true` turns that off.
+  `worktree_gc_disabled: true` turns both the tick sweep and the
+  manual command off.
 - Retention sweeps run on the tick: `run_retention_days` (default 30)
   removes old run artifacts and the daemon's timestamped backups;
   `review_history_retention_days` (default 90) prunes history rows, always

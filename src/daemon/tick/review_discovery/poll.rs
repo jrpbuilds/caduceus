@@ -290,6 +290,8 @@ pub(crate) async fn poll_review_step(
                 RowAction::AdmitFork { head_repo } => {
                     // CI gate: before any quarantine clone and
                     // before `review_discovered`.
+                    let ci_recheck_fork =
+                        held.ci_rejected.iter().any(|sha| sha == &decision.head_sha);
                     match apply_ci_gate(
                         client,
                         review_store,
@@ -299,7 +301,7 @@ pub(crate) async fn poll_review_step(
                         repo,
                         pr_number,
                         &decision.head_sha,
-                        false,
+                        ci_recheck_fork,
                         &mut stats,
                     )
                     .await?

@@ -53,6 +53,7 @@ pub async fn tick_inner(
     first_iteration: bool,
 ) -> CaduceusResult<TickOutcome> {
     let state_dir = cfg.state_dir.clone();
+    services.github.clear_last_rate_limit();
 
     load::bootstrap(&mut cfg, &services, &cancellation, first_iteration).await?;
 
@@ -134,9 +135,11 @@ pub async fn tick_inner(
         cfg.poll_interval_seconds,
         last_error.as_ref(),
         folded_outcome,
+        client.last_rate_limit().as_ref(),
     )
 }
 
+#[allow(clippy::too_many_arguments)] // tick persist + success-path rate-limit observation
 fn persist(
     gate: &CadenceGate,
     meta: &MetaStore,
@@ -145,6 +148,7 @@ fn persist(
     poll_interval_seconds: u64,
     last_error: Option<&CaduceusError>,
     folded_outcome: TickOutcome,
+    success_observation: Option<&crate::github::RateLimitInfo>,
 ) -> CaduceusResult<TickOutcome> {
     // 7. Persist the final tick outcome. A tick with nothing
     //    to fold reports IdleEmpty; folded worker results
@@ -159,6 +163,7 @@ fn persist(
         http_status,
         poll_interval_seconds,
         last_error,
+        success_observation,
     )?;
     Ok(outcome)
 }

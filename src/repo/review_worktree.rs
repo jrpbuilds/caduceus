@@ -316,6 +316,15 @@ impl ReviewWorktree {
     pub async fn remove(runner: &GitRunner, worktree: &Self) -> CaduceusResult<()> {
         let path_str = worktree.path.to_string_lossy().into_owned();
         let mirror_str = worktree.mirror.path.to_string_lossy().into_owned();
+        if !worktree.path.exists() {
+            let _ = runner
+                .run_args(
+                    "review-worktree-prune",
+                    ["-C", &mirror_str, "worktree", "prune"],
+                )
+                .await;
+            return Ok(());
+        }
         let output = runner
             .run_args(
                 "review-worktree-remove",
@@ -333,9 +342,17 @@ impl ReviewWorktree {
         if output.cancelled {
             return Err(CaduceusError::Cancelled);
         }
+        if output.timed_out || output.status != Some(0) {
+            return Err(CaduceusError::Worktree {
+                context: "review-remove",
+                stderr: format!(
+                    "git worktree remove --force {} failed: {}",
+                    worktree.path.display(),
+                    output.stderr
+                ),
+            });
+        }
 
-        // `git worktree remove --force` returns nonzero for
-        // filesystem errors; clean up what we can regardless.
         if worktree.path.exists() {
             std::fs::remove_dir_all(&worktree.path).map_err(|err| CaduceusError::Worktree {
                 context: "review-remove",
@@ -591,6 +608,15 @@ pub async fn gc_review_worktrees(
             }
 
             let canonical = canonical_or_raw(&entry.path);
+            let canonical_root = canonical_or_raw(&review_repo_dir);
+            if !canonical.starts_with(&canonical_root) || canonical == canonical_root {
+                tracing::warn!(
+                    path = %entry.path.display(),
+                    root = %review_repo_dir.display(),
+                    "review worktree gc: refusing path outside the review root"
+                );
+                continue;
+            }
             if in_use.contains(&canonical) {
                 continue;
             }

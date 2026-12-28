@@ -2143,7 +2143,13 @@ async fn fetch_review_discussion(
     let mut url = Some(join_discussion_path(client, &path));
     let mut comments: Vec<crate::github::issue::IssueComment> = Vec::new();
     let mut pages = 0usize;
+    let mut visited = std::collections::HashSet::new();
     while let Some(current) = url.take() {
+        crate::github::link_header::remember_page_url(
+            &mut visited,
+            &current,
+            &format!("PR {pr_number} discussion for {owner}/{repo}"),
+        )?;
         if pages >= MAX_PAGES_PER_ENDPOINT {
             return Err(CaduceusError::Other(format!(
                 "PR {pr_number} discussion for {owner}/{repo} exceeded {MAX_PAGES_PER_ENDPOINT} pages"

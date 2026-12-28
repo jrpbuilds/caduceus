@@ -101,16 +101,29 @@ pub fn poll_interval_from_headers(headers: &HeaderMap) -> Option<u64> {
     raw.parse::<u64>().ok()
 }
 
-/// Parse `Retry-After` as delta-seconds. The HTTP-date form
-/// returns `None` (callers fall back to the
-/// `x-ratelimit-reset` delta). Mirrors the private precedent in
-/// `src/llm/client.rs` without importing from that module.
+/// Parse `Retry-After` as delta-seconds or an HTTP-date.
+/// Unparseable values return `None` so callers can fall back to
+/// the `x-ratelimit-reset` delta.
 pub fn retry_after_from_headers(headers: &HeaderMap) -> Option<Duration> {
-    let secs = headers
+    let text = headers
         .get(RETRY_AFTER)
         .and_then(|h| h.to_str().ok())?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(Duration::from_secs(secs))
+        .trim();
+    retry_after_from_text(text, chrono::Utc::now())
+}
+
+fn retry_after_from_text(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    if let Ok(seconds) = text.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let target = chrono::DateTime::parse_from_rfc2822(text)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(text, "%A, %d-%b-%y %H:%M:%S GMT")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(text, "%a %b %e %H:%M:%S %Y"))
+                .ok()
+                .map(|naive| naive.and_utc())
+        })?;
+    Some((target - now).to_std().unwrap_or(Duration::ZERO))
 }

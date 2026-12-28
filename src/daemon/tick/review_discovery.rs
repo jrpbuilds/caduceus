@@ -55,7 +55,10 @@ mod poll;
 mod seams;
 mod types;
 
-pub(crate) use self::admission::{admit_fork_target, admit_target, prepare_review_target};
+pub(crate) use self::admission::{
+    admit_fork_target, admit_target, cleanup_failed_fork_admission, prepare_fork_review_target,
+    prepare_review_target,
+};
 pub(crate) use self::classify::classify_discovery_row;
 pub use self::events::{
     ADMITTED_EVENT, DISCOVERED_EVENT, SKIPPED_ALREADY_COMPLETE_EVENT, SKIPPED_CI_FAILED_EVENT,

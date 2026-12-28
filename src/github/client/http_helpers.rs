@@ -1,6 +1,6 @@
 //! HTTP helper functions and constants used by the GitHub API client.
 
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, USER_AGENT};
 use url::Url;
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -109,9 +109,9 @@ pub(crate) fn map_status(status: u16, message: String) -> CaduceusError {
 /// Map an error status using the response headers, typing
 /// rate limits the API client can prove: primary exhaustion
 /// (429, or a 403 carrying `x-ratelimit-remaining: 0`) and
-/// secondary limits GitHub reports as 403 with a
-/// `Retry-After` header or a secondary/abuse-detection
-/// message. Typed [`CaduceusError::RateLimited`] values carry
+/// secondary limits GitHub reports as 403 whose body names
+/// the secondary/abuse-detection mechanism. `Retry-After`
+/// alone is not enough. Typed [`CaduceusError::RateLimited`] values carry
 /// numbers only — the response body is matched on (after the
 /// same scrub `map_status` applies) but never stored — so the
 /// daemon's tick treats rate limits as the non-fatal,
@@ -138,17 +138,14 @@ pub(crate) fn map_status_with_headers(
     map_status(status, message)
 }
 
-/// Whether a 403 is a GitHub secondary rate limit: a
-/// `Retry-After` header is present, or the (scrubbed) message
-/// names the secondary/abuse-detection mechanism. Matching
-/// runs on a lowercased copy; the body never leaves through
-/// the typed error.
-fn is_secondary_rate_limit(status: u16, message: &str, headers: &HeaderMap) -> bool {
+/// Whether a 403 is a GitHub secondary rate limit: the (scrubbed)
+/// message names the secondary/abuse-detection mechanism.
+/// `Retry-After` alone is not enough — permission 403s can carry
+/// that header. Matching runs on a lowercased copy; the body never
+/// leaves through the typed error.
+fn is_secondary_rate_limit(status: u16, message: &str, _headers: &HeaderMap) -> bool {
     if status != 403 {
         return false;
-    }
-    if headers.contains_key(RETRY_AFTER) {
-        return true;
     }
     let lowered = crate::infra::error::scrub(message).to_ascii_lowercase();
     lowered.contains("secondary rate limit") || lowered.contains("abuse detection")

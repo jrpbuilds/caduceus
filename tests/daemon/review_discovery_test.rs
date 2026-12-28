@@ -1769,6 +1769,46 @@ fn finish_tick_outcome_persists_rate_limit_from_last_error() {
     );
 }
 
+#[test]
+fn finish_tick_outcome_persists_success_path_remaining_zero_and_blocks_precheck() {
+    let base = tempdir("success-remaining-zero");
+    let state_dir = base.join("state").join("state");
+    let gate = caduceus::state::meta::CadenceGate::open(&state_dir).expect("gate opens");
+    let meta = MetaStore::open(&state_dir).expect("meta opens");
+    let now = Utc::now();
+    let observation = caduceus::github::RateLimitInfo {
+        remaining: 0,
+        limit: Some(5000),
+        reset_at_unix: now.timestamp() + 600,
+        observed_at: now,
+    };
+
+    caduceus::daemon::tick::awaiting_review::finish_tick_outcome_with_observation_for_tests(
+        &gate,
+        &meta,
+        now,
+        TickOutcome::IdleEmpty,
+        Some(200),
+        120,
+        None,
+        Some(&observation),
+    )
+    .expect("finish succeeds");
+
+    let snap = gate.store().snapshot();
+    let obs = snap
+        .rate_limit
+        .expect("success-path remaining:0 is persisted");
+    assert_eq!(obs.remaining, 0);
+
+    match gate.precheck(now, 120) {
+        caduceus::meta::CadenceDecision::RateLimited { next_allowed_at } => {
+            assert_eq!(next_allowed_at.timestamp(), now.timestamp() + 600);
+        }
+        other => panic!("next precheck must block on remaining:0, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // #874 — CI-rejected heads route to gate recheck, not dedup
 // ---------------------------------------------------------------------------

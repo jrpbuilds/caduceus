@@ -74,6 +74,7 @@ pub(crate) fn extract_http_status(err: &CaduceusError) -> Option<u16> {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // tick finish + success-path rate-limit observation
 pub(crate) fn finish_tick_outcome(
     gate: &CadenceGate,
     _meta: &MetaStore,
@@ -82,6 +83,7 @@ pub(crate) fn finish_tick_outcome(
     http_status: Option<u16>,
     poll_interval_seconds: u64,
     last_error: Option<&CaduceusError>,
+    success_observation: Option<&RateLimitInfo>,
 ) -> CaduceusResult<()> {
     let _ = _meta;
     // The rate-limit observation is the input to the next tick's
@@ -90,6 +92,7 @@ pub(crate) fn finish_tick_outcome(
     // exactly this `last_error` slot, so extract the observation here
     // exactly as `finish_tick_failure` does — the behavior change is
     // strictly "observation now persisted instead of dropped".
+    // Successful 200s that report remaining:0 also feed the gate.
     let rate_limit_info: Option<RateLimitInfo> = match last_error.map(CaduceusError::source_error) {
         Some(CaduceusError::RateLimited {
             reset_at,
@@ -101,7 +104,9 @@ pub(crate) fn finish_tick_outcome(
             observed_at: now,
             reset_at_unix: now.timestamp().saturating_add(*reset_at as i64),
         }),
-        _ => None,
+        _ => success_observation
+            .filter(|info| info.remaining == 0)
+            .cloned(),
     };
     gate.record_tick_finished(
         now,
@@ -126,6 +131,32 @@ pub fn finish_tick_outcome_for_tests(
     poll_interval_seconds: u64,
     last_error: Option<&CaduceusError>,
 ) -> CaduceusResult<()> {
+    finish_tick_outcome_with_observation_for_tests(
+        gate,
+        meta,
+        now,
+        outcome,
+        http_status,
+        poll_interval_seconds,
+        last_error,
+        None,
+    )
+}
+
+/// Test seam that also feeds a success-path rate-limit observation
+/// into [`finish_tick_outcome`].
+#[cfg(feature = "test-seams")]
+#[allow(clippy::too_many_arguments)]
+pub fn finish_tick_outcome_with_observation_for_tests(
+    gate: &CadenceGate,
+    meta: &MetaStore,
+    now: DateTime<Utc>,
+    outcome: TickOutcome,
+    http_status: Option<u16>,
+    poll_interval_seconds: u64,
+    last_error: Option<&CaduceusError>,
+    success_observation: Option<&RateLimitInfo>,
+) -> CaduceusResult<()> {
     finish_tick_outcome(
         gate,
         meta,
@@ -134,6 +165,7 @@ pub fn finish_tick_outcome_for_tests(
         http_status,
         poll_interval_seconds,
         last_error,
+        success_observation,
     )
 }
 

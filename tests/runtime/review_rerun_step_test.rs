@@ -22,10 +22,13 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
 
-use caduceus::config::{Config, PublicationMode, ReviewConfig};
+use caduceus::config::{Config, ForkPolicy, PublicationMode, ReviewConfig};
 use caduceus::daemon::tick::review_discovery::poll_review_step_for_tests;
-use caduceus::daemon::tick::review_rerun::{poll_rerun_step_for_tests, ReviewRerunStats};
+use caduceus::daemon::tick::review_rerun::{
+    poll_rerun_step_for_tests, poll_rerun_step_for_tests_with_fork, ReviewRerunStats,
+};
 use caduceus::github::{Client, HttpCache};
+use caduceus::repo::fork_quarantine::fork_quarantine_root;
 use caduceus::review::{
     ExecutionStatus, RepositoryId, ReviewResultV1, ReviewTarget, ReviewV1, Verdict,
     REVIEW_SCHEMA_VERSION_V1,
@@ -838,4 +841,154 @@ async fn trigger_while_in_progress_skips_then_fires_after_completion() {
         "generation bumped after completion"
     );
     assert!(entry.phase.is_active());
+}
+
+#[tokio::test]
+async fn case_mismatched_allowlist_is_trusted() {
+    let h = StepHarness::start(&["Alice"]).await;
+    h.mount_prs(vec![h.pr_row(&h.tip_sha)]).await;
+    h.mount_pr_fetch(h.pr_row(&h.tip_sha)).await;
+    h.mount_comments(vec![StepHarness::comment("alice", "/caduceus review")])
+        .await;
+    let stats = h.run_rerun().await;
+    assert_eq!(stats.enqueued, 1, "GitHub logins match case-insensitively");
+}
+
+#[tokio::test]
+async fn closed_and_draft_prs_are_not_enqueued() {
+    let h = StepHarness::start(&["alice"]).await;
+    let mut closed = h.pr_row(&h.tip_sha);
+    closed["state"] = serde_json::json!("closed");
+    h.mount_prs(vec![closed.clone()]).await;
+    h.mount_pr_fetch(closed).await;
+    h.mount_comments(vec![StepHarness::comment_at(
+        "alice",
+        "/caduceus review",
+        TRIGGER_CREATED_AT_PAST,
+    )])
+    .await;
+    let stats = h.run_rerun().await;
+    assert_eq!(stats.enqueued, 0, "closed PR is not enqueued");
+    assert!(h.store.review_queue_snapshot().unwrap().entries.is_empty());
+
+    let h = StepHarness::start(&["alice"]).await;
+    let mut draft = h.pr_row(&h.tip_sha);
+    draft["draft"] = serde_json::json!(true);
+    h.mount_prs(vec![draft.clone()]).await;
+    h.mount_pr_fetch(draft).await;
+    h.mount_comments(vec![StepHarness::comment_at(
+        "alice",
+        "/caduceus review",
+        TRIGGER_CREATED_AT_PAST,
+    )])
+    .await;
+    let stats = h.run_rerun().await;
+    assert_eq!(stats.enqueued, 0, "draft PR is not enqueued");
+
+    let h = StepHarness::start(&["alice"]).await;
+    let mut merged = h.pr_row(&h.tip_sha);
+    merged["merged"] = serde_json::json!(true);
+    h.mount_prs(vec![merged.clone()]).await;
+    h.mount_pr_fetch(merged).await;
+    h.mount_comments(vec![StepHarness::comment_at(
+        "alice",
+        "/caduceus review",
+        TRIGGER_CREATED_AT_PAST,
+    )])
+    .await;
+    let stats = h.run_rerun().await;
+    assert_eq!(stats.enqueued, 0, "merged PR is not enqueued");
+}
+
+#[tokio::test]
+async fn unallowed_fork_rerun_is_not_enqueued() {
+    let h = StepHarness::start(&["alice"]).await;
+    let mut row = h.pr_row(&h.tip_sha);
+    row["head"]["repo"] = serde_json::json!({"full_name": "forkuser/r"});
+    h.mount_prs(vec![row.clone()]).await;
+    h.mount_pr_fetch(row).await;
+    h.mount_comments(vec![StepHarness::comment_at(
+        "alice",
+        "/caduceus review",
+        TRIGGER_CREATED_AT_PAST,
+    )])
+    .await;
+    let stats = h.run_rerun().await;
+    assert_eq!(stats.enqueued, 0, "unallowed fork PR is not enqueued");
+    assert!(h.store.review_queue_snapshot().unwrap().entries.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_enqueue_does_not_consume_rerun_trigger() {
+    let h = StepHarness::start(&["alice"]).await;
+    h.mount_prs(vec![h.pr_row(&h.tip_sha)]).await;
+    h.mount_pr_fetch(h.pr_row(&h.tip_sha)).await;
+    h.mount_comments(vec![StepHarness::comment_at(
+        "alice",
+        "/caduceus review",
+        TRIGGER_CREATED_AT_PAST,
+    )])
+    .await;
+
+    h.store
+        .enqueue_review(&h.target(&h.tip_sha))
+        .expect("discovery enqueue");
+    let stats = h.run_rerun().await;
+    assert_eq!(
+        stats.enqueued, 1,
+        "unrelated discovery enqueue must not swallow /caduceus review"
+    );
+}
+
+#[tokio::test]
+async fn allowed_fork_rerun_uses_quarantine_not_production_mirror() {
+    let h = StepHarness::start(&["alice"]).await;
+    let mut cfg = h.cfg.clone();
+    if let Some(review) = cfg.review.as_mut() {
+        review.fork_policy = Some(ForkPolicy {
+            allow_fork_prs: vec!["owner/r".to_string()],
+        });
+    }
+    let mut row = h.pr_row(&h.tip_sha);
+    row["head"]["repo"] = serde_json::json!({"full_name": "forkuser/r"});
+    h.mount_prs(vec![row.clone()]).await;
+    h.mount_pr_fetch(row).await;
+    h.mount_comments(vec![StepHarness::comment_at(
+        "alice",
+        "/caduceus review",
+        TRIGGER_CREATED_AT_PAST,
+    )])
+    .await;
+
+    let remote_url = h.remote_url();
+    let fork_remote = h.remote_url();
+    let stats = poll_rerun_step_for_tests_with_fork(
+        &[format!("{OWNER}/{REPO}")],
+        &h.client(),
+        &cfg,
+        &h.store,
+        &GitRunner::new(&cfg),
+        &move |_owner: &str, _repo: &str| Ok(remote_url.clone()),
+        &move |_repository: &RepositoryId, _head_repo: &str| {
+            let url = fork_remote.clone();
+            Box::pin(async move { Some(url) })
+                as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+        },
+    )
+    .await
+    .expect("rerun");
+    assert_eq!(stats.enqueued, 1, "allowed fork rerun enqueues");
+    assert!(
+        fork_quarantine_root(&cfg.state_dir).exists(),
+        "fork SHA lands in quarantine"
+    );
+    let mirror = cfg
+        .repo_storage_root
+        .join("mirrors")
+        .join(OWNER)
+        .join(format!("{REPO}.git"));
+    assert!(
+        !mirror.exists(),
+        "fork rerun must not bootstrap the production mirror"
+    );
 }

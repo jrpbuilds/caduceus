@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use caduceus::config::{Config, PublicationMode, ReviewConfig};
 use caduceus::daemon::tick::pr_surface::{
-    classify_probe, PrListCache, ProbeResult, UnavailableReason, PR_SURFACE_SCOPE,
+    admit, classify_probe, Admission, PrListCache, ProbeResult, UnavailableReason, PR_SURFACE_SCOPE,
 };
 use caduceus::daemon::tick::review_discovery::poll_review_step_for_tests_with_surface;
 use caduceus::daemon::tick::review_rerun::poll_rerun_step_for_tests_with_surface;
@@ -22,6 +22,7 @@ use caduceus::review::RepositoryId;
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
 use caduceus::state::review::ReviewStore;
 use caduceus::worktree::GitRunner;
+use caduceus::Clock;
 use fixtures::FakeClock;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -582,5 +583,163 @@ async fn pr_list_404_counted_once_across_both_steps() {
     assert_eq!(
         record.consecutive_failures, 1,
         "second pass must not double-count"
+    );
+}
+
+fn open_pr_surface(store: &CircuitStore, clock: &FakeClock) {
+    for _ in 0..3 {
+        store
+            .record_failure(PR_SURFACE_SCOPE, "owner/r", clock)
+            .expect("record_failure");
+    }
+    assert_eq!(
+        store
+            .get_record(PR_SURFACE_SCOPE, "owner/r")
+            .expect("get")
+            .expect("row")
+            .state,
+        CircuitState::Open
+    );
+}
+
+#[test]
+fn forced_probe_is_single_flight() {
+    let circuit = circuit_mutex(short_circuit_config());
+    let clock = FakeClock::new();
+    {
+        let store = circuit.lock().expect("lock");
+        open_pr_surface(&store, &clock);
+    }
+    clock.advance(1000);
+    let store = circuit.lock().expect("lock");
+    match admit(&store, &clock, "owner/r").expect("first admit") {
+        Admission::Go {
+            probing: true,
+            probe_at: Some(_),
+        } => {}
+        other => panic!("first forced probe admits, got {other:?}"),
+    }
+    match admit(&store, &clock, "owner/r").expect("second admit") {
+        Admission::Skip => {}
+        other => panic!("second forced probe must skip, got {other:?}"),
+    }
+}
+
+#[test]
+fn failed_forced_probe_readmits_after_max_degraded() {
+    let circuit = circuit_mutex(short_circuit_config());
+    let clock = FakeClock::new();
+    {
+        let store = circuit.lock().expect("lock");
+        open_pr_surface(&store, &clock);
+    }
+    clock.advance(1000);
+    {
+        let store = circuit.lock().expect("lock");
+        match admit(&store, &clock, "owner/r").expect("forced admit") {
+            Admission::Go { probing: true, .. } => {}
+            other => panic!("forced probe admits, got {other:?}"),
+        }
+        store
+            .record_probe_result(PR_SURFACE_SCOPE, "owner/r", false, &clock)
+            .expect("failed probe");
+        let record = store
+            .get_record(PR_SURFACE_SCOPE, "owner/r")
+            .expect("get")
+            .expect("row");
+        assert_eq!(record.state, CircuitState::Open);
+        match admit(&store, &clock, "owner/r").expect("immediate re-admit") {
+            Admission::Skip => {}
+            other => panic!("open interval still blocks, got {other:?}"),
+        }
+    }
+    clock.advance(1000);
+    let store = circuit.lock().expect("lock");
+    match admit(&store, &clock, "owner/r").expect("later admit") {
+        Admission::Go {
+            probing: true,
+            probe_at: Some(_),
+        } => {}
+        other => panic!("forced probe re-admits after max_degraded, got {other:?}"),
+    }
+}
+
+#[test]
+fn failed_half_open_probe_readmits_after_max_degraded() {
+    let circuit = circuit_mutex(short_circuit_config());
+    let clock = FakeClock::new();
+    {
+        let store = circuit.lock().expect("lock");
+        open_pr_surface(&store, &clock);
+    }
+    clock.advance(100);
+    {
+        let store = circuit.lock().expect("lock");
+        match admit(&store, &clock, "owner/r").expect("half-open admit") {
+            Admission::Go { probing: true, .. } => {}
+            other => panic!("half-open probe admits, got {other:?}"),
+        }
+        store
+            .record_probe_result(PR_SURFACE_SCOPE, "owner/r", false, &clock)
+            .expect("failed probe");
+    }
+    clock.advance(1000);
+    let store = circuit.lock().expect("lock");
+    match admit(&store, &clock, "owner/r").expect("later admit") {
+        Admission::Go {
+            probing: true,
+            probe_at: Some(_),
+        } => {}
+        other => panic!("forced probe admits after failed half-open, got {other:?}"),
+    }
+}
+
+#[test]
+fn half_open_admit_returns_claim_timestamp() {
+    let circuit = circuit_mutex(short_circuit_config());
+    let clock = FakeClock::new();
+    {
+        let store = circuit.lock().expect("lock");
+        open_pr_surface(&store, &clock);
+    }
+    clock.advance(100);
+    let store = circuit.lock().expect("lock");
+    let claimed = match admit(&store, &clock, "owner/r").expect("half-open admit") {
+        Admission::Go {
+            probing: true,
+            probe_at: Some(stamp),
+        } => stamp,
+        other => panic!("half-open admit must return the claim stamp, got {other:?}"),
+    };
+    assert_eq!(claimed, clock.now_unix());
+    assert_eq!(
+        store
+            .get_record(PR_SURFACE_SCOPE, "owner/r")
+            .expect("get")
+            .expect("row")
+            .last_probe_at,
+        Some(claimed)
+    );
+
+    let newer = claimed + 50;
+    store
+        .conn()
+        .execute(
+            "UPDATE circuit_state SET last_probe_at = ?1
+             WHERE scope = ?2 AND scope_id = ?3",
+            rusqlite::params![newer, PR_SURFACE_SCOPE, "owner/r"],
+        )
+        .expect("plant newer mark");
+    store
+        .release_probe(PR_SURFACE_SCOPE, "owner/r", claimed)
+        .expect("release claimed stamp");
+    assert_eq!(
+        store
+            .get_record(PR_SURFACE_SCOPE, "owner/r")
+            .expect("get")
+            .expect("row")
+            .last_probe_at,
+        Some(newer),
+        "release must CAS against the admit claim stamp, not a later re-read"
     );
 }

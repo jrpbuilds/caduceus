@@ -351,3 +351,76 @@ async fn review_discussion_refuses_cross_origin_next() {
     );
     assert_eq!(target.received_requests().await.expect("recorded").len(), 0);
 }
+
+#[tokio::test]
+async fn next_link_with_only_per_page_synthesizes_page() {
+    let origin = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "title": "t",
+            "body": "b",
+            "labels": [],
+            "state": "open"
+        })))
+        .mount(&origin)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues/7/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&origin)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues/7/comments"))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    format!(
+                        "<{}/repos/owner/r/issues/7/comments?per_page=100>; rel=\"next\"",
+                        origin.uri()
+                    ),
+                )
+                .set_body_json(serde_json::json!([])),
+        )
+        .mount(&origin)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues/7/comments"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&origin)
+        .await;
+    let client = mock_client(&origin);
+    let key = IssueKey::parse("owner/r#7").unwrap();
+    fetch_issue_detail(&client, &key, &[])
+        .await
+        .expect("per_page-only next link must still request page 2");
+}
+
+#[tokio::test]
+async fn pr_list_detects_cyclic_next_link() {
+    let origin = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    format!("<{}/repos/owner/r/pulls>; rel=\"next\"", origin.uri()),
+                )
+                .set_body_json(serde_json::json!([])),
+        )
+        .mount(&origin)
+        .await;
+    let client = mock_client(&origin);
+    let err = list_pull_requests(&client, "owner", "r")
+        .await
+        .expect_err("cyclic next must fail");
+    assert!(
+        err.to_string().contains("cyclic"),
+        "cycle error names the loop: {err}"
+    );
+}

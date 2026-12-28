@@ -13,8 +13,8 @@
 //! isolated scope [`PR_SURFACE_SCOPE`] so these rows never collide with
 //! the `repository` / `provider` dispatch circuits. Helpers here are
 //! sync; callers hold `&Mutex<CircuitStore>` only around the
-//! `try_admit` / `record_*` calls and drop the guard before any
-//! `.await`.
+//! `peek_admit` / claim / `record_*` calls and drop the guard before
+//! any `.await`.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -55,7 +55,11 @@ pub enum Admission {
     /// Proceed with the list. `probing` is true when this call is a
     /// half-open (or max-degraded forced) probe: a failure must use
     /// `record_probe_result(false)`, not `record_failure`.
-    Go { probing: bool },
+    /// `probe_at` is the exact `last_probe_at` this admit stamped.
+    Go {
+        probing: bool,
+        probe_at: Option<i64>,
+    },
     /// Circuit is open; skip the repo for this tick.
     Skip,
 }
@@ -119,25 +123,54 @@ pub fn scope_id(repo: &str) -> String {
     repo.to_ascii_lowercase()
 }
 
-/// Map a `try_admit` result into an [`Admission`]. Reads the pre-admit
-/// record so an Open → HalfOpen transition is flagged as `probing`.
-/// `MaxDegradedAgeExceeded` is a forced probe (nothing escalates that
-/// result to NeedsAttention for PR-surface rows).
+/// Map a peek/claim result into an [`Admission`]. Probe release uses
+/// the timestamp returned by the atomic claim, never a post-commit
+/// `get_record`. `MaxDegradedAgeExceeded` is a forced probe (nothing
+/// escalates that result to NeedsAttention for PR-surface rows).
 pub fn admit(store: &CircuitStore, clock: &dyn Clock, repo: &str) -> CaduceusResult<Admission> {
     let id = scope_id(repo);
-    let prior = store.get_record(PR_SURFACE_SCOPE, &id)?;
-    let prior_state = prior.as_ref().map(|r| r.state);
-    let result = store.try_admit(PR_SURFACE_SCOPE, &id, clock)?;
-    match result {
+    match store.peek_admit(PR_SURFACE_SCOPE, &id, clock)? {
         AdmissionResult::CircuitOpen { .. } => Ok(Admission::Skip),
-        AdmissionResult::NoCircuit => Ok(Admission::Go { probing: false }),
-        AdmissionResult::MaxDegradedAgeExceeded => Ok(Admission::Go { probing: true }),
+        AdmissionResult::NoCircuit => Ok(Admission::Go {
+            probing: false,
+            probe_at: None,
+        }),
+        AdmissionResult::MaxDegradedAgeExceeded => {
+            let claim = store.try_claim_forced_probe(
+                PR_SURFACE_SCOPE,
+                &id,
+                clock,
+                crate::scheduler::circuit::HALF_OPEN_PROBE_SECONDS,
+            )?;
+            if claim.won {
+                Ok(Admission::Go {
+                    probing: claim.stamped_at.is_some(),
+                    probe_at: claim.stamped_at,
+                })
+            } else {
+                Ok(Admission::Skip)
+            }
+        }
         AdmissionResult::Admitted => {
-            let probing = matches!(
+            let prior_state = store.get_record(PR_SURFACE_SCOPE, &id)?.map(|r| r.state);
+            if !matches!(
                 prior_state,
                 Some(CircuitState::Open | CircuitState::HalfOpen)
-            );
-            Ok(Admission::Go { probing })
+            ) {
+                return Ok(Admission::Go {
+                    probing: false,
+                    probe_at: None,
+                });
+            }
+            let claim = store.try_claim_half_open_probe(PR_SURFACE_SCOPE, &id, clock)?;
+            if claim.won {
+                Ok(Admission::Go {
+                    probing: claim.stamped_at.is_some(),
+                    probe_at: claim.stamped_at,
+                })
+            } else {
+                Ok(Admission::Skip)
+            }
         }
     }
 }
@@ -273,6 +306,7 @@ struct ProbeReleaseGuard<'a> {
     circuit: Option<&'a Mutex<CircuitStore>>,
     repo: &'a str,
     armed: bool,
+    expected_probe_at: Option<i64>,
 }
 
 impl ProbeReleaseGuard<'_> {
@@ -300,7 +334,10 @@ impl Drop for ProbeReleaseGuard<'_> {
                 return;
             }
         };
-        if let Err(err) = store.release_probe(PR_SURFACE_SCOPE, &scope_id(self.repo)) {
+        let Some(expected) = self.expected_probe_at else {
+            return;
+        };
+        if let Err(err) = store.release_probe(PR_SURFACE_SCOPE, &scope_id(self.repo), expected) {
             warn!(
                 target: "caduceus",
                 repo = self.repo,
@@ -318,7 +355,10 @@ pub fn admit_locked(
     repo: &str,
 ) -> CaduceusResult<Admission> {
     let Some(mutex) = circuit else {
-        return Ok(Admission::Go { probing: false });
+        return Ok(Admission::Go {
+            probing: false,
+            probe_at: None,
+        });
     };
     let store = mutex
         .lock()
@@ -387,17 +427,18 @@ pub async fn list_or_skip(
     }
 
     let admission = admit_locked(circuit, clock, repo)?;
-    let probing = match admission {
+    let (probing, expected_probe_at) = match admission {
         Admission::Skip => {
             cache.insert(repo.to_string(), RepoList::SkippedOpen);
             return Ok(RepoList::SkippedOpen);
         }
-        Admission::Go { probing } => probing,
+        Admission::Go { probing, probe_at } => (probing, probe_at),
     };
     let mut probe_guard = ProbeReleaseGuard {
         circuit,
         repo,
         armed: probing,
+        expected_probe_at,
     };
 
     let list_result = list_pull_requests(client, owner, name).await;

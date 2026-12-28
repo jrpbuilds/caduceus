@@ -444,7 +444,7 @@ async fn secondary_403_with_retry_after_types_rate_limited() {
         .respond_with(
             ResponseTemplate::new(403)
                 .insert_header("Retry-After", "120")
-                .set_body_string("slow down"),
+                .set_body_string("You have exceeded a secondary rate limit"),
         )
         .expect(1)
         .mount(gh.server())
@@ -465,6 +465,30 @@ async fn secondary_403_with_retry_after_types_rate_limited() {
             assert_eq!(limit, None);
         }
         other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn permission_403_with_retry_after_stays_github_api() {
+    let gh = MockGitHub::start().await;
+    Mock::given(method("GET"))
+        .and(path("/probe"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("Retry-After", "120")
+                .set_body_string("Resource not accessible by integration"),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    let (client, _dir) = client_for(&gh, Some(TEST_TOKEN));
+    let err = client
+        .get("/probe", ACCEPT_VALUE)
+        .await
+        .expect_err("permission 403 must error");
+    match err {
+        CaduceusError::GitHubApi { status: 403, .. } => {}
+        other => panic!("expected GitHubApi 403, got {other:?}"),
     }
 }
 

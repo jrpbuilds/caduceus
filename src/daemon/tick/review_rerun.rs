@@ -30,14 +30,12 @@
 //! `enqueue_review_with_reason(..., ExplicitUserRequest)` directly,
 //! bypassing the comment-scan listener entirely.
 //!
-//! Exactly-once trigger semantics (review feedback): a trigger
-//! comment fires at most once, across ticks AND restarts. The
-//! consumed-trigger watermark compares each trigger comment's
-//! `created_at` against the review queue entry's `queued_at`: an
-//! entry queued AFTER a comment proves that comment already fired, so
-//! the listener skips it (`skipped_no_trigger`). A comment posted
-//! after the entry is fresh and fires. Converges to one run per
-//! trigger comment; a NEW comment on the same PR fires a new run.
+//! Exactly-once trigger semantics: a trigger comment fires at most
+//! once, across ticks AND restarts. After a successful explicit
+//! enqueue the listener records that comment's `created_at` in
+//! `<state_dir>/rerun_consumed.json`. A later discovery enqueue for
+//! the same PR does not consume the trigger. A comment posted after
+//! the recorded timestamp is fresh and fires.
 //!
 //! A fresh trigger whose review is already `InProgress` is skipped
 //! with `review_rerun_skipped_in_progress`: the explicit path never
@@ -64,8 +62,12 @@ use crate::daemon::orchestration::Clock;
 #[cfg(feature = "test-seams")]
 use crate::daemon::orchestration::SystemClock;
 use crate::daemon::tick::pr_surface::{self, PrListCache, RepoList};
-use crate::daemon::tick::review_discovery::prepare_review_target;
+use crate::daemon::tick::review_discovery::{
+    cleanup_failed_fork_admission, prepare_fork_review_target, prepare_review_target,
+    ForkRemoteResolver,
+};
 use crate::github::client::http_helpers::join_api_path as join_client_api_path;
+use crate::github::fork_gate::classify_fork;
 use crate::github::issue::COMMENTS_PER_PAGE;
 use crate::github::link_header::{next_url_from_link_header, synthesize_next_page_query};
 use crate::github::pr::{fetch_pull_request, PullRequestDetail};
@@ -76,7 +78,7 @@ use crate::repo::BareMirror;
 use crate::review::sticky_comment::STICKY_MARKER_SEARCH_MAX_PAGES;
 use crate::review::RepositoryId;
 use crate::scheduler::circuit::CircuitStore;
-use crate::state::review::{EnqueueReason, ReviewEnqueueOutcome, ReviewQueueState, ReviewStore};
+use crate::state::review::{EnqueueReason, ReviewEnqueueOutcome, ReviewStore};
 use crate::worktree::git_runner::GitRunner;
 
 // Event constants + emission shape
@@ -203,7 +205,7 @@ pub fn comment_matches_rerun_command(body: &str, command: &str) -> bool {
 /// allowlist trusts nobody. Mirrors `partition_comments`' filter
 /// (`src/github/issue.rs`) so the two trust checks cannot diverge.
 pub fn is_trusted_author(author: &str, allowlist: &[String]) -> bool {
-    !allowlist.is_empty() && allowlist.iter().any(|a| a == author)
+    !allowlist.is_empty() && allowlist.iter().any(|a| a.eq_ignore_ascii_case(author))
 }
 
 /// True when the comment was authored by a bot account (GitHub
@@ -279,8 +281,8 @@ pub fn emit_rerun_skipped_in_progress_for_tests(repo: &str, pr: u64, author: &st
 /// One comment row from `/issues/{n}/comments` — only the fields the
 /// rerun listener needs. Deliberately NOT `MarkerCommentWire`
 /// (sticky_comment.rs) which lacks `user.login`. `created_at` feeds
-/// the consumed-trigger watermark (review feedback): a comment
-/// older than the queue entry's `queued_at` already fired.
+/// the consumed-trigger watermark: a comment at or before the
+/// recorded `rerun_consumed.json` timestamp already fired.
 #[derive(Debug, Deserialize)]
 pub(crate) struct PrCommentWire {
     pub user: Option<PrCommentUserWire>,
@@ -328,7 +330,13 @@ pub(crate) async fn list_pr_comments(
     let mut page = 0usize;
     let mut url: Option<Url> = Some(join_client_api_path(client.base_url(), &path));
     let mut all = Vec::new();
+    let mut visited = HashSet::new();
     while let Some(current) = url.take() {
+        crate::github::link_header::remember_page_url(
+            &mut visited,
+            &current,
+            &format!("rerun comment scan for {owner}/{repo}#{pr_number}"),
+        )?;
         if page >= STICKY_MARKER_SEARCH_MAX_PAGES {
             return Err(CaduceusError::Other(format!(
                 "rerun comment scan exceeded {STICKY_MARKER_SEARCH_MAX_PAGES} pages \
@@ -389,28 +397,65 @@ fn row_head_sha(row: &PullRequestDetail) -> &str {
         .unwrap_or("")
 }
 
-/// Consumed-trigger watermark (review feedback): true when the
-/// review queue already holds an entry for `(repo, pr)` whose
-/// `queued_at` is LATER than the comment's `created_at`. An entry
-/// queued after a comment proves that comment already fired on an
-/// earlier tick — re-firing it would re-enqueue the same re-review
-/// forever (the every-tick re-admission loop). A comment whose
-/// `created_at` is unknown (`None`, e.g. a fixture or an API that
-/// omits the field) is NEVER assumed consumed — it may fire.
+const RERUN_CONSUMED_FILENAME: &str = "rerun_consumed.json";
+
+fn rerun_consumed_key(repo: &str, pr: u64) -> String {
+    format!("{}#{pr}", repo.to_ascii_lowercase())
+}
+
+fn load_rerun_consumed(
+    state_dir: &std::path::Path,
+) -> CaduceusResult<BTreeMap<String, DateTime<Utc>>> {
+    let path = state_dir.join(RERUN_CONSUMED_FILENAME);
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = std::fs::read_to_string(&path).map_err(CaduceusError::Io)?;
+    serde_json::from_str(&raw)
+        .map_err(|err| CaduceusError::Other(format!("rerun consumed watermark parse: {err}")))
+}
+
+fn record_rerun_consumed(
+    state_dir: &std::path::Path,
+    consumed: &mut BTreeMap<String, DateTime<Utc>>,
+    repo: &str,
+    pr: u64,
+    created_at: DateTime<Utc>,
+) -> CaduceusResult<()> {
+    let key = rerun_consumed_key(repo, pr);
+    match consumed.get(&key) {
+        Some(prev) if *prev >= created_at => return Ok(()),
+        _ => {}
+    }
+    consumed.insert(key, created_at);
+    let path = state_dir.join(RERUN_CONSUMED_FILENAME);
+    let bytes = serde_json::to_vec_pretty(consumed).map_err(|err| {
+        CaduceusError::Other(format!("rerun consumed watermark serialise: {err}"))
+    })?;
+    crate::infra::install::atomic_write_0600(&path, &bytes)
+}
+
+// True when this `(repo, pr)` already recorded a successful rerun
+// enqueue at or after the comment's `created_at`. A comment whose
+// `created_at` is unknown is never assumed consumed.
 fn trigger_already_consumed(
-    snapshot: &ReviewQueueState,
+    consumed: &BTreeMap<String, DateTime<Utc>>,
     repo: &str,
     pr: u64,
     comment_created_at: Option<DateTime<Utc>>,
 ) -> bool {
     match comment_created_at {
         None => false,
-        Some(created_at) => snapshot.entries.values().any(|e| {
-            e.target.repository.full_name() == repo
-                && e.target.pull_request == pr
-                && e.queued_at > created_at
-        }),
+        Some(created_at) => consumed
+            .get(&rerun_consumed_key(repo, pr))
+            .is_some_and(|recorded| *recorded >= created_at),
     }
+}
+
+fn row_ineligible_for_rerun(row: &PullRequestDetail, draft_pull_requests: bool) -> bool {
+    row.state.as_deref() != Some("open")
+        || row.merged == Some(true)
+        || (row.draft && !draft_pull_requests)
 }
 
 /// Trusted-comment re-review listener.
@@ -425,10 +470,11 @@ fn trigger_already_consumed(
 /// are ignored with `review_rerun_skipped_untrusted` (AC2).
 ///
 /// Exactly-once per trigger comment: a comment whose `created_at`
-/// predates the queue entry's `queued_at` already fired and is
-/// skipped (`skipped_no_trigger`); matching comments are scanned
-/// NEWEST-first so a consumed older trigger cannot shadow a fresh
-/// one. A fresh trusted trigger whose review is already `InProgress`
+/// is at or before the persisted `rerun_consumed.json` watermark
+/// already fired and is skipped (`skipped_no_trigger`); matching
+/// comments are scanned NEWEST-first so a consumed older trigger
+/// cannot shadow a fresh one. A fresh trusted trigger whose review
+/// is already `InProgress`
 /// is skipped with `review_rerun_skipped_in_progress` (the explicit
 /// path never replaces an in-flight entry) and re-fires after the
 /// active run completes.
@@ -452,6 +498,7 @@ pub(crate) async fn poll_rerun_step(
     review_store: &ReviewStore,
     runner: &GitRunner,
     resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
+    resolve_fork_remote: &ForkRemoteResolver,
     circuit: Option<&Mutex<CircuitStore>>,
     clock: &dyn Clock,
     cache: &mut PrListCache,
@@ -464,11 +511,9 @@ pub(crate) async fn poll_rerun_step(
         None => return Ok(ReviewRerunStats::default()),
     };
 
-    // One queue snapshot per tick, shared by every PR's
-    // consumed-trigger watermark check. A store read failure is a
-    // step-level condition: the whole step folds it into
-    // `last_error` rather than silently skipping every trigger.
-    let queue_snapshot = review_store.review_queue_snapshot()?;
+    // Consumed-trigger watermark: only a successful rerun enqueue
+    // records a comment. A store/file read failure is step-level.
+    let mut consumed = load_rerun_consumed(&review_store.state_dir())?;
 
     let mut stats = ReviewRerunStats::default();
     // Lazy per-repo mirror cache (pattern, same as discovery).
@@ -532,6 +577,11 @@ pub(crate) async fn poll_rerun_step(
             };
             stats.prs_scanned += 1;
 
+            if row_ineligible_for_rerun(row, ar.draft_pull_requests) {
+                stats.skipped_no_trigger += 1;
+                continue;
+            }
+
             // 1. Comment scan (bounded pagination). Per-PR tier:
             //    HTTP errors log + count + continue.
             let comments = match list_pr_comments(client, owner, name, pr_number).await {
@@ -574,10 +624,10 @@ pub(crate) async fn poll_rerun_step(
             let mut trigger: Option<&PrComment> = None;
             let mut skip_seen = false;
             for comment in matching.iter().rev() {
-                if trigger_already_consumed(&queue_snapshot, repo, pr_number, comment.created_at) {
+                if trigger_already_consumed(&consumed, repo, pr_number, comment.created_at) {
                     // Newest consumed ⇒ every older matching comment is
                     // consumed too (older `created_at` ≤ newest ≤ the
-                    // entry's `queued_at`); nothing left to fire.
+                    // `rerun_consumed.json` watermark); nothing left to fire.
                     break;
                 }
                 if is_bot_authored(comment) {
@@ -625,6 +675,10 @@ pub(crate) async fn poll_rerun_step(
                 stats.failed_prs += 1;
                 continue;
             };
+            if row_ineligible_for_rerun(&current, ar.draft_pull_requests) {
+                stats.skipped_no_trigger += 1;
+                continue;
+            }
             let (Some(head_sha), Some(base_sha), Some(base_ref)) = (
                 current.head.as_ref().and_then(|h| h.sha.as_deref()),
                 current.base.as_ref().and_then(|b| b.sha.as_deref()),
@@ -645,73 +699,148 @@ pub(crate) async fn poll_rerun_step(
                 continue;
             }
 
-            // 6. Lazy mirror bootstrap: only when this repo has a
-            //    trusted trigger that reached the enqueue stage.
-            let mirror = match mirrors.get(repo) {
-                Some(m) => m,
-                None => {
-                    let remote = match resolve_remote(owner, name) {
-                        Ok(remote) => remote,
-                        Err(err) => {
-                            warn!(
-                                target: "caduceus",
-                                error = %err,
-                                repo = repo,
-                                "review rerun: remote resolve failed; skipping repo"
-                            );
-                            stats.failed_repos += 1;
-                            break;
-                        }
-                    };
-                    match BareMirror::ensure(runner, cfg, owner, name, &remote, base_ref).await {
-                        Ok(m) => {
-                            mirrors.insert(repo.to_string(), m);
-                            mirrors.get(repo).expect("just inserted")
-                        }
-                        Err(err) => {
-                            warn!(
-                                target: "caduceus",
-                                error = %err,
-                                repo = repo,
-                                "review rerun: mirror ensure failed; skipping repo"
-                            );
-                            stats.failed_repos += 1;
-                            break;
-                        }
-                    }
-                }
-            };
-
-            // 7. Prepare the target via the same mirror fetch +
-            //    merge-base as auto-discovery (`prepare_review_target`)
-            //    so the two admission paths cannot diverge. Git errors
-            //    are per-PR: log + count + continue.
             let repository_id = RepositoryId {
                 owner: owner.to_string(),
                 repo: name.to_string(),
             };
-            let target = match prepare_review_target(
-                runner,
-                mirror,
-                &repository_id,
-                pr_number,
-                head_sha,
-                base_sha,
-                base_ref,
-            )
-            .await
-            {
-                Ok(target) => target,
-                Err(err) => {
+            let fork = classify_fork(&current);
+            let (target, fork_prepared) = if fork.passes() {
+                // 6. Lazy mirror bootstrap: only when this repo has a
+                //    trusted trigger that reached the enqueue stage.
+                let mirror = match mirrors.get(repo) {
+                    Some(m) => m,
+                    None => {
+                        let remote = match resolve_remote(owner, name) {
+                            Ok(remote) => remote,
+                            Err(err) => {
+                                warn!(
+                                    target: "caduceus",
+                                    error = %err,
+                                    repo = repo,
+                                    "review rerun: remote resolve failed; skipping repo"
+                                );
+                                stats.failed_repos += 1;
+                                break;
+                            }
+                        };
+                        match BareMirror::ensure(runner, cfg, owner, name, &remote, base_ref).await
+                        {
+                            Ok(m) => {
+                                mirrors.insert(repo.to_string(), m);
+                                mirrors.get(repo).expect("just inserted")
+                            }
+                            Err(err) => {
+                                warn!(
+                                    target: "caduceus",
+                                    error = %err,
+                                    repo = repo,
+                                    "review rerun: mirror ensure failed; skipping repo"
+                                );
+                                stats.failed_repos += 1;
+                                break;
+                            }
+                        }
+                    }
+                };
+
+                // 7. Prepare the target via the same mirror fetch +
+                //    merge-base as auto-discovery (`prepare_review_target`)
+                //    so the two admission paths cannot diverge. Git errors
+                //    are per-PR: log + count + continue.
+                match prepare_review_target(
+                    runner,
+                    mirror,
+                    &repository_id,
+                    pr_number,
+                    head_sha,
+                    base_sha,
+                    base_ref,
+                )
+                .await
+                {
+                    Ok(target) => (target, None),
+                    Err(err) => {
+                        warn!(
+                            target: "caduceus",
+                            error = %err,
+                            repo = repo,
+                            pr = pr_number,
+                            "review rerun: admission failed; skipping PR"
+                        );
+                        stats.failed_prs += 1;
+                        continue;
+                    }
+                }
+            } else {
+                let head_repo = fork.head_repo_identity().map(str::to_string);
+                let base_identity = current
+                    .base
+                    .as_ref()
+                    .and_then(|b| b.repo.as_ref())
+                    .and_then(|r| r.full_name.as_deref());
+                let base_allowed = base_identity.is_some_and(|identity| {
+                    ar.fork_policy
+                        .as_ref()
+                        .is_some_and(|p| p.is_allowed(identity))
+                });
+                let Some(head_repo) = head_repo.filter(|_| base_allowed) else {
+                    crate::github::fork_gate::emit_fork_gate_skip(
+                        repo,
+                        pr_number,
+                        fork.head_repo_identity(),
+                    );
+                    continue;
+                };
+                let Some(fork_url) = resolve_fork_remote(&repository_id, &head_repo).await else {
                     warn!(
                         target: "caduceus",
-                        error = %err,
                         repo = repo,
                         pr = pr_number,
-                        "review rerun: admission failed; skipping PR"
+                        fork_repo = head_repo,
+                        "review rerun: fork remote unresolvable; skipping PR"
                     );
                     stats.failed_prs += 1;
                     continue;
+                };
+                let base_url = match resolve_remote(owner, name) {
+                    Ok(remote) => remote,
+                    Err(err) => {
+                        warn!(
+                            target: "caduceus",
+                            error = %err,
+                            repo = repo,
+                            "review rerun: remote resolve failed; skipping repo"
+                        );
+                        stats.failed_repos += 1;
+                        break;
+                    }
+                };
+                match prepare_fork_review_target(
+                    runner,
+                    review_store,
+                    &repository_id,
+                    pr_number,
+                    head_sha,
+                    base_sha,
+                    base_ref,
+                    &head_repo,
+                    &fork_url,
+                    &base_url,
+                )
+                .await
+                {
+                    Ok(prepared) => (prepared.target.clone(), Some(prepared)),
+                    Err(err) => {
+                        warn!(
+                            target: "caduceus",
+                            error = %err,
+                            repo = repo,
+                            pr = pr_number,
+                            "review rerun: fork admission failed; skipping PR"
+                        );
+                        stats.failed_prs += 1;
+                        continue;
+                    }
                 }
             };
 
@@ -723,6 +852,15 @@ pub(crate) async fn poll_rerun_step(
                 Ok(ReviewEnqueueOutcome::Inserted) => {
                     emit_rerun_requested(repo, pr_number, &trigger.author, head_sha);
                     stats.enqueued += 1;
+                    if let Some(created_at) = trigger.created_at {
+                        record_rerun_consumed(
+                            &review_store.state_dir(),
+                            &mut consumed,
+                            repo,
+                            pr_number,
+                            created_at,
+                        )?;
+                    }
                 }
                 Ok(ReviewEnqueueOutcome::AlreadyPresent) => {
                     // Benign skip (review feedback): the review
@@ -735,7 +873,21 @@ pub(crate) async fn poll_rerun_step(
                     emit_rerun_skipped_in_progress(repo, pr_number, &trigger.author, head_sha);
                     stats.skipped_in_progress += 1;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if let Some(prepared) = &fork_prepared {
+                        cleanup_failed_fork_admission(
+                            runner,
+                            review_store,
+                            &prepared.quarantine,
+                            prepared.adopted,
+                            &repository_id,
+                            pr_number,
+                            head_sha,
+                        )
+                        .await;
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -755,6 +907,8 @@ pub async fn poll_rerun_step_for_tests(
 ) -> CaduceusResult<ReviewRerunStats> {
     let clock = SystemClock;
     let mut cache = PrListCache::new();
+    let resolve_fork_remote: &ForkRemoteResolver =
+        &|_repository, _head_repo| Box::pin(async { None });
     poll_rerun_step(
         repos,
         client,
@@ -762,6 +916,36 @@ pub async fn poll_rerun_step_for_tests(
         review_store,
         runner,
         resolve_remote,
+        resolve_fork_remote,
+        None,
+        &clock,
+        &mut cache,
+    )
+    .await
+}
+
+/// Extended test seam: same as [`poll_rerun_step_for_tests`] with a
+/// fork-remote resolver for quarantine-path reruns.
+#[cfg(feature = "test-seams")]
+pub async fn poll_rerun_step_for_tests_with_fork(
+    repos: &[String],
+    client: &Client,
+    cfg: &Config,
+    review_store: &ReviewStore,
+    runner: &GitRunner,
+    resolve_remote: &dyn Fn(&str, &str) -> CaduceusResult<String>,
+    resolve_fork_remote: &ForkRemoteResolver,
+) -> CaduceusResult<ReviewRerunStats> {
+    let clock = SystemClock;
+    let mut cache = PrListCache::new();
+    poll_rerun_step(
+        repos,
+        client,
+        cfg,
+        review_store,
+        runner,
+        resolve_remote,
+        resolve_fork_remote,
         None,
         &clock,
         &mut cache,
@@ -784,6 +968,8 @@ pub async fn poll_rerun_step_for_tests_with_surface(
     clock: &dyn Clock,
     cache: &mut PrListCache,
 ) -> CaduceusResult<ReviewRerunStats> {
+    let resolve_fork_remote: &ForkRemoteResolver =
+        &|_repository, _head_repo| Box::pin(async { None });
     poll_rerun_step(
         repos,
         client,
@@ -791,6 +977,7 @@ pub async fn poll_rerun_step_for_tests_with_surface(
         review_store,
         runner,
         resolve_remote,
+        resolve_fork_remote,
         circuit,
         clock,
         cache,

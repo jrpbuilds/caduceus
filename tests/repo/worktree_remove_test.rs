@@ -285,6 +285,66 @@ async fn remove_succeeds_for_worker_failure_worktree() {
 }
 
 #[tokio::test]
+async fn remove_retains_branch_with_remote_merge_config() {
+    let owner = "octocat";
+    let repo = "Hello-World";
+    let root = tempdir("remove-remote-merge");
+    let bare = root.join("remote.git");
+    init_bare_repo(&bare);
+    let workdir = root.join("workdirs");
+    fs::create_dir_all(&workdir).unwrap();
+    let dest = workdir.join(owner).join(repo);
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    clone_into(&bare, &dest);
+
+    let cfg = config_for(&root, "https://api.github.com");
+    let runner = GitRunner::new(&cfg);
+    let worktree =
+        provision_worker_failure(&cfg, &runner, &dest, 21, "01H9Z3Y4G8W2J7N5K1QXV0F8P9").await;
+    let branch = worktree.branch_name.clone();
+    run_command(Command::new("git").current_dir(&worktree.path).args([
+        "config",
+        "user.email",
+        "caduceus@example.com",
+    ]));
+    run_command(Command::new("git").current_dir(&worktree.path).args([
+        "config",
+        "user.name",
+        "Caduceus Test",
+    ]));
+    run_command(Command::new("git").current_dir(&worktree.path).args([
+        "commit",
+        "--allow-empty",
+        "-m",
+        "local work",
+    ]));
+    run_command(Command::new("git").current_dir(&dest).args([
+        "config",
+        &format!("branch.{branch}.remote"),
+        "origin",
+    ]));
+    run_command(Command::new("git").current_dir(&dest).args([
+        "config",
+        &format!("branch.{branch}.merge"),
+        &format!("refs/heads/{branch}"),
+    ]));
+
+    remove_worktree(&worktree, &worker_home(&cfg, owner, repo))
+        .await
+        .expect("remove worktree");
+
+    let probe = std::process::Command::new("git")
+        .current_dir(&dest)
+        .args(["rev-parse", "--verify", "--quiet", &branch])
+        .output()
+        .expect("branch probe");
+    assert!(
+        probe.status.success(),
+        "branch with remote/merge config should be retained"
+    );
+}
+
+#[tokio::test]
 async fn remove_retains_pushed_branch() {
     let owner = "octocat";
     let repo = "Hello-World";

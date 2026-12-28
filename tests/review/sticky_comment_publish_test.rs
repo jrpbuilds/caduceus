@@ -286,6 +286,36 @@ async fn latest_target_adopts_legacy_untagged_comment() {
     assert_eq!(found, Some(12), "legacy untagged comment adopted");
 }
 
+struct BoundedNextResponder {
+    base_uri: String,
+    last_page: u32,
+}
+
+impl Respond for BoundedNextResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let page: u32 = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "page")
+            .and_then(|(_, v)| v.parse::<u32>().ok())
+            .unwrap_or(1);
+        let mut template =
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([comment_json(
+                u64::from(page),
+                &format!("page {page} plain")
+            )]));
+        if page < self.last_page {
+            let next = page + 1;
+            let link = format!(
+                "<{}/repos/octocat/hello-world/issues/42/comments?page={next}>; rel=\"next\"",
+                self.base_uri
+            );
+            template = template.insert_header("Link", link);
+        }
+        template
+    }
+}
+
 struct InfiniteNextResponder {
     base_uri: String,
 }
@@ -377,11 +407,14 @@ async fn latest_scan_terminates_on_cyclic_next_link() {
         .await;
 
     let (client, _cfg) = mock_client(&gh);
-    let found =
+    let err =
         find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
             .await
-            .expect("cyclic Link chain terminates cleanly");
-    assert_eq!(found, None);
+            .expect_err("cyclic Link chain is a hard error");
+    assert!(
+        err.to_string().contains("cyclic"),
+        "error names the cycle: {err}"
+    );
     let requests = gh.server().received_requests().await.expect("recorded");
     assert!(
         requests.len() <= 3,
@@ -418,6 +451,33 @@ async fn latest_scan_ignores_cross_origin_next_link() {
 }
 
 #[tokio::test]
+async fn latest_scan_succeeds_on_exactly_max_pages() {
+    let gh = MockGitHub::start().await;
+    let list_path = "/repos/octocat/hello-world/issues/42/comments";
+    Mock::given(method("GET"))
+        .and(path(list_path))
+        .respond_with(BoundedNextResponder {
+            base_uri: gh.uri(),
+            last_page: 200,
+        })
+        .mount(gh.server())
+        .await;
+
+    let (client, _cfg) = mock_client(&gh);
+    let found =
+        find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
+            .await
+            .expect("exactly MAX_MARKER_PAGES with no rel=next succeeds");
+    assert_eq!(found, None);
+    let requests = gh.server().received_requests().await.expect("recorded");
+    assert_eq!(
+        requests.len(),
+        200,
+        "scan reads every page through the ceiling"
+    );
+}
+
+#[tokio::test]
 async fn latest_scan_enforces_page_ceiling() {
     let gh = MockGitHub::start().await;
     let list_path = "/repos/octocat/hello-world/issues/42/comments";
@@ -428,11 +488,14 @@ async fn latest_scan_enforces_page_ceiling() {
         .await;
 
     let (client, _cfg) = mock_client(&gh);
-    let found =
+    let err =
         find_sticky_comment_by_marker(&client, "octocat", "hello-world", 42, MarkerTarget::Latest)
             .await
-            .expect("unbounded Link chain terminates at defensive ceiling");
-    assert_eq!(found, None);
+            .expect_err("unbounded Link chain hard-errors at defensive ceiling");
+    assert!(
+        err.to_string().contains("exceeded 200 pages"),
+        "cap exceedance is a hard error: {err}"
+    );
     let requests = gh.server().received_requests().await.expect("recorded");
     assert_eq!(requests.len(), 200, "scan stops at MAX_MARKER_PAGES");
 }
@@ -452,7 +515,7 @@ async fn generation_scan_caps_hostile_rel_last_and_exits_on_empty_page() {
         .await;
 
     let (client, _cfg) = mock_client(&gh);
-    let found = find_sticky_comment_by_marker(
+    let err = find_sticky_comment_by_marker(
         &client,
         "octocat",
         "hello-world",
@@ -460,21 +523,12 @@ async fn generation_scan_caps_hostile_rel_last_and_exits_on_empty_page() {
         MarkerTarget::Generation(7),
     )
     .await
-    .expect("hostile rel=last terminates on capped empty page");
-    assert_eq!(found, None);
-    let requests = gh.server().received_requests().await.expect("recorded");
-    assert_eq!(
-        requests.len(),
-        2,
-        "page 1 + single capped empty page, then early exit"
-    );
+    .expect_err("hostile rel=last exceeds the page ceiling");
     assert!(
-        requests.iter().any(|req| req
-            .url
-            .query_pairs()
-            .any(|(k, v)| k == "page" && v == "200")),
-        "rel=last capped at MAX_MARKER_PAGES (200)"
+        err.to_string().contains("exceeded 200 pages"),
+        "cap exceedance is a hard error: {err}"
     );
+    let requests = gh.server().received_requests().await.expect("recorded");
     assert!(
         !requests.iter().any(|req| req
             .url
@@ -499,7 +553,7 @@ async fn generation_scan_caps_non_empty_rel_last_at_page_ceiling() {
         .await;
 
     let (client, _cfg) = mock_client(&gh);
-    let found = find_sticky_comment_by_marker(
+    let err = find_sticky_comment_by_marker(
         &client,
         "octocat",
         "hello-world",
@@ -507,10 +561,11 @@ async fn generation_scan_caps_non_empty_rel_last_at_page_ceiling() {
         MarkerTarget::Generation(7),
     )
     .await
-    .expect("non-empty hostile rel=last bounded at ceiling");
-    assert_eq!(found, None);
-    let requests = gh.server().received_requests().await.expect("recorded");
-    assert_eq!(requests.len(), 200, "page 1 + capped pages 200..=2");
+    .expect_err("non-empty hostile rel=last exceeds the page ceiling");
+    assert!(
+        err.to_string().contains("exceeded 200 pages"),
+        "cap exceedance is a hard error: {err}"
+    );
 }
 
 #[tokio::test]
@@ -553,8 +608,11 @@ async fn generation_scan_next_fallback_stops_on_cycle_and_ignores_cross_origin_l
         MarkerTarget::Generation(7),
     )
     .await
-    .expect("cross-origin rel=last ignored and cyclic rel=next stops");
-    assert_eq!(found, None);
+    .expect_err("cyclic rel=next is a hard error");
+    assert!(
+        found.to_string().contains("cyclic"),
+        "error names the cycle: {found}"
+    );
     let requests = gh.server().received_requests().await.expect("recorded");
     assert_eq!(requests.len(), 2, "page 1 + page 2 then cyclic stop");
 }

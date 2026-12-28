@@ -462,6 +462,7 @@ pub async fn run_with_config_and_clock(
                 http_status,
                 cfg.poll_interval_seconds,
                 last_error.as_ref(),
+                services.github.last_rate_limit().as_ref(),
             )
         })();
         if let Err(err) = persisted {
