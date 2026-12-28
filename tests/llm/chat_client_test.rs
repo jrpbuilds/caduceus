@@ -1699,3 +1699,41 @@ async fn e5_transport_echo_counts_attempts_and_sleep() {
     assert_eq!(response.http_attempts, 1);
     assert_eq!(response.retry_sleep_ms, 0);
 }
+
+#[tokio::test]
+async fn idless_and_nameless_tool_calls_are_isolated_not_fatal() {
+    let server = MockServer::start().await;
+    mount_completion(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "model": "test-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_ok", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}},
+                    {"id": null, "type": "function", "function": {"name": "search", "arguments": "{\"pattern\":\"x\"}"}},
+                    {"type": "function", "function": {"name": "list_files"}},
+                    {"id": "call_nameless", "type": "function", "function": {"arguments": "{}"}},
+                    {"id": "call_empty_name", "type": "function", "function": {"name": "  ", "arguments": "{}"}}
+                ]},
+                "finish_reason": "tool_calls"
+            }]
+        })),
+    )
+    .await;
+
+    let client = client_for(&server);
+    let response = client
+        .complete(
+            ChatRequest::new("test-model", vec![ChatMessage::user("look")]),
+            None,
+        )
+        .await
+        .expect("malformed tool_call entries must be isolated, not fail the response");
+    assert_eq!(response.tool_calls.len(), 3);
+    assert_eq!(response.tool_calls[0].id, "call_ok");
+    assert_eq!(response.tool_calls[0].name, "read_file");
+    assert_eq!(response.tool_calls[1].id, "");
+    assert_eq!(response.tool_calls[1].name, "search");
+    assert_eq!(response.tool_calls[2].id, "");
+    assert_eq!(response.tool_calls[2].name, "list_files");
+}

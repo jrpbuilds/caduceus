@@ -295,10 +295,15 @@ fn verifier_response_format() -> ResponseFormat {
     }
 }
 
+/// Output-token cap for verifier stage requests (generous for
+/// `ReasoningEffort::High`).
+pub const VERIFIER_MAX_OUTPUT_TOKENS: u32 = 16_384;
+
 fn verifier_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     let mut request = ChatRequest::new(model, messages);
     request.response_format = Some(verifier_response_format());
     request.reasoning_effort = Some(ReasoningEffort::High);
+    request.max_tokens = Some(VERIFIER_MAX_OUTPUT_TOKENS);
     request
 }
 
@@ -380,6 +385,18 @@ pub async fn verify_cluster<C: ChatClient>(
     prep: &PrepBundle,
     tools: &RepoTools,
     inputs: &VerifierInputs<'_>,
+) -> CaduceusResult<VerifiedCluster> {
+    verify_cluster_inner(client, model, rep, prep, tools, inputs, 0).await
+}
+
+async fn verify_cluster_inner<C: ChatClient>(
+    client: &C,
+    model: &str,
+    rep: &Finding,
+    prep: &PrepBundle,
+    tools: &RepoTools,
+    inputs: &VerifierInputs<'_>,
+    blind_before: usize,
 ) -> CaduceusResult<VerifiedCluster> {
     if deadline_expired(inputs) {
         return Ok(budget_row());
@@ -487,6 +504,28 @@ pub async fn verify_cluster<C: ChatClient>(
                 .iter()
                 .map(|u| super::usd::judge_response(u.as_ref(), effective_rates).0)
                 .fold(0u64, u64::saturating_add);
+            let cluster_blind = usage
+                .iter()
+                .filter(|u| super::usd::is_blind_usage(u.as_ref()))
+                .count();
+            let ceiling_active = inputs.token_cap > 0 || effective_usd_ceiling.is_some();
+            // `cluster_blind` already includes this cluster's first send.
+            // `>` keeps that last permitted response eligible for one
+            // repair; the outer loop still budget-rows anything past
+            // `MAX_BLIND_RESPONSES_VERIFIER`.
+            if ceiling_active
+                && blind_before.saturating_add(cluster_blind)
+                    > super::usd::MAX_BLIND_RESPONSES_VERIFIER
+            {
+                return Ok(error_row(
+                    GateErrorClass::BudgetExhausted,
+                    1,
+                    sends,
+                    usage,
+                    model_reported,
+                    span_read,
+                ));
+            }
             let total_usd_micro = inputs
                 .usd_spent_before_micro
                 .saturating_add(cluster_usd_micro);
@@ -613,12 +652,14 @@ pub async fn verify_clusters<C: ChatClient>(
     let mut out = Vec::with_capacity(reps.len());
     let mut verifier_tokens: u64 = inputs.stage_before;
     let mut verifier_usd_micro: u64 = inputs.usd_spent_before_micro;
+    let mut blind_responses: usize = 0;
     let effective_usd_ceiling = inputs
         .usd_ceiling_micro
         .or_else(|| crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg));
     let effective_rates = inputs.verifier_rates.as_ref().or_else(|| {
         crate::infra::config::review_usd_rates(inputs.voice_cfg).and_then(|rates| rates.get(model))
     });
+    let ceiling_active = inputs.token_cap > 0 || effective_usd_ceiling.is_some();
     for rep in reps {
         if inputs.token_cap > 0 && verifier_tokens >= inputs.token_cap && verifier_tokens > 0 {
             out.push(budget_row());
@@ -630,6 +671,10 @@ pub async fn verify_clusters<C: ChatClient>(
             out.push(budget_row());
             continue;
         }
+        if ceiling_active && blind_responses >= super::usd::MAX_BLIND_RESPONSES_VERIFIER {
+            out.push(budget_row());
+            continue;
+        }
         if deadline_expired(inputs) {
             out.push(budget_row());
             continue;
@@ -637,7 +682,16 @@ pub async fn verify_clusters<C: ChatClient>(
         let mut per_cluster = inputs.clone();
         per_cluster.stage_before = verifier_tokens;
         per_cluster.usd_spent_before_micro = verifier_usd_micro;
-        let row = verify_cluster(client, model, rep, prep, tools, &per_cluster).await?;
+        let row = verify_cluster_inner(
+            client,
+            model,
+            rep,
+            prep,
+            tools,
+            &per_cluster,
+            blind_responses,
+        )
+        .await?;
         verifier_tokens = row
             .usage
             .iter()
@@ -653,6 +707,9 @@ pub async fn verify_clusters<C: ChatClient>(
         for u in &row.usage {
             let (micro, _, _) = super::usd::judge_response(u.as_ref(), effective_rates);
             verifier_usd_micro = verifier_usd_micro.saturating_add(micro);
+            if super::usd::is_blind_usage(u.as_ref()) {
+                blind_responses = blind_responses.saturating_add(1);
+            }
         }
         out.push(row);
     }

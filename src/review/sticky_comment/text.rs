@@ -2,9 +2,11 @@
 //! labels, escaping/neutralisation, links, locations, row/details
 //! rendering, and token figures.
 
-use crate::review::{
-    category_wire_name, find_ascii_case_insensitive, Finding, Review, RunMeta, Severity,
-};
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use crate::review::{category_wire_name, Finding, Review, RunMeta, Severity};
 
 use super::marker::REVIEW_MARKER_PREFIX;
 
@@ -81,39 +83,65 @@ pub(super) fn escape_table_cell(text: &str) -> String {
         .replace(['\n', '\r'], " ")
 }
 
-/// Neutralise model-supplied text for embedding in the sticky:
-/// the caduceus marker prefix and any `</details>` closer are
-/// broken with a zero-width space so finding text can neither
-/// fake a sticky marker nor close a details block early.
+/// Neutralise model-supplied text for embedding in the sticky comment
+/// and check-run summaries:
+/// - breaks the caduceus marker prefix so finding text cannot fake a marker;
+/// - breaks `<details>`, `<summary>`, `<a>`, `<img>`, `<picture>`, and
+///   `<source>` HTML tags;
+/// - defuses raw `@` mentions (`@user`, `@org/team`) with U+200B so prompt
+///   injection cannot ping users or teams;
+/// - defuses markdown inline links/images (`[text](url)`, `![alt](url)`),
+///   reference definitions (`[ref]: url`), and bare URL/mailto autolinks so
+///   model text cannot render clickable links or remote images under the bot
+///   identity. Daemon-generated code links are constructed after this pass.
 pub(super) fn neutralise_model_text(text: &str) -> String {
-    let marked = text.replace(REVIEW_MARKER_PREFIX, "<!--\u{200b}caduceus-auto-review");
-    // Break every HTML-tag shape that could reshape the
-    // comment structure: early `</details>`/`</summary>`
-    // closers and nested `<details>` openers alike (S-M2).
-    let mut out = marked;
-    for needle in [
-        "</details>",
-        "</details >",
-        "</details/>",
-        "<details>",
-        "<details/>",
-        "<details ",
-        "</summary>",
-        "</summary >",
-        "</summary/>",
-        "<summary>",
-        "<summary ",
-        "<summary/>",
-    ] {
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(pos) = find_ascii_case_insensitive(rest, needle) {
-            rebuilt.push_str(&rest[..pos]);
-            rebuilt.push_str(&format!("<\u{200b}{}", &needle[1..]));
-            rest = &rest[pos + needle.len()..];
-        }
-        rebuilt.push_str(rest);
-        out = rebuilt;
+    static HTML_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static MENTION_RE: OnceLock<Regex> = OnceLock::new();
+    static SCHEME_RE: OnceLock<Regex> = OnceLock::new();
+    static WWW_RE: OnceLock<Regex> = OnceLock::new();
+    static MAILTO_RE: OnceLock<Regex> = OnceLock::new();
+
+    let html_tag = HTML_TAG_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)<(/?(?:details|summary|img|picture|source)(?:\s|/|>|$)|/a(?:\s|/|>|$)|a(?:\s|/))",
+        )
+        .expect("html tag regex must compile")
+    });
+    let mention = MENTION_RE.get_or_init(|| {
+        Regex::new(r"(^|[^A-Za-z0-9_])@([A-Za-z0-9])").expect("mention regex must compile")
+    });
+    let scheme = SCHEME_RE
+        .get_or_init(|| Regex::new(r"(?i)\b(https?|ftp)://").expect("scheme regex must compile"));
+    let www = WWW_RE.get_or_init(|| {
+        Regex::new(r"(?i)(^|[^A-Za-z0-9_])(www)\.").expect("www regex must compile")
+    });
+    let mailto = MAILTO_RE
+        .get_or_init(|| Regex::new(r"(?i)\b(mailto):").expect("mailto regex must compile"));
+
+    let mut out = text.replace(REVIEW_MARKER_PREFIX, "<!--\u{200b}caduceus-auto-review");
+    if html_tag.is_match(&out) {
+        out = html_tag.replace_all(&out, "<\u{200b}$1").into_owned();
+    }
+    if out.contains("![") {
+        out = out.replace("![", "!\u{200b}[");
+    }
+    if out.contains("](") {
+        out = out.replace("](", "]\u{200b}(");
+    }
+    if out.contains("]:") {
+        out = out.replace("]:", "]\u{200b}:");
+    }
+    if mention.is_match(&out) {
+        out = mention.replace_all(&out, "${1}@\u{200b}${2}").into_owned();
+    }
+    if scheme.is_match(&out) {
+        out = scheme.replace_all(&out, "${1}:\u{200b}//").into_owned();
+    }
+    if www.is_match(&out) {
+        out = www.replace_all(&out, "${1}${2}\u{200b}.").into_owned();
+    }
+    if mailto.is_match(&out) {
+        out = mailto.replace_all(&out, "${1}\u{200b}:").into_owned();
     }
     out
 }

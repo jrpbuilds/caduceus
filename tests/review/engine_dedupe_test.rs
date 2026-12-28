@@ -1026,3 +1026,100 @@ fn sort_puts_none_path_and_line_last() {
     assert_eq!(out.clusters[0].representative.id, "f_line");
     assert_eq!(out.clusters[1].representative.id, "f_noline");
 }
+
+#[test]
+fn absorbed_count_tracks_merges_and_distinct_symbols_stay_separate() {
+    let mut a = finding(
+        "f_sym_a",
+        Severity::Warning,
+        Category::Correctness,
+        85,
+        "bug in alpha",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    a.symbol = Some("alpha".to_string());
+    let mut b = finding(
+        "f_sym_b",
+        Severity::Warning,
+        Category::Correctness,
+        80,
+        "bug in beta",
+        Some("src/a.rs"),
+        Some(12),
+        "core",
+    );
+    b.symbol = Some("beta".to_string());
+    let mut a_dup = finding(
+        "f_sym_a_dup",
+        Severity::Warning,
+        Category::Correctness,
+        75,
+        "same bug in alpha",
+        Some("src/a.rs"),
+        Some(11),
+        "core",
+    );
+    a_dup.symbol = Some("alpha".to_string());
+
+    let out = dedupe_findings(vec![a, b, a_dup]);
+    assert_eq!(
+        out.clusters.len(),
+        2,
+        "distinct named symbols within ±5 lines stay separate clusters"
+    );
+    assert_eq!(
+        out.absorbed_count, 1,
+        "absorbed duplicate in alpha is counted"
+    );
+}
+
+#[test]
+fn absorbed_count_includes_absorptions_in_truncated_clusters() {
+    use caduceus::review::engine::dedupe::MAX_FINDINGS_PER_RUN;
+
+    let mut items = Vec::new();
+    // Create MAX_FINDINGS_PER_RUN higher-priority blocking clusters.
+    for i in 0..MAX_FINDINGS_PER_RUN {
+        items.push(finding(
+            &format!("f_keep_{i:03}"),
+            Severity::Blocking,
+            Category::Correctness,
+            90,
+            &format!("blocking {i:03}"),
+            Some(&format!("src/file_{i:03}.rs")),
+            Some(10),
+            "core",
+        ));
+    }
+    // Create one lower-priority cluster beyond the cap that also absorbs a duplicate.
+    items.push(finding(
+        "f_trunc_rep",
+        Severity::Suggestion,
+        Category::Correctness,
+        70,
+        "truncated rep",
+        Some("src/zz_trunc.rs"),
+        Some(10),
+        "core",
+    ));
+    items.push(finding(
+        "f_trunc_dup",
+        Severity::Suggestion,
+        Category::Correctness,
+        60,
+        "truncated dup",
+        Some("src/zz_trunc.rs"),
+        Some(11),
+        "core",
+    ));
+
+    let out = dedupe_findings(items);
+    assert_eq!(out.clusters.len(), MAX_FINDINGS_PER_RUN);
+    assert_eq!(out.truncated.count, 1);
+    assert_eq!(
+        out.absorbed_count, 1,
+        "absorptions in truncated clusters must still be counted"
+    );
+}

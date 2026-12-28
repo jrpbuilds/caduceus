@@ -820,10 +820,38 @@ struct WireChoice {
 struct WireMessage {
     #[serde(default)]
     content: Option<String>,
+    // Raw JSON values so one malformed entry (missing/null id or
+    // missing function.name) is isolated instead of failing the
+    // entire response.
     #[serde(default)]
-    tool_calls: Option<Vec<ToolCall>>,
+    tool_calls: Option<Vec<serde_json::Value>>,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn parse_wire_tool_call(raw: serde_json::Value) -> Option<ToolCall> {
+    let obj = raw.as_object()?;
+    let id = match obj.get("id") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        _ => return None,
+    };
+    let func = obj.get("function")?.as_object()?;
+    let name = func
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())?
+        .to_string();
+    let arguments = match func.get("arguments") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        _ => return None,
+    };
+    Some(ToolCall {
+        id,
+        name,
+        arguments,
+    })
 }
 
 /// Tolerant usage extraction (usage is advisory): only JSON-number
@@ -997,7 +1025,10 @@ fn parse_wire_response(bytes: &[u8], secret: Option<&str>) -> Result<ChatRespons
     // a distinct call reusing the id — merging either would fuse
     // separate calls into one garbled invocation.
     let mut tool_calls: Vec<ToolCall> = Vec::new();
-    for call in choice.message.tool_calls.unwrap_or_default() {
+    for raw_call in choice.message.tool_calls.unwrap_or_default() {
+        let Some(call) = parse_wire_tool_call(raw_call) else {
+            continue;
+        };
         match tool_calls.iter_mut().find(|existing| {
             !call.id.is_empty() && existing.id == call.id && existing.name == call.name
         }) {

@@ -257,14 +257,23 @@ async fn restart_mid_publish_emits_no_duplicate_comment_and_reaches_published() 
             // returns the freshly-rendered body — the byte-identical
             // compare target.
             "body": format!("an older review body\n{REVIEW_MARKER}"),
+            "user": { "login": "caduceus-test" },
         })])],
     )
     .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/user"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "login": "caduceus-test" })),
+        )
+        .mount(gh.server())
+        .await;
     gh.mount_status(
         "GET",
         &format!("/repos/{OWNER}/{REPO}/issues/comments/99"),
         200,
-        serde_json::json!({ "id": 99, "body": rendered }),
+        serde_json::json!({ "id": 99, "body": rendered, "user": { "login": "caduceus-test" } }),
     )
     .await;
 

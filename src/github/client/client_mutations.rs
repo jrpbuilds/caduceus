@@ -3,11 +3,11 @@
 use reqwest::header::{HeaderName, AUTHORIZATION};
 use url::Url;
 
-use crate::infra::error::CaduceusResult;
+use crate::infra::error::{CaduceusError, CaduceusResult};
 
 use super::client_core::Client;
 use super::http_helpers::{
-    github_headers, header_value, map_status_with_headers, read_response_body,
+    github_headers, header_value, map_status_with_headers, read_response_body, same_origin,
 };
 use super::response::Response;
 
@@ -76,6 +76,17 @@ impl Client {
         accept: &str,
         body: Option<&[u8]>,
     ) -> CaduceusResult<Response> {
+        if !same_origin(&self.base_url, url) {
+            return Err(CaduceusError::Other(format!(
+                "refusing cross-origin mutation to {}://{} \
+                 (api_base is {}://{}); credentials are never sent off-origin \
+                 and no unauthenticated fallback is permitted",
+                url.scheme(),
+                url.host_str().unwrap_or("?"),
+                self.base_url.scheme(),
+                self.base_url.host_str().unwrap_or("?")
+            )));
+        }
         let mut headers = github_headers(accept);
         if body.is_some() {
             headers.insert(

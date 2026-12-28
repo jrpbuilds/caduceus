@@ -1177,8 +1177,18 @@ pub async fn run_engine<C: ChatClient>(
         stage_legs,
     );
 
-    // Drop histogram: finder drops merged with gate drops, sorted.
+    // Drop histogram: finder drops merged with dedupe absorptions and gate drops, sorted.
     let mut drop_histogram = outcome.drop_histogram();
+    if deduped.absorbed_count > 0 {
+        let count = u64::from(deduped.absorbed_count);
+        match drop_histogram
+            .iter_mut()
+            .find(|(r, _)| r == "dedupe_absorbed")
+        {
+            Some((_, n)) => *n = n.saturating_add(count),
+            None => drop_histogram.push(("dedupe_absorbed".to_string(), count)),
+        }
+    }
     for decision in &decisions {
         if decision.action == GateAction::Drop {
             let reason = decision.reason.as_str().to_string();

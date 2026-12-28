@@ -1,10 +1,8 @@
 //! `caduceus logs` — print the configured daemon log tail.
 //!
-//! Port of the former chat-only `logs` surface (rulings
-//! Q4=A): operators keep a daily log-watching command in the
-//! standalone binary. The log path comes from the resolved config
-//! (`log_path`, default `<state_dir>/processor.log`); rotation
-//! bounds its size, so a whole-file read for the tail is safe.
+//! Tails from the end of `log_path` in bounded reverse chunks so an
+//! unrotated log file cannot OOM the CLI. `--follow` detects rotation
+//! by file identity `(dev, ino)` in addition to size regression.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -16,11 +14,31 @@ use caduceus::error::{CaduceusError, CaduceusResult};
 
 /// How often `--follow` re-reads the log file for appended bytes.
 const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const TAIL_CHUNK_BYTES: u64 = 64 * 1024;
+const MAX_TAIL_READ_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FOLLOW_CHUNK_BYTES: u64 = 1024 * 1024;
+
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
 
 pub(super) fn run_logs(lines: usize, follow: bool) -> CaduceusResult<()> {
+    if lines == 0 {
+        return Err(CaduceusError::Config(
+            "caduceus logs: --lines must be >= 1".to_string(),
+        ));
+    }
     let config = Config::load_for_cli()?;
     let path = config.log_path.clone();
     let mut file = fs::File::open(&path).map_err(|err| read_error(&path, err))?;
+    let initial_id = file.metadata().ok().and_then(|m| file_identity(&m));
     let (tail, offset) = read_tail_lines(&path, &mut file, lines)?;
     let mut stdout = std::io::stdout().lock();
     for line in &tail {
@@ -28,7 +46,7 @@ pub(super) fn run_logs(lines: usize, follow: bool) -> CaduceusResult<()> {
     }
     stdout.flush()?;
     if follow {
-        follow_log(&path, offset, &mut stdout)?;
+        follow_log(&path, offset, initial_id, &mut stdout)?;
     }
     Ok(())
 }
@@ -40,27 +58,48 @@ fn read_error(path: &Path, err: std::io::Error) -> CaduceusError {
     ))
 }
 
-/// Read the last `n` lines from the already-open *file*, returning
-/// them plus the follow offset (the number of bytes consumed from
-/// this handle). Deriving the tail and the follow start offset
-/// from the same read closes the gap where bytes appended between
-/// a separate tail read and a fresh `metadata()` call would be
-/// silently skipped. A trailing final newline does not produce a
-/// phantom empty line. Undecodable bytes render as replacement
-/// characters: this is a diagnostic surface, never a stall.
+/// Read the last `n` lines from the end of *file* in bounded reverse
+/// chunks without loading an unbounded log into memory. Returns the
+/// tail lines plus the byte offset at EOF so `--follow` resumes cleanly.
 pub(crate) fn read_tail_lines(
     path: &Path,
     file: &mut fs::File,
     n: usize,
 ) -> CaduceusResult<(Vec<String>, u64)> {
-    file.seek(SeekFrom::Start(0))
+    let file_len = file
+        .seek(SeekFrom::End(0))
         .map_err(|err| read_error(path, err))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|err| read_error(path, err))?;
-    let offset = bytes.len() as u64;
+    if file_len == 0 || n == 0 {
+        return Ok((Vec::new(), file_len));
+    }
+
+    let floor = file_len.saturating_sub(MAX_TAIL_READ_BYTES);
+    let mut pos = file_len;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newline_count = 0usize;
+    // Collect at least `n + 1` newlines (accounts for a trailing '\n').
+    let needed_newlines = n.saturating_add(1);
+
+    while pos > floor && newline_count < needed_newlines {
+        let start = pos.saturating_sub(TAIL_CHUNK_BYTES).max(floor);
+        let to_read = (pos - start) as usize;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|err| read_error(path, err))?;
+        let mut buf = vec![0u8; to_read];
+        file.read_exact(&mut buf)
+            .map_err(|err| read_error(path, err))?;
+        newline_count += buf.iter().filter(|&&b| b == b'\n').count();
+        chunks.push(buf);
+        pos = start;
+    }
+
+    let total_bytes: usize = chunks.iter().map(Vec::len).sum();
+    let mut bytes = Vec::with_capacity(total_bytes);
+    for chunk in chunks.into_iter().rev() {
+        bytes.extend_from_slice(&chunk);
+    }
     let body = String::from_utf8_lossy(&bytes);
-    Ok((tail_lines(&body, n), offset))
+    Ok((tail_lines(&body, n), file_len))
 }
 
 fn tail_lines(body: &str, n: usize) -> Vec<String> {
@@ -74,18 +113,16 @@ fn tail_lines(body: &str, n: usize) -> Vec<String> {
     lines.into_iter().map(str::to_string).collect()
 }
 
-/// Poll *path* for appended bytes starting at *offset* (the byte
-/// count the tail read consumed), printing each new complete
-/// line. The offset advances by the bytes actually read — never
-/// by a size sampled before the read — so lines appended while a
-/// poll is in flight are neither duplicated nor dropped. Bytes
-/// are carried across polls in a `Vec<u8>` remainder: a multi-byte
-/// character split across writes completes on a later poll, and
-/// permanently invalid bytes decode lossily per completed line
-/// instead of stalling the follow forever. A truncated/rotated
-/// file resets the offset. Runs until the process is signalled
-/// (Ctrl-C / SIGTERM default disposition).
-fn follow_log(path: &Path, mut offset: u64, stdout: &mut impl Write) -> CaduceusResult<()> {
+/// Poll *path* for appended bytes starting at *offset*. Detects rotation
+/// by file identity `(dev, ino)` as well as size regression so a rotated
+/// file that quickly grows past the previous offset is still followed
+/// from byte 0.
+fn follow_log(
+    path: &Path,
+    mut offset: u64,
+    mut last_identity: Option<(u64, u64)>,
+    stdout: &mut impl Write,
+) -> CaduceusResult<()> {
     let mut partial: Vec<u8> = Vec::new();
     loop {
         std::thread::sleep(FOLLOW_POLL_INTERVAL);
@@ -96,10 +133,14 @@ fn follow_log(path: &Path, mut offset: u64, stdout: &mut impl Write) -> Caduceus
             continue;
         };
         let size = meta.len();
-        if size < offset {
-            // Rotated or truncated under us: start over.
+        let current_identity = file_identity(&meta);
+        let rotated = last_identity.is_some()
+            && current_identity.is_some()
+            && current_identity != last_identity;
+        if rotated || size < offset {
             offset = 0;
             partial.clear();
+            last_identity = current_identity;
         }
         if size == offset {
             continue;
@@ -108,7 +149,8 @@ fn follow_log(path: &Path, mut offset: u64, stdout: &mut impl Write) -> Caduceus
             continue;
         }
         let mut chunk = Vec::new();
-        let read_result = (&mut file).take(size - offset).read_to_end(&mut chunk);
+        let to_read = (size - offset).min(MAX_FOLLOW_CHUNK_BYTES);
+        let read_result = (&mut file).take(to_read).read_to_end(&mut chunk);
         if read_result.is_err() && chunk.is_empty() {
             continue;
         }

@@ -51,13 +51,14 @@ pub struct TruncatedClusters {
     pub reason: &'static str,
 }
 
-/// Dedupe output: sorted clusters plus the truncation record
-/// (`count` is the excess over [`MAX_FINDINGS_PER_RUN`], 0
-/// when nothing was truncated; `reason` is always the
-/// pinned literal).
+/// Dedupe output: sorted clusters, absorbed member count, plus the
+/// truncation record (`count` is the excess over
+/// [`MAX_FINDINGS_PER_RUN`], 0 when nothing was truncated; `reason`
+/// is always the pinned literal).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DedupedOutput {
     pub clusters: Vec<Cluster>,
+    pub absorbed_count: u32,
     pub truncated: TruncatedClusters,
 }
 /// Evidence entries kept per finding after union.
@@ -125,6 +126,24 @@ fn same_cluster(representative: &Finding, candidate: &Finding) -> bool {
     }
     if representative.path != candidate.path {
         return false;
+    }
+    // Distinct named symbols in the same file are separate defects even
+    // when they sit within the line window.
+    if let (Some(rep_sym), Some(cand_sym)) = (
+        representative
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        candidate
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if rep_sym != cand_sym {
+            return false;
+        }
     }
     match (representative.line, candidate.line) {
         (Some(a), Some(b)) => a.abs_diff(b) <= CLUSTER_LINE_WINDOW,
@@ -227,10 +246,15 @@ pub fn dedupe_findings(findings: Vec<Finding>) -> DedupedOutput {
     }
 
     clusters.sort_by_key(|cluster| sort_key(&cluster.representative));
+    let absorbed_count = clusters
+        .iter()
+        .map(|cluster| cluster.members.len())
+        .fold(0usize, usize::saturating_add);
     let excess = clusters.len().saturating_sub(MAX_FINDINGS_PER_RUN);
     clusters.truncate(MAX_FINDINGS_PER_RUN);
     DedupedOutput {
         clusters,
+        absorbed_count: u32::try_from(absorbed_count).unwrap_or(u32::MAX),
         truncated: TruncatedClusters {
             count: u32::try_from(excess).unwrap_or(u32::MAX),
             reason: "dedupe_cap_100",

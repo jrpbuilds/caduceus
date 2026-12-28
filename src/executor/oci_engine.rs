@@ -146,6 +146,7 @@ impl OciImageAdapter {
         S: AsRef<std::ffi::OsStr>,
     {
         let mut command = tokio::process::Command::new(&self.binary);
+        apply_scrubbed_engine_env(&mut command);
         command
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -155,6 +156,44 @@ impl OciImageAdapter {
             .output()
             .await
             .map_err(|err| format!("failed to execute {}: {err}", self.binary.display()))
+    }
+}
+
+/// True when an environment variable name is a daemon secret that must
+/// not be inherited by OCI engine CLI subprocesses (`docker`/`podman`).
+/// Preserves rootless Podman/Docker session vars (`XDG_RUNTIME_DIR`,
+/// `DBUS_SESSION_BUS_ADDRESS`, `HOME`, `PATH`, `CONTAINERS_*`, `DOCKER_*`,
+/// proxies, etc.) while stripping GitHub, Caduceus, and generic credential
+/// variables.
+pub fn is_scrubbed_engine_env_name(name: &std::ffi::OsStr) -> bool {
+    if crate::worker::worker_contract::denied_name(name) {
+        return true;
+    }
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    [
+        "CADUCEUS_LLM_API_KEY",
+        "CADUCEUS_WORKER_LLM_API_KEY",
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+    ]
+    .contains(&upper.as_str())
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("API_KEY")
+        || upper.contains("APIKEY")
+        || upper.contains("PRIVATE_KEY")
+        || upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
+        || upper.contains("CREDENTIAL")
+}
+
+/// Configure an OCI engine CLI command with a secret-scrubbed copy of
+/// the current process environment (preserving rootless Podman/Docker vars).
+pub(crate) fn apply_scrubbed_engine_env(command: &mut tokio::process::Command) {
+    command.env_clear();
+    for (key, value) in std::env::vars_os() {
+        if !is_scrubbed_engine_env_name(&key) {
+            command.env(key, value);
+        }
     }
 }
 

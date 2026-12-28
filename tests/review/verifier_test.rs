@@ -2838,3 +2838,125 @@ async fn usd_ceiling_stops_batch_mid_way_and_suppresses_repair() {
         "no repair send and no cluster-3 send after USD breach"
     );
 }
+
+#[tokio::test]
+async fn verifier_sets_max_tokens_and_bounds_usage_less_responses() {
+    let root = tempdir("verifier-blind-bound");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut verifier_inputs = inputs(&h.cfg, None);
+    verifier_inputs.token_cap = 2_000;
+    // Six blind responses (usage: None): after MAX_BLIND_RESPONSES_VERIFIER (4)
+    // blind responses under an active ceiling, remaining clusters must be
+    // budget-rowed unsent.
+    let ok_blind = || {
+        let mut r = json_response(
+            r#"{"verdict":"confirmed","confidence":88,"rationale":"ok","category_agrees":true}"#,
+        )
+        .expect("reply");
+        r.usage = None;
+        Ok(r)
+    };
+    let client = FakeClient::new(vec![
+        ok_blind(),
+        ok_blind(),
+        ok_blind(),
+        ok_blind(),
+        ok_blind(),
+        ok_blind(),
+    ]);
+    let reps = vec![rep(), rep(), rep(), rep(), rep(), rep()];
+    let rows = verify_clusters(
+        &client,
+        "fake-model",
+        &reps,
+        &prep,
+        &h.tools,
+        &verifier_inputs,
+    )
+    .await
+    .expect("batch rows");
+    assert_eq!(rows.len(), 6);
+    for row in &rows[..4] {
+        assert!(row.outcome.is_some());
+    }
+    for row in &rows[4..] {
+        assert_eq!(
+            row.half,
+            VerifierHalf::Error(GateErrorClass::BudgetExhausted),
+            "usage-less responses must not bypass verifier ceiling past blind bound"
+        );
+    }
+    assert_eq!(client.captured().len(), 4);
+    for req in client.captured() {
+        assert!(
+            req.max_tokens.is_some(),
+            "verifier stage request must set max_tokens"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verifier_fourth_blind_cluster_may_repair_before_budget_row() {
+    let root = tempdir("verifier-blind-repair-bound");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let mut verifier_inputs = inputs(&h.cfg, None);
+    verifier_inputs.token_cap = 2_000;
+    let ok_blind = || {
+        let mut r = json_response(
+            r#"{"verdict":"confirmed","confidence":88,"rationale":"ok","category_agrees":true}"#,
+        )
+        .expect("reply");
+        r.usage = None;
+        Ok(r)
+    };
+    let bad_blind = || {
+        let mut r = json_response(
+            r#"{"verdict":"confirmed","confidence":90,"rationale":"missing category_agrees"}"#,
+        )
+        .expect("reply");
+        r.usage = None;
+        Ok(r)
+    };
+    // Three accepted blinds, then a decode-fail + repair on the fourth
+    // permitted cluster, then two more that must stay unsent.
+    let client = FakeClient::new(vec![
+        ok_blind(),
+        ok_blind(),
+        ok_blind(),
+        bad_blind(),
+        ok_blind(),
+        ok_blind(),
+        ok_blind(),
+    ]);
+    let reps = vec![rep(), rep(), rep(), rep(), rep(), rep()];
+    let rows = verify_clusters(
+        &client,
+        "fake-model",
+        &reps,
+        &prep,
+        &h.tools,
+        &verifier_inputs,
+    )
+    .await
+    .expect("batch rows");
+    assert_eq!(rows.len(), 6);
+    for row in &rows[..4] {
+        assert!(
+            row.outcome.is_some(),
+            "fourth permitted blind cluster must still repair: {row:?}"
+        );
+    }
+    for row in &rows[4..] {
+        assert_eq!(
+            row.half,
+            VerifierHalf::Error(GateErrorClass::BudgetExhausted)
+        );
+    }
+    assert_eq!(
+        client.captured().len(),
+        5,
+        "three first-sends plus one repair on the fourth cluster"
+    );
+}

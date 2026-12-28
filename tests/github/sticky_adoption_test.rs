@@ -570,21 +570,13 @@ async fn pat_publish_ignores_forged_authoritative_comment_id() {
 #[tokio::test]
 async fn patch_403_falls_back_to_creating_new_comment() {
     let server = MockServer::start().await;
-    // Token cannot call /user (e.g. GITHUB_TOKEN), so adoption falls back
-    // to unfiltered; permission 403 on PATCH must fall back to create-new.
-    Mock::given(method("GET"))
-        .and(path("/user"))
-        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-            "message": "Resource not accessible by integration"
-        })))
-        .mount(&server)
-        .await;
+    mount_pat_user(&server, PAT_LOGIN).await;
     mount_comments_list(
         &server,
         vec![comment_row(
             50,
-            &format!("{} forged", marker_for_generation(99)),
-            "attacker",
+            &format!("{} stale", marker_for_generation(99)),
+            PAT_LOGIN,
         )],
     )
     .await;
@@ -592,8 +584,8 @@ async fn patch_403_falls_back_to_creating_new_comment() {
         .and(path("/repos/octocat/hello-world/issues/comments/50"))
         .respond_with(ResponseTemplate::new(200).set_body_json(comment_row(
             50,
-            "forged body",
-            "attacker",
+            "stale body",
+            PAT_LOGIN,
         )))
         .mount(&server)
         .await;
@@ -646,6 +638,92 @@ async fn patch_403_falls_back_to_creating_new_comment() {
         count_requests(&server, "POST", "/issues/42/comments").await,
         1
     );
+}
+
+#[tokio::test]
+async fn pat_user_lookup_403_and_404_fail_closed_without_adopting_forged_comment() {
+    for (status, mode) in [
+        (403, PublicationMode::Update),
+        (404, PublicationMode::Update),
+        (403, PublicationMode::NewComment),
+        (404, PublicationMode::NewComment),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "message": "Resource not accessible"
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let review = review();
+        let input = RenderInput {
+            review: &review,
+            meta: None,
+            reviewed_head_sha: "abc123",
+            current_head_sha: None,
+            review_generation: 1,
+            publication_mode: mode,
+            repo_full_name: None,
+            show_spend: false,
+            min_display_confidence: None,
+        };
+        let exact_body = caduceus::review::sticky_comment::render_sticky_comment(&input);
+        // Attacker posts a byte-identical forged comment carrying the exact marker.
+        mount_comments_list(&server, vec![comment_row(50, &exact_body, "attacker")]).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/octocat/hello-world/issues/comments/50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment_row(
+                50,
+                &exact_body,
+                "attacker",
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/octocat/hello-world/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 200})))
+            .mount(&server)
+            .await;
+
+        let state_dir = tempdir("pat-user-fail-closed");
+        let (client, cfg) = pat_client(&server.uri(), &state_dir);
+        let identity = resolve_adoption_identity(&client)
+            .await
+            .expect("resolve returns DenyAll");
+        assert_eq!(identity, AdoptionIdentity::DenyAll);
+        assert!(!identity.allows_author(Some("attacker")));
+
+        let state = ReviewState::new(sample_repo(), 42, 7);
+        let outcome = publish(
+            &client,
+            &cfg,
+            "octocat",
+            "hello-world",
+            42,
+            &state,
+            &input,
+            MergeStatus::StillOpen,
+        )
+        .await
+        .expect("publish creates fresh comment instead of adopting forged marker");
+        assert_eq!(
+            outcome,
+            StickyOutcome::Published { comment_id: 200 },
+            "status={status} mode={mode:?} must not adopt forged comment as Unchanged"
+        );
+        assert_eq!(
+            count_requests(&server, "PATCH", "/issues/comments/").await,
+            0
+        );
+        assert_eq!(
+            count_requests(&server, "POST", "/issues/42/comments").await,
+            1
+        );
+    }
 }
 
 #[tokio::test]

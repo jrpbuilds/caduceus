@@ -299,14 +299,21 @@ fn setup_config_interrupt_before_rename_is_retryable() {
         let tmp_path = config_dir.join("config.yaml.tmp");
         write(&tmp_path, "leftover garbage\n");
 
-        // First run should succeed and clean up the tmp file
+        // First run succeeds atomically via a unique temp file without
+        // colliding with or removing unrelated leftover files.
         let report = caduceus::config::setup_config(&config_dir, false)
             .expect("first setup_config succeeds despite leftover tmp");
         assert_eq!(report.action, SetupAction::Created, "should be Created");
         assert!(report.path.is_file(), "config file should exist");
 
-        // The tmp file should be gone
-        assert!(!tmp_path.is_file(), "leftover tmp file should be removed");
+        // No extra temp files created by atomic_write_0600 remain.
+        let extras: Vec<_> = std::fs::read_dir(&config_dir)
+            .expect("read config_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "config.yaml" && name != "config.yaml.tmp")
+            .collect();
+        assert!(extras.is_empty(), "unexpected leftover files: {extras:?}");
 
         // Second run should succeed (idempotent)
         let report2 = caduceus::config::setup_config(&config_dir, false)
@@ -383,4 +390,71 @@ fn status_schema_version_is_1_0_0() {
         "1.0.0",
         "clean-slate status schema is 1.0.0"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_config_atomic_0600_does_not_follow_fixed_tmp_symlink() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempdir("setup-atomic-0600");
+    let config_dir = dir.join("cfg");
+    std::fs::create_dir_all(&config_dir).expect("mkdir cfg");
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "untouched").expect("write victim");
+    // Pre-plant a symlink at the former fixed temp name `config.yaml.tmp`.
+    symlink(&victim, config_dir.join("config.yaml.tmp")).expect("plant symlink");
+
+    let report = with_env(&[("CADUCEUS_CONFIG", None)], || {
+        caduceus::config::setup_config(&config_dir, false).expect("setup_config succeeds")
+    });
+    assert_eq!(report.action, caduceus::config::SetupAction::Created);
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("read victim"),
+        "untouched",
+        "setup_config must not follow or truncate pre-planted config.yaml.tmp symlink"
+    );
+    let mode = std::fs::metadata(&report.path)
+        .expect("stat config.yaml")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "created config.yaml must have mode 0600");
+}
+
+#[test]
+fn oci_engine_env_filter_strips_secrets_and_preserves_podman_vars() {
+    use caduceus::executor::oci_engine::is_scrubbed_engine_env_name;
+    use std::ffi::OsStr;
+
+    for secret in [
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "CADUCEUS_GITHUB_TOKEN",
+        "CADUCEUS_LLM_API_KEY",
+        "CADUCEUS_WORKER_LLM_API_KEY",
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "DATABASE_PASSWORD",
+    ] {
+        assert!(
+            is_scrubbed_engine_env_name(OsStr::new(secret)),
+            "daemon secret {secret} must be scrubbed from OCI engine CLI env"
+        );
+    }
+    for keep in [
+        "PATH",
+        "HOME",
+        "USER",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "CONTAINERS_CONF",
+        "DOCKER_HOST",
+        "TMPDIR",
+    ] {
+        assert!(
+            !is_scrubbed_engine_env_name(OsStr::new(keep)),
+            "rootless Podman/Docker var {keep} must be preserved"
+        );
+    }
 }

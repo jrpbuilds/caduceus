@@ -19,8 +19,15 @@ fn run_config_check_engine(
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("clean.yaml");
     let config = match engine {
+        Some("oci") => format!(
+            "watched_repos: []\nreview:\n  engine: oci\nsandbox:\n  image: caduceus-worker@sha256:{}\n",
+            "a".repeat(64)
+        ),
         Some(engine) => format!("watched_repos: []\nreview:\n  engine: {engine}\n"),
-        None => "watched_repos: []\n".to_string(),
+        None => format!(
+            "watched_repos: []\nsandbox:\n  image: caduceus-worker@sha256:{}\n",
+            "a".repeat(64)
+        ),
     };
     std::fs::write(&config_path, config).expect("write clean config");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
@@ -201,8 +208,12 @@ fn https_base_url_names_egress_under_in_process_only() {
         "egress named under the flipped default: {warnings_default:?}"
     );
 
+    let oci_yaml = format!(
+        "watched_repos: []\nreview:\n  engine: oci\nsandbox:\n  image: caduceus-worker@sha256:{}\n",
+        "a".repeat(64)
+    );
     let out = run_config_check_raw(
-        "watched_repos: []\nreview:\n  engine: oci\n",
+        &oci_yaml,
         Some("gpt-x"),
         Some("gpt-y"),
         Some("https://gw.example.com"),
@@ -313,6 +324,92 @@ fn config_check_rejects_unknown_and_legacy_keys() {
         assert!(
             stderr.contains("unknown field") && stderr.contains(expected_key),
             "expected serde unknown field error naming `{expected_key}`; got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn config_check_rejects_daemon_invalid_configs() {
+    for (yaml, expected_substr) in [
+        (
+            "watched_repos: []\nreview:\n  engine: bogus_engine\n",
+            "review.engine",
+        ),
+        (
+            "poll_interval_seconds: 0\nreview:\n  engine: in_process\n",
+            "poll_interval_seconds",
+        ),
+        ("watched_repos: []\nreview:\n  engine: oci\n", "sandbox"),
+    ] {
+        let out = run_config_check_raw(yaml, Some("gpt-x"), Some("gpt-y"), None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "daemon-invalid config must exit 1; stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_substr),
+            "expected error mentioning `{expected_substr}`, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn app_auth_and_unset_caduceus_config_local_cli_need_no_pat() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_dir = dir.path().join(".config").join("caduceus");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir config dir");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state dir");
+    let config_path = cfg_dir.join("config.yaml");
+    let yaml = format!(
+        "state_dir: \"{}\"\nwatched_repos: []\ngithub_app:\n  app_id: 42\n  private_key_env: CADUCEUS_GITHUB_APP_PRIVATE_KEY\nreview:\n  engine: in_process\n",
+        state_dir.display()
+    );
+    std::fs::write(&config_path, &yaml).expect("write standalone config");
+
+    // 1. doctor --config-check with CADUCEUS_CONFIG unset and no PAT/gh on PATH.
+    let out = Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .args(["doctor", "--config-check", "--json"])
+        .env("HOME", dir.path())
+        .env("PATH", "")
+        .env_remove("CADUCEUS_CONFIG")
+        .env_remove("CADUCEUS_GITHUB_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("CADUCEUS_GITHUB_APP_PRIVATE_KEY")
+        .output()
+        .expect("run doctor --config-check");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "app-auth config-check must pass without PAT; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Local CLI (`review list`) must work identically with CADUCEUS_CONFIG unset
+    //    and with CADUCEUS_CONFIG set, with no PAT and no `gh` binary.
+    for set_env in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
+        cmd.args(["review", "list"])
+            .env("HOME", dir.path())
+            .env("PATH", "")
+            .env_remove("CADUCEUS_GITHUB_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("CADUCEUS_GITHUB_APP_PRIVATE_KEY");
+        if set_env {
+            cmd.env("CADUCEUS_CONFIG", &config_path);
+        } else {
+            cmd.env_remove("CADUCEUS_CONFIG");
+        }
+        let out = cmd.output().expect("run review list");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "review list (CADUCEUS_CONFIG set={set_env}) must not require a PAT; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

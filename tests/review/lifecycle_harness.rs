@@ -594,11 +594,23 @@ impl LifecycleHarness {
     /// with a body different from the PASS render so the PASS
     /// revision takes the PATCH path.
     pub async fn mount_comment_get(&self, id: u64) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/user"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "login": "caduceus-test" })),
+            )
+            .mount(self.gh.server())
+            .await;
         self.gh
             .mount(
                 "GET",
                 &format!("/repos/owner/r/issues/comments/{id}"),
-                serde_json::json!({ "id": id, "body": "stale fail body" }),
+                serde_json::json!({
+                    "id": id,
+                    "body": "stale fail body",
+                    "user": { "login": "caduceus-test" },
+                }),
             )
             .await;
     }

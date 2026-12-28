@@ -94,6 +94,37 @@ pub fn is_valid_repo_slug(repo: &str) -> bool {
         && crate::github::issue::validate_repo(repo_name).is_ok()
 }
 
+/// Validate one digest-pinned OCI image reference (`name@sha256:<64 hex>`).
+/// Shared between `sandbox.image` config load and `doctor` canary validation.
+pub fn validate_digest_image(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    let image_regex = Regex::new(
+        r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?(?:/[A-Za-z0-9._-]+)*@sha256:[a-f0-9]{64}$",
+    )
+    .expect("digest image regex is valid");
+    if image_regex.is_match(value) {
+        return Ok(());
+    }
+    match value.split_once('@') {
+        None => Err(format!(
+            "{field} must be a full reference of the form \
+             name@sha256:<64 hex>, got: {value:?}"
+        )),
+        Some((_, digest)) if !digest.starts_with("sha256:") => {
+            Err(format!("{field} digest must use the sha256 algorithm"))
+        }
+        Some((_, digest)) if digest.len() != "sha256:".len() + 64 => {
+            Err(format!("{field} digest must be exactly 64 hex chars"))
+        }
+        Some(_) => Err(format!(
+            "{field} must be a full reference of the form \
+             name@sha256:<64 hex>, got: {value:?}"
+        )),
+    }
+}
+
 /// Validate a required digest-only image reference
 /// (`name@sha256:<64 hex>`) for *field*, pushing a named error per
 /// failure shape so the operator fixes the exact problem. Returns
@@ -104,39 +135,11 @@ pub(crate) fn validate_digest_image_ref(
     errors: &mut Vec<String>,
 ) -> String {
     match value {
-        Some(s) if !s.is_empty() => {
-            let image_regex = Regex::new(
-                r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?(?:/[A-Za-z0-9._-]+)*@sha256:[a-f0-9]{64}$",
-            )
-            .expect("digest image regex is valid");
-            if !image_regex.is_match(&s) {
-                match s.split_once('@') {
-                    None => {
-                        errors.push(format!(
-                            "{field} must be a full reference of the form \
-                             name@sha256:<64 hex>, got: {s:?}"
-                        ));
-                    }
-                    Some((_, digest)) if !digest.starts_with("sha256:") => {
-                        errors.push(format!("{field} digest must use the sha256 algorithm"));
-                    }
-                    Some((_, digest)) => {
-                        if digest.len() != "sha256:".len() + 64 {
-                            errors.push(format!("{field} digest must be exactly 64 hex chars"));
-                        } else {
-                            errors.push(format!(
-                                "{field} must be a full reference of the form \
-                                 name@sha256:<64 hex>, got: {s:?}"
-                            ));
-                        }
-                    }
-                }
+        Some(s) => {
+            if let Err(err) = validate_digest_image(field, &s) {
+                errors.push(err);
             }
             s
-        }
-        Some(_) => {
-            errors.push(format!("{field} must not be empty"));
-            String::new()
         }
         None => {
             errors.push(format!(
@@ -203,7 +206,7 @@ pub fn validate_api_base(value: &str) -> Result<(), String> {
         Some(url::Host::Domain(domain)) => domain == "localhost",
         None => false,
     };
-    if url.scheme() != "https" && !is_loopback {
+    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
         return Err("api_base scheme must be https".to_string());
     }
     match url.host_str() {
@@ -237,14 +240,20 @@ pub(crate) fn validate_comment_forbidden_strings(values: &[String], errors: &mut
     }
 }
 
+pub(crate) fn is_valid_github_login(value: &str) -> bool {
+    let base = value.strip_suffix("[bot]").unwrap_or(value);
+    if base.contains("--") {
+        return false;
+    }
+    crate::github::issue::validate_owner(base).is_ok()
+}
+
 pub(crate) fn validate_feedback_author_allowlist(values: &[String], errors: &mut Vec<String>) {
     for value in values {
-        if value.is_empty() || value.trim() != value {
-            errors.push(
-                "feedback_author_allowlist entries must be non-empty GitHub logins \
-                 without leading or trailing whitespace"
-                    .to_string(),
-            );
+        if value.is_empty() || value.trim() != value || !is_valid_github_login(value) {
+            errors.push(format!(
+                "feedback_author_allowlist entry {value:?} is not a valid GitHub login"
+            ));
         }
     }
 }
@@ -317,6 +326,13 @@ pub(crate) fn validate_secure_path(path: &Path, field: &str, errors: &mut Vec<St
         errors.push(format!("{field} must not be empty"));
         return;
     }
+    if !path.is_absolute() {
+        errors.push(format!(
+            "{field} must be an absolute path: {}",
+            path.display()
+        ));
+        return;
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             errors.push(format!("{field} must not be a symlink: {}", path.display()));
@@ -336,6 +352,13 @@ pub(crate) fn validate_secure_path(path: &Path, field: &str, errors: &mut Vec<St
 pub(crate) fn validate_repo_storage_root(path: &Path, errors: &mut Vec<String>) {
     if path.as_os_str().is_empty() {
         errors.push("repo_storage_root must not be empty".to_string());
+        return;
+    }
+    if !path.is_absolute() {
+        errors.push(format!(
+            "repo_storage_root must be an absolute path: {}",
+            path.display()
+        ));
         return;
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {

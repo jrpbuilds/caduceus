@@ -1619,6 +1619,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     let finder_rates =
         crate::infra::config::review_usd_rates(inputs.voice_cfg).and_then(|rates| rates.get(model));
     let mut finder_usd_micro: u64 = 0;
+    let mut blind_responses: usize = 0;
     // Salvage accumulator: candidates a
     // tool round already emitted (harvested below), ridden
     // out on LaneFailure and on degraded forced-final Ok
@@ -1707,6 +1708,19 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         if pool.is_some_and(FinderPool::usd_ceiling_exhausted) {
             exhausted_reason = Some("shared review USD ceiling reached".to_string());
             break_reason = LoopBreakReason::Pool;
+            break;
+        }
+        let blind_cap = if usd_ceiling_micro.is_some() {
+            Some(super::usd::MAX_BLIND_RESPONSES_WITH_USD_CEILING)
+        } else if budgets.max_tokens > 0 || pool.is_some() {
+            Some(super::usd::MAX_BLIND_RESPONSES_PER_LANE)
+        } else {
+            None
+        };
+        if blind_cap.is_some_and(|cap| blind_responses >= cap) {
+            exhausted_reason =
+                Some("blind responses (no usage reported) reached ceiling bound".to_string());
+            break_reason = LoopBreakReason::Tokens;
             break;
         }
         if budgets.max_tokens > 0 {
@@ -1848,6 +1862,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // Tool rounds send reasoning_effort=low until high
         // effort + verbatim thinking_blocks replay are proven.
         request.reasoning_effort = Some(ReasoningEffort::Low);
+        request.max_tokens = Some(super::finder::FINDER_MAX_OUTPUT_TOKENS);
         // Time the `complete()` await only (excludes
         // request build above and accounting below); includes
         // in-client retries/backoff sleeps and ladder resends.
@@ -1913,6 +1928,9 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             response.http_attempts,
             response.retry_sleep_ms,
         ));
+        if super::usd::is_blind_usage(response.usage.as_ref()) {
+            blind_responses = blind_responses.saturating_add(1);
+        }
         if let Some(usage) = &response.usage {
             let counted = weighted_countable_tokens(
                 usage,
@@ -1956,7 +1974,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         parsed.candidates,
                         tools,
                         inputs.voice_cfg,
-                        &changed_paths,
+                        &prep.changed_files,
                         inputs.cancel.as_ref(),
                         budgets.deadline,
                         lane,
@@ -2108,7 +2126,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                             parsed.candidates,
                             tools,
                             inputs.voice_cfg,
-                            &changed_paths,
+                            &prep.changed_files,
                             inputs.cancel.as_ref(),
                             budgets.deadline,
                             lane,
@@ -2671,6 +2689,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // Forced-final findings emission is single-shot strict
         // JSON: reasoning_effort=none (see finder_request).
         final_request.reasoning_effort = Some(ReasoningEffort::None);
+        final_request.max_tokens = Some(super::finder::FINDER_MAX_OUTPUT_TOKENS);
         // Each forced-final send times into
         // `model_send_ms`, transient retries included (real sends).
         let final_send_start = Instant::now();
@@ -2807,7 +2826,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 parsed.candidates,
                 tools,
                 inputs.voice_cfg,
-                &changed_paths,
+                &prep.changed_files,
                 inputs.cancel.as_ref(),
                 budgets.deadline,
                 lane,

@@ -256,6 +256,7 @@ pub fn parse_engine_mode(
 /// the crate; failure, timeout, or non-zero exit are fail-closed.
 async fn engine_info_output(engine: SandboxEngine) -> CaduceusResult<String> {
     let mut cmd = tokio::process::Command::new(engine.binary_name());
+    crate::executor::oci_engine::apply_scrubbed_engine_env(&mut cmd);
     cmd.arg("info").arg("--format").arg(match engine {
         SandboxEngine::Docker => "{{.SecurityOptions}}",
         SandboxEngine::Podman => "{{.Host.Security.Rootless}}",

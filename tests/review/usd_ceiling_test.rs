@@ -1385,3 +1385,169 @@ async fn finder_loop_stops_on_in_loop_usd_ceiling_before_token_wall() {
         "shared pool reflects the USD spend"
     );
 }
+
+#[test]
+fn byok_zero_upstream_falls_back_to_rate_card() {
+    let card = standard_card();
+    let mut byok = worked_example_usage();
+    byok.upstream_micro_usd = Some(0);
+    byok.is_byok = Some(true);
+    let (micro, source, _) = judge_response(Some(&byok), Some(&card));
+    assert_eq!(
+        micro, 301_200,
+        "BYOK $0 upstream must fall back to the standard rate card"
+    );
+    assert_eq!(source, CostSource::Computed);
+
+    // Non-BYOK zero upstream with positive tokens also falls back.
+    byok.is_byok = Some(false);
+    let (micro, source, _) = judge_response(Some(&byok), Some(&card));
+    assert_eq!(micro, 301_200);
+    assert_eq!(source, CostSource::Computed);
+}
+
+#[test]
+fn missing_prompt_tokens_with_cache_and_total_infers_uncached_input() {
+    let card = standard_card();
+    let usage = TokenUsage {
+        prompt_tokens: None,
+        completion_tokens: Some(50_000),
+        total_tokens: Some(1_050_000),
+        input_uncached: None,
+        cache_read: Some(200_000),
+        cache_write: Some(0),
+        output_visible: Some(50_000),
+        reasoning: Some(0),
+        legs_complete: false,
+        ..Default::default()
+    };
+    let (micro, source, _) = judge_response(Some(&usage), Some(&card));
+    // 800k uncached * $0.30 + 200k cache_read * $0.006 + 50k output * $1.20
+    // = 240,000 + 1,200 + 60,000 = 301,200 µUSD (not 61,200 µUSD!)
+    assert_eq!(
+        micro, 301_200,
+        "missing prompt_tokens must infer uncached input from total_tokens"
+    );
+    assert_eq!(source, CostSource::Estimated);
+}
+
+#[tokio::test]
+async fn evidence_resolution_requires_diff_line_intersection() {
+    let root = tempdir("evidence-diff-intersect");
+    let h = harness(&root).await;
+    let mut prep = prep_for(&h).await;
+    // Narrow the diff hunk in src/lib.rs so only line 1 is in the diff,
+    // while the file itself has multiple lines in the mirror.
+    prep.changed_files[0].diff = "@@ -1,1 +1,1 @@\n+pub fn changed() {}\n".to_string();
+    prep.changed_files[0].added_lines = vec![caduceus::review::engine::prep::AddedLine {
+        line: 1,
+        text: "pub fn changed() {}".to_string(),
+    }];
+    let out_of_diff_json = r#"{"findings":[{
+        "severity":"warning",
+        "category":"correctness",
+        "confidence":85,
+        "title":"Cited line outside diff",
+        "body":"Points at untouched line 2.",
+        "path":"src/lib.rs",
+        "line":2,
+        "line_end":2,
+        "evidence":[{"path":"src/lib.rs","line_start":2,"line_end":2}]
+    }]}"#;
+    let client = StageClient::new(
+        vec![text_response(out_of_diff_json, "fake-model")],
+        vec![],
+        vec![],
+    );
+    let (result, _) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("run publishes");
+    let review = result.review.expect("review present");
+    assert!(
+        review.findings.is_empty(),
+        "finding citing line outside diff hunk must be dropped as unresolved: {:?}",
+        review.findings
+    );
+}
+
+#[tokio::test]
+async fn finder_loop_bounds_usage_less_responses_with_disclosure() {
+    let root = tempdir("finder-blind-bound");
+    let mut h = harness(&root).await;
+    set_usd(&mut h, Some(1_000_000), both_models(standard_card()));
+    let prep = prep_for(&h).await;
+    let blind_tool = |id: &str, pat: &str| ChatResponse {
+        content: None,
+        tool_calls: vec![caduceus::llm::types::ToolCall {
+            id: id.to_string(),
+            name: "search".to_string(),
+            arguments: format!("{{\"pattern\":\"{pat}\"}}"),
+        }],
+        usage: None,
+        model: "fake-model".to_string(),
+        finish_reason: Some("tool_calls".to_string()),
+        raw_message: None,
+        http_attempts: 0,
+        retry_sleep_ms: 0,
+    };
+    let client = StageClient::new(
+        vec![
+            blind_tool("c1", "pub"),
+            blind_tool("c2", "fn"),
+            blind_tool("c3", "changed"),
+            blind_tool("c4", "lib"),
+            blind_tool("c5", "never-reached"),
+            text_response(r#"{"findings":[]}"#, "fake-model"),
+        ],
+        vec![],
+        vec![],
+    );
+    let finder_inputs = caduceus::review::engine::finder::FinderInputs {
+        voice_cfg: &h.cfg,
+        secret: None,
+        cancel: None,
+        instruction: None,
+        deadline: None,
+        leg_weights: caduceus::review::engine::r#loop::LegWeights::FACE,
+    };
+    let budgets = caduceus::review::engine::r#loop::LoopBudgets {
+        max_rounds: 10,
+        max_tokens: 100_000,
+        ..caduceus::review::engine::r#loop::LoopBudgets::default()
+    };
+    let executor = caduceus::review::engine::tool_exec::RepoToolExecutor {
+        tools: h.tools.clone(),
+    };
+    let outcome = caduceus::review::engine::r#loop::run_finder_loop_with(
+        &client,
+        "fake-model",
+        &prep,
+        &h.tools,
+        &finder_inputs,
+        budgets,
+        false,
+        &caduceus::review::engine::lanes::LANES[0],
+        0,
+        None,
+        &executor,
+        None,
+        None,
+    )
+    .await
+    .expect("blind loop stops cleanly via forced-final");
+    let stats = outcome.loop_stats.expect("stats");
+    assert_eq!(
+        stats.rounds_run,
+        caduceus::review::engine::usd::MAX_BLIND_RESPONSES_WITH_USD_CEILING as u32,
+        "finder loop must stop at MAX_BLIND_RESPONSES_WITH_USD_CEILING under USD ceiling"
+    );
+    assert!(
+        outcome
+            .degraded
+            .as_deref()
+            .unwrap_or("")
+            .contains("blind responses"),
+        "degraded note must disclose blind-response ceiling bound: {:?}",
+        outcome.degraded
+    );
+}

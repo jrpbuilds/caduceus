@@ -10,21 +10,21 @@
 //! Error channel: `Config::from_raw` aggregation →
 //! `CaduceusError::Config` carrying the per-entry error lines.
 
-use caduceus::infra::config::Config;
+use caduceus::infra::config::{Config, LoadContext, RawEnv};
 use caduceus::infra::error::CaduceusError;
 
 const VALID_IMAGE: &str =
     "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Write a standalone config body (with `__TMP__` expanded to the
-/// tempdir path) and load it through the canonical `Config::load_from`
-/// chain: YAML → `RawConfig` → `Config::from_raw`.
+/// tempdir path) and load it with the current process env snapshot.
 fn load(body: &str) -> Result<Config, CaduceusError> {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.yaml");
     let body = body.replace("__TMP__", &dir.path().to_string_lossy());
     std::fs::write(&path, body).expect("write config");
-    Config::load_from(&path)
+    let env = RawEnv::from_process_env();
+    Config::load_from_captured(&path, &env)
 }
 
 fn with_pass_env(entries: &str) -> String {
@@ -349,5 +349,38 @@ fn equal_values_load_when_worker_key_not_passed_env() {
                     .expect("presence guard must not fire without pass_env entry");
             },
         )
+    });
+}
+
+#[test]
+fn worker_key_presence_uses_captured_raw_env_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let yaml = with_pass_env("\"CADUCEUS_WORKER_LLM_API_KEY\"")
+        .replace("__TMP__", &dir.path().to_string_lossy());
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, &yaml).expect("write config");
+    let raw = caduceus::infra::config::load::load_raw_from(&path).expect("parse raw");
+
+    // Even when live process env has the key, an empty RawEnv snapshot must fail.
+    temp_env::with_var(
+        "CADUCEUS_WORKER_LLM_API_KEY",
+        Some("live-process-key"),
+        || {
+            let err = Config::from_raw(raw.clone(), &LoadContext::default())
+                .expect_err("empty RawEnv snapshot must fail regardless of live process env");
+            assert!(err.to_string().contains("CADUCEUS_WORKER_LLM_API_KEY"));
+        },
+    );
+
+    // Conversely, when live process env lacks both keys, a populated RawEnv snapshot loads.
+    temp_env::with_var("CADUCEUS_WORKER_LLM_API_KEY", None::<&str>, || {
+        temp_env::with_var("CADUCEUS_LLM_API_KEY", None::<&str>, || {
+            let env = RawEnv {
+                caduceus_worker_llm_api_key: Some("snapshot-key".to_string()),
+                ..RawEnv::default()
+            };
+            Config::from_raw(raw.clone(), &LoadContext { env })
+                .expect("populated RawEnv snapshot must succeed even when live env is unset");
+        })
     });
 }

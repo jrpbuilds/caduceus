@@ -154,6 +154,15 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
         .map(|i| format!("cad57-secretcentury-{i:03}\n"))
         .collect();
     std::fs::write(work.join(".env.cad57"), secret_century).expect("write secret century");
+    let secret_overflow: String = (1..=101)
+        .map(|i| format!("cad57-secretoverflow-{i:03}\n"))
+        .collect();
+    std::fs::write(work.join("prod.env"), secret_overflow).expect("write secret overflow");
+    std::fs::write(
+        work.join("visible-overflow.txt"),
+        "cad57-secretoverflow-vis\n",
+    )
+    .expect("write visible overflow");
     std::fs::write(
         work.join("long-hit.txt"),
         format!("{} cad57longneedle\n", "x".repeat(350)),
@@ -501,6 +510,29 @@ async fn search_secret_complete_100_is_not_truncated() {
         .expect("search secret century");
     assert!(hits.text.is_empty(), "text: {}", hits.text);
     assert!(!hits.truncated, "secret-complete search must not flag");
+}
+
+#[tokio::test]
+async fn search_truncation_computed_after_secret_path_filtering() {
+    let root = tempdir("tools-search-secret-overflow");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // 101 hits in prod.env (secret) + 1 visible hit in visible-overflow.txt:
+    // raw hits > 100, but post-filter visible hits <= 100 so truncated must stay false
+    // (no 1-bit oracle leaking secret-file hits) and prod.env must never appear.
+    let hits = tools
+        .search("cad57-secretoverflow-")
+        .await
+        .expect("search secret overflow");
+    assert!(
+        !hits.text.contains("prod.env"),
+        "secret file leaked: {}",
+        hits.text
+    );
+    assert!(
+        !hits.truncated,
+        "secret-file hits must not trigger truncation oracle"
+    );
 }
 
 #[tokio::test]

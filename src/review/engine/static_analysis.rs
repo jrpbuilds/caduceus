@@ -255,71 +255,7 @@ fn replace_regex_matches(text: &str, regex: &Regex) -> String {
 /// Escaped normalisation is rejected: it would mutate bytes
 /// the token-shape/quote passes and goldens consume.
 fn redact_pem_bodies(text: &str) -> String {
-    if !text.contains("PRIVATE KEY") {
-        return text.to_string();
-    }
-    let is_begin = |line: &str| {
-        line.contains("-----BEGIN")
-            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
-    };
-    let is_end = |line: &str| {
-        line.contains("-----END")
-            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
-    };
-    // End offset of the `... PRIVATE KEY-----` marker (or its
-    // OpenPGP `... PRIVATE KEY BLOCK-----` variant, listed first
-    // so the longer marker wins) on a line already known to carry
-    // one (BEGIN/END branches only).
-    let marker_end = |line: &str| -> usize {
-        if let Some(i) = line.find("PRIVATE KEY BLOCK-----") {
-            i + "PRIVATE KEY BLOCK-----".len()
-        } else {
-            line.find("PRIVATE KEY-----")
-                .map(|i| i + "PRIVATE KEY-----".len())
-                .unwrap_or(line.len())
-        }
-    };
-    let mut in_body = false;
-    let mut out: Vec<String> = Vec::new();
-    for line in text.split('\n') {
-        if in_body {
-            if is_end(line) {
-                in_body = false;
-                let start = line.find("-----END").unwrap_or(0);
-                let end = marker_end(line);
-                let mut rendered = String::new();
-                if !line[..start].trim().is_empty() {
-                    rendered.push_str("\u{00ab}redacted\u{00bb}");
-                }
-                rendered.push_str(&line[start..end]);
-                if !line[end..].trim().is_empty() {
-                    rendered.push_str("\u{00ab}redacted\u{00bb}");
-                }
-                out.push(rendered);
-            } else {
-                out.push("\u{00ab}redacted\u{00bb}".to_string());
-            }
-        } else if is_begin(line) {
-            let end = marker_end(line);
-            if line[end..].trim().is_empty() {
-                in_body = true;
-                out.push(line.to_string());
-            } else if is_end(&line[end..]) {
-                // Same-line block completion (crit.1 delta, A3.5
-                // re-review 16 Dec ruling): the remainder carries
-                // a complete END marker, so the whole remainder —
-                // body, END marker, trailing — collapses to one
-                // «redacted» and no body state carries over.
-                out.push(format!("{}\u{00ab}redacted\u{00bb}", &line[..end]));
-            } else {
-                in_body = true;
-                out.push(format!("{}\u{00ab}redacted\u{00bb}", &line[..end]));
-            }
-        } else {
-            out.push(line.to_string());
-        }
-    }
-    out.join("\n")
+    crate::infra::error::redact_pem_bodies_with_marker(text, "\u{00ab}redacted\u{00bb}")
 }
 
 /// Redact matches of EVERY credential pattern in `text`,

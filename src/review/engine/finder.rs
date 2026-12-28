@@ -3,7 +3,7 @@
 //! scrubbed, secret-redacted); snippets minted daemon-side from
 //! tool-served lines.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use serde::Deserialize;
@@ -27,6 +27,9 @@ use crate::review::{
     MAX_MODEL_NAME_BYTES, MAX_REPRO_DETAIL_BYTES, MAX_SYMBOL_BYTES,
 };
 
+/// Output-token cap for finder stage requests (single-shot, tool loop,
+/// and forced-final emission).
+pub const FINDER_MAX_OUTPUT_TOKENS: u32 = 16_384;
 /// Hard prompt budget; tail file sections drop first.
 pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
 /// Large-diff prime trim budget: file diffs ride verbatim only up
@@ -983,6 +986,7 @@ fn finder_request(model: &str, messages: Vec<ChatMessage>) -> ChatRequest {
     // Strict emission needs reasoning off: thinking-on corrupts strict
     // JSON on some providers.
     request.reasoning_effort = Some(ReasoningEffort::None);
+    request.max_tokens = Some(FINDER_MAX_OUTPUT_TOKENS);
     request
 }
 
@@ -1033,19 +1037,24 @@ async fn resolve_span(
 /// Resolve decoded candidates into captures over the mirror.
 /// Per-field isolation: truncate to validator caps or drop the
 /// candidate individually. Bounds: capped presorted prefix, capped
-/// spans, prep changed-files only, cancel/deadline honoured.
+/// spans, cited lines must intersect a diff hunk in `changed_files`,
+/// cancel/deadline honoured.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_candidates(
     candidates: Vec<Candidate>,
     tools: &RepoTools,
     voice_cfg: &Config,
-    changed_paths: &HashSet<String>,
+    changed_files: &[super::prep::ChangedFile],
     cancel: Option<&CancellationToken>,
     deadline: Option<Instant>,
     lane: &LaneDef,
 ) -> CaduceusResult<(Vec<CandidateCapture>, Vec<CapturedDrop>)> {
     let mut captures: Vec<CandidateCapture> = Vec::new();
     let mut drops: Vec<CapturedDrop> = Vec::new();
+    let diff_ranges: HashMap<&str, Vec<(u32, u32)>> = changed_files
+        .iter()
+        .map(|file| (file.path.as_str(), super::prep::diff_line_ranges(file)))
+        .collect();
 
     // Count the over-cap prefix before any mirror reads.
     let mut ordered = candidates;
@@ -1158,7 +1167,19 @@ pub(crate) async fn resolve_candidates(
         spans.truncate(4);
         let mut resolved: Option<(Evidence, String)> = None;
         for (path, start, end) in &spans {
-            if !changed_paths.contains(path) {
+            let Some(ranges) = diff_ranges.get(path.as_str()) else {
+                continue;
+            };
+            let clamped_end = (*end).min(
+                (*start)
+                    .saturating_add(MAX_EVIDENCE_SPAN_LINES - 1)
+                    .max(*start),
+            );
+            if *start > clamped_end
+                || !ranges
+                    .iter()
+                    .any(|&(r_start, r_end)| *start <= r_end && clamped_end >= r_start)
+            {
                 continue;
             }
             if let Some(res) = resolve_span(tools, path, *start, *end).await {
@@ -1326,8 +1347,6 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
         inputs.instruction.as_deref(),
         lane,
     );
-    let changed_paths: HashSet<String> =
-        prep.changed_files.iter().map(|f| f.path.clone()).collect();
     let mut last_error = String::new();
     let mut usage_responses: Vec<Option<crate::review::TokenUsage>> = Vec::new();
     let mut model_used = model.to_string();
@@ -1386,7 +1405,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                     parsed.candidates,
                     tools,
                     inputs.voice_cfg,
-                    &changed_paths,
+                    &prep.changed_files,
                     inputs.cancel.as_ref(),
                     inputs.deadline,
                     lane,

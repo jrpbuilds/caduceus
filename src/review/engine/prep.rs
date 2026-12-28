@@ -224,10 +224,11 @@ pub fn is_secret_path(path: &str) -> bool {
     let lower_path = normalized.to_lowercase();
     let base = basename(&lower_path);
 
-    // Case-insensitive `.env*` prefix, fail-closed: `.ENV`,
-    // `.env.local`, `.env_old` all deny; documented placeholder
-    // names (any case) stay readable.
-    if base.starts_with(".env") && !matches!(base, ".env.example" | ".env.sample" | ".env.template")
+    // Case-insensitive `.env*` prefix and `*.env` suffix, fail-closed:
+    // `.ENV`, `.env.local`, `prod.env`, `app.env` all deny; documented
+    // placeholder names (any case) stay readable.
+    if (base.starts_with(".env") || base.ends_with(".env"))
+        && !matches!(base, ".env.example" | ".env.sample" | ".env.template")
     {
         return true;
     }
@@ -244,6 +245,11 @@ pub fn is_secret_path(path: &str) -> bool {
             | ".pypirc"
             | "secrets.yaml"
             | "secrets.yml"
+            | "secrets.json"
+            | "secrets.toml"
+            | "secret.json"
+            | "credentials"
+            | "terraform.tfstate"
     ) {
         return true;
     }
@@ -254,6 +260,12 @@ pub fn is_secret_path(path: &str) -> bool {
         || base.ends_with(".pfx")
         || base.ends_with(".jks")
         || base.ends_with(".kdbx")
+        || base.ends_with(".ppk")
+        || base.ends_with(".ovpn")
+        || base.ends_with(".keystore")
+        || base.ends_with(".tfstate")
+        || base.ends_with(".tfstate.backup")
+        || base.ends_with(".tfvars")
     {
         return true;
     }
@@ -398,6 +410,51 @@ pub fn count_deleted_lines(diff: &str) -> usize {
         }
     }
     deleted
+}
+
+/// Inclusive new-file line spans covered by a changed file's diff hunks
+/// (plus any explicitly recorded `added_lines`). Pure-deletion hunks
+/// (`+N,0`) contribute their anchor line `N.max(1)`.
+pub fn diff_line_ranges(file: &ChangedFile) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for line in file.diff.lines() {
+        if !line.starts_with("@@ ") {
+            continue;
+        }
+        let Some(after_plus) = line.split_once('+').map(|(_, rest)| rest) else {
+            continue;
+        };
+        let spec = after_plus
+            .split(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        let (start_str, count_str) = match spec.split_once(',') {
+            Some((s, c)) => (s, Some(c)),
+            None => (spec, None),
+        };
+        let Ok(start) = start_str.parse::<u32>() else {
+            continue;
+        };
+        let count = match count_str {
+            Some(c) => match c.parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => continue,
+            },
+            None => 1,
+        };
+        if count == 0 {
+            let anchor = start.max(1);
+            ranges.push((anchor, anchor));
+        } else {
+            let lo = start.max(1);
+            let hi = lo.saturating_add(count - 1);
+            ranges.push((lo, hi));
+        }
+    }
+    for added in &file.added_lines {
+        ranges.push((added.line, added.line));
+    }
+    ranges
 }
 
 /// Caller-supplied prep inputs beyond the pinned target: PR text

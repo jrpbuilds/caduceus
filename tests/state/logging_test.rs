@@ -184,6 +184,62 @@ fn redact_matches_scrub_for_colon_json_and_token_shapes() {
     assert!(!redact("https://user:s3cretpass@github.com/org/repo.git").contains("s3cretpass"));
 }
 
+#[test]
+fn scrub_redacts_jwt_pem_bodies_extended_tokens_and_assignments() {
+    use caduceus::error::scrub;
+
+    let jwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature_payload_abc";
+    let jwt_out = scrub(&format!("auth header {jwt}"));
+    assert!(
+        !jwt_out.contains("signature_payload_abc"),
+        "JWT leaked: {jwt_out}"
+    );
+    assert!(jwt_out.contains("<redacted>"));
+
+    // Assemble at runtime so the tree never contains a PEM header or body.
+    let pem_kind = "RSA PRIVATE KEY";
+    let pem_body = "MIIEowIBAAKCAQEAsecretbody123456";
+    let pem = format!("-----BEGIN {pem_kind}-----\n{pem_body}\n-----END {pem_kind}-----");
+    let pem_out = scrub(&pem);
+    assert!(!pem_out.contains(pem_body), "PEM body leaked: {pem_out}");
+    assert!(
+        !pem_out.contains(&format!("BEGIN {pem_kind}")),
+        "PEM header leaked: {pem_out}"
+    );
+    assert!(pem_out.contains("<redacted>"));
+
+    let api_val = "my_secret_api_val";
+    let api_assign = format!(r#"{} = "{}""#, "api_key", api_val);
+    let extra_shapes = [
+        ("rk_live_1234567890abcdef", "1234567890abcdef"),
+        ("whsec_abcdef1234567890", "abcdef1234567890"),
+        ("npm_abcdef1234567890", "abcdef1234567890"),
+        ("pypi-abcdef1234567890", "abcdef1234567890"),
+        ("hf_abcdef1234567890", "abcdef1234567890"),
+        ("AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQ", "QQQQQQQQQQQQQQQQ"),
+        ("db_password=supersecretpass99", "supersecretpass99"),
+        (api_assign.as_str(), api_val),
+        (
+            r#"{"token": "tok_secret_value_123"}"#,
+            "tok_secret_value_123",
+        ),
+    ];
+    for (input, needle) in extra_shapes {
+        let scrubbed = scrub(input);
+        let logged = redact(input);
+        assert_eq!(scrubbed, logged);
+        assert!(
+            !scrubbed.contains(needle),
+            "leaked {needle} in {scrubbed:?}"
+        );
+        assert!(
+            scrubbed.contains("<redacted>"),
+            "missing marker in {scrubbed:?}"
+        );
+    }
+}
+
 // `init()` lifecycle — single global install.
 // The first serial test exercises the happy path; subsequent serial
 // tests assert the documented fast-fail behaviour.

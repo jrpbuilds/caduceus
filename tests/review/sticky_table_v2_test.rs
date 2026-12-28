@@ -1752,3 +1752,83 @@ fn w_f_a5_extractor_unit_shape() {
         );
     }
 }
+
+#[test]
+fn model_text_mentions_links_images_and_html_tags_are_defused() {
+    let mut f = finding("Ping @octocat and @org/sec-team", Severity::Warning);
+    f.body = concat!(
+        "See [phish](https://evil.example/a) and ![px](https://evil.example/p.gif).\n",
+        "Ref [link][1]\n[1]: http://evil.example/ref\n",
+        "Bare https://evil.example/bare and www.evil.example and mailto:a@b.com.\n",
+        "<a href=\"https://evil.example/h\">html</a> <img src=\"https://evil.example/i.png\">\n",
+        "Notify @alice and (@bob). Email foo@example.com stays intact."
+    )
+    .to_string();
+    let rev = review(vec![f]);
+    let mut inp = input(&rev, None);
+    inp.repo_full_name = Some("jrpbuilds/caduceus");
+    let rendered = render_sticky_comment(&inp);
+
+    // Raw @ mentions must be defused.
+    assert!(
+        !rendered.contains("@octocat"),
+        "mention leaked:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("@org/sec-team"),
+        "team mention leaked:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("@alice"),
+        "body mention leaked:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("@bob"),
+        "paren mention leaked:\n{rendered}"
+    );
+    assert!(rendered.contains("@\u{200b}octocat"));
+    assert!(rendered.contains("@\u{200b}alice"));
+    assert!(
+        rendered.contains("foo@example.com"),
+        "plain email stays intact"
+    );
+
+    // Markdown links, images, ref defs, HTML anchors/imgs, and bare URLs defused.
+    assert!(
+        !rendered.contains("[phish](https://evil.example"),
+        "md link leaked:\n{rendered}"
+    );
+    assert!(!rendered.contains("![px]("), "md image leaked:\n{rendered}");
+    assert!(
+        !rendered.contains("[1]: "),
+        "ref link def leaked:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("https://evil.example"),
+        "raw https URL leaked:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("http://evil.example"),
+        "raw http URL leaked:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("www.evil.example"),
+        "bare www leaked:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("<a href=\"https://evil.example"),
+        "html anchor leaked:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("<img src="),
+        "html img leaked:\n{rendered}"
+    );
+
+    // Daemon-generated GitHub blob links remain live.
+    assert!(
+        rendered.contains(&format!(
+            "https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12"
+        )),
+        "daemon-generated blob link must remain intact:\n{rendered}"
+    );
+}

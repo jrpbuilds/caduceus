@@ -605,14 +605,14 @@ impl RepoTools {
                 cap_bytes,
             )
             .await?;
-        let hits_truncated = raw.len() > MAX_SEARCH_HITS;
-        let visible: Vec<_> = raw
+        let mut visible: Vec<_> = raw
             .into_iter()
-            .take(MAX_SEARCH_HITS)
             .filter(|hit| {
                 !is_secret_path(&hit.path) && !self.renamed_from_secret.contains(&hit.path)
             })
             .collect();
+        let hits_truncated = visible.len() > MAX_SEARCH_HITS;
+        visible.truncate(MAX_SEARCH_HITS);
         // S2b (flag-only): a visible hit longer than the serve
         // cap loses text beyond MAX_HIT_TEXT_CHARS; report that
         // instead of serving the prefix as complete.
