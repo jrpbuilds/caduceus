@@ -495,7 +495,15 @@ fn tick_outcome_serializes_as_snake_case() {
 }
 
 #[test]
+fn tick_outcome_idle304_deserializes_as_idle_empty() {
+    // `Idle304` under `rename_all = "snake_case"` persisted as `idle304`.
+    let got: TickOutcome = serde_json::from_str("\"idle304\"").unwrap();
+    assert_eq!(got, TickOutcome::IdleEmpty);
+}
+
+#[test]
 fn tick_outcome_idle_304_deserializes_as_idle_empty() {
+    // Defensive: accept the underscored spelling too.
     let got: TickOutcome = serde_json::from_str("\"idle_304\"").unwrap();
     assert_eq!(got, TickOutcome::IdleEmpty);
 }
