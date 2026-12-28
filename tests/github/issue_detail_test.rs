@@ -470,3 +470,45 @@ fn issue_detail_serialize_round_trip() {
     // elsewhere in the test binary.
     let _ = ACCEPT_VALUE;
 }
+
+#[tokio::test]
+async fn trusted_comments_match_allowlist_case_insensitively() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/7"))
+        .and(query_param_is_missing("page"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(issue_body(
+            "Fix login",
+            "body",
+            &[],
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/7/comments"))
+        .and(query_param_is_missing("page"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([comment_body(
+                "Alice",
+                "please review",
+                "2026-07-13T12:00:00Z"
+            )])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues/7/events"))
+        .and(query_param_is_missing("page"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+
+    let (client, mut cfg) = mock_client(&server);
+    cfg.feedback_author_allowlist = vec!["alice".to_string()];
+    let key = IssueKey::parse("octocat/hello-world#7").unwrap();
+    let detail = fetch_issue_detail(&client, &key, &cfg.feedback_author_allowlist)
+        .await
+        .expect("fetch succeeds");
+    assert_eq!(detail.trusted_comments.len(), 1);
+    assert_eq!(detail.trusted_comments[0].author, "Alice");
+}

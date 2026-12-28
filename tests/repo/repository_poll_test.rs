@@ -316,7 +316,7 @@ async fn exceeding_max_pages_errors() {
         .expect_err("page cap exceeded");
     let text = format!("{err:?}");
     assert!(
-        text.contains(&format!("{MAX_PAGES_PER_ENDPOINT}")),
+        text.contains(&format!("{MAX_PAGES_PER_ENDPOINT}")) || text.contains("cyclic"),
         "unexpected error: {text}"
     );
 }

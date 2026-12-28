@@ -234,7 +234,7 @@ async fn parsed_repo_without_credential_fails_without_wire_call() {
     let (client, _cfg) = app_client(&server.uri(), None, "app-guard-repo-none");
     // Production shape: tick discovers before it lists.
     let repos = client
-        .github_app_accessible_repos(1)
+        .github_app_accessible_repos(2)
         .await
         .expect("discovery succeeds");
     assert_eq!(repos, Some(vec!["Other/repo".to_string()]));

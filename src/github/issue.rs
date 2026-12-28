@@ -262,7 +262,9 @@ async fn fetch_comments(
     let mut page = 0usize;
     let mut url: Option<Url> = Some(join_issues_path(client, path));
     let mut all: Vec<IssueComment> = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     while let Some(current) = url.take() {
+        crate::github::link_header::remember_page_url(&mut visited, &current, "comments")?;
         if page >= MAX_PAGES {
             return Err(CaduceusError::Other(format!(
                 "comments exceeded {MAX_PAGES} pages for {path}"
@@ -307,7 +309,9 @@ async fn fetch_events(
     let mut page = 0usize;
     let mut url: Option<Url> = Some(join_issues_path(client, path));
     let mut all: Vec<IssueEvent> = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     while let Some(current) = url.take() {
+        crate::github::link_header::remember_page_url(&mut visited, &current, "events")?;
         if page >= MAX_PAGES {
             return Err(CaduceusError::Other(format!(
                 "events exceeded {MAX_PAGES} pages for {path}"
@@ -356,7 +360,11 @@ fn partition_comments(
     } else {
         comments
             .iter()
-            .filter(|c| trusted_authors.iter().any(|a| a == &c.author))
+            .filter(|c| {
+                trusted_authors
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&c.author))
+            })
             .cloned()
             .collect()
     };
@@ -403,7 +411,7 @@ fn next_page(
     // Some Link headers don't carry a query; construct a synthetic
     // page=N+1 URL on the same path so the test fixtures don't
     // have to know the page index ahead of time.
-    let raw = if next_url.contains("page=") {
+    let raw = if crate::github::link_header::query_has_page_param(&next_url) {
         next_url
     } else {
         let (path, query) = split_path_query(&next_url);

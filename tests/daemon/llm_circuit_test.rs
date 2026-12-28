@@ -8,10 +8,12 @@
 //! `base_url.as_deref().and_then(caps::normalise_origin)`), and
 //! the D3 stage-indexing rule (indexed from threshold crossing).
 
+use std::sync::{Arc, Mutex};
+
 use caduceus::daemon::tick::llm_circuit::{
     admit, admit_deferring_forced_probe_mark, observe_failure, observe_success, scope_id_for,
-    stage_delay_seconds, LlmAdmission, LLM_PROVIDER_SCOPE, MAX_DEGRADED_PROBE_FAILURES,
-    PROBE_PENDING_SECONDS,
+    stage_delay_seconds, LlmAdmission, LlmProbeBinding, LLM_PROVIDER_SCOPE,
+    MAX_DEGRADED_PROBE_FAILURES, PROBE_PENDING_SECONDS,
 };
 use caduceus::llm::capabilities::normalise_origin;
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
@@ -531,5 +533,66 @@ fn deferred_half_open_admit_does_not_stamp_until_claimed() {
     assert_eq!(
         after.last_probe_at, None,
         "deferred admit must not burn the half-open probe slot"
+    );
+}
+
+fn shared_store() -> (Arc<Mutex<CircuitStore>>, FakeClock) {
+    let (store, clock) = circuit_store();
+    (Arc::new(Mutex::new(store)), clock)
+}
+
+#[test]
+fn probe_binding_releases_only_the_claimed_timestamp() {
+    let (store, clock) = shared_store();
+    let claimed = {
+        let guard = store.lock().expect("lock");
+        seed_open(&guard, &clock);
+        clock.advance(1800);
+        let claim = guard
+            .try_claim_half_open_probe(LLM_PROVIDER_SCOPE, &origin(), &clock)
+            .expect("claim");
+        claim.stamped_at.expect("half-open claim stamps")
+    };
+    let binding = LlmProbeBinding::new(Arc::clone(&store), origin(), Some(claimed));
+    let newer = claimed + 50;
+    {
+        let guard = store.lock().expect("lock");
+        guard
+            .conn()
+            .execute(
+                "UPDATE circuit_state SET last_probe_at = ?1
+                 WHERE scope = ?2 AND scope_id = ?3",
+                rusqlite::params![newer, LLM_PROVIDER_SCOPE, origin()],
+            )
+            .expect("plant newer mark");
+    }
+    drop(binding);
+    assert_eq!(
+        row(&store.lock().expect("lock")).last_probe_at,
+        Some(newer),
+        "binding Drop must CAS-clear only the claimed timestamp"
+    );
+}
+
+#[test]
+fn probe_binding_unstamped_win_does_not_clear_a_mark() {
+    let (store, clock) = shared_store();
+    {
+        let guard = store.lock().expect("lock");
+        seed_open(&guard, &clock);
+        clock.advance(1800);
+        guard
+            .try_claim_half_open_probe(LLM_PROVIDER_SCOPE, &origin(), &clock)
+            .expect("claim");
+    }
+    let held = row(&store.lock().expect("lock"))
+        .last_probe_at
+        .expect("mark present");
+    let binding = LlmProbeBinding::new(Arc::clone(&store), origin(), None);
+    drop(binding);
+    assert_eq!(
+        row(&store.lock().expect("lock")).last_probe_at,
+        Some(held),
+        "unstamped Closed/missing win must not release another mark"
     );
 }

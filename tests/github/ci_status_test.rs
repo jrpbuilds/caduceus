@@ -1680,3 +1680,12 @@ async fn fetch_unrecognized_from_other_app_is_not_masked_by_success() {
         "foreign unrecognized conclusion must stay Retryable, got {result:?}"
     );
 }
+
+#[test]
+fn unrecognized_check_run_status_is_unknown() {
+    let result = rollup(
+        &empty_status(),
+        &checks(vec![run("not-a-status", None)], Some(1)),
+    );
+    assert_eq!(result, CiRollup::Unknown);
+}

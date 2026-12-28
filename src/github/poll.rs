@@ -95,8 +95,10 @@ async fn discover_via_api(client: &Client, max_pages: usize) -> CaduceusResult<V
     let mut collected: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut pages = 0usize;
+    let mut visited = std::collections::HashSet::new();
 
     while let Some(url) = next.take() {
+        crate::github::link_header::remember_page_url(&mut visited, &url, "repository discovery")?;
         if pages >= max_pages {
             return Err(CaduceusError::Other(format!(
                 "repository discovery exceeded {max_pages} pages"

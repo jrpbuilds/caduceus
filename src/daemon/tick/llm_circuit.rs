@@ -17,7 +17,7 @@ use crate::daemon::orchestration::Clock;
 use crate::infra::error::CaduceusResult;
 use crate::llm::capabilities;
 use crate::runtime::audit::record_circuit_transition;
-use crate::scheduler::circuit::{AdmissionResult, CircuitState, CircuitStore};
+use crate::scheduler::circuit::{AdmissionResult, CircuitState, CircuitStore, ProbeClaim};
 
 /// Shared `"provider"` string is safe: scope ids differ (normalised
 /// LLM origin vs literal `"github"`), so rows never collide.
@@ -69,15 +69,20 @@ pub struct LlmProbeBinding {
     pub store: Arc<Mutex<CircuitStore>>,
     pub origin: String,
     pub probing: bool,
+    probe_at: Option<i64>,
     disarmed: AtomicBool,
 }
 
 impl LlmProbeBinding {
-    pub fn new(store: Arc<Mutex<CircuitStore>>, origin: String, probing: bool) -> Self {
+    /// `probe_at` is the timestamp this caller stamped. `None` means
+    /// this caller did not stamp (Closed/missing win, or not probing)
+    /// and Drop must not clear anyone else's mark.
+    pub fn new(store: Arc<Mutex<CircuitStore>>, origin: String, probe_at: Option<i64>) -> Self {
         Self {
             store,
             origin,
-            probing,
+            probing: probe_at.is_some(),
+            probe_at,
             disarmed: AtomicBool::new(false),
         }
     }
@@ -106,7 +111,10 @@ impl Drop for LlmProbeBinding {
                 return;
             }
         };
-        if let Err(err) = release_probe(&store, &self.origin) {
+        let Some(expected) = self.probe_at else {
+            return;
+        };
+        if let Err(err) = release_probe(&store, &self.origin, expected) {
             tracing::warn!(
                 target: "caduceus",
                 event = "llm_circuit_probe_release_failed",
@@ -147,30 +155,37 @@ pub fn admit_deferring_forced_probe_mark(
     admit_inner(store, clock, origin, false)
 }
 
-/// Stamp the forced-probe mark after dispatch gates pass. Returns
-/// `false` when another claim already holds a fresh mark.
+/// Stamp the forced-probe mark after dispatch gates pass. A lost
+/// claim means another caller already holds a fresh mark.
 pub fn claim_forced_probe(
     store: &CircuitStore,
     clock: &dyn Clock,
     origin: &str,
-) -> CaduceusResult<bool> {
+) -> CaduceusResult<ProbeClaim> {
     store.try_claim_forced_probe(LLM_PROVIDER_SCOPE, origin, clock, PROBE_PENDING_SECONDS)
 }
 
 /// Claim the LLM probe slot after pool admission. Forced probes
 /// (max-degraded Open) stamp `last_probe_at` and leave the row
 /// Open; ordinary half-open probes transition Open → HalfOpen or
-/// restamp a stale HalfOpen mark.
+/// restamp a stale HalfOpen mark. Closed / missing rows win
+/// without stamping.
 pub fn claim_probe_slot(
     store: &CircuitStore,
     clock: &dyn Clock,
     origin: &str,
-) -> CaduceusResult<bool> {
+) -> CaduceusResult<ProbeClaim> {
     let Some(row) = store.get_record(LLM_PROVIDER_SCOPE, origin)? else {
-        return Ok(true);
+        return Ok(ProbeClaim {
+            won: true,
+            stamped_at: None,
+        });
     };
     match row.state {
-        CircuitState::Closed => Ok(true),
+        CircuitState::Closed => Ok(ProbeClaim {
+            won: true,
+            stamped_at: None,
+        }),
         CircuitState::Open => {
             let now = clock.now_unix();
             let opened_at = row.opened_at.unwrap_or(now);
@@ -251,12 +266,14 @@ fn admit_inner(
         AdmissionResult::NoCircuit => Ok(LlmAdmission::Go { probing: false }),
         AdmissionResult::MaxDegradedAgeExceeded => {
             if mark_forced
-                && !store.try_claim_forced_probe(
-                    LLM_PROVIDER_SCOPE,
-                    origin,
-                    clock,
-                    PROBE_PENDING_SECONDS,
-                )?
+                && !store
+                    .try_claim_forced_probe(
+                        LLM_PROVIDER_SCOPE,
+                        origin,
+                        clock,
+                        PROBE_PENDING_SECONDS,
+                    )?
+                    .won
             {
                 return Ok(LlmAdmission::Skip {
                     retry_after: PROBE_PENDING_SECONDS,
@@ -303,8 +320,12 @@ pub fn observe_success(
 }
 
 /// Release a claimed probe mark without recording an outcome.
-pub fn release_probe(store: &CircuitStore, origin: &str) -> CaduceusResult<()> {
-    store.release_probe(LLM_PROVIDER_SCOPE, origin)
+pub fn release_probe(
+    store: &CircuitStore,
+    origin: &str,
+    expected_probe_at: i64,
+) -> CaduceusResult<()> {
+    store.release_probe(LLM_PROVIDER_SCOPE, origin, expected_probe_at)
 }
 
 /// Record a failure: probes reopen, ordinary failures count

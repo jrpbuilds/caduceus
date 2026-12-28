@@ -71,6 +71,7 @@ pub(super) async fn discover_and_poll(
             None,
             cfg.poll_interval_seconds,
             None,
+            client.last_rate_limit().as_ref(),
         )?;
         return Ok(DiscoverOutcome::Done(TickOutcome::IdleEmpty));
     }
@@ -193,6 +194,7 @@ pub(super) async fn review_discovery_and_finalize(
                         &review_store,
                         &runner,
                         &resolve,
+                        &resolve_fork_remote,
                         Some(circuit_store),
                         services.clock.as_ref(),
                         &mut pr_list_cache,

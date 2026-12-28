@@ -244,8 +244,8 @@ fn marker_generation(body: &str) -> u64 {
 ///   [`MarkerTarget::NotifyGeneration`]`(n)`: returns the comment
 ///   carrying exactly `gen=n` under the target's marker (`None` if
 ///   absent). Searched last-page-first when page 1 advertises a
-///   same-origin `rel="last"`, capped at [`MAX_MARKER_PAGES`] with
-///   early exit on empty pages.
+///   same-origin `rel="last"`, erroring when that last page exceeds
+///   [`MAX_MARKER_PAGES`], with early exit on empty pages.
 /// * [`MarkerTarget::Latest`]: returns the sticky-marker comment
 ///   with the HIGHEST generation tag (untagged = 0; first-seen
 ///   wins ties), skipping notify-lane comments.
@@ -317,26 +317,22 @@ pub async fn find_sticky_comment_by_marker_for_identity(
                         best = Some((generation, comment.id));
                     }
                 }
-                if page >= MAX_MARKER_PAGES {
-                    tracing::warn!(
-                        cap = MAX_MARKER_PAGES,
-                        "sticky marker Latest scan hit page ceiling"
-                    );
-                    break;
-                }
                 let next = next_page_url(client, &response, page + 1);
                 current = match next {
+                    Some(_) if page >= MAX_MARKER_PAGES => {
+                        return Err(CaduceusError::Other(format!(
+                            "sticky marker Latest scan exceeded {MAX_MARKER_PAGES} pages"
+                        )));
+                    }
                     Some(url) if visited.insert(url.as_str().to_string()) => {
                         let fetched =
                             fetch_marker_page(client, &url, hint.as_ref(), page + 1).await?;
                         Some(fetched)
                     }
                     Some(url) => {
-                        tracing::warn!(
-                            url = %url,
-                            "sticky marker Latest scan stopped on cyclic rel=\"next\" link"
-                        );
-                        None
+                        return Err(CaduceusError::Other(format!(
+                            "sticky marker Latest scan: cyclic pagination Link at {url}"
+                        )));
                     }
                     None => None,
                 };
@@ -394,7 +390,7 @@ async fn fetch_marker_page(
 
 /// Exact-marker search, last-page-first. `first` is the already
 /// fetched page 1 (its same-origin `rel="last"` Link, when
-/// present, names the final page capped at [`MAX_MARKER_PAGES`]).
+/// present, names the final page and errors above [`MAX_MARKER_PAGES`]).
 /// Walks pages `last..=2` with early exit on empty pages, or
 /// falls back to following a bounded, cycle-checked `rel="next"`
 /// chain from page 1 when no `rel="last"` was advertised.
@@ -416,7 +412,7 @@ async fn find_exact_marker_from_last_page(
     }
     let mut visited = HashSet::new();
     visited.insert(first_url.as_str().to_string());
-    if let Some(last) = last_page_number(client, response) {
+    if let Some(last) = last_page_number(client, response)? {
         for page in (2..=last).rev() {
             let url = join_client_api_path(
                 client.base_url(),
@@ -444,18 +440,14 @@ async fn find_exact_marker_from_last_page(
     let mut url = next_page_url(client, response, page + 1);
     while let Some(current) = url.take() {
         if page >= MAX_MARKER_PAGES {
-            tracing::warn!(
-                cap = MAX_MARKER_PAGES,
-                "sticky marker exact-generation scan hit page ceiling"
-            );
-            break;
+            return Err(CaduceusError::Other(format!(
+                "sticky marker exact-generation scan exceeded {MAX_MARKER_PAGES} pages"
+            )));
         }
         if !visited.insert(current.as_str().to_string()) {
-            tracing::warn!(
-                url = %current,
-                "sticky marker exact-generation scan stopped on cyclic rel=\"next\" link"
-            );
-            break;
+            return Err(CaduceusError::Other(format!(
+                "sticky marker exact-generation scan: cyclic pagination Link at {current}"
+            )));
         }
         page += 1;
         let (page_wire, page_response) = fetch_marker_page(client, &current, hint, page).await?;
@@ -493,32 +485,40 @@ fn same_origin(base: &Url, candidate: &Url) -> bool {
 }
 
 /// The final page number from a response's same-origin
-/// `rel="last"` Link, capped at [`MAX_MARKER_PAGES`] (or `None`
-/// when absent, cross-origin, or unparseable).
-fn last_page_number(client: &Client, response: &Response) -> Option<u32> {
+/// `rel="last"` Link. Errors when the advertised last page
+/// exceeds [`MAX_MARKER_PAGES`]; `None` when absent,
+/// cross-origin, or unparseable.
+fn last_page_number(client: &Client, response: &Response) -> CaduceusResult<Option<u32>> {
     use reqwest::header::LINK;
-    let header = response.headers.get(LINK)?.to_str().ok()?;
-    let last_url = last_url_from_link_header(header)?;
-    let parsed = Url::parse(&last_url).ok()?;
+    let Some(header) = response.headers.get(LINK).and_then(|h| h.to_str().ok()) else {
+        return Ok(None);
+    };
+    let Some(last_url) = last_url_from_link_header(header) else {
+        return Ok(None);
+    };
+    let Ok(parsed) = Url::parse(&last_url) else {
+        return Ok(None);
+    };
     if !same_origin(client.base_url(), &parsed) {
         tracing::warn!(
             last_url = %parsed,
             "sticky marker scan ignored cross-origin rel=\"last\" link"
         );
-        return None;
+        return Ok(None);
     }
-    let raw_last = parsed
+    let Some(raw_last) = parsed
         .query_pairs()
         .find(|(key, _)| key == "page")
-        .and_then(|(_, value)| value.parse::<u32>().ok())?;
+        .and_then(|(_, value)| value.parse::<u32>().ok())
+    else {
+        return Ok(None);
+    };
     if raw_last > MAX_MARKER_PAGES {
-        tracing::warn!(
-            raw_last,
-            cap = MAX_MARKER_PAGES,
-            "sticky marker scan capped rel=\"last\" page number"
-        );
+        return Err(CaduceusError::Other(format!(
+            "sticky marker scan rel=\"last\" page {raw_last} exceeded {MAX_MARKER_PAGES} pages"
+        )));
     }
-    Some(raw_last.min(MAX_MARKER_PAGES))
+    Ok(Some(raw_last))
 }
 
 /// Parse the `Link: rel="next"` header and build the same-origin

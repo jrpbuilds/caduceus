@@ -175,7 +175,8 @@ Sweep stale worktrees across every watched repository. When
 `--older-than-days` is omitted, the threshold is
 `worktree_gc_older_than_days` (default 1). `--dry-run` reports eligible
 worktrees without removing them. The sweep takes the daemon lock and
-refuses to run while another tick holds it.
+refuses to run while another tick holds it. When
+`worktree_gc_disabled` is true the command exits without sweeping.
 
 ## worker-run
 

@@ -310,9 +310,9 @@ pub(super) async fn dispatch_reviews(
                 }
             };
 
-            let mut claimed_repo_probe = false;
-            let mut claimed_provider_probe = false;
-            let mut claimed_llm_probe = false;
+            let mut claimed_repo_probe = None;
+            let mut claimed_provider_probe = None;
+            let mut claimed_llm_probe = None;
             let probe_claim = {
                 let store = match circuit_store.lock() {
                     Ok(store) => store,
@@ -394,7 +394,7 @@ pub(super) async fn dispatch_reviews(
                 llm_circuit::LlmProbeBinding::new(
                     Arc::clone(&circuit_store),
                     origin.clone(),
-                    llm_probing,
+                    claimed_llm_probe,
                 )
             });
 
@@ -491,27 +491,30 @@ fn claim_dispatch_probes(
     provider_probing: bool,
     llm_probing: bool,
     llm_origin: Option<&str>,
-    claimed_repo_probe: &mut bool,
-    claimed_provider_probe: &mut bool,
-    claimed_llm_probe: &mut bool,
+    claimed_repo_probe: &mut Option<i64>,
+    claimed_provider_probe: &mut Option<i64>,
+    claimed_llm_probe: &mut Option<i64>,
 ) -> CaduceusResult<bool> {
     if repo_probing {
-        if !store.try_claim_half_open_probe("repository", repo_key, clock)? {
+        let claim = store.try_claim_half_open_probe("repository", repo_key, clock)?;
+        if !claim.won {
             return Ok(false);
         }
-        *claimed_repo_probe = true;
+        *claimed_repo_probe = claim.stamped_at;
     }
     if provider_probing {
-        if !store.try_claim_half_open_probe("provider", "github", clock)? {
+        let claim = store.try_claim_half_open_probe("provider", "github", clock)?;
+        if !claim.won {
             return Ok(false);
         }
-        *claimed_provider_probe = true;
+        *claimed_provider_probe = claim.stamped_at;
     }
     if let (true, Some(origin)) = (llm_probing, llm_origin) {
-        if !llm_circuit::claim_probe_slot(store, clock, origin)? {
+        let claim = llm_circuit::claim_probe_slot(store, clock, origin)?;
+        if !claim.won {
             return Ok(false);
         }
-        *claimed_llm_probe = true;
+        *claimed_llm_probe = claim.stamped_at;
     }
     Ok(true)
 }
@@ -519,30 +522,28 @@ fn claim_dispatch_probes(
 fn release_claimed_probes(
     circuit_store: &Mutex<CircuitStore>,
     repo_key: &str,
-    claimed_repo_probe: bool,
-    claimed_provider_probe: bool,
-    claimed_llm_probe: bool,
+    claimed_repo_probe: Option<i64>,
+    claimed_provider_probe: Option<i64>,
+    claimed_llm_probe: Option<i64>,
     llm_origin: Option<&str>,
 ) {
     let Ok(store) = circuit_store.lock() else {
         tracing::warn!("circuit mutex poisoned during probe release");
         return;
     };
-    if claimed_repo_probe {
-        if let Err(err) = store.release_probe("repository", repo_key) {
+    if let Some(expected) = claimed_repo_probe {
+        if let Err(err) = store.release_probe("repository", repo_key, expected) {
             tracing::warn!(error = %err, "repository probe release failed");
         }
     }
-    if claimed_provider_probe {
-        if let Err(err) = store.release_probe("provider", "github") {
+    if let Some(expected) = claimed_provider_probe {
+        if let Err(err) = store.release_probe("provider", "github", expected) {
             tracing::warn!(error = %err, "provider probe release failed");
         }
     }
-    if claimed_llm_probe {
-        if let Some(origin) = llm_origin {
-            if let Err(err) = llm_circuit::release_probe(&store, origin) {
-                tracing::warn!(error = %err, "LLM probe release failed");
-            }
+    if let (Some(expected), Some(origin)) = (claimed_llm_probe, llm_origin) {
+        if let Err(err) = llm_circuit::release_probe(&store, origin, expected) {
+            tracing::warn!(error = %err, "LLM probe release failed");
         }
     }
 }

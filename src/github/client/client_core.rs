@@ -1,6 +1,6 @@
 //! Typed GitHub API HTTP client and request methods.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::redirect::Policy;
@@ -23,6 +23,7 @@ pub struct Client {
     pub(super) timeout: Duration,
     pub(super) cache: Arc<HttpCache>,
     pub(super) inner: reqwest::Client,
+    pub(super) last_rate_limit: Mutex<Option<super::response::RateLimitInfo>>,
 }
 
 impl Client {
@@ -45,6 +46,7 @@ impl Client {
             timeout: Duration::from_secs(60),
             cache: Arc::new(inert_cache()),
             inner,
+            last_rate_limit: Mutex::new(None),
         }
     }
 
@@ -71,6 +73,7 @@ impl Client {
             timeout,
             cache: Arc::new(cache),
             inner,
+            last_rate_limit: Mutex::new(None),
         })
     }
 
@@ -92,7 +95,44 @@ impl Client {
             timeout,
             cache: Arc::new(cache),
             inner,
+            last_rate_limit: Mutex::new(None),
         })
+    }
+
+    /// Last observed `X-RateLimit-*` snapshot from a completed request.
+    pub fn last_rate_limit(&self) -> Option<super::response::RateLimitInfo> {
+        self.last_rate_limit
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Drop the in-tick rate-limit snapshot so a later tick can
+    /// observe a recovered budget. Call at tick start.
+    pub fn clear_last_rate_limit(&self) {
+        if let Ok(mut slot) = self.last_rate_limit.lock() {
+            *slot = None;
+        }
+    }
+
+    pub(super) fn observe_rate_limit_headers(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        status: u16,
+    ) {
+        if let Some(info) = super::response::rate_limit_from_headers(headers, status) {
+            if let Ok(mut slot) = self.last_rate_limit.lock() {
+                // A later 200 with remaining > 0 must not hide an
+                // earlier remaining:0 observation in the same tick.
+                if slot
+                    .as_ref()
+                    .is_some_and(|prev| prev.remaining == 0 && info.remaining > 0)
+                {
+                    return;
+                }
+                *slot = Some(info);
+            }
+        }
     }
 
     pub fn cache(&self) -> Arc<HttpCache> {

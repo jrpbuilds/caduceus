@@ -39,10 +39,21 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::review::{RepositoryId, ReviewTarget};
+use crate::review::{sha_rejection_reason, RepositoryId, ReviewTarget};
 use crate::worktree::GitRunner;
 
 use super::mirror::{repo_merge_base, repo_sha_present, BareMirror};
+
+// Refuse an object id that would otherwise reach git positionally.
+fn check_sha(operation: &'static str, value: &str) -> CaduceusResult<()> {
+    match sha_rejection_reason(value) {
+        Some(reason) => Err(CaduceusError::Git {
+            operation,
+            stderr: format!("rejected sha {value:?}: {reason}"),
+        }),
+        None => Ok(()),
+    }
+}
 
 /// Directory name of the quarantine root under `state_dir`.
 pub const FORK_QUARANTINE_DIRNAME: &str = "fork-quarantine";
@@ -150,6 +161,8 @@ impl ForkQuarantine {
         base_url: &str,
         head_repo: &str,
     ) -> CaduceusResult<Self> {
+        check_sha("fork-quarantine-create", head_sha)?;
+        check_sha("fork-quarantine-create", base_sha)?;
         let leaf = quarantine_leaf(pull_request, head_sha);
         // Path-safety guard: the leaf is `{digits}@{hex}`; anything
         // else (a '/' or '..' smuggled through a malformed SHA) is
@@ -261,6 +274,7 @@ impl ForkQuarantine {
         head_sha: &str,
         fork_identity: &RepositoryId,
     ) -> CaduceusResult<()> {
+        check_sha("fork-quarantine-fetch", head_sha)?;
         let output = runner
             .run_args_with_repo_credential(
                 "fork-quarantine-fetch",
@@ -269,6 +283,7 @@ impl ForkQuarantine {
                     &self.path.to_string_lossy(),
                     "fetch",
                     fork_url,
+                    "--",
                     head_sha,
                 ],
                 fork_identity,
@@ -305,6 +320,7 @@ impl ForkQuarantine {
         base_sha: &str,
         base_identity: &RepositoryId,
     ) -> CaduceusResult<()> {
+        check_sha("fork-quarantine-fetch-base", base_sha)?;
         let output = runner
             .run_args_with_repo_credential(
                 "fork-quarantine-fetch-base",
@@ -313,6 +329,7 @@ impl ForkQuarantine {
                     &self.path.to_string_lossy(),
                     "fetch",
                     base_url,
+                    "--",
                     base_sha,
                 ],
                 base_identity,
@@ -342,13 +359,15 @@ impl ForkQuarantine {
         base_sha: &str,
         head_sha: &str,
     ) -> CaduceusResult<String> {
+        check_sha("fork-quarantine-merge-base", base_sha)?;
+        check_sha("fork-quarantine-merge-base", head_sha)?;
         repo_merge_base(
             runner,
             &self.path,
             "fork-quarantine-merge-base",
             base_sha,
             head_sha,
-            false,
+            true,
         )
         .await
     }
@@ -573,7 +592,8 @@ impl ForkQuarantine {
 
     /// `git cat-file -e <sha>^{commit}` — local presence check.
     async fn sha_present(&self, runner: &GitRunner, sha: &str) -> CaduceusResult<bool> {
-        repo_sha_present(runner, &self.path, "fork-quarantine-cat-file", sha, false).await
+        check_sha("fork-quarantine-cat-file", sha)?;
+        repo_sha_present(runner, &self.path, "fork-quarantine-cat-file", sha, true).await
     }
 
     fn write_marker(path: &Path, marker: &QuarantineMarker) -> CaduceusResult<()> {

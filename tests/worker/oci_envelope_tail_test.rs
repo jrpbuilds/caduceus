@@ -736,6 +736,49 @@ fn capture_coherence_echo_rejections() {
 }
 
 #[test]
+fn duplicate_lane_rows_are_rejected() {
+    let dir = tempdir("oci-tail-dup-lane");
+    let mut value = envelope_value();
+    let lanes = value["capture"]["finder_lane_usage_responses"]
+        .as_array()
+        .cloned()
+        .expect("lane usage rows");
+    let stats = value["capture"]["finder_lane_loop_stats"]
+        .as_array()
+        .cloned()
+        .expect("lane stats rows");
+    assert!(!lanes.is_empty());
+    // Keep concatenation, stats alignment, and pooled tokens
+    // consistent so the duplicate-lane check is the failing gate.
+    value["capture"]["finder_usage_responses"] = serde_json::json!([
+        lanes[0]["usage_responses"][0].clone(),
+        lanes[0]["usage_responses"][0].clone()
+    ]);
+    value["capture"]["finder_lane_usage_responses"] =
+        serde_json::json!([lanes[0].clone(), lanes[0].clone()]);
+    value["capture"]["finder_lane_loop_stats"] =
+        serde_json::json!([stats[0].clone(), stats[0].clone()]);
+    value["capture"]["pooled_finder_tokens"] = serde_json::json!(30);
+    std::fs::create_dir_all(dir.join("dup-lane")).expect("mkdir");
+    let path = write_envelope(&dir.join("dup-lane"), &value);
+    let state = dir.join("dup-lane").join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let err = intake_and_persist(&state, &path, None).expect_err("duplicate lane rejects");
+    assert!(
+        err.to_string().contains("duplicate lane"),
+        "error names the duplicate lane: {err}"
+    );
+    assert!(
+        err.to_string().contains("core/correctness"),
+        "error names the duplicated lane id: {err}"
+    );
+    assert!(
+        capture_files(&state).is_empty(),
+        "rejection must persist no capture"
+    );
+}
+
+#[test]
 fn capture_head_sha_binding_rejects_mismatch() {
     let dir = tempdir("oci-tail-cap-head");
     // Non-empty capture head_sha that disagrees with the

@@ -117,6 +117,7 @@ impl Client {
             let headers_snapshot = response.headers().clone();
             let body_bytes = read_response_body(response).await?;
             if (200..300).contains(&status) || status == 304 {
+                self.observe_rate_limit_headers(&headers_snapshot, status);
                 return Ok(Response {
                     status,
                     final_url: url.to_string(),

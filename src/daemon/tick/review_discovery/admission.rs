@@ -119,8 +119,20 @@ fn fork_credential_identity(head_repo: &str) -> RepositoryId {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // fixed fork admission contract
-pub(crate) async fn admit_fork_target(
+/// Prepared quarantine admission: the review target plus the clone
+/// handle so a later enqueue failure can still tear down a clone
+/// this call created.
+pub(crate) struct PreparedForkTarget {
+    pub target: ReviewTarget,
+    pub quarantine: ForkQuarantine,
+    pub adopted: bool,
+}
+
+/// Fetch the fork head into quarantine and compute merge-base.
+/// Does not enqueue — discovery and the rerun listener share this
+/// so fork SHAs never enter the production mirror.
+#[allow(clippy::too_many_arguments)] // fixed fork preparation contract
+pub(crate) async fn prepare_fork_review_target(
     runner: &GitRunner,
     review_store: &ReviewStore,
     repository: &RepositoryId,
@@ -131,7 +143,7 @@ pub(crate) async fn admit_fork_target(
     head_repo: &str,
     fork_url: &str,
     base_url: &str,
-) -> CaduceusResult<bool> {
+) -> CaduceusResult<PreparedForkTarget> {
     let state_dir = review_store.state_dir().to_path_buf();
     // Adopted vs created decides both the base refresh (an adopted
     // clone predates a possibly-moved base) and error cleanup (an
@@ -216,16 +228,48 @@ pub(crate) async fn admit_fork_target(
         }
     };
 
-    let target = ReviewTarget {
-        repository: repository.clone(),
-        pull_request,
-        head_sha: head_sha.to_string(),
-        base_sha: base_sha.to_string(),
-        base_ref: base_ref.to_string(),
-        merge_base,
-    };
+    Ok(PreparedForkTarget {
+        target: ReviewTarget {
+            repository: repository.clone(),
+            pull_request,
+            head_sha: head_sha.to_string(),
+            base_sha: base_sha.to_string(),
+            base_ref: base_ref.to_string(),
+            merge_base,
+        },
+        quarantine,
+        adopted,
+    })
+}
 
-    match review_store.enqueue_review(&target) {
+#[allow(clippy::too_many_arguments)] // fixed fork admission contract
+pub(crate) async fn admit_fork_target(
+    runner: &GitRunner,
+    review_store: &ReviewStore,
+    repository: &RepositoryId,
+    pull_request: u64,
+    head_sha: &str,
+    base_sha: &str,
+    base_ref: &str,
+    head_repo: &str,
+    fork_url: &str,
+    base_url: &str,
+) -> CaduceusResult<bool> {
+    let prepared = prepare_fork_review_target(
+        runner,
+        review_store,
+        repository,
+        pull_request,
+        head_sha,
+        base_sha,
+        base_ref,
+        head_repo,
+        fork_url,
+        base_url,
+    )
+    .await?;
+
+    match review_store.enqueue_review(&prepared.target) {
         Ok(ReviewEnqueueOutcome::Inserted) => Ok(true),
         Ok(ReviewEnqueueOutcome::AlreadyPresent) => {
             // The run may already be claimed/in-flight and still
@@ -238,8 +282,8 @@ pub(crate) async fn admit_fork_target(
             cleanup_failed_fork_admission(
                 runner,
                 review_store,
-                &quarantine,
-                adopted,
+                &prepared.quarantine,
+                prepared.adopted,
                 repository,
                 pull_request,
                 head_sha,
@@ -256,7 +300,7 @@ pub(crate) async fn admit_fork_target(
 /// never deleted here — a concurrent in-flight review may be
 /// running from it. Best-effort; the orphan sweep is the backstop.
 #[allow(clippy::too_many_arguments)] // fixed cleanup contract
-async fn cleanup_failed_fork_admission(
+pub(crate) async fn cleanup_failed_fork_admission(
     runner: &GitRunner,
     review_store: &ReviewStore,
     quarantine: &ForkQuarantine,

@@ -308,8 +308,12 @@ enum CheckVerdict {
 fn classify_check_run(run: &CheckRun) -> CheckVerdict {
     let status = run.status.as_deref().unwrap_or("");
     if status != "completed" {
-        // queued / in_progress / waiting / requested / pending / …
-        return CheckVerdict::Pending;
+        // Known in-flight statuses stay Pending. Null, empty, and
+        // garbage classify Unknown so require_ci_pass defers.
+        return match status {
+            "queued" | "in_progress" | "waiting" | "requested" | "pending" => CheckVerdict::Pending,
+            _ => CheckVerdict::Unrecognized,
+        };
     }
     match run.conclusion.as_deref() {
         Some("failure" | "timed_out" | "startup_failure") => CheckVerdict::HardFailure,
@@ -374,9 +378,16 @@ pub async fn fetch_ci_rollup(
             .filter(|run| !is_own_check_run(run)),
     ) {
         if classify_check_run(run) == CheckVerdict::Unrecognized {
-            let detail = match run.conclusion.as_deref() {
-                Some(other) => format!("unrecognized check-run conclusion '{other}'"),
-                None => "completed check-run with null conclusion".to_string(),
+            let detail = if run.status.as_deref() != Some("completed") {
+                format!(
+                    "unrecognized check-run status '{}'",
+                    run.status.as_deref().unwrap_or("")
+                )
+            } else {
+                match run.conclusion.as_deref() {
+                    Some(other) => format!("unrecognized check-run conclusion '{other}'"),
+                    None => "completed check-run with null conclusion".to_string(),
+                }
             };
             return Err(CiLookupError::Retryable(format!("CI gate: {detail}")));
         }
@@ -421,7 +432,14 @@ async fn fetch_check_runs(
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
     let mut collected = CheckRunsPage::default();
     let mut pages = 0usize;
+    let mut visited = std::collections::HashSet::new();
     while let Some(url) = next.take() {
+        crate::github::link_header::remember_page_url(
+            &mut visited,
+            &url,
+            &format!("CI gate: check-runs for {owner}/{repo}@{head_sha}"),
+        )
+        .map_err(|err| CiLookupError::Retryable(format!("{err}")))?;
         pages += 1;
         let response = get_ci_url(client, &url, hint.as_ref()).await?;
         let page: CheckRunsPage = serde_json::from_slice(&response.body).map_err(|err| {

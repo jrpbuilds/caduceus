@@ -15,6 +15,10 @@ use caduceus::DaemonLock;
 /// and the report rendering.
 pub(super) fn run_worktree_gc(older_than_days: Option<u64>, dry_run: bool) -> CaduceusResult<()> {
     let config = Config::load_for_cli()?;
+    if config.worktree_gc_disabled {
+        println!("caduceus worktree-gc: skipped (worktree_gc_disabled is true)");
+        return Ok(());
+    }
     let older_than_days = older_than_days.unwrap_or(config.worktree_gc_older_than_days);
     if older_than_days == 0 {
         return Err(CaduceusError::Config(

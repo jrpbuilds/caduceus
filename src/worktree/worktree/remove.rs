@@ -299,20 +299,33 @@ async fn should_retain_branch(
     if upstream_output.status == Some(0) {
         return Ok(true);
     }
-    let remote_check: [&str; 4] = [
-        "config",
-        "--get",
-        &format!("branch.{branch}.remote"),
-        "2>/dev/null",
-    ];
-    let _ = runner_run_in_std(
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let remote_check: [&str; 3] = ["config", "--get", &remote_key];
+    let merge_check: [&str; 3] = ["config", "--get", &merge_key];
+    let remote_output = runner_run_in_std(
         runner.clone(),
         main_path,
         "branch-remote",
         &remote_check,
         &shim_cfg,
     )
-    .await;
+    .await?;
+    let merge_output = runner_run_in_std(
+        runner.clone(),
+        main_path,
+        "branch-merge",
+        &merge_check,
+        &shim_cfg,
+    )
+    .await?;
+    if remote_output.status == Some(0)
+        && !remote_output.stdout.trim().is_empty()
+        && merge_output.status == Some(0)
+        && !merge_output.stdout.trim().is_empty()
+    {
+        return Ok(true);
+    }
 
     // (d) Merged into the base? `git merge-base --is-ancestor
     //     <branch> <base>` exits 0 when the branch tip is

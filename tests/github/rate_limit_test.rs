@@ -150,6 +150,77 @@ async fn remaining_zero_on_success_response_still_parses() {
         .await
         .expect("200 page parses even when remaining reports 0");
     assert!(repos.is_empty());
+    let observed = client
+        .last_rate_limit()
+        .expect("success-path remaining:0 is observed");
+    assert_eq!(observed.remaining, 0);
+}
+
+#[tokio::test]
+async fn remaining_zero_is_not_overwritten_by_later_success_in_same_tick() {
+    let gh = MockGitHub::start().await;
+    let reset = (Utc::now() + Duration::seconds(120)).timestamp();
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset.to_string())
+                .set_body_json(serde_json::json!({"full_name": "octocat/hello-world"})),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/pulls"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-remaining", "12")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset.to_string())
+                .set_body_json(serde_json::json!([])),
+        )
+        .expect(1)
+        .mount(gh.server())
+        .await;
+
+    let state_dir = tempdir("zero-sticky");
+    let client = mock_client(&gh, &state_dir);
+    client
+        .get("/repos/octocat/hello-world", caduceus::github::ACCEPT_VALUE)
+        .await
+        .expect("first 200");
+    client
+        .get(
+            "/repos/octocat/hello-world/pulls",
+            caduceus::github::ACCEPT_VALUE,
+        )
+        .await
+        .expect("second 200");
+    let observed = client
+        .last_rate_limit()
+        .expect("remaining:0 observation retained");
+    assert_eq!(
+        observed.remaining, 0,
+        "later remaining>0 must not hide remaining:0 in the same tick"
+    );
+}
+
+#[test]
+fn retry_after_http_date_is_honoured() {
+    let mut headers = HeaderMap::new();
+    let target = Utc::now() + Duration::seconds(90);
+    headers.insert(
+        "retry-after",
+        HeaderValue::from_str(&target.to_rfc2822()).unwrap(),
+    );
+    let delay = caduceus::github::client::retry_after_from_headers(&headers).expect("http-date");
+    assert!(
+        delay.as_secs() >= 80 && delay.as_secs() <= 90,
+        "HTTP-date Retry-After delay was {}s",
+        delay.as_secs()
+    );
 }
 
 // Reset persistence before exit

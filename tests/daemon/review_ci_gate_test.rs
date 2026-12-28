@@ -831,3 +831,69 @@ async fn w_b12_other_app_failure_still_rejects_durably() {
     let rejected = h.store.ci_rejected_head_shas(&repo, 7).unwrap();
     assert_eq!(rejected, vec![h.tip_sha.clone()]);
 }
+
+#[tokio::test]
+async fn rejected_fork_head_green_recheck_clears_and_admits() {
+    let h = GateHarness::start("ci-fork-recheck-green").await;
+    let mut cfg = h.cfg.clone();
+    cfg.review = Some(ReviewConfig {
+        instruction: String::new(),
+        show_spend: false,
+        tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
+        checks_enabled: true,
+        min_display_confidence: None,
+        draft_pull_requests: false,
+        rerun_command: "/caduceus review".to_string(),
+        fork_policy: Some(ForkPolicy {
+            allow_fork_prs: vec!["owner/r".to_string()],
+        }),
+        publication_mode: PublicationMode::Update,
+        engine: caduceus::config::ReviewEngine::Oci,
+        require_ci_pass: true,
+        cancel_if_merged: true,
+        merge_poll_interval_seconds: 30,
+        token_ceiling: 6_000_000,
+        budget_preset: caduceus::config::BudgetPreset::Recommended,
+        limits: caduceus::config::ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
+        usd_rates: Default::default(),
+        usd_rate_sources: Default::default(),
+    });
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    h.store
+        .record_ci_rejection(&repo, 7, &h.tip_sha)
+        .expect("seed rejection");
+    h.mount_pulls(vec![fork_pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let (st, ck) = green_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+
+    let remote = h.remote_url();
+    let fork_remote = h.remote_url();
+    let stats = poll_review_step_for_tests(
+        &["owner/r".to_string()],
+        &h.client(),
+        &cfg,
+        &h.store,
+        &GitRunner::new(&cfg),
+        &move |_o, _r| Ok(remote.clone()),
+        &move |_repository: &RepositoryId, _head_repo: &str| {
+            let url = fork_remote.clone();
+            Box::pin(async move { Some(url) })
+                as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+        },
+    )
+    .await
+    .expect("ok");
+    assert_eq!(stats.admitted, 1, "green fork recheck admits");
+    assert!(
+        h.store.ci_rejected_head_shas(&repo, 7).unwrap().is_empty(),
+        "fork durable rejection cleared when rollup is no longer failing"
+    );
+}

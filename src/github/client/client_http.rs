@@ -150,6 +150,7 @@ impl Client {
                         };
                         self.cache.put(key.clone(), entry)?;
                     }
+                    self.observe_rate_limit_headers(&headers_snapshot, status);
                     return Ok(Response {
                         status,
                         final_url: current.to_string(),
@@ -170,6 +171,7 @@ impl Client {
                                 }
                             }
                         }
+                        self.observe_rate_limit_headers(&headers, 304);
                         return Ok(Response {
                             status: 304,
                             final_url: entry.final_url.clone(),

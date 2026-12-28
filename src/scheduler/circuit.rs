@@ -39,6 +39,38 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 /// restamped, while a crashed probe re-arms.
 pub const HALF_OPEN_PROBE_SECONDS: i64 = 7200;
 
+/// Outcome of a probe-slot claim. `stamped_at` is the exact
+/// `last_probe_at` this claim wrote; `None` on a Closed/missing
+/// no-op win, so callers do not release a mark they never wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeClaim {
+    pub won: bool,
+    pub stamped_at: Option<i64>,
+}
+
+impl ProbeClaim {
+    fn lost() -> Self {
+        Self {
+            won: false,
+            stamped_at: None,
+        }
+    }
+
+    fn unstamped_win() -> Self {
+        Self {
+            won: true,
+            stamped_at: None,
+        }
+    }
+
+    fn stamped(now: i64) -> Self {
+        Self {
+            won: true,
+            stamped_at: Some(now),
+        }
+    }
+}
+
 /// The state of a single circuit breaker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CircuitState {
@@ -254,15 +286,17 @@ impl CircuitStore {
         Ok(())
     }
 
-    /// Claim the forced-probe slot only when no fresh mark is in
-    /// flight. Returns `true` when this caller won the stamp.
+    /// Claim the forced-probe slot only on an Open row with no fresh
+    /// mark in flight. Closed / missing / HalfOpen rows stamp nothing.
+    /// A mark at or before `opened_at` is already settled (failed
+    /// probe outcome) and does not block a later claim.
     pub fn try_claim_forced_probe(
         &self,
         scope: &str,
         scope_id: &str,
         clock: &dyn Clock,
         pending_seconds: i64,
-    ) -> CaduceusResult<bool> {
+    ) -> CaduceusResult<ProbeClaim> {
         let now = clock.now_unix();
         let stale_before = now.saturating_sub(pending_seconds);
         let affected = self
@@ -270,22 +304,34 @@ impl CircuitStore {
             .execute(
                 "UPDATE circuit_state SET last_probe_at = ?1
                  WHERE scope = ?2 AND scope_id = ?3
-                   AND (last_probe_at IS NULL OR last_probe_at <= ?4)",
+                   AND state = 'open'
+                   AND (last_probe_at IS NULL
+                        OR last_probe_at <= ?4
+                        OR (opened_at IS NOT NULL AND last_probe_at <= opened_at))",
                 params![now, scope, scope_id, stale_before],
             )
             .map_err(|e| CaduceusError::Other(format!("circuit forced-probe claim: {e}")))?;
-        Ok(affected == 1)
+        if affected == 1 {
+            Ok(ProbeClaim::stamped(now))
+        } else {
+            Ok(ProbeClaim::lost())
+        }
     }
 
     /// Clear `last_probe_at` without changing `state`. Used when a
     /// claimed probe exits before any provider/LLM outcome is
     /// recorded, so the 7200s slot is not stranded.
-    pub fn release_probe(&self, scope: &str, scope_id: &str) -> CaduceusResult<()> {
+    pub fn release_probe(
+        &self,
+        scope: &str,
+        scope_id: &str,
+        expected_probe_at: i64,
+    ) -> CaduceusResult<()> {
         self.conn
             .execute(
                 "UPDATE circuit_state SET last_probe_at = NULL
-                 WHERE scope = ?1 AND scope_id = ?2",
-                params![scope, scope_id],
+                 WHERE scope = ?1 AND scope_id = ?2 AND last_probe_at = ?3",
+                params![scope, scope_id, expected_probe_at],
             )
             .map_err(|e| CaduceusError::Other(format!("circuit probe release: {e}")))?;
         Ok(())
@@ -324,11 +370,14 @@ impl CircuitStore {
         // Read back the current state.
         let record = Self::require_record(&tx, scope, scope_id)?;
 
-        // Check threshold: if consecutive_failures >= threshold,
-        // transition to Open.
-        if record.consecutive_failures as i64 >= threshold && record.state == CircuitState::Closed {
+        // HalfOpen probe failure re-opens immediately. Closed rows
+        // open only once the consecutive-failure threshold is met.
+        if record.state == CircuitState::HalfOpen
+            || (record.consecutive_failures as i64 >= threshold
+                && record.state == CircuitState::Closed)
+        {
             tx.execute(
-                "UPDATE circuit_state SET state = 'open', opened_at = ?1
+                "UPDATE circuit_state SET state = 'open', opened_at = ?1, last_probe_at = NULL
                  WHERE scope = ?2 AND scope_id = ?3",
                 params![now, scope, scope_id],
             )
@@ -470,16 +519,15 @@ impl CircuitStore {
     }
 
     /// Atomically claim a half-open probe slot in `BEGIN IMMEDIATE`.
-    /// Returns `true` when this caller won the stamp. Closed / missing
-    /// rows are a no-op win so ordinary admissions need no claim.
-    /// Max-degraded Open rows stay unclaimed here; forced probes use
-    /// [`Self::try_claim_forced_probe`].
+    /// Closed / missing rows are a no-op win so ordinary admissions
+    /// need no claim. Max-degraded Open rows stay unclaimed here;
+    /// forced probes use [`Self::try_claim_forced_probe`].
     pub fn try_claim_half_open_probe(
         &self,
         scope: &str,
         scope_id: &str,
         clock: &dyn Clock,
-    ) -> CaduceusResult<bool> {
+    ) -> CaduceusResult<ProbeClaim> {
         let now = clock.now_unix();
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(|e| CaduceusError::Other(format!("circuit tx start: {e}")))?;
@@ -487,17 +535,17 @@ impl CircuitStore {
         let Some(record) = Self::read_record(&tx, scope, scope_id)? else {
             tx.commit()
                 .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
-            return Ok(true);
+            return Ok(ProbeClaim::unstamped_win());
         };
 
-        let won = match record.state {
-            CircuitState::Closed => true,
+        let claim = match record.state {
+            CircuitState::Closed => ProbeClaim::unstamped_win(),
             CircuitState::Open => {
                 let opened_at = record.opened_at.unwrap_or(now);
                 let open_interval = self.config.open_interval_seconds as i64;
                 let max_degraded = self.config.max_degraded_seconds as i64;
                 if now >= opened_at + max_degraded || now < opened_at + open_interval {
-                    false
+                    ProbeClaim::lost()
                 } else {
                     let affected = tx
                         .execute(
@@ -508,7 +556,11 @@ impl CircuitStore {
                         .map_err(|e| {
                             CaduceusError::Other(format!("circuit half-open claim: {e}"))
                         })?;
-                    affected == 1
+                    if affected == 1 {
+                        ProbeClaim::stamped(now)
+                    } else {
+                        ProbeClaim::lost()
+                    }
                 }
             }
             CircuitState::HalfOpen => {
@@ -521,13 +573,17 @@ impl CircuitStore {
                         params![now, scope, scope_id, stale_before],
                     )
                     .map_err(|e| CaduceusError::Other(format!("circuit probe claim: {e}")))?;
-                affected == 1
+                if affected == 1 {
+                    ProbeClaim::stamped(now)
+                } else {
+                    ProbeClaim::lost()
+                }
             }
         };
 
         tx.commit()
             .map_err(|e| CaduceusError::Other(format!("circuit tx commit: {e}")))?;
-        Ok(won)
+        Ok(claim)
     }
 
     fn claim_half_open_probe(
