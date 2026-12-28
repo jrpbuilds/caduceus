@@ -72,13 +72,27 @@ fn seed_recent_tick(state_dir: &Path) {
     fs::write(state_dir.join("state_meta.json"), body).expect("write state_meta.json");
 }
 
-/// Spawn the built `caduceus` binary with *args*. `RUST_LOG` is removed
-/// so the default filter is deterministic regardless of the host.
+/// Spawn the built `caduceus` binary with *args*. `RUST_LOG` and GitHub
+/// token env vars are cleared so help invocations stay hermetic without
+/// credentials regardless of the host.
 fn run_binary(config: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_caduceus"))
-        .env("CADUCEUS_CONFIG", config)
+    run_binary_with_token(config, args, None)
+}
+
+fn run_binary_with_token(
+    config: &Path,
+    args: &[&str],
+    github_token: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
+    cmd.env("CADUCEUS_CONFIG", config)
         .env_remove("RUST_LOG")
-        .args(args)
+        .env_remove("CADUCEUS_GITHUB_TOKEN")
+        .env_remove("GITHUB_TOKEN");
+    if let Some(token) = github_token {
+        cmd.env("CADUCEUS_GITHUB_TOKEN", token);
+    }
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -190,7 +204,8 @@ fn explicit_run_still_takes_tick_path() {
     let config = write_config(&dir);
     seed_recent_tick(&dir);
 
-    let output = run_binary(&config, &["run"]);
+    // Dummy token keeps `Config::load()` hermetic when `gh` is unauthenticated.
+    let output = run_binary_with_token(&config, &["run"], Some("ghp_bare_help_test_token"));
     assert!(
         output.status.success(),
         "`caduceus run` must exit 0 on a gate-skipped tick; got {:?}\nstdout: {}\nstderr: {}",
