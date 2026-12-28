@@ -383,6 +383,7 @@ async fn build_prep_classifies_and_parses_real_diff() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -568,6 +569,7 @@ async fn build_prep_skips_oversized_diff_and_completes() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -673,6 +675,7 @@ async fn build_prep_skips_seed_corpus_payloads_examines_generator() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -721,7 +724,9 @@ async fn build_prep_many_files_completes_with_manifest() {
     );
     std::fs::write(work.join("seed.txt"), "seed\n").expect("write seed");
     let base = commit_all(&work, "base");
-    for i in 0..250 {
+    let cap = caduceus::review::engine::prep::MAX_CHANGED_FILES;
+    let over = 50;
+    for i in 0..(cap + over) {
         std::fs::write(work.join(format!("f{i:03}.txt")), "x\n").expect("write file");
     }
     let head = commit_all(&work, "head");
@@ -771,12 +776,13 @@ async fn build_prep_many_files_completes_with_manifest() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: cap,
         },
     )
     .await
     .expect("prep completes with manifest");
-    assert_eq!(bundle.changed_files.len(), 200);
-    assert_eq!(bundle.skipped_files.len(), 50);
+    assert_eq!(bundle.changed_files.len(), cap);
+    assert_eq!(bundle.skipped_files.len(), over);
     assert!(bundle
         .skipped_files
         .iter()
@@ -894,6 +900,7 @@ async fn build_prep_rename_from_secret_and_reason_order() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -1091,6 +1098,7 @@ async fn serialized_bundle_never_carries_secret_bytes_and_placeholder_survives()
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -1254,6 +1262,7 @@ async fn deleted_and_mode_only_files_carry_no_diff_text() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -1474,6 +1483,7 @@ async fn bundle_range(
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -1657,6 +1667,7 @@ async fn e12_build_prep_timed_bundle_matches_build_prep() {
         discussion: "",
         prior_findings: vec![],
         cancel: None,
+        max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
     };
     let plain = build_prep(&mirror, &runner, &review_target, inputs())
         .await
@@ -1813,6 +1824,7 @@ async fn truncated_diff_names_listing_records_degraded_placeholder() {
         discussion: "",
         prior_findings: vec![],
         cancel: None,
+        max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
     };
 
     let degraded = build_prep_with_diff_names_cap(&mirror, &runner, &review_target, inputs(), 8)
@@ -1914,6 +1926,7 @@ async fn unknown_status_listing_records_unknown_status_placeholder() {
         discussion: "",
         prior_findings: vec![],
         cancel: None,
+        max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
     };
 
     let (names, degradation) =
@@ -2069,6 +2082,7 @@ async fn rename_from_lockfile_and_vendor_origins_are_skipped() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -2194,6 +2208,7 @@ async fn deleted_and_mode_only_do_not_consume_changed_file_slots() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -2302,6 +2317,7 @@ async fn mode_only_entries_bounded_by_changed_file_total() {
             discussion: "",
             prior_findings: vec![],
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -2325,5 +2341,122 @@ async fn mode_only_entries_bounded_by_changed_file_total() {
         skipped_mode_only, 5,
         "over-cap mode-only entries reported skipped: {:?}",
         bundle.skipped_files
+    );
+}
+
+#[tokio::test]
+async fn build_prep_respects_non_default_max_changed_files() {
+    use caduceus::config::Config;
+    use caduceus::repo::mirror::BareMirror;
+    use caduceus::review::engine::prep::{build_prep, PrepInputs};
+    use caduceus::worktree::GitRunner;
+
+    let root = tempdir("prep-custom-max-changed-files");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    run_command(
+        std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("deleted.rs"), "fn gone() {}\n").expect("write deleted");
+    for i in 0..5 {
+        std::fs::write(work.join(format!("f{i}.rs")), format!("fn f{i}() {{}}\n"))
+            .expect("write base file");
+    }
+    let base = commit_all(&work, "base");
+    std::fs::remove_file(work.join("deleted.rs")).expect("remove deleted");
+    for i in 0..5 {
+        std::fs::write(
+            work.join(format!("f{i}.rs")),
+            format!("fn f{i}() {{ println!(\"{i}\"); }}\n"),
+        )
+        .expect("modify file");
+    }
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(std::process::Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let review_target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "test-owner".to_string(),
+            repo: "test-repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head.clone(),
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base.clone(),
+    };
+    let bundle = build_prep(
+        &mirror,
+        &runner,
+        &review_target,
+        PrepInputs {
+            pr_title: "Title",
+            pr_body: "",
+            discussion: "",
+            prior_findings: vec![],
+            cancel: None,
+            max_changed_files: 2,
+        },
+    )
+    .await
+    .expect("build prep");
+
+    let non_deleted: Vec<&str> = bundle
+        .changed_files
+        .iter()
+        .filter(|f| f.status != 'D')
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(
+        non_deleted.len(),
+        2,
+        "only 2 non-deleted files included: {non_deleted:?}"
+    );
+    assert!(
+        bundle
+            .changed_files
+            .iter()
+            .any(|f| f.path == "deleted.rs" && f.status == 'D' && f.diff.is_empty()),
+        "deleted file remains slot-free: {:?}",
+        bundle.changed_files
+    );
+    let too_many: Vec<_> = bundle
+        .skipped_files
+        .iter()
+        .filter(|s| s.reason == SkipReason::TooManyFiles)
+        .collect();
+    assert_eq!(
+        too_many.len(),
+        3,
+        "remaining 3 non-deleted files skipped unloaded: {too_many:?}"
+    );
+    assert!(
+        too_many.iter().all(|s| s.bytes.is_none()),
+        "over-cap skips are unloaded (bytes: None): {too_many:?}"
     );
 }

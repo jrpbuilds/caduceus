@@ -404,6 +404,7 @@ async fn build_case_prep(
             discussion: &case.frozen.discussion,
             prior_findings: Vec::new(),
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
@@ -1690,6 +1691,7 @@ async fn mini_harness(root: &Path) -> (Config, RepoTools, PrepBundle) {
             discussion: "",
             prior_findings: Vec::new(),
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await

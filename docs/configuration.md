@@ -24,9 +24,8 @@ review:
   instruction: "Focus on correctness, tests, and security."
 ```
 
-The `review:` block's presence enables PR review. Without it the daemon
-loads only if a `sandbox:` section is present (see
-[Review engine](#review-engine)).
+The `review:` block's presence enables PR review. Without it the daemon loads only if a `sandbox:`
+section is present (see [Review engine](#review-engine)).
 
 ## Core keys
 
@@ -134,6 +133,7 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `instruction` | `""` | Operator text in the review prompt. |
 | `budget_preset` | `recommended` | `recommended`, `frugal`, or `expert`. |
 | `token_ceiling` | `6000000` | Per-review token ceiling. |
+| `max_changed_files` | `300` | Prep non-deleted file cap (`1..=1000`). |
 | `limits` | — | Expert overrides (see below). |
 | `fork_policy.allow_fork_prs` | `[]` (off) | Repos opted into fork-PR review. |
 | `publication_mode` | `update` | Sticky-comment publication mode. |
@@ -152,15 +152,15 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `usd_rates` | auto | Per-model rate-card override. |
 | `usd_pricing_lookup` | follows ceiling | Automatic rates sourcing on/off. |
 
-- `budget_preset`: `frugal` scales the derived walls and halves the default
-  ceiling (3000000); `expert` keeps recommended walls and honours `limits:`
-  (`rounds`, `calls`, `tokens`, `tool_bytes`). An explicit `token_ceiling`
-  always wins over the preset default.
-- `fork_policy.allow_fork_prs` names watched base repos; every entry must
-  also appear in `watched_repos`, and an empty list blocks all fork PRs.
-- `publication_mode`: `update` PATCHes one sticky comment, `new_comment`
-  publishes per generation, `update_notify_on_change` PATCHes the sticky
-  and adds a fresh comment when the verdict changes.
+- `budget_preset`: `frugal` scales derived walls and halves the default ceiling (3000000);
+  `expert` keeps recommended walls and honours `limits:` (`rounds`, `calls`, `tokens`,
+  `tool_bytes`). An explicit `token_ceiling` always wins over the preset default.
+- `max_changed_files`: raising the file cap does not raise examined coverage on its own; expect
+  to raise `token_ceiling` alongside it (raw changed-file listing stays hard-capped at `1000`).
+- `fork_policy.allow_fork_prs` names watched base repos; every entry must also appear in
+  `watched_repos`, and an empty list blocks all fork PRs.
+- `publication_mode`: `update` PATCHes one sticky comment, `new_comment` publishes per generation,
+  `update_notify_on_change` PATCHes the sticky and adds a fresh comment when the verdict changes.
 - `require_ci_pass` admits pending or absent CI immediately; `false` admits
   every head. `min_display_confidence` is display-only (no verdict effect).
 - `checks_enabled` gates the advisory check lane (also needs GitHub App

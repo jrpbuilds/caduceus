@@ -89,6 +89,7 @@ export CADUCEUS_LLM_API_KEY="secret"
 | `review.cancel_if_merged` | `true` | Skip or cancel reviews once a PR merges |
 | `review.draft_pull_requests` | `false` | Skip draft PRs unless set to `true` |
 | `review.token_ceiling` | `6000000` | Per-review cap (`3000000` frugal; optional `usd_ceiling`) |
+| `review.max_changed_files` | `300` | Prep file cap (`1..=1000`; pair with `token_ceiling`) |
 | `review.rerun_command` | `/caduceus review` | Re-run trigger (`feedback_author_allowlist`) |
 
 ## CLI

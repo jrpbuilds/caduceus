@@ -1408,6 +1408,7 @@ async fn run_review_claim_in_process(
             discussion: &discussion,
             prior_findings,
             cancel: Some(&run_cancel),
+            max_changed_files: crate::infra::config::review_max_changed_files(&cfg),
         },
     )
     .await
@@ -1838,6 +1839,7 @@ async fn run_review_claim_oci_binary(
             discussion: &discussion,
             prior_findings,
             cancel: Some(&run_cancel),
+            max_changed_files: crate::infra::config::review_max_changed_files(&cfg),
         },
     )
     .await

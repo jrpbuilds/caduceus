@@ -585,6 +585,85 @@ fn review_token_ceiling_absent_block_resolves_default() {
 }
 
 #[test]
+fn max_changed_files_defaults_to_three_hundred_when_omitted() {
+    let cfg = load(&format!("{}review: {{}}\n", sandbox_base())).expect("config loads");
+    assert_eq!(
+        cfg.review().expect("block present").max_changed_files,
+        caduceus::review::engine::prep::MAX_CHANGED_FILES
+    );
+    assert_eq!(cfg.review().expect("block present").max_changed_files, 300);
+}
+
+#[test]
+fn review_max_changed_files_absent_block_resolves_default() {
+    let cfg = load(&sandbox_base()).expect("no block = disabled");
+    assert!(cfg.review.is_none());
+    assert_eq!(caduceus::infra::config::review_max_changed_files(&cfg), 300);
+}
+
+#[test]
+fn max_changed_files_explicit_value_wins() {
+    let cfg = load(&format!(
+        "{}review:\n  max_changed_files: 450\n",
+        sandbox_base()
+    ))
+    .expect("config loads");
+    assert_eq!(cfg.review().expect("block present").max_changed_files, 450);
+    assert_eq!(caduceus::infra::config::review_max_changed_files(&cfg), 450);
+}
+
+#[test]
+fn max_changed_files_zero_is_rejected() {
+    let err = load(&format!(
+        "{}review:\n  max_changed_files: 0\n",
+        sandbox_base()
+    ))
+    .expect_err("0 must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("review.max_changed_files must be > 0"),
+        "got: {msg}"
+    );
+}
+
+#[test]
+fn max_changed_files_above_raw_cap_is_rejected() {
+    let over = caduceus::review::engine::prep::MAX_RAW_CHANGED_FILES + 1;
+    let err = load(&format!(
+        "{}review:\n  max_changed_files: {over}\n",
+        sandbox_base()
+    ))
+    .expect_err("above MAX_RAW_CHANGED_FILES must fail at load");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("review.max_changed_files") && msg.contains("1000"),
+        "got: {msg}"
+    );
+}
+
+#[test]
+fn max_changed_files_at_raw_cap_is_accepted() {
+    let cap = caduceus::review::engine::prep::MAX_RAW_CHANGED_FILES;
+    let cfg = load(&format!(
+        "{}review:\n  max_changed_files: {cap}\n",
+        sandbox_base()
+    ))
+    .expect("MAX_RAW_CHANGED_FILES must be accepted");
+    assert_eq!(cfg.review().expect("block present").max_changed_files, cap);
+}
+
+#[test]
+fn max_changed_files_null_is_rejected() {
+    let err = load(&format!(
+        "{}review:\n  max_changed_files: null\n",
+        sandbox_base()
+    ))
+    .expect_err("explicit null must fail at load");
+    let msg = format!("{err}");
+    assert!(msg.contains("explicit null"), "got: {msg}");
+}
+
+#[test]
 fn budget_preset_defaults_to_recommended() {
     // Behaviour-neutral at the default preset: resolved config is
     // exactly the pre-preset shape (6M ceiling, no expert limits).

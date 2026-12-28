@@ -158,8 +158,7 @@ Set `review.require_ci_pass: false` to admit known-red heads too.
 
 Three top-level knobs bound review throughput (all review-only):
 
-- `max_reviews_per_tick` (default `worker_parallelism × 4`, `0` = unbounded) caps admissions per
-  tick.
+- `max_reviews_per_tick` (default `worker_parallelism × 4`, `0` = unbounded) caps per-tick intake.
 - `worker_parallelism` (default `1`) caps concurrent review workers across all watched repos.
 - `per_repo_parallelism` (default `1`, must be `> 0`) caps concurrent distinct PR/revision reviews
   for one repo within a tick process. Effective same-repo concurrency is
@@ -196,8 +195,7 @@ phase `Done`). Set `review.cancel_if_merged: false` to publish even if the PR me
 
 ### Buckets, presets, and tool batching
 
-Each finder lane selects a budget bucket by diff size (reviewable files and churn; both bounds must
-hold):
+Each finder lane selects a budget bucket by diff size (reviewable files and churn; both must hold):
 
 | Bucket | Files | Churn | Rounds | Calls | Tool bytes | Token wall | Diet keys |
 |---|---|---|---|---|---|---|---|
@@ -221,10 +219,12 @@ hold):
   Production stage requests set output-token caps (`16,384` for finder/verifier, `4,096` for
   synthesis). Responses that omit usage are bounded per lane and verifier stage under active
   ceilings with a disclosure so blind gateways cannot bypass token or USD ceilings.
-- **Tool batching (`review.tool_batching`, default `false`):** when `true`, multi-tool finder
-  replies route through the batched execution path (ordering, dedupe, and freeze accounting) in
-  both `in_process` and `oci` (`caduceus worker-run`) modes; the current shipped batch width is 1
-  (execution remains semantically serial).
+- **Prep inclusion cap (`review.max_changed_files`, default `300`, range `1..=1000`):** bounds
+  non-deleted files included in prep (deleted files are slot-free; raw diff listing stays capped at
+  `1000`). Raising it does not increase examined coverage on its own — raise `token_ceiling` too.
+- **Tool batching (`review.tool_batching`, default `false`):** routes multi-tool finder replies
+  through the batched execution path (ordering, dedupe, freeze accounting) in `in_process` and
+  `oci` (`caduceus worker-run`); shipped batch width is 1 (execution stays semantically serial).
 
 ### USD ceiling and rate sourcing
 

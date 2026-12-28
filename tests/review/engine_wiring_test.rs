@@ -223,6 +223,7 @@ async fn prep_for(h: &Harness) -> caduceus::review::engine::prep::PrepBundle {
             discussion: "",
             prior_findings: Vec::new(),
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await
