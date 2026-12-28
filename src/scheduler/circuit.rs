@@ -22,10 +22,10 @@
 //!
 //! # Backoff
 //!
-//! The backoff schedule is a fixed list of delays (default
-//! [30, 120, 600] seconds). The index into the schedule is
-//! `min(consecutive_failures - threshold, backoff.len() - 1)` so
-//! the last delay repeats indefinitely.
+//! `CircuitConfig::backoff_seconds` is carried from
+//! `circuit_backoff_seconds` but reserved: no admission path
+//! indexes it. Retry timing is `open_interval_seconds` alone;
+//! the configuration page lists the key as parsed-but-unused.
 
 use std::str::FromStr;
 
@@ -155,7 +155,9 @@ pub struct CircuitConfig {
     /// Number of consecutive failures before the circuit opens.
     /// Default 3.
     pub failure_threshold: u32,
-    /// Exponential backoff stages in seconds. Default [30, 120, 600].
+    /// Backoff stages in seconds. Reserved: carried from
+    /// `circuit_backoff_seconds`, read by no admission path.
+    /// Default [30, 120, 600].
     pub backoff_seconds: Vec<u64>,
     /// Seconds after which an open circuit transitions to half-open
     /// for a probe. Default 1800 (30 min).

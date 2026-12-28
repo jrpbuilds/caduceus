@@ -216,8 +216,8 @@ fn held_with_terminal(
 
 /// Config with the `review` block enabled and discovery pointed
 /// at the wiremock base. `test_defaults` bypasses `from_raw` (the
-/// documented escape hatch for tests); the sandbox it installs
-/// satisfies the OCI-only requirement.
+/// documented escape hatch for tests) and carries the sandbox
+/// section the OCI engine would require.
 fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();

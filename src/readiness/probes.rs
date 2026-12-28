@@ -67,7 +67,7 @@ async fn run_live_inner(
         let mut report = assemble_report(vec![CheckResult::fail(
             CheckId::Engine,
             "no sandbox configuration is present",
-            "configure a complete sandbox section with a valid `sandbox.image` (3.0 review is OCI-only), or run the in-process review engine",
+            "configure a complete sandbox section with a valid `sandbox.image` (required for `review.engine: oci`), or run the in-process review engine",
         )]);
         if include_diagnostics {
             report.sqlite_store = sqlite_store_report(cfg);

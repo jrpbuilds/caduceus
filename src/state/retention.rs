@@ -586,14 +586,15 @@ fn tree_stats(root: &Path) -> Option<(SystemTime, u64)> {
     newest.map(|newest| (newest, bytes))
 }
 
-/// Per-class on-disk bytes for the classes the retention
-/// sweeps govern, in a stable order: run artifacts, captures,
-/// OCI run dirs, attic archives, and timestamped state backups.
+/// Per-class on-disk bytes, in a stable order: run artifacts,
+/// captures, OCI run dirs, attic archives, and timestamped
+/// state backups.
 /// Runs, captures, and backups count only files matching the
 /// same predicates the sweeps prune (operator drops and
 /// foreign files are excluded, exactly as the sweeps exclude
-/// them). The attic directory is fully daemon-governed, so
-/// every regular file under it counts as attic usage.
+/// them). Attic has no sweep to mirror (`attic_bytes_ceiling`
+/// is reserved), so the class is report-only and every regular
+/// file under `attic/` counts.
 /// Unreadable subtrees contribute nothing
 /// rather than failing the report.
 pub fn disk_class_usage(state_dir: &Path) -> Vec<StateClassUsage> {

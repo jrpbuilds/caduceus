@@ -59,8 +59,9 @@ fn removed_executor_keys_fail_as_unknown_fields() {
     }
 }
 
-/// Without a sandbox section (and without the in-process engine
-/// exemption) the config no longer loads: 3.0 review is OCI-only.
+/// Without a sandbox section and without a `review:` block resolving
+/// the in-process engine the config no longer loads; the in-process
+/// engine is the only exemption.
 #[test]
 fn missing_sandbox_rejected() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -75,13 +76,13 @@ fn missing_sandbox_rejected() {
         "sandbox requirement must surface; got: {msg}"
     );
     assert!(
-        msg.contains("3.0 review is OCI-only"),
-        "OCI-only rationale must surface; got: {msg}"
+        msg.contains("the in-process review engine is the only exemption"),
+        "exemption rationale must surface; got: {msg}"
     );
 }
 
-/// `Config::test_defaults` carries a sandbox section, matching the
-/// OCI-only world every loaded config now lives in.
+/// `Config::test_defaults` carries a sandbox section, so OCI-shaped
+/// tests need no extra setup beyond it.
 #[test]
 fn test_defaults_has_sandbox() {
     let tmp = tempfile::tempdir().expect("tempdir");

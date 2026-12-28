@@ -2,7 +2,8 @@
 //!
 //! [`ToolExecutor`] abstracts the four finder tools so the
 //! reply-batch scheduler below can run independent calls
-//! concurrently behind one run-owned semaphore. The serial
+//! behind one run-owned semaphore (shipped width
+//! [`TOOL_BATCH_WIDTH`] is 1, so still serial). The serial
 //! path remains the default: with
 //! `review.tool_batching` off (the default) the finder
 //! loop never spawns, never dedupes, and serves byte-identical

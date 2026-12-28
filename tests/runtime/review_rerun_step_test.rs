@@ -88,8 +88,8 @@ fn ar_config() -> ReviewConfig {
 
 /// Config with the `review` block enabled, the allowlist set, and
 /// discovery pointed at the wiremock base (`test_defaults` bypasses
-/// `from_raw`; the sandbox it installs satisfies the OCI-only
-/// requirement).
+/// `from_raw` and carries the sandbox section the OCI engine would
+/// require).
 fn rerun_config(root: &Path, api_base: &str, allowlist: &[&str]) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
