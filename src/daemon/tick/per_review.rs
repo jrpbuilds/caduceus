@@ -2047,6 +2047,15 @@ async fn run_review_claim_oci_binary(
 
     // Capture persistence is fail-soft and precedes the
     // history publish (in-process parity).
+    let host_gate_signal = crate::review::engine::capture::GATE_SIGNAL_CONFIDENCE_BANDS;
+    let host_posture_sha256 = crate::review::engine::capture::config_posture_sha256_for_config(
+        &cfg,
+        &input_envelope.model,
+        &input_envelope.verifier_model,
+        crate::infra::config::coverage_token_nudge(&cfg),
+        crate::infra::config::saturation_clean_exit_guard(&cfg),
+        host_gate_signal,
+    );
     match crate::executor::oci_tail::persist_envelope_capture(
         guard.state_dir(),
         &capture,
@@ -2056,6 +2065,8 @@ async fn run_review_claim_oci_binary(
         exec_outcome.image_digest.as_deref(),
         exec_outcome.image_repo_digest.as_deref(),
         exec_outcome.image_pin_digest.as_deref(),
+        Some(&host_posture_sha256),
+        Some(host_gate_signal),
     ) {
         crate::review::engine::capture::CapturePersist::Written(_) => {}
         crate::review::engine::capture::CapturePersist::Skipped(reason) => {

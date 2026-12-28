@@ -1,4 +1,4 @@
-//! Step 1 capture completeness, OCI coherence, and read-only
+//! Capture completeness, OCI coherence, and read-only
 //! `caduceus review captures` query tests.
 
 use std::fs;
@@ -562,7 +562,7 @@ fn legacy_schema_v1_capture_without_new_fields_decodes_and_queries_cleanly() {
     let capture_dir = dir.join(CAPTURE_DIR_NAME);
     fs::create_dir_all(&capture_dir).expect("capture dir");
 
-    // Minimal schema-1 payload omitting every Step 1 field.
+    // Minimal schema-1 payload omitting every optional additive field.
     let legacy_raw = format!(
         r#"{{
         "capture_schema_version": 1,
@@ -648,9 +648,21 @@ fn legacy_schema_v1_capture_without_new_fields_decodes_and_queries_cleanly() {
     fs::write(capture_dir.join("run-CORRUPT.json"), b"{not valid json")
         .expect("write corrupt capture");
 
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            capture_dir.join(format!("run-{CAPTURE_RUN_ID_A}.json")),
+            capture_dir.join("run-01JSYMLINK0000000000000000.json"),
+        )
+        .expect("create symlinked capture");
+    }
+
     let queried = query_captures(&dir, &CaptureQueryFilter::default());
     assert_eq!(queried.runs_scanned, 1);
     assert_eq!(queried.runs_matched, 1);
+    #[cfg(unix)]
+    assert_eq!(queried.unreadable_files, 2);
+    #[cfg(not(unix))]
     assert_eq!(queried.unreadable_files, 1);
     assert_eq!(queried.total_matched, 2);
     assert_eq!(queried.counts.dropped, 1);
@@ -859,6 +871,21 @@ fn oci_coherence_validates_new_fields_and_host_scrubs_row_bodies() {
     dup_member.dropped[0].absorbed_members[0].finding_id =
         "f_00000000000000000000000000000001".to_string();
     assert!(validate_capture_coherence(&result, &dup_member).is_err());
+
+    // Non-empty representative.absorbed_members on a persisted cluster rejects.
+    let mut persisted_absorbed = base_capture.clone();
+    persisted_absorbed.clusters[0]
+        .representative
+        .absorbed_members
+        .push(CaptureMember {
+            finding_id: "f_00000000000000000000000000000004".to_string(),
+            source_finder: "core/security".to_string(),
+            category: "correctness".to_string(),
+            severity: Severity::Warning,
+            confidence: 70,
+            static_tier: None,
+        });
+    assert!(validate_capture_coherence(&result, &persisted_absorbed).is_err());
 
     // Invalid finder_drop confidence > 100 rejects.
     let mut bad_conf = base_capture.clone();

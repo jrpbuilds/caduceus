@@ -1270,33 +1270,14 @@ pub async fn run_engine<C: ChatClient>(
     let budget_preset = crate::infra::config::review_budget_preset(inputs.voice_cfg)
         .as_str()
         .to_string();
-    let engine_wire = match inputs
-        .voice_cfg
-        .review()
-        .map(|ar| ar.engine)
-        .unwrap_or_default()
-    {
-        crate::infra::config::ReviewEngine::InProcess => "in_process",
-        crate::infra::config::ReviewEngine::Oci => "oci",
-    };
-    let config_posture_sha256 = capture::compute_config_posture_sha256(&capture::ConfigPosture {
-        budget_preset: &budget_preset,
-        coverage_token_nudge: inputs.budgets.coverage_token_nudge || coverage_token_nudge,
-        engine: engine_wire,
-        finder_model: &inputs.model,
-        gate_signal: capture::GATE_SIGNAL_CONFIDENCE_BANDS,
-        max_changed_files: crate::infra::config::review_max_changed_files(inputs.voice_cfg),
-        min_display_confidence: inputs
-            .voice_cfg
-            .review()
-            .and_then(|ar| ar.min_display_confidence),
-        saturation_clean_exit_guard: inputs.budgets.saturation_clean_exit_guard
-            || saturation_clean_exit_guard,
-        token_ceiling: review_token_ceiling,
-        tool_batching,
-        usd_ceiling_micro,
-        verifier_model: &inputs.verifier_model,
-    });
+    let config_posture_sha256 = capture::config_posture_sha256_for_config(
+        inputs.voice_cfg,
+        &inputs.model,
+        &inputs.verifier_model,
+        inputs.budgets.coverage_token_nudge || coverage_token_nudge,
+        inputs.budgets.saturation_clean_exit_guard || saturation_clean_exit_guard,
+        capture::GATE_SIGNAL_CONFIDENCE_BANDS,
+    );
     let capture = capture::assemble_capture(capture::CaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &result.meta,

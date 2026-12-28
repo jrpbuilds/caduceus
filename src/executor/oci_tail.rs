@@ -680,6 +680,8 @@ pub fn persist_envelope_capture(
     image_digest: Option<&str>,
     image_repo_digest: Option<&str>,
     image_pin_digest: Option<&str>,
+    config_posture_sha256: Option<&str>,
+    gate_signal: Option<&str>,
 ) -> CapturePersist {
     // Host-known echoes: `route_class` derives from the
     // host config (the container value, built from forwarded env,
@@ -696,6 +698,12 @@ pub fn persist_envelope_capture(
     let mut host_stamped = capture.clone();
     if !route_class.is_empty() {
         host_stamped.route_class = route_class.to_string();
+    }
+    if let Some(posture) = config_posture_sha256.filter(|value| !value.is_empty()) {
+        host_stamped.config_posture_sha256 = posture.to_string();
+    }
+    if let Some(signal) = gate_signal.filter(|value| !value.is_empty()) {
+        host_stamped.gate_signal = Some(signal.to_string());
     }
     if let Some(digest) = image_digest.filter(|value| !value.is_empty()) {
         host_stamped.image_digest = Some(digest.to_string());
@@ -1176,13 +1184,12 @@ pub fn validate_capture_coherence(
     for (index, cluster) in capture.clusters.iter().enumerate() {
         let scope = format!("clusters[{index}]");
         row_bounds(&cluster.representative, &format!("{scope}.representative"))?;
-        account(&cluster.representative.finding_id, &scope)?;
-        for (member_index, member) in cluster.representative.absorbed_members.iter().enumerate() {
-            account(
-                &member.finding_id,
-                &format!("{scope}.representative.absorbed_members[{member_index}]"),
-            )?;
+        if !cluster.representative.absorbed_members.is_empty() {
+            return Err(coherence_err(format!(
+                "{scope}.representative.absorbed_members must be empty on persisted clusters"
+            )));
         }
+        account(&cluster.representative.finding_id, &scope)?;
         tier_bound(&format!("{scope}.static_tier"), &cluster.static_tier)?;
         if cluster.evidence_union_n > crate::review::MAX_EVIDENCE_ITEMS {
             return Err(coherence_err(format!(

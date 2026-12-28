@@ -274,14 +274,16 @@ Query persisted per-run capture records under `<state_dir>/capture/run-*.json`
 without taking the daemon lock. Unreadable or corrupt capture files are skipped
 and counted in `unreadable_files`; records scan newest-first by ULID.
 
-Flags: `--repo <owner/repo>` (case-insensitive), `--pr <N>`, `--sha <prefix>`
-(head SHA prefix), `--run-id <ulid>` (matches capture `run_id` or queue claim
-`review_run_id`), `--disposition <all|persisted|dropped|finder_drop>` (default
-`all`), `--band <all|high|mid|low>` (default `all`; `high` ≥70, `mid` 40–69,
-`low` <40 from `final_confidence` → `persisted_confidence` → `finder_confidence`
-on rows and `confidence` on `finder_drop`), `--reason <str>` (gate or drop
-reason), `--limit <N>`, and `--json` (emits the `review/1.0` envelope carrying
-run/disposition counts and reconstructed candidates with absorbed members).
+Flags: `--repo <owner/repo>` (case-insensitive; pre-stamp schema-1 captures
+carry no `repository` field, so filter those with `--pr` or `--sha`), `--pr <N>`,
+`--sha <prefix>` (head SHA prefix), `--run-id <ulid>` (matches capture `run_id`
+or queue claim `review_run_id`), `--disposition <all|persisted|dropped|finder_drop>`
+(default `all`), `--band <all|high|mid|low>` (default `all`; `high` ≥70, `mid`
+40–69, `low` <40 from `final_confidence` → `persisted_confidence` →
+`finder_confidence` on rows and `confidence` on `finder_drop`), `--reason <str>`
+(gate or drop reason), `--limit <N>`, and `--json` (emits the `review/1.0`
+envelope carrying run/disposition counts and reconstructed candidates with
+absorbed members).
 
 ## migrate-state --to-sqlite [--dry-run]
 

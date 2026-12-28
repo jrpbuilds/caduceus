@@ -261,8 +261,40 @@ pub struct ConfigPosture<'a> {
 /// of the non-secret review posture.
 pub fn compute_config_posture_sha256(posture: &ConfigPosture<'_>) -> String {
     use sha2::{Digest, Sha256};
-    let canonical = serde_json::to_vec(posture).expect("ConfigPosture serializes");
+    let canonical = serde_json::to_vec(posture).unwrap_or_default();
     hex::encode(Sha256::digest(&canonical))
+}
+
+/// Compute the posture hash from resolved config, finder/verifier
+/// models, effective loop flags, and gate signal. Shared by the
+/// in-process engine assembly and the OCI host persist seam.
+pub fn config_posture_sha256_for_config(
+    cfg: &crate::infra::config::Config,
+    finder_model: &str,
+    verifier_model: &str,
+    coverage_token_nudge: bool,
+    saturation_clean_exit_guard: bool,
+    gate_signal: &str,
+) -> String {
+    let budget_preset = crate::infra::config::review_budget_preset(cfg);
+    let engine_wire = match cfg.review().map(|ar| ar.engine).unwrap_or_default() {
+        crate::infra::config::ReviewEngine::InProcess => "in_process",
+        crate::infra::config::ReviewEngine::Oci => "oci",
+    };
+    compute_config_posture_sha256(&ConfigPosture {
+        budget_preset: budget_preset.as_str(),
+        coverage_token_nudge,
+        engine: engine_wire,
+        finder_model,
+        gate_signal,
+        max_changed_files: crate::infra::config::review_max_changed_files(cfg),
+        min_display_confidence: cfg.review().and_then(|ar| ar.min_display_confidence),
+        saturation_clean_exit_guard,
+        token_ceiling: crate::infra::config::review_token_ceiling(cfg),
+        tool_batching: crate::infra::config::tool_batching(cfg),
+        usd_ceiling_micro: crate::infra::config::review_usd_ceiling_micro(cfg),
+        verifier_model,
+    })
 }
 
 /// Process-lifetime cache: the exe is hashed once per process.
