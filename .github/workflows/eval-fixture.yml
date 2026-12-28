@@ -17,6 +17,17 @@ on:
       - 'src/review/gate.rs'
       - 'src/infra/config/**'
       - 'tests/eval/**'
+      - 'tests/unit/score_eval_test.py'
+      - '.github/workflows/eval-fixture.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/review/packs/**'
+      - 'src/review/engine/**'
+      - 'src/review/gate.rs'
+      - 'src/infra/config/**'
+      - 'tests/eval/**'
+      - 'tests/unit/score_eval_test.py'
       - '.github/workflows/eval-fixture.yml'
   workflow_dispatch:
 

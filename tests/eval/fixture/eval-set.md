@@ -21,7 +21,16 @@ Contents:
 ## 1. What is frozen
 
 Version `2026-12-28-v1` (bump on any change to PRs, defects, or seeded
-patches). 39 PRs, all SHAs 40-hex and present in this repository's history:
+patches). 39 PRs, all SHAs 40-hex and present in this repository's history.
+
+Seven PRs were squash-merged (#770, #772, #891, #916, #919, #1118, #1157),
+so their `head_sha` commits live only under GitHub's per-PR refs
+(`refs/pull/<n>/head`), not in `origin/main` history. On a fresh clone,
+fetch them explicitly before adapting captures or planting patches:
+
+```sh
+git fetch origin refs/pull/919/head
+```
 
 | Stratum | PRs | Contents |
 |---|---|---|
@@ -87,13 +96,15 @@ findings — its defects count as missed; never drop it after the fact.
 
 ```sh
 # adapt capture records to the findings JSON the scorer consumes
-python3 tests/eval/run_eval.py --from-captures <capture_dir> run.json \
+python3 tests/eval/run_eval.py --from-captures <capture_dir> \
+    --output run.json \
     --eval-set-version 2026-12-28-v1 \
     --ground-truth tests/eval/fixture/eval-ground-truth.json
 
-# blind labelling loop: strip scoring signals, label, re-attach the key
+# blind labelling loop: strip scoring signals, shuffle, label, re-attach
+# the sealed key (the only place item->PR identity and the seed exist)
 python3 tests/eval/run_eval.py --blind-export run.json blind.json \
-    --key-out sealed-key.json
+    --key-out sealed-key.json [--seed 12345]
 
 # score one run
 python3 tests/eval/score_eval.py --ground-truth \
@@ -106,13 +117,25 @@ python3 tests/eval/score_eval.py --ground-truth \
 ```
 
 `--blind-export` strips confidence, band, severity, verifier, gate metadata,
-remediation and PR identity, regex-scrubs severity/confidence leakage from
-text fields, and writes the item→PR key only to `--key-out`. Labels
+remediation, the label/matched answers themselves, and PR identity,
+regex-scrubs severity/confidence leakage from text fields, and shuffles
+items before assigning `item_id` — the output order never leaks fixture
+order, and the item→PR join plus the shuffle seed exist only in
+`--key-out` (required; pass `--seed` for a reproducible order). Labels
 (`true_defect`, `false_positive`, `style_or_nit`, `unverifiable_from_diff`)
 are attached by raters who never see bands; `matched_defect_id` is assigned
 afterwards against the ground truth. The scorer rejects a
 `matched_defect_id` referencing an unplanted defect and any `matched_defect_id`
 on a non-`true_defect` finding.
+
+The capture adapter maps `caduceus_sha` from `worker_binary_sha256`
+(falling back to `engine_version` on pre-stamp captures) and `config_hash`
+from `config_posture_sha256`, which pre-Step-1 captures do not stamp yet —
+the field stays empty there and fills in once the config-posture stamp
+lands. A capture with no `pooled_judged_micro_usd` adapts to
+`cost_usd: null` (unknown spend), never 0. Corrupt records, unstamped
+captures, and missing ground-truth PRs are refused with a non-zero exit
+unless `--allow-partial` is passed; problems are always listed on stderr.
 
 ## 4. Scoring rules
 

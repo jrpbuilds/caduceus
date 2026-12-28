@@ -8,14 +8,24 @@ named on the command line. Three modes:
    capture layer) into the findings JSON ``score_eval.py`` consumes:
      python3 run_eval.py --from-captures <capture_dir> --output run.json \
          --eval-set-version 2026-12-28-v1 [--ground-truth gt.json]
-   ``--ground-truth`` restricts the output to fixture PRs (in fixture order).
+   ``--ground-truth`` restricts the output to fixture PRs (in fixture
+   order). Corrupt records, unstamped captures, and missing ground-truth
+   PRs are refused with a non-zero exit unless ``--allow-partial`` is
+   passed; problems are always listed on stderr. ``caduceus_sha`` prefers
+   ``worker_binary_sha256`` and falls back to ``engine_version``;
+   ``config_hash`` reads ``config_posture_sha256`` when the capture stamps
+   it and stays empty otherwise; a capture without
+   ``pooled_judged_micro_usd`` yields ``cost_usd: null`` (unknown), never 0.
 
 2. Render findings blind for labelling: strips confidence, band, severity,
-   verifier, gate metadata, remediation and PR identity, scrubs leakage
-   phrases from text fields, and writes the item->PR key separately:
-     python3 run_eval.py --blind-export run.json blind.json --key-out key.json
-   Ratery workflow: label blind.json, then re-attach labels/matched ids via
-   the sealed key before scoring.
+   verifier, gate metadata, remediation, label/matched answers and PR
+   identity, scrubs leakage phrases from text fields, and writes the
+   item->PR key (plus the shuffle seed) only to ``--key-out`` (required):
+     python3 run_eval.py --blind-export run.json blind.json \
+         --key-out key.json [--seed 12345]
+   Items are shuffled before ``item_id`` is assigned, so output order
+   never leaks fixture order; the sealed key file is the only place the
+   join and seed exist.
 
 3. Delegate a paired diff to ``score_eval.py``:
      python3 run_eval.py --diff-baseline gt.json baseline.json candidate.json \
@@ -27,7 +37,9 @@ blind step, never inferred here.
 import argparse
 import json
 import os
+import random
 import re
+import secrets
 import sys
 from datetime import datetime
 
@@ -54,9 +66,11 @@ SCRUB_PATTERNS = [
     (re.compile(r"<40"), "[scrubbed]"),
 ]
 
+# Blind exports also strip the scoring answers themselves: re-exporting a
+# labelled file must not leak labels or defect matches.
 STRIP_FINDING_KEYS = ("confidence", "band", "severity", "verifier",
                       "gate_action", "gate_reason", "source_finder",
-                      "remediation")
+                      "remediation", "matched_defect_id", "label")
 STRIP_PR_KEYS = ("pr", "pull_request")
 
 
@@ -113,14 +127,28 @@ def record_to_entry(rec):
     findings = [row_to_finding(c["representative"]) for c in clusters
                 if c.get("representative")]
     findings += [row_to_finding(row) for row in dropped]
+    micro_usd = rec.get("pooled_judged_micro_usd")
     return {
         "pr": rec.get("pull_request"),
-        "cost_usd": rec.get("pooled_judged_micro_usd", 0) / 1_000_000,
+        "cost_usd": (micro_usd / 1_000_000) if micro_usd is not None else None,
         "latency_s": latency_s(rec.get("started_at"), rec.get("finished_at")),
         "finder_candidates": len(clusters) + len(dropped) + len(finder_drops),
         "verifier_killed": killed,
         "findings": findings,
     }
+
+
+def run_identity(recs):
+    # Prefer the provenance stamp over the echo: worker_binary_sha256 is
+    # hashed from the binary that actually ran the review; engine_version
+    # is a self-reported string on pre-stamp captures.
+    for rec in recs:
+        if rec.get("worker_binary_sha256"):
+            return rec["worker_binary_sha256"]
+    for rec in recs:
+        if rec.get("engine_version"):
+            return rec["engine_version"]
+    return None
 
 
 def identity_stamps(recs):
@@ -132,7 +160,8 @@ def identity_stamps(recs):
     return "", ""
 
 
-def from_captures(capture_dir, output, eval_set_version, ground_truth_path):
+def from_captures(capture_dir, output, eval_set_version, ground_truth_path,
+                  allow_partial):
     try:
         names = sorted(
             n for n in os.listdir(capture_dir)
@@ -143,7 +172,7 @@ def from_captures(capture_dir, output, eval_set_version, ground_truth_path):
         return 2
     if not names:
         warn(f"no run-*.json records in {capture_dir!r}")
-    recs, bad = [], 0
+    recs, problems = [], 0
     for name in names:
         path = f"{capture_dir.rstrip('/')}/{name}"
         try:
@@ -151,11 +180,11 @@ def from_captures(capture_dir, output, eval_set_version, ground_truth_path):
                 rec = json.load(fh)
         except (OSError, json.JSONDecodeError) as exc:
             warn(f"skipping corrupt capture {name!r}: {exc}")
-            bad += 1
+            problems += 1
             continue
         if not isinstance(rec, dict):
             warn(f"skipping {name!r}: not a JSON object")
-            bad += 1
+            problems += 1
             continue
         recs.append(rec)
 
@@ -171,6 +200,7 @@ def from_captures(capture_dir, output, eval_set_version, ground_truth_path):
         pr = rec.get("pull_request")
         if not pr:
             warn("skipping capture with unstamped identity (pull_request 0)")
+            problems += 1
             continue
         if gt_prs is not None and pr not in gt_prs:
             warn(f"skipping capture for PR {pr}: not in ground truth")
@@ -180,11 +210,20 @@ def from_captures(capture_dir, output, eval_set_version, ground_truth_path):
     if gt_prs is not None:
         order = {pr: i for i, pr in enumerate(gt_prs)}
         entries.sort(key=lambda e: order[e["pr"]])
+        missing = sorted(set(gt_prs) - {e["pr"] for e in entries})
+        if missing:
+            warn(f"ground-truth PRs with no capture: {missing}")
+            problems += len(missing)
     else:
         entries.sort(key=lambda e: e["pr"])
 
+    if problems and not allow_partial:
+        print(f"ERROR: {problems} capture problem(s); pass --allow-partial "
+              f"to emit the adapted run anyway", file=sys.stderr)
+        return 3
+
     run = {"eval_set_version": eval_set_version,
-           "caduceus_sha": recs[0].get("engine_version") if recs else None,
+           "caduceus_sha": run_identity(recs),
            "finder_model": None,
            "verifier_model": None,
            "prompt_hash": prompt_hash,
@@ -193,7 +232,7 @@ def from_captures(capture_dir, output, eval_set_version, ground_truth_path):
         json.dump({"run": run, "prs": entries}, fh, indent=2)
         fh.write("\n")
     print(f"{len(entries)} captures adapted -> {output} "
-          f"({bad} corrupt skipped)", file=sys.stderr)
+          f"({problems} problem(s) recorded)", file=sys.stderr)
     return 0
 
 
@@ -224,13 +263,17 @@ def scrub_finding(finding):
     return out
 
 
-def blind_export(findings_path, output, key_out):
+def blind_export(findings_path, output, key_out, seed):
     with open(findings_path) as fh:
         data = json.load(fh)
+    entries = list(data.get("prs", []))
+    random.Random(seed).shuffle(entries)
     items, key = [], {}
-    for position, entry in enumerate(data.get("prs", []), start=1):
+    for position, entry in enumerate(entries, start=1):
         pr = entry.get("pr")
-        key[str(position)] = pr
+        finding_ids = [f.get("id") for f in entry.get("findings", [])
+                       if isinstance(f, dict)]
+        key[str(position)] = {"pr": pr, "finding_ids": finding_ids}
         findings = [scrub_finding(f) for f in entry.get("findings", [])
                     if isinstance(f, dict)]
         items.append({"item_id": position, "findings": findings})
@@ -240,13 +283,11 @@ def blind_export(findings_path, output, key_out):
     with open(output, "w") as fh:
         json.dump({"run": run, "items": items}, fh, indent=2)
         fh.write("\n")
-    if key_out:
-        with open(key_out, "w") as fh:
-            json.dump(key, fh, indent=2)
-            fh.write("\n")
-    print(f"{len(items)} blind items -> {output}"
-          + (f"; sealed key -> {key_out}" if key_out else ""),
-          file=sys.stderr)
+    with open(key_out, "w") as fh:
+        json.dump({"seed": seed, "items": key}, fh, indent=2)
+        fh.write("\n")
+    print(f"{len(items)} blind items -> {output}; sealed key (seed {seed}) "
+          f"-> {key_out}", file=sys.stderr)
     return 0
 
 
@@ -276,7 +317,15 @@ def main(argv=None):
                     help="eval set version stamped into the adapted run")
     ap.add_argument("--ground-truth",
                     help="restrict --from-captures output to fixture PRs")
-    ap.add_argument("--key-out", help="sealed item->PR key (--blind-export)")
+    ap.add_argument("--allow-partial", action="store_true",
+                    help="--from-captures: emit the run despite corrupt or "
+                         "missing captures (problems are listed on stderr)")
+    ap.add_argument("--key-out",
+                    help="sealed item->PR key with shuffle seed "
+                         "(--blind-export, required)")
+    ap.add_argument("--seed", type=int,
+                    help="blind-export shuffle seed (default: fresh "
+                         "secrets.randbits(64), recorded in the key file)")
     ap.add_argument("--markdown", action="store_true",
                     help="Markdown output (--diff-baseline)")
     ap.add_argument("--json", action="store_true",
@@ -287,10 +336,16 @@ def main(argv=None):
         if not args.output:
             ap.error("--from-captures requires --output")
         return from_captures(args.from_captures, args.output,
-                             args.eval_set_version, args.ground_truth)
+                             args.eval_set_version, args.ground_truth,
+                             args.allow_partial)
     if args.blind_export:
         findings_path, output = args.blind_export
-        return blind_export(findings_path, output, args.key_out)
+        if not args.key_out:
+            ap.error("--blind-export requires --key-out (the sealed key is "
+                     "the only place item->PR identity and the shuffle seed "
+                     "are written)")
+        seed = args.seed if args.seed is not None else secrets.randbits(64)
+        return blind_export(findings_path, output, args.key_out, seed)
     return diff_baseline(*args.diff_baseline, args.markdown, args.json)
 
 

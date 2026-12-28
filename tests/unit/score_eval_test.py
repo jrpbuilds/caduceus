@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 from pathlib import Path
 from typing import Any
 
@@ -133,7 +134,9 @@ def test_gate_action_overrides_the_confidence_heuristic() -> None:
     assert result["dropped_findings"] == 2
     assert result["precision_overall"]["total"] == 2
     bands = {name for name, bp in result["precision_by_band"].items()}
-    assert "mid40-69" in bands and "dropped<40" not in bands
+    assert "mid40-69" in bands
+    assert "low<40" in bands
+    assert "dropped<40" not in bands
 
 
 def test_dropped_findings_never_reach_precision_or_recall() -> None:
@@ -215,6 +218,27 @@ def test_version_mismatch_refused() -> None:
     gt = _gt([_gt_pr(1, "clean", [])], version="v1")
     run = _run([_run_pr(1, [])], version="v2")
     assert any("mismatch" in e for e in score_eval.validate(gt, run))
+
+
+@pytest.mark.parametrize("bad_version", [None, ""])
+def test_missing_or_empty_run_version_rejected(bad_version: Any) -> None:
+    gt = _gt([_gt_pr(1, "clean", [])], version="v1")
+    run = _run([_run_pr(1, [])], version=bad_version)
+    errors = score_eval.validate(gt, run)
+    assert any("eval_set_version missing" in e for e in errors)
+
+
+def test_precision_by_band_reconciles_with_overall() -> None:
+    result = score_eval.score(score_eval.EXAMPLE_GT, score_eval.EXAMPLE_RUN)
+    # every posted finding lands in exactly one reported band, so the band
+    # decided counts must sum to the overall decided count (incl. the
+    # low<40 bucket for gate-persisted findings below the drop band)
+    overall = result["precision_overall"]["material"][1]
+    banded = sum(bp["material"][1] for bp in result["precision_by_band"].values())
+    assert banded == overall
+    assert "low<40" in result["precision_by_band"]
+    low = result["precision_by_band"]["low<40"]
+    assert low["total"] == 1  # the explicit persist at confidence 30
 
 
 # ---------------------------------------------------------------------------
@@ -447,8 +471,9 @@ def _row(rid: str, gate: str, *, verdict: str | None = None,
 
 
 def _capture(pr: int, *, rows: list[dict[str, Any]], finder_drops: int = 0,
-             micro_usd: int = 1_500_000,
-             config_hash: str | None = "cfg-posture") -> dict[str, Any]:
+             micro_usd: int | None = 1_500_000,
+             config_hash: str | None = "cfg-posture",
+             worker_sha: str | None = None) -> dict[str, Any]:
     persisted = [r for r in rows if r["gate_action"] == "persist"]
     rec: dict[str, Any] = {
         "capture_schema_version": 1,
@@ -464,12 +489,15 @@ def _capture(pr: int, *, rows: list[dict[str, Any]], finder_drops: int = 0,
                       "evidence_union_n": 1} for r in persisted],
         "dropped": [r for r in rows if r["gate_action"] == "drop"],
         "finder_drops": [{"reason": "trim", "label": "x"}] * finder_drops,
-        "pooled_judged_micro_usd": micro_usd,
         "pull_request": pr,
         "system_template_sha256": "tpl-hash",
     }
+    if micro_usd is not None:
+        rec["pooled_judged_micro_usd"] = micro_usd
     if config_hash is not None:
         rec["config_posture_sha256"] = config_hash
+    if worker_sha is not None:
+        rec["worker_binary_sha256"] = worker_sha
     return rec
 
 
@@ -492,7 +520,8 @@ def test_from_captures_maps_counts_cost_latency_and_findings(
     ]
     (cap_dir / "SCHEMA").write_text("1")
     (cap_dir / "run-1.json").write_text(json.dumps(
-        _capture(613, rows=rows, finder_drops=2)))
+        _capture(613, rows=rows, finder_drops=2,
+                 worker_sha="0f11" * 16)))
     (cap_dir / "run-2.json").write_text("{ not json")
     (cap_dir / "run-3.json").write_text(json.dumps(
         _capture(9999, rows=[])))
@@ -505,6 +534,7 @@ def test_from_captures_maps_counts_cost_latency_and_findings(
     rc = run_eval.main([
         "--from-captures", str(cap_dir), "--output", str(out),
         "--eval-set-version", "v-test", "--ground-truth", str(gt_path),
+        "--allow-partial",
     ])
     assert rc == 0
     err = capsys.readouterr().err
@@ -513,7 +543,7 @@ def test_from_captures_maps_counts_cost_latency_and_findings(
 
     data = json.loads(out.read_text())
     assert data["run"]["eval_set_version"] == "v-test"
-    assert data["run"]["caduceus_sha"] == "caduceus-engine-3"
+    assert data["run"]["caduceus_sha"] == "0f11" * 16
     assert data["run"]["prompt_hash"] == "tpl-hash"
     assert data["run"]["config_hash"] == "cfg-posture"
     assert [e["pr"] for e in data["prs"]] == [613, 720]
@@ -543,17 +573,51 @@ def test_from_captures_tolerates_schema1_without_optional_fields(
     cap_dir.mkdir()
     (cap_dir / "run-9.json").write_text(json.dumps(
         _capture(720, rows=[_row("keep-9", "persist", with_body=False)],
-                 config_hash=None)))
+                 config_hash=None, micro_usd=None)))
     out = tmp_path / "run.json"
     rc = run_eval.main(["--from-captures", str(cap_dir),
                         "--output", str(out),
                         "--eval-set-version", "v-test"])
     assert rc == 0
     data = json.loads(out.read_text())
+    # pre-Step-1 capture shape: no config-posture stamp, no USD pool,
+    # no provenance stamp -> engine_version fallback and unknown cost
     assert data["run"]["config_hash"] == ""
+    assert data["run"]["caduceus_sha"] == "caduceus-engine-3"
     finding = data["prs"][0]["findings"][0]
     assert "body" not in finding or finding["body"] is None
     assert finding["confidence"] == 77
+    assert data["prs"][0]["cost_usd"] is None
+
+
+def test_from_captures_refuses_partial_by_default(
+        tmp_path: Path, capsys: Any) -> None:
+    cap_dir = tmp_path / "capture"
+    cap_dir.mkdir()
+    (cap_dir / "run-1.json").write_text("{ not json")
+    (cap_dir / "run-2.json").write_text(json.dumps(
+        _capture(613, rows=[])))
+    gt_path = tmp_path / "gt.json"
+    gt_path.write_text(json.dumps(_capture_gt()))
+    out = tmp_path / "run.json"
+
+    rc = run_eval.main(["--from-captures", str(cap_dir),
+                        "--output", str(out),
+                        "--eval-set-version", "v-test",
+                        "--ground-truth", str(gt_path)])
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "corrupt capture" in err
+    assert "no capture" in err and "720" in err
+    assert "capture problem" in err
+
+    rc = run_eval.main(["--from-captures", str(cap_dir),
+                        "--output", str(out),
+                        "--eval-set-version", "v-test",
+                        "--ground-truth", str(gt_path),
+                        "--allow-partial"])
+    assert rc == 0
+    assert json.loads(out.read_text())["prs"][0]["pr"] == 613
 
 
 def test_from_captures_skips_unstamped_and_bad_records(
@@ -567,7 +631,8 @@ def test_from_captures_skips_unstamped_and_bad_records(
     out = tmp_path / "run.json"
     rc = run_eval.main(["--from-captures", str(cap_dir),
                         "--output", str(out),
-                        "--eval-set-version", "v-test"])
+                        "--eval-set-version", "v-test",
+                        "--allow-partial"])
     assert rc == 0
     err = capsys.readouterr().err
     assert "unstamped" in err
@@ -581,7 +646,8 @@ def test_from_captures_skips_unstamped_and_bad_records(
 
 def _blind_input() -> dict[str, Any]:
     return _run([
-        _run_pr(613, [_finding("f1", None, 82, "persist", path="src/x.rs",
+        _run_pr(613, [_finding("f1", "true_defect", 82, "persist",
+                               matched="613-D1", path="src/x.rs",
                                line=10,
                                **{"title": "Blocking race in scheduler",
                                   "body": "confidence: 82, high band, >=70",
@@ -607,7 +673,7 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path) -> None:
     key = tmp_path / "key.json"
     src.write_text(json.dumps(_blind_input()))
     rc = run_eval.main(["--blind-export", str(src), str(blind),
-                        "--key-out", str(key)])
+                        "--key-out", str(key), "--seed", "7"])
     assert rc == 0
 
     data = json.loads(blind.read_text())
@@ -617,33 +683,54 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path) -> None:
     assert [i["item_id"] for i in items] == [1, 2]
     assert all("pr" not in i for i in items)
 
-    finding = items[0]["findings"][0]
-    for stripped in ("confidence", "band", "severity", "verifier",
-                     "gate_action", "gate_reason", "source_finder",
-                     "remediation"):
-        assert stripped not in finding, stripped
-    assert finding["label"] is None
-    assert finding["path"] == "src/x.rs"
+    for item in items:
+        for finding in item["findings"]:
+            for stripped in ("confidence", "band", "severity", "verifier",
+                             "gate_action", "gate_reason", "source_finder",
+                             "remediation", "matched_defect_id", "label"):
+                assert stripped not in finding, stripped
 
     blob = json.dumps(items).lower()
     for leak in ("blocking", "warning", "suggestion", "confidence: 82",
                  "confidence 82", "high band", "mid band", ">=70", "40-69",
-                 "<40"):
+                 "<40", "true_defect", "613-d1"):
         assert leak not in blob, leak
     assert "[scrubbed]" in blob
 
     sealed = json.loads(key.read_text())
-    assert sealed == {"1": 613, "2": 720}
+    assert isinstance(sealed["seed"], int)
+    # the key joins every blind item back to its PR and finding ids, and
+    # covers the same items the blind file exported
+    assert sum(len(v["finding_ids"]) for v in sealed["items"].values()) == 2
+    assert {v["pr"] for v in sealed["items"].values()} == {613, 720}
+    for item in items:
+        entry = sealed["items"][str(item["item_id"])]
+        assert [f["id"] for f in item["findings"]] == entry["finding_ids"]
+    # shuffled, not fixture-ordered: the exported order is exactly the
+    # seeded shuffle of the input PR order, reproducible rater-side
+    expected_order = [613, 720]
+    random.Random(7).shuffle(expected_order)
+    assert [v["pr"] for v in sealed["items"].values()] == expected_order
 
 
-def test_blind_export_without_key_out_omits_pr_identity(tmp_path: Path) -> None:
+def test_blind_export_same_seed_is_deterministic(tmp_path: Path) -> None:
+    src = tmp_path / "run.json"
+    src.write_text(json.dumps(_blind_input()))
+    first, second = tmp_path / "b1.json", tmp_path / "b2.json"
+    k1, k2 = tmp_path / "k1.json", tmp_path / "k2.json"
+    for blind, key in ((first, k1), (second, k2)):
+        assert run_eval.main(["--blind-export", str(src), str(blind),
+                              "--key-out", str(key), "--seed", "42"]) == 0
+    assert first.read_bytes() == second.read_bytes()
+    assert json.loads(k1.read_text())["seed"] == 42
+
+
+def test_blind_export_requires_sealed_key(tmp_path: Path) -> None:
     src = tmp_path / "run.json"
     blind = tmp_path / "blind.json"
     src.write_text(json.dumps(_blind_input()))
-    assert run_eval.main(["--blind-export", str(src), str(blind)]) == 0
-    blob = blind.read_text()
-    assert "613" not in blob
-    assert "720" not in blob
+    with pytest.raises(SystemExit):
+        run_eval.main(["--blind-export", str(src), str(blind)])
 
 
 # ---------------------------------------------------------------------------

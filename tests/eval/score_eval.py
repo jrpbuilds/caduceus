@@ -125,9 +125,15 @@ def validate(gt, run):
     errors = []
     gt_version = gt.get("eval_set_version")
     run_version = (run.get("run") or {}).get("eval_set_version")
-    if gt_version and run_version and gt_version != run_version:
-        errors.append(f"eval_set_version mismatch: ground truth {gt_version!r} "
-                      f"vs run {run_version!r} -- refusing to compare unlike sets")
+    if gt_version:
+        if not run_version:
+            errors.append(f"run eval_set_version missing: ground truth is "
+                          f"{gt_version!r}; every scored run must name the "
+                          f"frozen set it was produced under")
+        elif run_version != gt_version:
+            errors.append(f"eval_set_version mismatch: ground truth "
+                          f"{gt_version!r} vs run {run_version!r} -- "
+                          f"refusing to compare unlike sets")
     defect_owner = {}
     unplanted = set()
     gt_prs = set()
@@ -274,8 +280,12 @@ def score(gt, run):
                 "total": len(findings)}
 
     bands = {}
-    for name in ("high>=70", "mid40-69", "unknown"):
-        subset = [f for f in posted if f["band"] == name]
+    # "low<40" is the bucket for findings the gate persisted below the drop
+    # band; keeping it as a band line makes the band buckets reconcile with
+    # precision_overall exactly.
+    for name, source in (("high>=70", "high>=70"), ("mid40-69", "mid40-69"),
+                         ("low<40", "dropped<40"), ("unknown", "unknown")):
+        subset = [f for f in posted if f["band"] == source]
         if subset:
             bands[name] = precision(subset)
 
