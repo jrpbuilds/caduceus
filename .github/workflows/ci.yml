@@ -83,38 +83,20 @@ jobs:
       - name: detect whether the Rust suite is needed (pull_request only)
         id: scope
         if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # Native git-diff scope detection (no third-party filter
-          # action). The Rust jobs are needed unless EVERY changed
-          # file is provably Python / packaging / non-ci workflow
-          # surface. Docs and markdown are Rust-relevant: tests pin
-          # operator docs and README contracts. Anything else —
-          # including paths this list does not know about — runs
-          # the full suite. When in doubt, run it. Workflow
-          # files other than ci.yml itself are provably non-Rust
-          # (they cannot affect cargo outcomes), so they join the
-          # allowlist explicitly; ci.yml stays relevant so edits to
-          # these job definitions are exercised pre-merge, and any
-          # future workflow file defaults to relevant.
-          base_sha="${{ github.event.pull_request.base.sha }}"
-          head_sha="${{ github.event.pull_request.head.sha }}"
-          merge_base="$(git merge-base "$base_sha" "$head_sha")"
-          rust_needed=false
-          while IFS= read -r -d '' file; do
-            case "$file" in
-              packaging/config.yaml)
-                rust_needed=true
-                ;;
-              packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
-                ;;
-              *)
-                rust_needed=true
-                ;;
-            esac
-          done < <(git diff --name-only -z "$merge_base" "$head_sha")
-          echo "rust_needed=$rust_needed" >> "$GITHUB_OUTPUT"
-          echo "rust_needed=$rust_needed (merge-base $merge_base)"
+          # pull_request loads ci.yml from the base, but checkout is the PR
+          # merge commit; run the base copy so a PR cannot rewrite the allowlist.
+          trusted_scope="$RUNNER_TEMP/ci-rust-scope.sh"
+          if git show "$PR_BASE:scripts/ci-rust-scope.sh" > "$trusted_scope"; then
+            bash "$trusted_scope"
+          else
+            echo "scripts/ci-rust-scope.sh is absent on the PR base; failing safe to rust_needed=true"
+            echo "rust_needed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: report success when the Rust surface is untouched
         if: steps.scope.outputs.rust_needed == 'false'
         run: |
@@ -166,38 +148,20 @@ jobs:
       - name: detect whether the Rust suite is needed (pull_request only)
         id: scope
         if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # Native git-diff scope detection (no third-party filter
-          # action). The Rust jobs are needed unless EVERY changed
-          # file is provably Python / packaging / non-ci workflow
-          # surface. Docs and markdown are Rust-relevant: tests pin
-          # operator docs and README contracts. Anything else —
-          # including paths this list does not know about — runs
-          # the full suite. When in doubt, run it. Workflow
-          # files other than ci.yml itself are provably non-Rust
-          # (they cannot affect cargo outcomes), so they join the
-          # allowlist explicitly; ci.yml stays relevant so edits to
-          # these job definitions are exercised pre-merge, and any
-          # future workflow file defaults to relevant.
-          base_sha="${{ github.event.pull_request.base.sha }}"
-          head_sha="${{ github.event.pull_request.head.sha }}"
-          merge_base="$(git merge-base "$base_sha" "$head_sha")"
-          rust_needed=false
-          while IFS= read -r -d '' file; do
-            case "$file" in
-              packaging/config.yaml)
-                rust_needed=true
-                ;;
-              packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
-                ;;
-              *)
-                rust_needed=true
-                ;;
-            esac
-          done < <(git diff --name-only -z "$merge_base" "$head_sha")
-          echo "rust_needed=$rust_needed" >> "$GITHUB_OUTPUT"
-          echo "rust_needed=$rust_needed (merge-base $merge_base)"
+          # pull_request loads ci.yml from the base, but checkout is the PR
+          # merge commit; run the base copy so a PR cannot rewrite the allowlist.
+          trusted_scope="$RUNNER_TEMP/ci-rust-scope.sh"
+          if git show "$PR_BASE:scripts/ci-rust-scope.sh" > "$trusted_scope"; then
+            bash "$trusted_scope"
+          else
+            echo "scripts/ci-rust-scope.sh is absent on the PR base; failing safe to rust_needed=true"
+            echo "rust_needed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: report success when the Rust surface is untouched
         if: steps.scope.outputs.rust_needed == 'false'
         run: |
