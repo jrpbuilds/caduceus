@@ -1079,6 +1079,7 @@ async fn prep824(h: &Harness824) -> PrepBundle {
             discussion: "",
             prior_findings: Vec::new(),
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await

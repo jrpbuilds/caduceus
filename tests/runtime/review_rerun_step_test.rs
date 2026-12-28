@@ -77,6 +77,7 @@ fn ar_config() -> ReviewConfig {
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
+        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
         budget_preset: caduceus::config::BudgetPreset::Recommended,
         limits: caduceus::config::ExpertLimits::default(),
         usd_ceiling_micro: None,

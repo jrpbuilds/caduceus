@@ -675,6 +675,7 @@ async fn verifier_shadow_replay_live() {
             discussion: "",
             prior_findings: Vec::new(),
             cancel: None,
+            max_changed_files: caduceus::review::engine::prep::MAX_CHANGED_FILES,
         },
     )
     .await

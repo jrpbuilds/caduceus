@@ -15,7 +15,7 @@ use crate::worktree::GitRunner;
 
 /// Per-file diff ceiling; a larger diff is skipped whole.
 pub const MAX_DIFF_BYTES_PER_FILE: usize = 256 * 1024;
-pub const MAX_CHANGED_FILES: usize = 200;
+pub const MAX_CHANGED_FILES: usize = 300;
 pub const MAX_PRIOR_FINDINGS: usize = 100;
 /// Raw changed-file names enumerated per prep. Names beyond
 /// this become `too_many_files` entries without loading diffs.
@@ -468,6 +468,7 @@ pub struct PrepInputs<'a> {
     pub discussion: &'a str,
     pub prior_findings: Vec<PriorFinding>,
     pub cancel: Option<&'a CancellationToken>,
+    pub max_changed_files: usize,
 }
 
 /// Prep timing sidecar from one `build_prep_timed` call.
@@ -566,6 +567,7 @@ async fn build_prep_inner(
         discussion,
         prior_findings,
         cancel,
+        max_changed_files,
     } = inputs;
     let listing_start = std::time::Instant::now();
     let (names, degradation) = match names_override {
@@ -651,11 +653,11 @@ async fn build_prep_inner(
             continue;
         }
         // Slot cap before any diff fetch: past
-        // MAX_CHANGED_FILES non-deleted inclusions, entries are
+        // `max_changed_files` non-deleted inclusions, entries are
         // skipped unloaded instead of spawning a diff fetch whose
         // result would be discarded. Deleted entries above are
         // exempt (name-only, slot-free).
-        if included_count >= MAX_CHANGED_FILES {
+        if included_count >= max_changed_files {
             skipped_files.push(path_skip(None));
             continue;
         }

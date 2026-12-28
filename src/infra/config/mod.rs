@@ -348,6 +348,13 @@ pub const DEFAULT_TOKEN_CEILING_FRUGAL: u64 = 3_000_000;
 fn default_token_ceiling() -> u64 {
     DEFAULT_TOKEN_CEILING
 }
+
+/// Default prep non-deleted file inclusion cap (`review.max_changed_files`).
+pub const DEFAULT_MAX_CHANGED_FILES: usize = crate::review::engine::prep::MAX_CHANGED_FILES;
+
+fn default_max_changed_files() -> usize {
+    DEFAULT_MAX_CHANGED_FILES
+}
 pub const DEFAULT_REPO_STORAGE_ROOT: &str = "repos";
 pub const DEFAULT_STATE_BACKEND: &str = "json";
 
@@ -583,6 +590,10 @@ pub struct ReviewConfig {
     /// for the best experience. Must be `> 0`.
     #[serde(default = "default_token_ceiling")]
     pub token_ceiling: u64,
+    /// Non-deleted file inclusion cap per prep bundle. Default
+    /// `300`; must be `> 0` and `<= MAX_RAW_CHANGED_FILES`.
+    #[serde(default = "default_max_changed_files")]
+    pub max_changed_files: usize,
     /// Per-review budget posture: how the derived bucket walls
     /// and the default token ceiling are scaled. `recommended`
     /// (default) is behaviour-identical to the pre-preset config;
@@ -851,6 +862,8 @@ pub struct RawReviewConfig {
     pub merge_poll_interval_seconds: Option<u64>,
     #[serde(default, deserialize_with = "de_reject_null")]
     pub token_ceiling: Option<u64>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub max_changed_files: Option<u64>,
     #[serde(default, deserialize_with = "de_reject_null")]
     pub budget_preset: Option<String>,
     #[serde(default, deserialize_with = "de_reject_null")]
@@ -1944,6 +1957,21 @@ impl Config {
             if token_ceiling == 0 {
                 errors.push("review.token_ceiling must be > 0".to_string());
             }
+            let max_changed_files = match raw_ar.max_changed_files {
+                None => DEFAULT_MAX_CHANGED_FILES,
+                Some(0) => {
+                    errors.push("review.max_changed_files must be > 0".to_string());
+                    DEFAULT_MAX_CHANGED_FILES
+                }
+                Some(v) if v > crate::review::engine::prep::MAX_RAW_CHANGED_FILES as u64 => {
+                    errors.push(format!(
+                        "review.max_changed_files must be <= {}, got {v}",
+                        crate::review::engine::prep::MAX_RAW_CHANGED_FILES
+                    ));
+                    DEFAULT_MAX_CHANGED_FILES
+                }
+                Some(v) => v as usize,
+            };
             // USD ceiling: YAML dollars convert once to
             // integer micro-USD; the accounting itself never
             // touches floats. Rates are standard (undiscounted)
@@ -2000,6 +2028,7 @@ impl Config {
                 checks_enabled: raw_ar.checks_enabled.unwrap_or(true),
                 merge_poll_interval_seconds,
                 token_ceiling,
+                max_changed_files,
                 budget_preset,
                 limits,
                 usd_ceiling_micro,
@@ -2904,6 +2933,15 @@ pub fn review_token_ceiling(cfg: &Config) -> u64 {
         .unwrap_or(DEFAULT_TOKEN_CEILING)
 }
 
+/// Resolved `review.max_changed_files` when a block is present;
+/// [`DEFAULT_MAX_CHANGED_FILES`] otherwise (mirrors
+/// [`review_token_ceiling`]).
+pub fn review_max_changed_files(cfg: &Config) -> usize {
+    cfg.review()
+        .map(|ar| ar.max_changed_files)
+        .unwrap_or(DEFAULT_MAX_CHANGED_FILES)
+}
+
 /// Resolved `review.budget_preset` when a block is present;
 /// `Recommended` otherwise (mirrors [`review_token_ceiling`]).
 pub fn review_budget_preset(cfg: &Config) -> BudgetPreset {
@@ -2965,6 +3003,7 @@ impl Config {
             checks_enabled: true,
             merge_poll_interval_seconds: DEFAULT_MERGE_POLL_INTERVAL_SECONDS,
             token_ceiling: BudgetPreset::Recommended.default_token_ceiling(),
+            max_changed_files: DEFAULT_MAX_CHANGED_FILES,
             budget_preset: BudgetPreset::Recommended,
             limits: ExpertLimits::default(),
             usd_ceiling_micro: None,
