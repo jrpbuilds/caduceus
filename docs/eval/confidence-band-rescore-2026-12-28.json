@@ -15,8 +15,8 @@
   },
   "inputs": {
     "dirs": [
-      "/home/jake/.cache/caduceus-1008-rescore/backup-capture",
-      "/home/jake/.cache/caduceus-1008-rescore/capture"
+      "backup-capture",
+      "capture"
     ],
     "files": 650,
     "parsed": 650,

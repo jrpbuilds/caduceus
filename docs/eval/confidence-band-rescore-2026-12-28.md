@@ -52,14 +52,12 @@ the grid. No re-implementation of gate semantics is involved.
 
 ## Inputs
 
-Captures were copied read-only off the agent box (`agent@192.168.0.200`)
-from the pre-3.0-reset state backup
-`~/.local/state/caduceus-dogfood.bak-pre30-reset-20261227-124244/capture/`
-(611 `run-*.json` + SCHEMA stamp) plus the live post-reset dir
-`~/.local/state/caduceus-dogfood/capture/` (39 schema-1 captures,
-counted as outside-cohort). Copies sit in
-`~/.cache/caduceus-1008-rescore/` on this machine (operator-local,
-never committed — captures carry scrubbed finding metadata and stay
+Captures were copied read-only off the agent box (SSH target per the
+ops runbook) from the pre-3.0-reset capture backup on the operator box
+(611 `run-*.json` + SCHEMA stamp) plus the live post-reset dogfood
+capture store (39 schema-1 captures, counted as outside-cohort).
+Copies sit in a local rescore scratch directory on this machine
+(operator-local, never committed — captures carry scrubbed finding metadata and stay
 out of the repo per the #563 retention rules). Extraction:
 2026-12-28.
 
@@ -161,7 +159,8 @@ uncertain.
 ## Per-capture agreement/confusion data
 
 "Confusion" here = per-capture decision changes against the recorded
-production decision, at the four cardinal neighbours of (70, 40)
+production decision, at the six neighbouring pairs of (70, 40): the
+four cardinal neighbours plus the diagonals (65, 35) and (75, 45)
 (`suppressed+recovered`). The primary cohort is the issue's named
 scope and is listed per capture; the extension cohort's per-capture
 rows are in the JSON (summarised per day below).
@@ -169,64 +168,64 @@ rows are in the JSON (summarised per day below).
 Rows: `outcome` = verifiable outcome rows; verdicts C/R/U;
 occupancy `<40 / 40-54 / 55-69 / 70-100`.
 
-| Run id | PR | Date | Deg | Outcome | C/R/U | `<40`/`40-54`/`55-69`/`70+` | (65,35) | (65,40) | (70,35) | (70,45) |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `01MA7QSR2BNK682FQKPST1R7JY` | 18 | 2026-12-19 | n | 1 | 1/0/0 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7QWVVP6P0VSV40H4TSABRS` | 19 | 2026-12-19 | n | 2 | 1/0/1 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7QYFV5SSJ8MDSY1GA8WYSV` | 20 | 2026-12-19 | n | 1 | 1/0/0 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7R0C4FQRW8P7YHSTZGTP8K` | 24 | 2026-12-19 | n | 2 | 1/0/1 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7R1J43N2A7YSF2PYZQ0QBJ` | 26 | 2026-12-19 | n | 1 | 0/1/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7R2PDABZG4FTZ676S3WKW2` | 31 | 2026-12-19 | Y | 3 | 1/0/2 | 1/2/0/0 | 0+0 | 0+0 | 0+0 | 1+0 |
-| `01MA7R5162B9C00077NP7EWWC2` | 32 | 2026-12-19 | n | 2 | 1/0/1 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7R85Y0K3AQ6FRCPVGV2QSB` | 7 | 2026-12-19 | n | 2 | 0/0/2 | 1/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7RB9D0PAF54962V1DPTJBC` | 5 | 2026-12-19 | n | 4 | 0/2/2 | 0/1/2/1 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7RDDF9GDX1ZRQE7JNA6V8Z` | 33 | 2026-12-19 | n | 2 | 0/0/2 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7RE9VWRF3WHYR5G8DX341T` | 32 | 2026-12-19 | n | 6 | 0/1/5 | 1/3/2/0 | 0+1 | 0+0 | 0+1 | 0+0 |
-| `01MA7RWF93MX83VS45MMZB24HF` | 13 | 2026-12-19 | n | 2 | 0/0/2 | 1/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7SWAP6ZBG72GYJFMGJ77FB` | 31 | 2026-12-19 | n | 1 | 0/0/1 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7SZWFWVXADVDXX30PA5ZHR` | 33 | 2026-12-19 | n | 2 | 0/1/1 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7T0RHF2YA18VSBR5XC8J11` | 750 | 2026-12-19 | n | 5 | 2/1/2 | 1/2/1/1 | 0+0 | 0+0 | 0+0 | 1+0 |
-| `01MA7T232QZNQPK3845GEGF8SQ` | 32 | 2026-12-19 | n | 4 | 1/0/3 | 0/1/3/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7T71R58SXY45DSMKHX35DN` | 761 | 2026-12-19 | n | 2 | 2/0/0 | 1/1/0/0 | 0+0 | 0+0 | 0+0 | 1+0 |
-| `01MA7TA8PMKH2Z4MFNVR9HKG6B` | 771 | 2026-12-19 | n | 1 | 0/0/1 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7TY7C9DT5FXT4Q856R98RY` | 31 | 2026-12-19 | n | 2 | 1/0/1 | 0/2/0/0 | 0+0 | 0+0 | 0+0 | 1+0 |
-| `01MA7V5VPGP0BBR6QTBHW1A1HC` | 32 | 2026-12-19 | n | 5 | 2/0/3 | 0/3/2/0 | 0+0 | 0+0 | 0+0 | 1+0 |
-| `01MA7VDXRKG00D8HGV8SM0KTAH` | 750 | 2026-12-19 | n | 3 | 1/1/1 | 1/2/0/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7X6Z454X2M8V6TAT1026XA` | 750 | 2026-12-19 | Y | 2 | 0/0/2 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7XFG7VCPCK526RKVF6GWMZ` | 761 | 2026-12-19 | n | 1 | 1/0/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA7ZJBM6NQD7EPSAYQBCXET0` | 750 | 2026-12-19 | n | 5 | 1/1/3 | 0/3/2/0 | 0+0 | 0+0 | 0+0 | 1+0 |
-| `01MA7ZXMZ2Q8DGV9WQZ8S88BW5` | 761 | 2026-12-19 | n | 1 | 1/0/0 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA81054X90CTYWEAY1F7E2DX` | 750 | 2026-12-19 | n | 1 | 0/1/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA82HC0S2PP9M1WGAE6ZN1BA` | 762 | 2026-12-19 | n | 5 | 4/0/1 | 1/1/3/0 | 0+1 | 0+0 | 0+1 | 0+0 |
-| `01MA831TV3QYSZNSGHTEYYZH8H` | 774 | 2026-12-19 | n | 2 | 0/0/2 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA83Y0G56MNDQ20PBDZFAK53` | 774 | 2026-12-19 | n | 3 | 0/0/3 | 0/0/3/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA86475DQJ0G8WRJSCK9JXM5` | 774 | 2026-12-19 | n | 3 | 0/0/3 | 0/1/2/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA86GFY3E42K3QTM4B5MQNXW` | 796 | 2026-12-19 | n | 3 | 0/1/2 | 0/0/3/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA87E0143P8HB7ZS6ZM480BE` | 774 | 2026-12-19 | n | 2 | 0/0/2 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA87G57JFBW18JME0QKR06VY` | 796 | 2026-12-19 | n | 4 | 1/1/2 | 1/2/1/0 | 0+1 | 0+0 | 0+1 | 0+0 |
-| `01MA87VZTKAJ3NVXHQHP6WY53V` | 796 | 2026-12-19 | n | 3 | 0/1/2 | 0/0/1/2 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA886DVCP0DPG4CZS7QDR361` | 774 | 2026-12-19 | n | 1 | 1/0/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA89AFFNMESJMASHB7ZY7FGZ` | 774 | 2026-12-19 | Y | 3 | 0/1/2 | 0/1/2/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA89HK7GQEP07EY4SWECX41X` | 774 | 2026-12-19 | n | 4 | 1/0/3 | 0/2/1/1 | 0+0 | 0+0 | 0+0 | 1+0 |
-| `01MA8ASNKPG7NQR1TJCN3D6350` | 240 | 2026-12-19 | n | 5 | 1/1/3 | 0/1/3/1 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA8GKSHQWAZN5W9J6XAP1SR5` | 243 | 2026-12-20 | n | 6 | 2/0/4 | 0/2/3/1 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA8GN59BVM91WF0HQYBJQYPP` | 241 | 2026-12-20 | n | 6 | 4/0/2 | 0/0/4/2 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA8HE3D8P31KPZ3E4ZKKZVB9` | 242 | 2026-12-20 | n | 4 | 1/1/2 | 0/1/2/1 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA940D4GVGBMN9MCFAV4Q5MW` | 800 | 2026-12-20 | n | 2 | 1/1/0 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA941GH11YP5V40J7T2ZHX0V` | 243 | 2026-12-20 | n | 7 | 2/0/5 | 0/3/3/1 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA94AAYD1JXX6DMCN7XMEJGK` | 762 | 2026-12-20 | n | 5 | 0/1/4 | 0/1/4/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA94Z0F90DM4N8MZG9DECB9B` | 797 | 2026-12-20 | n | 1 | 1/0/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA952C4WADBXGC3JYQXTD3NA` | 802 | 2026-12-20 | n | 4 | 2/0/2 | 0/0/2/2 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA95538T2J0QG6TZ4DCTQPKE` | 796 | 2026-12-20 | n | 1 | 0/0/1 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA95BYR26ZMBZJZYHERMWBB8` | 242 | 2026-12-20 | n | 3 | 3/0/0 | 0/1/2/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA95CDDVDNFYT9GGZQSQGBA8` | 241 | 2026-12-20 | Y | 4 | 0/0/4 | 0/1/3/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA964SNAW0E8P46PD9NSS2G2` | 240 | 2026-12-20 | n | 6 | 2/2/2 | 0/1/3/2 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA967QRKTGGT79YNGDP62X1R` | 798 | 2026-12-20 | n | 6 | 3/1/2 | 0/2/3/1 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA96GZQNEYJ9TRB2078DBBF3` | 802 | 2026-12-20 | Y | 1 | 1/0/0 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA98PNZ4Q15TN1HYEFZH5R9F` | 240 | 2026-12-20 | n | 5 | 1/1/3 | 0/1/4/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA996NMX0E99N8BH89478721` | 802 | 2026-12-20 | n | 2 | 1/1/0 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA9BYS1FHFB8V8XY1WCA0FQ7` | 802 | 2026-12-20 | n | 1 | 0/0/1 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 |
-| `01MA9DJN82SFYD8T3K4VBBZMK5` | 13 | 2026-12-20 | n | 2 | 0/1/1 | 0/0/0/2 | 0+0 | 0+0 | 0+0 | 0+0 |
+| Run id | PR | Date | Deg | Outcome | C/R/U | `<40`/`40-54`/`55-69`/`70+` | (65,35) | (65,40) | (70,35) | (70,45) | (75,40) | (75,45) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `01MA7QSR2BNK682FQKPST1R7JY` | 18 | 2026-12-19 | n | 1 | 1/0/0 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7QWVVP6P0VSV40H4TSABRS` | 19 | 2026-12-19 | n | 2 | 1/0/1 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7QYFV5SSJ8MDSY1GA8WYSV` | 20 | 2026-12-19 | n | 1 | 1/0/0 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7R0C4FQRW8P7YHSTZGTP8K` | 24 | 2026-12-19 | n | 2 | 1/0/1 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7R1J43N2A7YSF2PYZQ0QBJ` | 26 | 2026-12-19 | n | 1 | 0/1/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7R2PDABZG4FTZ676S3WKW2` | 31 | 2026-12-19 | Y | 3 | 1/0/2 | 1/2/0/0 | 0+0 | 0+0 | 0+0 | 1+0 | 0+0 | 1+0 |
+| `01MA7R5162B9C00077NP7EWWC2` | 32 | 2026-12-19 | n | 2 | 1/0/1 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7R85Y0K3AQ6FRCPVGV2QSB` | 7 | 2026-12-19 | n | 2 | 0/0/2 | 1/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7RB9D0PAF54962V1DPTJBC` | 5 | 2026-12-19 | n | 4 | 0/2/2 | 0/1/2/1 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7RDDF9GDX1ZRQE7JNA6V8Z` | 33 | 2026-12-19 | n | 2 | 0/0/2 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7RE9VWRF3WHYR5G8DX341T` | 32 | 2026-12-19 | n | 6 | 0/1/5 | 1/3/2/0 | 0+1 | 0+0 | 0+1 | 0+0 | 0+0 | 0+0 |
+| `01MA7RWF93MX83VS45MMZB24HF` | 13 | 2026-12-19 | n | 2 | 0/0/2 | 1/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7SWAP6ZBG72GYJFMGJ77FB` | 31 | 2026-12-19 | n | 1 | 0/0/1 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7SZWFWVXADVDXX30PA5ZHR` | 33 | 2026-12-19 | n | 2 | 0/1/1 | 0/1/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7T0RHF2YA18VSBR5XC8J11` | 750 | 2026-12-19 | n | 5 | 2/1/2 | 1/2/1/1 | 0+0 | 0+0 | 0+0 | 1+0 | 0+0 | 1+0 |
+| `01MA7T232QZNQPK3845GEGF8SQ` | 32 | 2026-12-19 | n | 4 | 1/0/3 | 0/1/3/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7T71R58SXY45DSMKHX35DN` | 761 | 2026-12-19 | n | 2 | 2/0/0 | 1/1/0/0 | 0+0 | 0+0 | 0+0 | 1+0 | 0+0 | 1+0 |
+| `01MA7TA8PMKH2Z4MFNVR9HKG6B` | 771 | 2026-12-19 | n | 1 | 0/0/1 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7TY7C9DT5FXT4Q856R98RY` | 31 | 2026-12-19 | n | 2 | 1/0/1 | 0/2/0/0 | 0+0 | 0+0 | 0+0 | 1+0 | 0+0 | 1+0 |
+| `01MA7V5VPGP0BBR6QTBHW1A1HC` | 32 | 2026-12-19 | n | 5 | 2/0/3 | 0/3/2/0 | 0+0 | 0+0 | 0+0 | 1+0 | 0+0 | 1+0 |
+| `01MA7VDXRKG00D8HGV8SM0KTAH` | 750 | 2026-12-19 | n | 3 | 1/1/1 | 1/2/0/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7X6Z454X2M8V6TAT1026XA` | 750 | 2026-12-19 | Y | 2 | 0/0/2 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7XFG7VCPCK526RKVF6GWMZ` | 761 | 2026-12-19 | n | 1 | 1/0/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA7ZJBM6NQD7EPSAYQBCXET0` | 750 | 2026-12-19 | n | 5 | 1/1/3 | 0/3/2/0 | 0+0 | 0+0 | 0+0 | 1+0 | 0+0 | 1+0 |
+| `01MA7ZXMZ2Q8DGV9WQZ8S88BW5` | 761 | 2026-12-19 | n | 1 | 1/0/0 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA81054X90CTYWEAY1F7E2DX` | 750 | 2026-12-19 | n | 1 | 0/1/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA82HC0S2PP9M1WGAE6ZN1BA` | 762 | 2026-12-19 | n | 5 | 4/0/1 | 1/1/3/0 | 0+1 | 0+0 | 0+1 | 0+0 | 0+0 | 0+0 |
+| `01MA831TV3QYSZNSGHTEYYZH8H` | 774 | 2026-12-19 | n | 2 | 0/0/2 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA83Y0G56MNDQ20PBDZFAK53` | 774 | 2026-12-19 | n | 3 | 0/0/3 | 0/0/3/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA86475DQJ0G8WRJSCK9JXM5` | 774 | 2026-12-19 | n | 3 | 0/0/3 | 0/1/2/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA86GFY3E42K3QTM4B5MQNXW` | 796 | 2026-12-19 | n | 3 | 0/1/2 | 0/0/3/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA87E0143P8HB7ZS6ZM480BE` | 774 | 2026-12-19 | n | 2 | 0/0/2 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA87G57JFBW18JME0QKR06VY` | 796 | 2026-12-19 | n | 4 | 1/1/2 | 1/2/1/0 | 0+1 | 0+0 | 0+1 | 0+0 | 0+0 | 0+0 |
+| `01MA87VZTKAJ3NVXHQHP6WY53V` | 796 | 2026-12-19 | n | 3 | 0/1/2 | 0/0/1/2 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA886DVCP0DPG4CZS7QDR361` | 774 | 2026-12-19 | n | 1 | 1/0/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA89AFFNMESJMASHB7ZY7FGZ` | 774 | 2026-12-19 | Y | 3 | 0/1/2 | 0/1/2/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA89HK7GQEP07EY4SWECX41X` | 774 | 2026-12-19 | n | 4 | 1/0/3 | 0/2/1/1 | 0+0 | 0+0 | 0+0 | 1+0 | 0+0 | 1+0 |
+| `01MA8ASNKPG7NQR1TJCN3D6350` | 240 | 2026-12-19 | n | 5 | 1/1/3 | 0/1/3/1 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA8GKSHQWAZN5W9J6XAP1SR5` | 243 | 2026-12-20 | n | 6 | 2/0/4 | 0/2/3/1 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA8GN59BVM91WF0HQYBJQYPP` | 241 | 2026-12-20 | n | 6 | 4/0/2 | 0/0/4/2 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA8HE3D8P31KPZ3E4ZKKZVB9` | 242 | 2026-12-20 | n | 4 | 1/1/2 | 0/1/2/1 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA940D4GVGBMN9MCFAV4Q5MW` | 800 | 2026-12-20 | n | 2 | 1/1/0 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA941GH11YP5V40J7T2ZHX0V` | 243 | 2026-12-20 | n | 7 | 2/0/5 | 0/3/3/1 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA94AAYD1JXX6DMCN7XMEJGK` | 762 | 2026-12-20 | n | 5 | 0/1/4 | 0/1/4/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA94Z0F90DM4N8MZG9DECB9B` | 797 | 2026-12-20 | n | 1 | 1/0/0 | 0/1/0/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA952C4WADBXGC3JYQXTD3NA` | 802 | 2026-12-20 | n | 4 | 2/0/2 | 0/0/2/2 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA95538T2J0QG6TZ4DCTQPKE` | 796 | 2026-12-20 | n | 1 | 0/0/1 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA95BYR26ZMBZJZYHERMWBB8` | 242 | 2026-12-20 | n | 3 | 3/0/0 | 0/1/2/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA95CDDVDNFYT9GGZQSQGBA8` | 241 | 2026-12-20 | Y | 4 | 0/0/4 | 0/1/3/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA964SNAW0E8P46PD9NSS2G2` | 240 | 2026-12-20 | n | 6 | 2/2/2 | 0/1/3/2 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA967QRKTGGT79YNGDP62X1R` | 798 | 2026-12-20 | n | 6 | 3/1/2 | 0/2/3/1 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA96GZQNEYJ9TRB2078DBBF3` | 802 | 2026-12-20 | Y | 1 | 1/0/0 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA98PNZ4Q15TN1HYEFZH5R9F` | 240 | 2026-12-20 | n | 5 | 1/1/3 | 0/1/4/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA996NMX0E99N8BH89478721` | 802 | 2026-12-20 | n | 2 | 1/1/0 | 0/0/2/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA9BYS1FHFB8V8XY1WCA0FQ7` | 802 | 2026-12-20 | n | 1 | 0/0/1 | 0/0/1/0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
+| `01MA9DJN82SFYD8T3K4VBBZMK5` | 13 | 2026-12-20 | n | 2 | 0/1/1 | 0/0/0/2 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 | 0+0 |
 
 Extension cohort per day (per-capture rows in the JSON; 274 captures
 with rows of 332):
@@ -303,14 +302,15 @@ observation that `high_min` calibration is a ground-truth question.
 
 ```bash
 # captures must sit operator-local; ":"-separated dirs
-CADUCEUS_BAND_RESCORE_CAPTURE_DIRS="$HOME/.cache/caduceus-1008-rescore/backup-capture:$HOME/.cache/caduceus-1008-rescore/capture" \
+CADUCEUS_BAND_RESCORE_CAPTURE_DIRS="<backup-capture-dir>:<capture-dir>" \
   cargo test --locked --test band_rescore_test band_rescore_tool_run -- --ignored --nocapture
 ```
 
 Pins: `cargo nextest run --locked --all-targets -E 'binary(band_rescore_test)'`.
 The report JSON is deterministic (fixed seed, BTreeMap ordering, no
 timestamps): re-running over the same captures regenerates it
-byte-identically.
+byte-identically, except that the published `inputs.dirs` entries are
+reduced to their final path component.
 
 ## Sources
 
@@ -318,8 +318,8 @@ byte-identically.
   comments 7875584993 (27-capture census, field feasibility),
   7876165785 (spend veto, 32 captures by 2026-12-19), 7888794885
   (#563 close, Not planned).
-- `internal/caduceus-verifier-shadow-report-2026-12-18.md` (store
-  copy at `~/Documents/caduceus-handover/assets/store/internal/`);
+- `internal/caduceus-verifier-shadow-report-2026-12-18.md` (copy in
+  the operator handover store);
   `caduceus-3.md` §1.9/§2.4 wording as quoted by #1008 (the spec file
   was removed from the tree at the 3.0 reset, `6a31dde6`).
 - `src/review/gate.rs` (`GATE_HIGH_MIN`, `GATE_DROP_MIN`,
