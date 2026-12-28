@@ -494,6 +494,12 @@ fn tick_outcome_serializes_as_snake_case() {
     assert_eq!(json, "\"skipped_concurrent\"");
 }
 
+#[test]
+fn tick_outcome_idle_304_deserializes_as_idle_empty() {
+    let got: TickOutcome = serde_json::from_str("\"idle_304\"").unwrap();
+    assert_eq!(got, TickOutcome::IdleEmpty);
+}
+
 // Timestamp serialization
 
 #[test]

@@ -127,6 +127,7 @@ pub enum TickOutcome {
     /// The tick processed no work. Idle polls, including ticks
     /// whose GitHub responses were all cached 304s, report this
     /// outcome.
+    #[serde(alias = "idle_304")] // v2 persisted cache-only polls as a distinct variant
     IdleEmpty,
     /// Another `caduceus` invocation holds the daemon.lock.
     SkippedConcurrent,
