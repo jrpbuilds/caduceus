@@ -261,6 +261,9 @@ fn assembly<'a>(
         verifier_ms: None,
         synth_ms: None,
         route_class: String::new(),
+        repository: String::new(),
+        config_posture_sha256: String::new(),
+        gate_signal: None,
     }
 }
 
@@ -614,10 +617,9 @@ fn c3_static_tier_recorded_per_rep_and_member() {
     );
 }
 
-/// N1 · No body text anywhere in capture bytes, on both
-/// persisted and dropped rows; titles stay (full minus
-/// bodies). G4 half: the refuted row lands in `dropped`,
-/// absent from `clusters`.
+/// N1 · Scrubbed body text retained on both persisted and dropped
+/// rows (secrets/credential shapes redacted); titles stay. G4 half:
+/// the refuted row lands in `dropped`, absent from `clusters`.
 #[test]
 fn n1_no_body_text_and_dropped_routing() {
     let mut kept = finding(
@@ -630,7 +632,7 @@ fn n1_no_body_text_and_dropped_routing() {
         Some(10),
         "core",
     );
-    kept.body = "PLANTEDBODY-PERSISTED-1".to_string();
+    kept.body = "PLANTEDBODY-PERSISTED-1 sk-KEPTBODYSECRET1234567890".to_string();
     let mut dropped_rep = finding(
         "f_drop",
         Severity::Warning,
@@ -641,7 +643,7 @@ fn n1_no_body_text_and_dropped_routing() {
         Some(10),
         "core",
     );
-    dropped_rep.body = "PLANTEDBODY-DROPPED-2".to_string();
+    dropped_rep.body = "PLANTEDBODY-DROPPED-2 sk-DROPBODYSECRET1234567890".to_string();
 
     let clusters = vec![
         Cluster {
@@ -702,12 +704,16 @@ fn n1_no_body_text_and_dropped_routing() {
 
     let bytes = serde_json::to_string(&record).expect("serialize capture");
     assert!(
-        !bytes.contains("PLANTEDBODY-PERSISTED-1"),
-        "persisted body text absent from capture bytes"
+        bytes.contains("PLANTEDBODY-PERSISTED-1"),
+        "persisted body text retained in capture bytes"
     );
     assert!(
-        !bytes.contains("PLANTEDBODY-DROPPED-2"),
-        "dropped body text absent from capture bytes"
+        bytes.contains("PLANTEDBODY-DROPPED-2"),
+        "dropped body text retained in capture bytes"
+    );
+    assert!(
+        !bytes.contains("sk-KEPTBODYSECRET") && !bytes.contains("sk-DROPBODYSECRET"),
+        "credential shapes scrubbed from retained finding bodies"
     );
     assert!(bytes.contains("kept title"), "titles retained in capture");
 }
@@ -805,11 +811,11 @@ fn r1_run_level_fields_and_finder_drops() {
     let meta = meta();
     let mut finder = finder_outcome(
         Vec::new(),
-        vec![CapturedDrop {
-            reason: "invalid_evidence_pointer",
-            label: "bad pointer sk-DROPLABELTOKEN1234567890".to_string(),
-            count: 2,
-        }],
+        vec![CapturedDrop::minimal(
+            "invalid_evidence_pointer",
+            "bad pointer sk-DROPLABELTOKEN1234567890".to_string(),
+            2,
+        )],
     );
     finder.usage_responses = vec![usage(20), usage(30)];
     let truncated = no_truncation();
@@ -2087,6 +2093,9 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         verifier_ms: None,
         synth_ms: None,
         route_class: String::new(),
+        repository: String::new(),
+        config_posture_sha256: String::new(),
+        gate_signal: None,
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2386,6 +2395,9 @@ fn pooled_finder_attribution_from_lane_rows() {
         verifier_ms: None,
         synth_ms: None,
         route_class: String::new(),
+        repository: String::new(),
+        config_posture_sha256: String::new(),
+        gate_signal: None,
     });
     assert_eq!(
         record.capture_schema_version, CAPTURE_SCHEMA_VERSION,

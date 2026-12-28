@@ -156,6 +156,7 @@ fn capture_row() -> CaptureRow {
         source_finder: "core/correctness".to_string(),
         category: "correctness".to_string(),
         title: "A warning".to_string(),
+        body: None,
         path: Some("src/main.rs".to_string()),
         line: Some(3),
         line_end: Some(3),
@@ -180,6 +181,7 @@ fn capture_row() -> CaptureRow {
         persisted_severity: Some(Severity::Warning),
         persisted_confidence: Some(80),
         final_confidence: Some(80),
+        absorbed_members: Vec::new(),
     }
 }
 
@@ -296,6 +298,9 @@ fn capture() -> CaptureRecord {
         image_repo_digest: None,
         image_pin_digest: None,
         execution_regime: None,
+        repository: String::new(),
+        config_posture_sha256: String::new(),
+        gate_signal: None,
     }
 }
 
@@ -513,11 +518,11 @@ fn unknown_fields_and_nulls_reject() {
     let mut in_capture = envelope_value();
     in_capture["capture"]["admin"] = serde_json::json!(true);
     assert_rejected(&dir.join("capture"), &in_capture);
-    // BH-CAP9 (shape half): a body-text field smuggled into a row.
+    // Unknown field smuggled into a CaptureRow rejects under deny_unknown_fields.
     let mut smuggled = envelope_value();
-    smuggled["capture"]["clusters"][0]["representative"]["body"] =
-        serde_json::json!("smuggled body");
-    assert_rejected(&dir.join("body"), &smuggled);
+    smuggled["capture"]["clusters"][0]["representative"]["smuggled_extra"] =
+        serde_json::json!("smuggled value");
+    assert_rejected(&dir.join("row_unknown"), &smuggled);
     // BH-E7: missing/null capture rejects.
     let mut no_capture = envelope_value();
     no_capture

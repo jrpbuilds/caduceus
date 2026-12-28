@@ -7,6 +7,8 @@ use std::path::Path;
 use caduceus::config::Config;
 use caduceus::daemon::display;
 use caduceus::error::{CaduceusError, CaduceusResult};
+use caduceus::review::engine::capture::{CandidateView, CaptureQueryResult};
+use caduceus::review::{Severity, Verification};
 use caduceus::state::review::ReviewQueueEntry;
 
 use super::matchers::{display_key, short_sha};
@@ -262,6 +264,125 @@ pub(super) fn render_show_human(
         }
     }
     out
+}
+
+/// Human captures renderer: run/disposition summary header above a
+/// compact candidate table.
+pub(super) fn render_captures_human(config: &Config, result: &CaptureQueryResult) -> String {
+    let style = display::detect_style();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "caduceus review captures  (state_dir={})\n",
+        config.state_dir.display()
+    ));
+    out.push_str(&format!(
+        "  runs: {}/{} matched  unreadable={}\n",
+        result.runs_matched, result.runs_scanned, result.unreadable_files
+    ));
+    out.push_str(&format!(
+        "  candidates: {} matched  persisted={}  dropped={}  finder_drop={}  absorbed={}",
+        result.total_matched,
+        result.counts.persisted,
+        result.counts.dropped,
+        result.counts.finder_drop,
+        result.counts.absorbed_members,
+    ));
+    if result.truncated {
+        out.push_str(&format!(
+            "  (showing {} of {})",
+            result.candidates.len(),
+            result.total_matched
+        ));
+    }
+    out.push('\n');
+    if result.candidates.is_empty() {
+        out.push_str("captures: no matching candidates");
+        return out;
+    }
+    let headers = [
+        "run_id",
+        "target",
+        "disposition",
+        "band",
+        "conf",
+        "severity",
+        "category",
+        "verifier",
+        "reason",
+        "title",
+    ];
+    let mut table: Vec<Vec<display::TableCell>> = Vec::with_capacity(result.candidates.len());
+    for candidate in &result.candidates {
+        let disp_color = match candidate.disposition.as_str() {
+            "persisted" => Some(display::GREEN),
+            "dropped" => Some(display::YELLOW),
+            "finder_drop" => Some(display::RED),
+            _ => None,
+        };
+        let conf = candidate
+            .confidence
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let severity = match candidate.severity {
+            Some(Severity::Blocking) => "blocking",
+            Some(Severity::Warning) => "warning",
+            Some(Severity::Suggestion) => "suggestion",
+            None => "-",
+        };
+        let verifier = match (&candidate.verifier_verdict, &candidate.verifier_error) {
+            (Some(Verification::Confirmed), _) => "confirmed",
+            (Some(Verification::Refuted), _) => "refuted",
+            (Some(Verification::Uncertain), _) => "uncertain",
+            (None, Some(err)) => err.as_str(),
+            (None, None) => "-",
+        };
+        table.push(vec![
+            display::TableCell::plain(&candidate.run_id),
+            display::TableCell::plain(capture_target_label(candidate)),
+            display::TableCell::status(disp_color, &candidate.disposition),
+            display::TableCell::plain(candidate.band.as_deref().unwrap_or("-")),
+            display::TableCell::plain(conf),
+            display::TableCell::plain(severity),
+            display::TableCell::plain(candidate.category.as_deref().unwrap_or("-")),
+            display::TableCell::plain(verifier),
+            display::TableCell::plain(&candidate.reason),
+            display::TableCell::plain(compact_title(&candidate.title)),
+        ]);
+    }
+    out.push_str(&display::render_table(
+        style,
+        display::terminal_width(),
+        &headers,
+        &table,
+    ));
+    out
+}
+
+fn capture_target_label(candidate: &CandidateView) -> String {
+    let sha = short_sha(&candidate.head_sha);
+    match (
+        !candidate.repository.is_empty(),
+        candidate.pull_request > 0,
+        !sha.is_empty(),
+    ) {
+        (true, true, true) => format!("{}#{}@{sha}", candidate.repository, candidate.pull_request),
+        (true, true, false) => format!("{}#{}", candidate.repository, candidate.pull_request),
+        (true, false, _) => candidate.repository.clone(),
+        (false, true, true) => format!("#{}@{sha}", candidate.pull_request),
+        (false, true, false) => format!("#{}", candidate.pull_request),
+        (false, false, true) => format!("@{sha}"),
+        (false, false, false) => "-".to_string(),
+    }
+}
+
+fn compact_title(title: &str) -> String {
+    let mut chars = title.chars();
+    let head: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 /// The execution-status word is not a verdict: `success` is healthy,

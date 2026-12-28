@@ -22,8 +22,8 @@ use crate::llm::client::{redact_secret_value, ChatClient};
 use crate::llm::types::{ChatMessage, ChatRequest, ChatResponse, ReasoningEffort, ResponseFormat};
 use crate::review::packs::CORE_PACK;
 use crate::review::{
-    finding_fingerprint, Category, Evidence, Finding, Repro, ReproKind, Severity,
-    MAX_FINDING_BODY_BYTES, MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES,
+    category_wire_name, finding_fingerprint, Category, Evidence, Finding, Repro, ReproKind,
+    Severity, MAX_FINDING_BODY_BYTES, MAX_FINDING_REMEDIATION_BYTES, MAX_FINDING_TITLE_BYTES,
     MAX_MODEL_NAME_BYTES, MAX_REPRO_DETAIL_BYTES, MAX_SYMBOL_BYTES,
 };
 
@@ -79,6 +79,69 @@ pub struct CapturedDrop {
     pub reason: &'static str,
     pub label: String,
     pub count: u64,
+    pub source_finder: Option<String>,
+    pub severity: Option<Severity>,
+    pub category: Option<String>,
+    pub confidence: Option<u8>,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+}
+
+impl CapturedDrop {
+    pub fn minimal(reason: &'static str, label: String, count: u64) -> Self {
+        Self {
+            reason,
+            label,
+            count,
+            source_finder: None,
+            severity: None,
+            category: None,
+            confidence: None,
+            path: None,
+            line: None,
+        }
+    }
+}
+
+fn drop_from_candidate(
+    reason: &'static str,
+    label: String,
+    cand: &Candidate,
+    lane: &LaneDef,
+) -> CapturedDrop {
+    let path = cand
+        .path
+        .as_deref()
+        .or_else(|| cand.evidence.first().map(|ev| ev.path.as_str()))
+        .map(redact_all_credential_patterns);
+    let line = cand
+        .line
+        .or_else(|| cand.evidence.first().map(|ev| ev.line_start));
+    CapturedDrop {
+        reason,
+        label,
+        count: 1,
+        source_finder: Some(lane.id.to_string()),
+        severity: Some(cand.severity),
+        category: Some(category_wire_name(cand.category).to_string()),
+        confidence: Some(cand.confidence),
+        path,
+        line,
+    }
+}
+
+pub(crate) fn drop_from_capture(reason: &'static str, capture: &CandidateCapture) -> CapturedDrop {
+    CapturedDrop {
+        reason,
+        label: drop_label(&capture.finding.title),
+        count: 1,
+        source_finder: Some(capture.finding.source_finder.clone()),
+        severity: Some(capture.finding.severity),
+        category: Some(category_wire_name(capture.finding.category).to_string()),
+        confidence: Some(capture.finder_confidence),
+        path: capture.finding.path.clone(),
+        line: capture.finding.line,
+    }
 }
 
 /// A validated candidate as captured pre-gate: finding plus derivation.
@@ -391,11 +454,11 @@ impl ItemAccount {
             Err(_) => {
                 self.suspect_decode_failures = self.suspect_decode_failures.saturating_add(1);
                 if self.labelled < MAX_CANDIDATES_PRE_RESOLUTION {
-                    self.drops.push(CapturedDrop {
-                        reason: DROP_INVALID,
-                        label: undecodable_label(raw),
-                        count: 1,
-                    });
+                    self.drops.push(CapturedDrop::minimal(
+                        DROP_INVALID,
+                        undecodable_label(raw),
+                        1,
+                    ));
                     self.labelled += 1;
                 } else {
                     self.excess = self.excess.saturating_add(1);
@@ -410,11 +473,11 @@ impl ItemAccount {
             // join, so the total survives the byte cap.
             self.drops.insert(
                 0,
-                CapturedDrop {
-                    reason: DROP_INVALID,
-                    label: format!("(+{} more undecodable candidates)", self.excess),
-                    count: self.excess,
-                },
+                CapturedDrop::minimal(
+                    DROP_INVALID,
+                    format!("(+{} more undecodable candidates)", self.excess),
+                    self.excess,
+                ),
             );
         }
         (self.candidates, self.drops, self.suspect_decode_failures)
@@ -1068,11 +1131,12 @@ pub(crate) async fn resolve_candidates(
         .drain(MAX_CANDIDATES_PRE_RESOLUTION.min(ordered.len())..)
         .collect();
     for cand in overflow {
-        drops.push(CapturedDrop {
-            count: 1,
-            reason: DROP_OVER_CAP,
-            label: drop_label(&cand.title),
-        });
+        drops.push(drop_from_candidate(
+            DROP_OVER_CAP,
+            drop_label(&cand.title),
+            &cand,
+            lane,
+        ));
     }
 
     for (idx, cand) in ordered.into_iter().enumerate() {
@@ -1082,11 +1146,12 @@ pub(crate) async fn resolve_candidates(
             }
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            drops.push(CapturedDrop {
-                count: 1,
-                reason: DROP_OVER_CAP,
-                label: drop_label(&cand.title),
-            });
+            drops.push(drop_from_candidate(
+                DROP_OVER_CAP,
+                drop_label(&cand.title),
+                &cand,
+                lane,
+            ));
             // No mirror reads past the deadline.
             let _ = idx;
             continue;
@@ -1094,36 +1159,30 @@ pub(crate) async fn resolve_candidates(
         // Off-lane dies before caps, voice, and mirror reads; the presort
         // over-cap drain above runs first.
         if !lane.categories.contains(&cand.category) {
-            drops.push(CapturedDrop {
-                count: 1,
-                reason: DROP_OFF_LANE,
-                label: drop_label(&cand.title),
-            });
+            drops.push(drop_from_candidate(
+                DROP_OFF_LANE,
+                drop_label(&cand.title),
+                &cand,
+                lane,
+            ));
             continue;
         }
         let label = drop_label(&cand.title);
         if label.is_empty() {
-            drops.push(CapturedDrop {
-                count: 1,
-                reason: DROP_INVALID,
-                label: "(empty title)".to_string(),
-            });
+            drops.push(drop_from_candidate(
+                DROP_INVALID,
+                "(empty title)".to_string(),
+                &cand,
+                lane,
+            ));
             continue;
         }
         if cand.confidence > 100 {
-            drops.push(CapturedDrop {
-                count: 1,
-                reason: DROP_INVALID,
-                label,
-            });
+            drops.push(drop_from_candidate(DROP_INVALID, label, &cand, lane));
             continue;
         }
         if cand.body.trim().is_empty() {
-            drops.push(CapturedDrop {
-                count: 1,
-                reason: DROP_INVALID,
-                label,
-            });
+            drops.push(drop_from_candidate(DROP_INVALID, label, &cand, lane));
             continue;
         }
         let repro = match &cand.repro {
@@ -1140,11 +1199,7 @@ pub(crate) async fn resolve_candidates(
                     }
                 }
                 None => {
-                    drops.push(CapturedDrop {
-                        count: 1,
-                        reason: DROP_INVALID,
-                        label,
-                    });
+                    drops.push(drop_from_candidate(DROP_INVALID, label, &cand, lane));
                     continue;
                 }
             },
@@ -1188,11 +1243,7 @@ pub(crate) async fn resolve_candidates(
             }
         }
         let Some((evidence, snippet)) = resolved else {
-            drops.push(CapturedDrop {
-                count: 1,
-                reason: DROP_UNRESOLVED,
-                label,
-            });
+            drops.push(drop_from_candidate(DROP_UNRESOLVED, label, &cand, lane));
             continue;
         };
 
@@ -1209,12 +1260,16 @@ pub(crate) async fn resolve_candidates(
             proposed
         };
 
-        let remediation = cand.remediation.filter(|r| !r.trim().is_empty()).map(|r| {
-            truncate_bytes(
-                &redact_all_credential_patterns(r.trim()),
-                MAX_FINDING_REMEDIATION_BYTES,
-            )
-        });
+        let remediation = cand
+            .remediation
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .map(|r| {
+                truncate_bytes(
+                    &redact_all_credential_patterns(r.trim()),
+                    MAX_FINDING_REMEDIATION_BYTES,
+                )
+            });
         let symbol = cand
             .symbol
             .as_deref()
@@ -1241,11 +1296,7 @@ pub(crate) async fn resolve_candidates(
             t.is_empty() || check_voice_or_error(t, voice_cfg, VoiceChannel::Comment).is_ok()
         });
         if !voice_ok {
-            drops.push(CapturedDrop {
-                count: 1,
-                reason: DROP_VOICE,
-                label,
-            });
+            drops.push(drop_from_candidate(DROP_VOICE, label, &cand, lane));
             continue;
         }
 
@@ -1294,11 +1345,7 @@ pub(crate) async fn resolve_candidates(
     });
     if captures.len() > MAX_FINDINGS_PER_LANE {
         for extra in captures.drain(MAX_FINDINGS_PER_LANE..) {
-            drops.push(CapturedDrop {
-                count: 1,
-                reason: DROP_OVER_CAP,
-                label: drop_label(&extra.finding.title),
-            });
+            drops.push(drop_from_capture(DROP_OVER_CAP, &extra));
         }
     }
     Ok((captures, drops))
@@ -1425,6 +1472,10 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                     }
                 };
                 let mut all_drops = parsed.drops;
+                for drop in &mut all_drops {
+                    drop.source_finder
+                        .get_or_insert_with(|| lane.id.to_string());
+                }
                 all_drops.append(&mut drops);
                 let drops = all_drops;
                 if kept_empty || !captures.is_empty() || attempt == 1 {

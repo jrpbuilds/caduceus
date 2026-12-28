@@ -19,6 +19,8 @@ caduceus review show <owner/repo> <pr> [--json]
 caduceus review reset <owner/repo> <pr> [--dry-run] [--json]
 caduceus review reprocess <owner/repo> <pr> [--dry-run] [--json]
 caduceus review remove <owner/repo> <pr> [--dry-run] [--force] [--json]
+caduceus review captures [--repo OWNER/REPO] [--pr N] [--sha PREFIX] [--run-id ULID]
+                         [--disposition KIND] [--band BAND] [--reason STR] [--limit N] [--json]
 caduceus migrate-state --to-sqlite [--dry-run]
 caduceus migrate-state --rebuild-incremental-vacuum [--dry-run]
 caduceus migrate-state --full-vacuum [--dry-run]
@@ -265,6 +267,21 @@ tracking how the command was invoked.
 Review CLI field semantics and sticky-comment behaviour are covered in
 [docs/auto-review.md](auto-review.md); module map in
 [docs/architecture/auto-review.md](architecture/auto-review.md).
+
+## review captures [filters...] [--json]
+
+Query persisted per-run capture records under `<state_dir>/capture/run-*.json`
+without taking the daemon lock. Unreadable or corrupt capture files are skipped
+and counted in `unreadable_files`; records scan newest-first by ULID.
+
+Flags: `--repo <owner/repo>` (case-insensitive), `--pr <N>`, `--sha <prefix>`
+(head SHA prefix), `--run-id <ulid>` (matches capture `run_id` or queue claim
+`review_run_id`), `--disposition <all|persisted|dropped|finder_drop>` (default
+`all`), `--band <all|high|mid|low>` (default `all`; `high` ≥70, `mid` 40–69,
+`low` <40 from `final_confidence` → `persisted_confidence` → `finder_confidence`
+on rows and `confidence` on `finder_drop`), `--reason <str>` (gate or drop
+reason), `--limit <N>`, and `--json` (emits the `review/1.0` envelope carrying
+run/disposition counts and reconstructed candidates with absorbed members).
 
 ## migrate-state --to-sqlite [--dry-run]
 

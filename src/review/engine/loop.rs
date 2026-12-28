@@ -46,7 +46,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::finder::{
-    build_messages, drop_label, heading_safe_path, parse_candidates, resolve_candidates,
+    build_messages, drop_from_capture, heading_safe_path, parse_candidates, resolve_candidates,
     system_message_sha256, untrusted_block, CandidateCapture, CapturedDrop, FinderInputs,
     FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome, DROP_OVER_CAP,
 };
@@ -1997,6 +1997,10 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         }
                     };
                     let mut all_drops = parsed.drops;
+                    for drop in &mut all_drops {
+                        drop.source_finder
+                            .get_or_insert_with(|| lane.id.to_string());
+                    }
                     all_drops.append(&mut drops);
                     let drops = all_drops;
                     if had_candidates && captures.is_empty() && !repair_used {
@@ -2139,16 +2143,16 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                             salvage_suspects =
                                 salvage_suspects.saturating_add(parsed.suspect_decode_failures);
                             let mut all_drops = parsed.drops;
+                            for drop in &mut all_drops {
+                                drop.source_finder
+                                    .get_or_insert_with(|| lane.id.to_string());
+                            }
                             all_drops.extend(drops);
                             let room = MAX_FINDINGS_PER_LANE.saturating_sub(salvage_captures.len());
                             let mut kept = captures;
                             let excess = kept.split_off(room.min(kept.len()));
                             for extra in excess {
-                                all_drops.push(CapturedDrop {
-                                    count: 1,
-                                    reason: DROP_OVER_CAP,
-                                    label: drop_label(&extra.finding.title),
-                                });
+                                all_drops.push(drop_from_capture(DROP_OVER_CAP, &extra));
                             }
                             salvage_captures.extend(kept);
                             salvage_drops.extend(all_drops);
@@ -2849,6 +2853,10 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 }
             };
             let mut all_drops = parsed.drops;
+            for drop in &mut all_drops {
+                drop.source_finder
+                    .get_or_insert_with(|| lane.id.to_string());
+            }
             all_drops.append(&mut drops);
             let drops = all_drops;
             Ok(FinderOutcome {

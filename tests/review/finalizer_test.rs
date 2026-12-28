@@ -2451,6 +2451,9 @@ fn spend_pin_assembly<'a>(
         verifier_ms: None,
         synth_ms: None,
         route_class: String::new(),
+        repository: String::new(),
+        config_posture_sha256: String::new(),
+        gate_signal: None,
     }
 }
 

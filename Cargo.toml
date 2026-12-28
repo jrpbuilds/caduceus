@@ -593,6 +593,10 @@ name = "capture_test"
 path = "tests/review/capture_test.rs"
 
 [[test]]
+name = "capture_query_test"
+path = "tests/review/capture_query_test.rs"
+
+[[test]]
 name = "crash_recovery_test"
 path = "tests/review/crash_recovery_test.rs"
 

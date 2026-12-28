@@ -14,14 +14,56 @@
 //! Facade: holds `ReviewAction` and the `run` dispatch; handlers, row
 //! derivation, matchers/locking, and rendering live in submodules.
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 
 use caduceus::error::CaduceusResult;
+use caduceus::review::engine::capture::{BandFilter, CaptureQueryFilter, DispositionFilter};
 
 mod handlers;
 mod matchers;
 mod render;
 mod rows;
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum CliDisposition {
+    #[default]
+    All,
+    Persisted,
+    Dropped,
+    #[value(name = "finder_drop")]
+    FinderDrop,
+}
+
+impl From<CliDisposition> for DispositionFilter {
+    fn from(value: CliDisposition) -> Self {
+        match value {
+            CliDisposition::All => DispositionFilter::All,
+            CliDisposition::Persisted => DispositionFilter::Persisted,
+            CliDisposition::Dropped => DispositionFilter::Dropped,
+            CliDisposition::FinderDrop => DispositionFilter::FinderDrop,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum CliBand {
+    #[default]
+    All,
+    High,
+    Mid,
+    Low,
+}
+
+impl From<CliBand> for BandFilter {
+    fn from(value: CliBand) -> Self {
+        match value {
+            CliBand::All => BandFilter::All,
+            CliBand::High => BandFilter::High,
+            CliBand::Mid => BandFilter::Mid,
+            CliBand::Low => BandFilter::Low,
+        }
+    }
+}
 
 /// Nested subcommand for `caduceus review`. `None` (bare
 /// `caduceus review`) defaults to list.
@@ -87,6 +129,36 @@ pub enum ReviewAction {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Query persisted review captures (read-only).
+    Captures {
+        /// Filter by `owner/repo` repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Filter by pull request number.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Filter by head SHA prefix.
+        #[arg(long)]
+        sha: Option<String>,
+        /// Filter by capture or review run ULID.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Filter by candidate disposition.
+        #[arg(long, value_enum, default_value_t = CliDisposition::All)]
+        disposition: CliDisposition,
+        /// Filter by confidence band (`high` >=70, `mid` 40..=69, `low` <40).
+        #[arg(long, value_enum, default_value_t = CliBand::All)]
+        band: CliBand,
+        /// Filter by gate or drop reason.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Maximum number of candidate rows to return.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Print machine-readable JSON instead of the human summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 /// Dispatch `caduceus review [<action>]` using the same env-aware
@@ -121,5 +193,29 @@ pub fn run(action: Option<ReviewAction>) -> CaduceusResult<()> {
             json,
             force,
         }) => handlers::run_review_remove(&config, &repo, pr, dry_run, force, json),
+        Some(ReviewAction::Captures {
+            repo,
+            pr,
+            sha,
+            run_id,
+            disposition,
+            band,
+            reason,
+            limit,
+            json,
+        }) => handlers::run_review_captures(
+            &config,
+            CaptureQueryFilter {
+                repo,
+                pr,
+                sha_prefix: sha,
+                run_id,
+                disposition: disposition.into(),
+                band: band.into(),
+                reason,
+                limit,
+            },
+            json,
+        ),
     }
 }
