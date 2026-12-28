@@ -133,6 +133,10 @@ name = "eval_harness_test"
 path = "tests/review/eval_harness_test.rs"
 
 [[test]]
+name = "band_rescore_test"
+path = "tests/eval/band_rescore_test.rs"
+
+[[test]]
 name = "paired_replay_test"
 path = "tests/replay/paired_replay_test.rs"
 
