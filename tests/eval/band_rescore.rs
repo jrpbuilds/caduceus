@@ -882,7 +882,7 @@ pub fn build_report(dirs: &[PathBuf]) -> Result<Report, String> {
                 .map(|d| {
                     d.file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| d.display().to_string())
+                        .unwrap_or_else(|| "unnamed-capture-dir".to_string())
                 })
                 .collect(),
             files,
