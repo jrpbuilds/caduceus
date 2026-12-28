@@ -111,7 +111,7 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
     );
     assert_entry_phase(&h, &h.mid_sha, ReviewPhase::Done, 0);
 
-    // Phase 3 — finalizer publishes the FAIL sticky comment.
+    // Then the finalizer publishes the FAIL sticky comment.
     let fstats = h.drive_finalize().await;
     assert_eq!(fstats.published, 1, "FAIL publication succeeds");
     let s = state(&h);
@@ -125,7 +125,7 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
     assert_eq!(h.gh.counts().post, 1, "one comment created for FAIL");
     assert_eq!(h.gh.counts().patch, 0, "no update yet");
 
-    // Phase 4 — head moves → re-discovery admits gen 2 (head = tip).
+    // Then the head moves → re-discovery admits gen 2 (head = tip).
     h.mount_pulls_revision(&h.tip_sha).await;
     let stats = h.drive_discovery().await;
     assert_eq!(stats.admitted, 1, "new SHA re-admits");
@@ -136,7 +136,7 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
     assert_eq!(fresh.phase, ReviewPhase::Queued);
     assert_entry_phase(&h, &h.mid_sha, ReviewPhase::Done, 0);
 
-    // Phase 5 — re-review → PASS verdict.
+    // Then re-review → PASS verdict.
     let outcome = h.drive_claim("run-2", "pass").await;
     assert_eq!(outcome, TickOutcome::Processed, "PASS run processes");
     harness::assert_history(
@@ -149,7 +149,7 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
     );
     assert_eq!(state(&h).review_generation, 2);
 
-    // Phase 6 — finalizer updates the SAME sticky comment with PASS.
+    // Then the finalizer updates the SAME sticky comment with PASS.
     let fstats = h.drive_finalize().await;
     assert_eq!(fstats.published, 1, "PASS publication succeeds");
     let s = state(&h);

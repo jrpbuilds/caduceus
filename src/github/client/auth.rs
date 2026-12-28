@@ -55,7 +55,7 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
     /// Credential for `repo` after the server refused
     /// `rejected` with 401: invalidate the cached credential
     /// that produced `rejected` and resolve a fresh one
-    /// (refresh-retry-once, R29/S3.1a). The default returns
+    /// (refresh-retry-once). The default returns
     /// `Ok(None)` — a static credential has nothing to rotate, so
     /// PAT requests surface the 401 unchanged. Implementations
     /// must never return `rejected` itself; the transport
@@ -85,7 +85,7 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
 
     /// Bot login (`<app-slug>[bot]`) for this credential when it
     /// is a GitHub App; `Ok(None)` for static/no-auth credentials
-    /// (S3.4a identity source: derived from the active App
+    /// (identity source: derived from the active App
     /// credentials, never from comment or wire text). `Err` means
     /// derivation was attempted and failed — callers under App
     /// identity must fail closed, not fall back to unfiltered

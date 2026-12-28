@@ -1,6 +1,6 @@
-//! #682 per-stage leg aggregation pins: pooling per stage,
+//! Per-stage leg aggregation pins: pooling per stage,
 //! subset-total normalization, synth absence, USD micro
-//! gating, and the #811 cached-read fold at the
+//! gating, and the cached-read fold at the
 //! `synth::stage_legs` seam the engine meta build feeds.
 
 use caduceus::review::engine::synth::stage_legs;
@@ -130,7 +130,7 @@ fn usage_cached(
 
 #[test]
 fn stage_legs_folds_cached_reads_per_stage() {
-    // #811: cached reads fold per stage from the captured
+    // Cached reads fold per stage from the captured
     // responses into the leg (the shared pooled aggregate
     // resets `cache_read`; stage legs carry it for the
     // footer Cached column). Per-field sums over reporters:

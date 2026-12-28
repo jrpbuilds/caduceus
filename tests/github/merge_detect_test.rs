@@ -235,7 +235,7 @@ async fn watcher_accept_does_not_poison_finalizer_etag_cache() {
 }
 
 // ---------------------------------------------------------------------------
-// Head fork status (Phase 4 PR-A1c lane gate): total, fail-closed.
+// Head fork status (lane gate): total, fail-closed.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

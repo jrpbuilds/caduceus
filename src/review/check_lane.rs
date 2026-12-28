@@ -660,7 +660,7 @@ async fn lane_pass_inner(
     // NeverStarted with gates on: record intent defensively
     // (F4 normally persisted it at claim time; the scan only
     // selects intent-bound rows). Gates off: pure no-op so
-    // flag-off deployments never grow check fields (W-A15).
+    // flag-off deployments never grow check fields.
     if fields.check_state == crate::review::CheckState::NeverStarted {
         if !ctx.gates_enabled() {
             return;
@@ -2378,9 +2378,9 @@ fn sweep_save(
 }
 
 /// Once-per-process orphan sweep over every row carrying a check
-/// run id. PV-05 settled that rerequest does not regress a
-/// completed run (≥9s watch), so the regression branch is a
-/// backstop for other causes, not an expected rerequest path.
+/// run id. Rerequest does not regress a completed run (≥9s watch),
+/// so the regression branch is a backstop for other causes, not an
+/// expected rerequest path.
 /// Reads never consume attempt budget; PATCH is attempted when
 /// App auth is available (flag-off included), and skipped with
 /// an Abandoned persist for Running rows under static auth.

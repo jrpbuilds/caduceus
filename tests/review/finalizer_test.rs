@@ -998,7 +998,7 @@ async fn failed_execution_result_finalizes_without_publication() {
 }
 
 // ---------------------------------------------------------------------------
-// #517 + #515: due v1 rows publish through the canonical v3
+// Due v1 rows publish through the canonical v3
 // renderer (in-memory migration); unknown schema versions are
 // refused (no HTTP, blob byte-identical) and recorded retryable
 // with claim+backoff instead of spinning pre-claim every poll.
@@ -1006,7 +1006,7 @@ async fn failed_execution_result_finalizes_without_publication() {
 
 #[tokio::test]
 async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
-    // Phase 1: a due v1 row with credential canaries (summary,
+    // A due v1 row with credential canaries (summary,
     // title, body, path, remediation) and structure-spoof strings
     // (marker-shaped, `</details>`-shaped) in finding text
     // publishes through the canonical v3 renderer: canaries are
@@ -1084,9 +1084,8 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
         "disclosed synthesised tool-call count"
     );
 
-    // Phase 2 (#515 option A rewrite of R517-C): a hand-built
-    // schema_version 99 blob is refused with no HTTP and the
-    // persisted blob byte-identical, but the refusal is now
+    // A hand-built schema_version 99 blob is refused with no HTTP
+    // and the persisted blob byte-identical, but the refusal is now
     // recorded retryable (claim → FailedRetryable + backoff)
     // instead of spinning pre-claim on every poll. The helper
     // also pins the write-free not-due skip and attempt/backoff
@@ -1120,7 +1119,7 @@ fn backoff_schedule_is_exponential_with_one_hour_cap() {
 }
 
 // ---------------------------------------------------------------------------
-// #515 option A: unknown-version + corrupt rows record a retryable
+// Unknown-version + corrupt rows record a retryable
 // refusal (claim-first) instead of spinning pre-claim. Pins below
 // cover prep pins 1-5 plus loop-safety P-L1..P-L6
 // (caduceus-515-loop-safety.md).

@@ -427,7 +427,7 @@ fn config_missing_section_display_keeps_prefix_and_wording() {
         path: "/home/test/.config/caduceus/config.yaml".to_string(),
     };
     // Byte-identical to the pre-typed `Config` rendering,
-    // `caduceus configuration error: ` prefix included (CAD-57 S3).
+    // `caduceus configuration error: ` prefix included.
     assert_eq!(
         err.to_string(),
         "caduceus configuration error: config at \

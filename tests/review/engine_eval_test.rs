@@ -1,7 +1,7 @@
-//! Eval matcher + rescore pins (Phase 1 P2/P5, test-target
+//! Eval matcher + rescore pins (test-target
 //! only — no `src/` harness). This is the normative reference
-//! implementation of the recon §5 matcher and §6 rescore
-//! contract that the Phase 2.4 harness must reproduce:
+//! implementation of the matcher and rescore
+//! contract that the eval harness must reproduce:
 //! same category+path, location = symbol-equal OR |Δline|≤5
 //! OR same 10-line bucket (`line/10`); path-only when the
 //! expected case asserts `line: null, symbol: null`; greedy
@@ -14,7 +14,7 @@
 //! provenance `source_kind` agreement enforced in
 //! `score_checked`).
 //!
-//! Slice A C12 (D7-21 named deltas M1–M5): `score` gains the
+//! Named deltas M1–M5: `score` gains the
 //! persist filter, the excluded-match pass (uncertain /
 //! weak-github / disputed-pending never FP), FN-by-expected-
 //! category, lane recall by the landed category partition,
@@ -209,12 +209,12 @@ struct Score {
     strata: BTreeMap<(String, String), (usize, usize, usize)>,
     legacy_excluded: usize,
     appendix_uncertain: usize,
-    /// D7-21 M2: unmatched headline counts by expected category.
+    /// M2: unmatched headline counts by expected category.
     fn_by_category: BTreeMap<String, usize>,
     /// (owning lane, category) -> (tp, headline total); the
     /// owning lane is the landed category partition.
     lane_recall: BTreeMap<(String, String), (usize, usize)>,
-    /// D7-21 M1/M3: persist matches against excluded sources.
+    /// M1/M3: persist matches against excluded sources.
     excluded_match: BTreeMap<&'static str, usize>,
     pending_count: usize,
     tp_blocking: usize,
@@ -275,7 +275,7 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
                 && c.source_kind != "synthetic-seeded"
         })
         .collect();
-    // Persist filter (D7-21 M4): dropped rows are invisible.
+    // Persist filter (M4): dropped rows are invisible.
     let live: Vec<usize> = preds
         .iter()
         .enumerate()
@@ -331,7 +331,7 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
                 .0 += 1;
         }
     }
-    // Excluded-match pass (D7-21 M1/M3): same greedy order;
+    // Excluded-match pass (M1/M3): same greedy order;
     // a match buckets by source and consumes the prediction.
     let mut epairs: Vec<(usize, usize)> = Vec::new(); // (pred idx, excluded idx)
     for &pi in &live {
@@ -414,13 +414,13 @@ fn score(cases: &[Expected], preds: &[Predicted]) -> Score {
     out
 }
 
-/// Stamp-pooling refusal boundary (D7-21/sweep W11 twin):
+/// Stamp-pooling refusal boundary (sweep W11 twin):
 /// validates sources, severities, duplicate ids, and stamp
 /// uniformity/binding before delegating to `score`; never
 /// emits a partial score. An empty prediction set carries
 /// no stamps to contradict the binding.
 ///
-/// Procedural corpus barrier (#571 item 2): scoring entry
+/// Procedural corpus barrier: scoring entry
 /// points take raw rows, not the validated corpus type
 /// (`OpenedCorpus` lives in the eval-harness binary; this
 /// matcher binary cannot consume it). Corpus-level refusal
@@ -1000,7 +1000,7 @@ fn matcher_score_checked_refusals() {
 
 #[test]
 fn matcher_score_checked_empty_predictions_semantics_are_intended() {
-    // #571 item 2 (procedural branch): empty-prediction
+    // Procedural branch: empty-prediction
     // semantics pinned as intended behaviour, not an accident
     // of the loop shape. The binding check is vacuous with no
     // predictions; expected-side validation is not.
@@ -1075,7 +1075,7 @@ fn matcher_mixed_real_and_synthetic_headline_denominator() {
 
 #[test]
 fn matcher_verdict_row_synthetic_origin_never_expected_fail() {
-    // Gen-1 warning on #647: verdict_row's origin exclusion must
+    // Verdict_row's origin exclusion must
     // be pinned directly — removing `e.origin == "real"` from its
     // predicate must turn this red.
     let mut synth = expected("security", "src/a.rs", 10); // blocking

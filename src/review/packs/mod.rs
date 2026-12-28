@@ -1,14 +1,12 @@
 //! Prompt packs: trusted-zone instruction assets for the
-//! in-process engine. The registry ships the core pack only;
-//! further packs are evidence-driven.
+//! in-process engine. A single core pack ships; further packs
+//! are evidence-driven.
 //!
 //! Rendering contract (enforced by engine prompt assembly,
 //! documented here so pack content is written against it):
 //! - Packs render in the TRUSTED zone (daemon-authored, like the
 //!   operator instruction), never in the untrusted diff/discussion zone.
 //! - The output-schema section always renders AFTER the packs.
-//! - Pack selection is a pure daemon-side function of frozen facts
-//!   (target/config), never an LLM choice and never PR-head content.
 //!
 //! Packs are compile-time embedded markdown (`include_str!`) under
 //! `src/review/packs/` — no new top-level directory (AGENTS.md).

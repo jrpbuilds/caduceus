@@ -4,7 +4,7 @@
 //! The gate must SKIP — not fail — when `caduceus doctor` cannot run
 //! green because the host is not configured for caduceus (a
 //! well-formed UNAVAILABLE `--json` report), while still failing
-//! on a malformed or contract-breaking report. P6-1/L10: keyed to
+//! on a malformed or contract-breaking report. Keyed to
 //! the Rust `doctor --json` report, not legacy verbose text.
 //!
 //! The pure classifier in `fixtures::doctor_report` carries its own
@@ -36,7 +36,7 @@ fn write_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-/// `caduceus doctor --json` reports (P6-1/L10 re-key). Single-line
+/// `caduceus doctor --json` reports. Single-line
 /// JSON with no single quotes, so the fake-binary printf below
 /// stays safe.
 const REPORT_UNAVAILABLE_JSON: &str = r#"{"schema_version":"1.0.0","verdict":"UNAVAILABLE","checks":[{"id":"platform","status":"pass","detail":"ok","remediation":null},{"id":"image","status":"fail","detail":"no engine","remediation":"install podman"}]}"#;
@@ -118,7 +118,7 @@ fn fake_caduceus_doctor_unknown_check_id_fails() {
 
 #[test]
 fn fake_caduceus_doctor_exit_two_fails_safe() {
-    // Plain doctor is exit 0/1 only (P6-1/L10); exit 2 belongs to
+    // Plain doctor is exit 0/1 only; exit 2 belongs to
     // the --llm-probe matrix the canary never invokes.
     let dir = tempfile::tempdir().expect("tempdir");
     let binary = fake_caduceus(dir.path(), REPORT_UNAVAILABLE_JSON, 2);

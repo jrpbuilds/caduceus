@@ -1,4 +1,4 @@
-//! Adversarial credential-leak tests for the OCI executor (spec R6).
+//! Adversarial credential-leak tests for the OCI executor.
 //!
 //! These tests verify that secret credentials and resolved
 //! `pass_env` values never leak through argv, log output, `Debug`

@@ -29,6 +29,7 @@ impl SandboxEngine {
     }
 
     /// Determine the engine from the binary name.
+    #[doc(hidden)]
     pub fn from_binary_name(name: &str) -> Self {
         let file_name = Path::new(name)
             .file_name()
@@ -217,7 +218,7 @@ pub struct FixedSecurityPolicy;
 /// `Debug` is a manual impl (not derived): `environment` is rendered
 /// as the sorted KEY list only — never the values — so a spec dumped
 /// through `Debug` (logs, panic messages, test failures) cannot leak
-/// resolved `pass_env` values or canonical content (spec R6).
+/// resolved `pass_env` values or canonical content.
 #[derive(Clone)]
 pub struct SandboxSpec {
     pub(super) name: String,
@@ -238,7 +239,7 @@ pub struct SandboxSpec {
 impl std::fmt::Debug for SandboxSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // `environment` renders as the sorted key list only; resolved
-        // values never reach `Debug` output (spec R6).
+        // values never reach `Debug` output.
         let env_keys: Vec<&str> = self
             .environment
             .iter()

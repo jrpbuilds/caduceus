@@ -1,10 +1,9 @@
-//! 2.3 synthesis remainder tests (slices 3–5, ticket #562):
-//! synth acceptance hygiene (F1–F9), daemon footer + stamp,
-//! per-stage launch checks L3/L4/L5 (J1(b)). Capture-field
-//! halves (synth_outcome/synth_attempts/ceiling_pre_gate
-//! serialization) are deferred to the slice-6 schema bump
-//! owned after #541 + order 6 — producers exist here, the
-//! bump does not land in this PR (recorded in its body).
+//! Synthesis remainder tests: synth acceptance hygiene (F1–F9),
+//! daemon footer + stamp, per-stage launch checks L3/L4/L5
+//! (J1(b)). Capture-field halves (synth_outcome/synth_attempts/
+//! ceiling_pre_gate serialization) are deferred to the later
+//! schema bump — producers exist here, the bump does not land
+//! with them.
 
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
@@ -485,7 +484,7 @@ async fn synth_refusal_error_outcome_is_fallback_refused() {
     assert!(result.accepted_text.is_none(), "nothing publishes");
 }
 
-/// Deadline race pin (#835): a synth send slower than the
+/// Deadline race pin: a synth send slower than the
 /// wall-clock deadline aborts at the deadline instead of
 /// running to the stub delay — the raced abort degrades to
 /// the F1 template with the one launched attempt counted,
@@ -522,7 +521,7 @@ async fn synth_send_races_wall_clock_deadline() {
     assert!(result.usage.is_none(), "no completed response to count");
 }
 
-/// Deadline race pin (#835, resend arm): the first send fails
+/// Deadline race pin (resend arm): the first send fails
 /// transiently at once, but the resend is slower than the
 /// wall-clock deadline — the resend aborts at the deadline
 /// and degrades to F1 with both launched sends counted.
@@ -941,7 +940,7 @@ async fn synth_accepted_footer_counts_are_daemon_owned() {
 
 #[tokio::test]
 async fn synth_accepted_forged_provenance_ships_verbatim_above_daemon_footer() {
-    // CAD-58 G-B (Option 1, semantics confirmed in
+    // Option 1, semantics confirmed in
     // `build_accepted_summary`): model text ships verbatim
     // first — a forged provenance block at its tail rides
     // along untouched — and the daemon footer still ships
@@ -1014,7 +1013,7 @@ async fn synth_zero_gated_f5_never_launches() {
 
 #[tokio::test]
 async fn synth_model_none_when_response_omits_model() {
-    // WA-5: a completed call whose response carries no model
+    // A completed call whose response carries no model
     // stamps None — never the configured name.
     let root = tempdir("synth-omit-model");
     let (result, _client) = run_case(
@@ -1199,7 +1198,7 @@ async fn synth_cancelled_propagates_and_publishes_nothing() {
 
 #[tokio::test]
 async fn synth_midcall_deadline_overrun_aborts_to_fallback() {
-    // #835 supersedes the S8 complete-and-accept disposition:
+    // Deadline racing supersedes the S8 complete-and-accept disposition:
     // synth sends race the wall-clock deadline like finder
     // sends, so a call launched in-budget that overruns the
     // deadline mid-call aborts at the deadline and degrades
@@ -1241,7 +1240,7 @@ async fn synth_midcall_deadline_overrun_aborts_to_fallback() {
 async fn synth_usage_joins_all_stages_totals() {
     // T12 wire half: synth response counts in `all_stages`
     // totals (meta.usage / calls_total); the finder-only
-    // stratum is capture-side and deferred to slice 6.
+    // stratum is capture-side and deferred.
     let root = tempdir("synth-usage");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -1291,7 +1290,7 @@ async fn synth_usage_joins_all_stages_totals() {
 
 #[tokio::test]
 async fn l3_finder_spend_at_cap_keeps_gate_off_and_skips_synth() {
-    // T9/J1(b) L3, pooled caps (#636): finder-only pooled
+    // T9/J1(b) L3, pooled caps: finder-only pooled
     // spend at the pooled pre-gate cap (wall × lanes = 3000;
     // here 4000 from one scripted lane) keeps the verifier
     // stage from launching (zero verifier calls, GateOff
@@ -1434,7 +1433,7 @@ async fn l4_verifier_accumulation_stops_later_clusters() {
 
 #[tokio::test]
 async fn deadline_gate_off_labels_single_shot_lane_failures() {
-    // B1 other arm, as superseded by #835: single-shot finder
+    // B1 other arm, as superseded by deadline racing: single-shot finder
     // sends race the short run deadline and abort in flight,
     // surfacing as lane failures (the lanes never complete
     // past it), so the gate never enters and the persisted
@@ -1689,8 +1688,8 @@ async fn l3_sums_finder_spend_across_lanes() {
     // compared against the POOLED cap wall × lanes (3000;
     // 1400 each = 4200 crosses it, and the same sum crosses
     // the pre-synth pooled cap wall × (lanes+1) = 4000).
-    // Per-lane spends below the wall no longer gate off
-    // (#636): the pool, not one lane's wall, is the quantity.
+    // Per-lane spends below the wall no longer gate: the pool,
+    // not one lane's wall, is the quantity.
     let root = tempdir("synth-l3-lanes");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
@@ -1989,7 +1988,7 @@ async fn review_token_ceiling_binds_verifier_at_zero_tier_wall() {
 
 #[tokio::test]
 async fn pooled_finder_spend_past_single_lane_wall_still_enters_gate() {
-    // #636 regression: B0 lane wall 1.3M; pooled finder spend
+    // Regression: B0 lane wall 1.3M; pooled finder spend
     // 1,421,805 (three lanes converged clean on a 3-file PR)
     // exceeds ONE lane's wall but is far below the pooled
     // pre-gate cap min(6M − 100k, 1.3M × 3) = 3.9M. The
@@ -2033,10 +2032,10 @@ async fn pooled_finder_spend_past_single_lane_wall_still_enters_gate() {
     );
 }
 
-// CAD-94 coverage provenance pins: the posting must state examined /
+// Coverage provenance pins: the posting must state examined /
 // not-examined over the reviewable set from the tap-maintained
 // read paths, per-lane stop reasons, and a clean-vs-partial scope
-// verdict — with the token-ceiling cause (#619) named as the
+// verdict — with the token-ceiling cause named as the
 // partial reason when the ceiling binds, never a generic one.
 
 #[tokio::test]
@@ -2128,7 +2127,7 @@ async fn coverage_partial_when_lane_stops_on_rounds_with_forced_final() {
 
 #[tokio::test]
 async fn coverage_partial_names_token_ceiling_alongside_ceiling_line() {
-    // L3 shape (#619): finder spend reaches the cap pre-gate. The
+    // L3 shape: finder spend reaches the cap pre-gate. The
     // coverage scope verdict must attribute partiality to the
     // token ceiling — the same cause the ceiling line and the
     // token_ceiling_pre_gate degraded note name — and the
@@ -2243,7 +2242,7 @@ fn coverage_report_groups_prep_skips_by_reason_exactly() {
 
 #[test]
 fn coverage_report_partial_precedence() {
-    // Ceiling dominates (agrees with #619 labelling), then
+    // Ceiling dominates (agrees with L3 labelling), then
     // no-lane, then non-clean lane stop, then lost lane; clean
     // scope only when every reviewable file was examined and
     // every lane converged clean.
@@ -2288,7 +2287,7 @@ fn coverage_report_partial_precedence() {
     );
     assert_eq!(stopped.partial_reason, Some("lane budget stop"));
 
-    // L4 S3 (gen-2, PR #680): a pool drain-stop is a budget
+    // L4 S3: a pool drain-stop is a budget
     // stop (shared-pool exhaustion), never a convergence
     // failure.
     let pool_stops = vec![("core/correctness".to_string(), "pool")];
@@ -2477,11 +2476,11 @@ async fn bucket_token_wall_keeps_gate_reachable_above_old_small_cap() {
 
 #[tokio::test]
 async fn frugal_bucket_wall_scales_gate_threshold() {
-    // The pooled gate threshold scales with the frugal wall
-    // (design §6.4): frugal B0 wall = 1.65M, pooled cap =
+    // The pooled gate threshold scales with the frugal wall:
+    // frugal B0 wall = 1.65M, pooled cap =
     // min(ceiling − V, 1.65M × 3) = 4.95M. Finder spend 900k
     // enters the gate; 5M (past the pooled frugal cap) does
-    // not — a single lane's wall never gates the pool (#636).
+    // not — a single lane's wall never gates the pool.
     let root = tempdir("synth-frugal-gate-threshold");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;

@@ -873,7 +873,7 @@ pub fn build_messages(
         {
             trim_exhausted = true;
             let stub_body = format!(
-                "[prime trimmed (#747 candidate): {} added line(s), {} diff bytes; \
+                "[prime trimmed (large-diff candidate): {} added line(s), {} diff bytes; \
                  use read_file/file_diff tools for the full diff]",
                 file.added_lines.len(),
                 file.diff.len()
@@ -901,7 +901,7 @@ pub fn build_messages(
     if stubbed > 0 {
         user.push_str(&format!(
             "\n\n[{stubbed} file section(s) trimmed in prime under the large-diff \
-             candidate (#747); full diffs remain available via read tools.]"
+             candidate; full diffs remain available via read tools.]"
         ));
     }
     // Enforce the total ceiling regardless of section shape; cut at a

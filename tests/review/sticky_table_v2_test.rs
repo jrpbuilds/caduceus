@@ -1,4 +1,4 @@
-//! Canonical sticky renderer tests (Phase 1 §1.7 shape, v3
+//! Canonical sticky renderer tests (v3
 //! canonical since the schema v3 bump): header invariants
 //! shared with v1, table + details shape, byte budget with
 //! whole-unit tail-drop, marker/details neutralisation, footer
@@ -429,7 +429,7 @@ fn multibyte_lowercase_shift_neutralises_without_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2 canonical-renderer pins: provisional matrix (T14/T22),
+// Canonical-renderer pins: provisional matrix (T14/T22),
 // token footer forms (T15)
 // ---------------------------------------------------------------------------
 
@@ -582,7 +582,7 @@ fn t16_footer_usd_column_follows_ceiling_and_spend() {
 
     // No ceiling but judged spend persisted → the Cost USD
     // column shows the pooled figure; the compact judged
-    // line (#811) renders pooled spend at cents level with
+    // line renders pooled spend at cents level with
     // no ceiling clause (rung split stays in capture).
     let mut m = meta();
     m.usd_pooled_micro = 1_500_000;
@@ -710,7 +710,7 @@ fn token_and_pem_content_renders_deidentified() {
 
 #[test]
 fn t15_migrated_counts_zero_footer_is_bare_not_partial() {
-    // Discriminating migrated-row pin (A3 M2): usage present with
+    // Discriminating migrated-row pin: usage present with
     // all counts zero (the migration shape) renders the bare
     // legacy figure — never a partial caption.
     let rev = review(vec![finding("x", Severity::Warning)]);
@@ -1100,7 +1100,7 @@ fn overflow_with_links_stays_under_cap() {
 
 #[test]
 fn spend_footer_omits_billed_equivalent_line() {
-    // #811: the billed-equivalent essay line is removed from
+    // The billed-equivalent essay line is removed from
     // the footer in every shape (figure stamped, unavailable
     // with incomplete count, migrated/plain rows). The
     // figure itself stays in capture/logs — accounting and
@@ -1139,7 +1139,7 @@ fn finding_at(title: &str, severity: Severity, confidence: u8) -> Finding {
 
 #[test]
 fn below_threshold_findings_collapse_into_one_end_section() {
-    // Boundaries 39/40 and 69/70 (#829): at threshold 40 the
+    // Boundaries 39/40 and 69/70: at threshold 40 the
     // 39 lands in the collapsed section and 40 stays above;
     // at 70 the 69 collapses and 70 stays above. Above-
     // threshold rendering (table + details) is unchanged, and
@@ -1237,7 +1237,7 @@ fn all_below_threshold_keeps_collapsed_heading_visible() {
 
 #[test]
 fn huge_below_threshold_set_stays_within_sticky_cap() {
-    // F1 (#829): near the merge cap of verbose below-threshold
+    // F1: near the merge cap of verbose below-threshold
     // findings, details admit against the remaining budget
     // inside the collapsed block — the whole render stays
     // within STICKY_COMMENT_MAX_BYTES with heading+count
@@ -1281,7 +1281,7 @@ fn huge_below_threshold_set_stays_within_sticky_cap() {
 
 #[test]
 fn above_heavy_render_stays_within_sticky_cap() {
-    // F1 residual (#829): above-threshold units sized to fill
+    // F1 residual: above-threshold units sized to fill
     // a good part of the budget plus a huge verbose below set.
     // The below loop must charge the emitted units against
     // its budget — admitting against uncharged remaining
@@ -1375,9 +1375,8 @@ fn below_threshold_details_admit_to_true_budget_boundary() {
 }
 
 // ---------------------------------------------------------------------------
-// W-F-A golden fixtures (PR-A2). Goldens captured from the base
-// (pre-extraction) renderer; see `a2_capture_goldens` history in
-// the A2 build report. Full-meta fixture exercises every spend
+// Golden fixtures. Goldens captured from the base
+// (pre-extraction) renderer. Full-meta fixture exercises every spend
 // leg: stage models/usages/USD, pooled USD split, ceiling,
 // cached stamp, duration provenance.
 // ---------------------------------------------------------------------------

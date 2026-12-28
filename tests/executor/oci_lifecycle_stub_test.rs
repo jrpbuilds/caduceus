@@ -40,8 +40,7 @@ use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 mod fixtures;
 use fixtures::{tempdir, write_executable_script};
 
-// Per #623 item-3 decision (2026-12-18): shared support
-// module; items unused in this binary are normal.
+// Shared support module; items unused in this binary are normal.
 #[allow(dead_code)]
 mod support;
 
@@ -393,8 +392,8 @@ async fn wait_for_marker(
 /// stub's started marker fires inside the engine `start`
 /// command, but the lifecycle writes the initial heartbeat
 /// only after `start` returns (state update + dirs +
-/// atomic rename), so marker-then-read races under load
-/// (#586). When `previous` is set, additionally wait until
+/// atomic rename), so marker-then-read races under load.
+/// When `previous` is set, additionally wait until
 /// the content changes (the refresh-cadence write). If the
 /// lifecycle finishes first, panic with its result — a real
 /// failure, not a timing miss.
@@ -938,7 +937,7 @@ async fn diagnostic_capture_is_bounded_with_truncation_marker() {
     );
 }
 
-/// #587 · A hung engine `logs` subprocess must not hang the
+/// A hung engine `logs` subprocess must not hang the
 /// lifecycle: diagnostics capture is bounded by
 /// `kill_timeout`, so the post-timeout path still completes
 /// (timed-out outcome, partial diagnostic log kept) instead
@@ -1003,7 +1002,7 @@ async fn reconcile_without_sandbox_section_skips_instead_of_panicking() {
 }
 
 // ---------------------------------------------------------------------------
-// Abnormal-exit cause capture (CAD-161 / #704)
+// Abnormal-exit cause capture
 // ---------------------------------------------------------------------------
 
 /// A container that exits non-zero (the silent LLM-stage failure

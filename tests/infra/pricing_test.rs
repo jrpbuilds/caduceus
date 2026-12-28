@@ -185,7 +185,7 @@ async fn fetch_errors_on_5xx_and_timeout() {
 
 #[tokio::test]
 async fn fetch_retries_transient_5xx_then_succeeds() {
-    // #831 bounded retry: two transient 503s, then success —
+    // Bounded retry: two transient 503s, then success —
     // exactly three requests reach the gateway.
     let server = MockServer::start().await;
     // WireMock matches the earliest-mounted matching mock first, so
@@ -216,7 +216,7 @@ async fn fetch_retries_transient_5xx_then_succeeds() {
 
 #[tokio::test]
 async fn fetch_does_not_retry_permanent_4xx() {
-    // #831: a permanent 4xx fails on the first attempt — the
+    // A permanent 4xx fails on the first attempt — the
     // bounded retry never multiplies a refusal-class error.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -237,7 +237,7 @@ async fn fetch_does_not_retry_permanent_4xx() {
 
 #[tokio::test]
 async fn fetch_retries_429_then_succeeds() {
-    // #831: 429 is Retryable like 5xx — same bounded retry.
+    // 429 is Retryable like 5xx — same bounded retry.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
@@ -265,7 +265,7 @@ async fn fetch_retries_429_then_succeeds() {
 
 #[tokio::test]
 async fn fetch_does_not_retry_malformed_success_body() {
-    // #831: a 200 whose body fails to parse is Fatal — retrying
+    // A 200 whose body fails to parse is Fatal — retrying
     // the identical request cannot fix the payload.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -286,7 +286,7 @@ async fn fetch_does_not_retry_malformed_success_body() {
 
 #[tokio::test]
 async fn fetch_retries_request_timeout() {
-    // #831: a per-attempt timeout is a transport (Retryable)
+    // A per-attempt timeout is a transport (Retryable)
     // failure, so the bounded retry fires. The total-budget
     // deadline may legitimately cut the final attempt under
     // load, so the pin is "retried at least once", not an exact
@@ -359,7 +359,7 @@ fn corrupt_cache_reads_as_absent() {
 #[test]
 #[serial_test::serial]
 fn unreadable_cache_warns_and_reads_as_absent() {
-    // #832 AC3: a cache that exists but cannot be read (IO
+    // A cache that exists but cannot be read (IO
     // error other than NotFound — e.g. an operator permission
     // fault) warns naming the file instead of being silently
     // conflated with a missing cache; it still reads as
@@ -436,7 +436,7 @@ fn unreadable_cache_warns_and_reads_as_absent() {
 
 #[test]
 fn pre_versioning_cache_loads_with_version_zero() {
-    // Files written before #832 carry no schema_version: they
+    // Files written before schema_version was added carry no schema_version: they
     // decode as version 0 with every entry salvaged.
     let dir = tempfile::tempdir().expect("tempdir");
     let body = serde_json::json!({
@@ -455,7 +455,7 @@ fn pre_versioning_cache_loads_with_version_zero() {
 
 #[test]
 fn cache_decode_salvages_good_entries_past_bad_ones() {
-    // #832: unknown card fields are tolerated on the cache
+    // Unknown card fields are tolerated on the cache
     // path, and one malformed entry never discards the rest.
     let dir = tempfile::tempdir().expect("tempdir");
     let body = serde_json::json!({
@@ -694,7 +694,7 @@ fn ceiling_unresolvable_refuses_naming_the_model() {
         msg.contains("gateway pricing cache"),
         "names the sources, got: {msg}"
     );
-    // #831: both stage labels named, with explicit remedies.
+    // Both stage labels named, with explicit remedies.
     assert!(
         msg.contains("no entry for llm.verifier_model (verifier, resolved) 'unpriced-verifier'"),
         "verifier refusal also named, got: {msg}"
@@ -771,7 +771,7 @@ fn doctor_pricing_rows_render_sources() {
     assert!(caduceus::readiness::usd_pricing_report(&bare).is_none());
 }
 
-// ---------- doctor rows: stale / unresolved / rendered (#824 AC3) ----------
+// ---------- doctor rows: stale / unresolved / rendered ----------
 
 fn load_doctor824_cfg(
     review_yaml: &str,
@@ -1345,7 +1345,7 @@ async fn tick_refresh_without_ceiling_never_fetches() {
     );
 }
 
-// ---------- OpenRouter-shaped entries + override tiers (#822) ----------
+// ---------- OpenRouter-shaped entries + override tiers ----------
 //
 // Publisher contract (docs/guides/overview/models): pricing
 // values are USD-per-token decimal strings; `"0"` is free,

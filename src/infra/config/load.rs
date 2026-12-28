@@ -94,6 +94,7 @@ pub fn load_raw_from(path: &Path) -> CaduceusResult<RawConfig> {
 }
 
 /// Read one flat config file and return its root YAML mapping.
+#[doc(hidden)]
 pub fn read_config_section(path: &Path) -> CaduceusResult<serde_yaml::Value> {
     let text = std::fs::read_to_string(path).map_err(|err| {
         CaduceusError::Config(format!("failed to read {}: {err}", path.display()))
@@ -119,15 +120,6 @@ pub(crate) fn sources_from_env(env: &RawEnv) -> CaduceusResult<Vec<(ResolvedSour
         Some(PathBuf::from(expanded.as_ref()))
     };
     resolve_sources(env_path.as_deref(), standalone_path.as_deref())
-}
-
-/// Read the flat config mapping from the first active candidate in the
-/// env resolution chain.
-pub fn load_config_section_from_env(env: &RawEnv) -> CaduceusResult<(PathBuf, serde_yaml::Value)> {
-    let sources = sources_from_env(env)?;
-    let (_, path) = select_source(&sources)?;
-    let section = read_config_section(&path)?;
-    Ok((path, section))
 }
 
 /// Resolve the active config path from the env chain and parse its flat

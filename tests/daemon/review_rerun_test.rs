@@ -18,7 +18,7 @@ fn test_pem() -> String {
 
 #[tokio::test]
 async fn list_pr_comments_page2_numeric_link_carries() {
-    // CAD-152: the rerun comment scan paginates via numeric
+    // The rerun comment scan paginates via numeric
     // `/repositories/{id}/…` Link URLs; page 2 must carry the
     // installation credential via the threaded hint.
     let server = MockServer::start().await;

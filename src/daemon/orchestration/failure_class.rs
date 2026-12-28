@@ -178,7 +178,7 @@ pub fn classify_error(err: &CaduceusError) -> FailureClass {
         // construction: deterministic for a (base, head) pair —
         // retry re-runs prep and fails identically, burning the
         // infra retry loop. The deny-set stays fail-closed; only
-        // the routing changes (barkley review residual).
+        // the routing changes.
         CaduceusError::Git { operation, .. } if *operation == "mirror-diff-names-truncated" => {
             FailureClass::Terminal
         }

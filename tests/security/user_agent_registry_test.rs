@@ -1,6 +1,6 @@
-//! H5b User-Agent construction-site registry pin (#930, #860
-//! remainder): every `reqwest::Client::builder()` site in `src/`
-//! must be registered here with its user_agent disposition. A new
+//! H5b User-Agent construction-site registry pin: every
+//! `reqwest::Client::builder()` site in `src/` must be registered
+//! here with its user_agent disposition. A new
 //! unregistered construction site fails this test. The checks
 //! client path rides the github `with_config`/`with_cache` sites
 //! and the app-provider token client; those entries enumerate it

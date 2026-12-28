@@ -334,13 +334,13 @@ fn concurrent_observer_updates_do_not_lose_fields() {
     );
     // Concurrent updates to *different* fields must not lose them.
     store
-        .update(|meta| meta.last_outcome = Some(TickOutcome::Idle304))
+        .update(|meta| meta.last_outcome = Some(TickOutcome::IdleEmpty))
         .expect("update outcome");
     store
         .update(|meta| meta.last_reaped_count = 17)
         .expect("update reap");
     let snap = store.snapshot();
-    assert_eq!(snap.last_outcome, Some(TickOutcome::Idle304));
+    assert_eq!(snap.last_outcome, Some(TickOutcome::IdleEmpty));
     assert_eq!(snap.last_reaped_count, 17);
     assert!(snap.rate_limit.is_some(), "rate limit preserved");
 }
@@ -492,6 +492,20 @@ fn rate_limit_observation_is_newer_than_helper() {
 fn tick_outcome_serializes_as_snake_case() {
     let json = serde_json::to_string(&TickOutcome::SkippedConcurrent).unwrap();
     assert_eq!(json, "\"skipped_concurrent\"");
+}
+
+#[test]
+fn tick_outcome_idle304_deserializes_as_idle_empty() {
+    // `Idle304` under `rename_all = "snake_case"` persisted as `idle304`.
+    let got: TickOutcome = serde_json::from_str("\"idle304\"").unwrap();
+    assert_eq!(got, TickOutcome::IdleEmpty);
+}
+
+#[test]
+fn tick_outcome_idle_304_deserializes_as_idle_empty() {
+    // Defensive: accept the underscored spelling too.
+    let got: TickOutcome = serde_json::from_str("\"idle_304\"").unwrap();
+    assert_eq!(got, TickOutcome::IdleEmpty);
 }
 
 // Timestamp serialization

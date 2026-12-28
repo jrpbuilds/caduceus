@@ -1,7 +1,7 @@
 //! Full production tick-sequence auth pins under `github_app`
 //! (fake transport — no live App calls).
 //!
-//! Round-1 fix (#684) covered repo *discovery* under App auth and
+//! An earlier fix covered repo *discovery* under App auth and
 //! pinned `list_pull_requests` in isolation with a hand-built
 //! client whose construction always saw the PEM env var. Live
 //! activation still failed: the per-repo PR list went out

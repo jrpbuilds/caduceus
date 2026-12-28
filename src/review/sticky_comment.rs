@@ -1,5 +1,5 @@
-//! Sticky PR comment publication for Auto Review (
-//! — `docs/architecture/auto-review.md`;).
+//! Sticky PR comment publication for Auto Review.
+//! See `docs/architecture/auto-review.md`.
 //!
 //! One comment per PR carries the current review verdict. Ownership:
 //! `ReviewState.sticky_comment_id` is authoritative; a marker search

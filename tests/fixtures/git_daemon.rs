@@ -14,7 +14,7 @@
 //! methods only one consumer binary exercises — same rationale as
 //! `github.rs` and `git_origin.rs`.
 //!
-//! Ownership protocol (issue #383): a hard parent death — SIGKILL,
+//! Ownership protocol: a hard parent death — SIGKILL,
 //! `panic=abort`, or a crash — skips every destructor, so the daemon
 //! would be reparented and keep listening forever and the fixture
 //! root would persist. `start()` therefore (1) first reaps leftovers

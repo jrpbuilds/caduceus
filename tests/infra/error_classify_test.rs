@@ -163,7 +163,7 @@ fn llm_api_status_classification_table() {
 
 #[test]
 fn terminal_for_truncated_diff_listing() {
-    // Barkley residual: a truncated changed-file listing is
+    // A truncated changed-file listing is
     // deterministic for a (base, head) pair — retrying re-runs
     // prep and fails identically. Terminal, unlike ordinary
     // git faults on the same endpoint.

@@ -1,24 +1,19 @@
-//! S3.4a transport-level pins: author-filtered sticky adoption
-//! under App identity + create-new supersession (uncompiled
-//! draft; compiles in Felix's serialized slot after the §2.5
-//! flip — see the flip gate note below).
+//! Transport-level pins: author-filtered sticky adoption
+//! under App identity + create-new supersession.
 //!
-//! Acceptance (caduceus-3.md Phase 3, S3.4a row):
+//! Acceptance:
 //! - PAT-authored marker never PATCHed under App identity;
-//! - first bot sticky is a new comment (create-new fallback in
-//!   the same slice — filter and fallback land together);
+//! - first bot sticky is a new comment (create-new fallback
+//!   lands with the filter);
 //! - exactly one adoptable bot sticky per PR;
 //! - cold-cache run + per-identity cache discriminant clean
 //!   (no 304-masked auth breakage: production-shaped
 //!   construction, every recorded request authenticated).
 //!
-//! Flip gate: this slice is POST-FLIP. The filter derivation is
-//! correct only when the publisher is the App bot, which the
-//! §2.5 engine flip establishes; landing pre-flip would orphan
-//! every sticky (App-derived identity vs PAT publisher). The
-//! Phase 3 freeze rule also bars publish-path touches during
-//! the cutover window without a coordinator ruling. Do not land
-//! before the flip records supersession.
+//! The filter derivation is correct only when the publisher
+//! is the App bot. Landing while the publisher is still the
+//! PAT would orphan every sticky (App-derived identity vs
+//! PAT publisher).
 //!
 //! The cold-cache run pins both legs: the per-identity
 //! discriminant (PAT-era cache cannot mask App adoption) and

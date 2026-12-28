@@ -1,4 +1,4 @@
-//! Prep-bundle tests (Phase 1 §1.1): classification, skip
+//! Prep-bundle tests: classification, skip
 //! manifest, and added-line parsing.
 
 use caduceus::review::engine::prep::{
@@ -114,7 +114,7 @@ fn path_classification_covers_lockfile_vendor_generated() {
 
 #[test]
 fn seed_corpus_payloads_classify_generated_boundary_exact() {
-    // #754: byte-pinned generator output under the seed-corpus
+    // Byte-pinned generator output under the seed-corpus
     // fixture tree is prep-skipped as Generated so lane budget
     // lands on the generator + pins, not payload bytes. The
     // prefix is a directory boundary: near-miss siblings and
@@ -583,7 +583,7 @@ async fn build_prep_skips_oversized_diff_and_completes() {
     );
 }
 
-/// #754 AC2: a fixture-heavy PR shape (generator source + pins
+/// A fixture-heavy PR shape (generator source + pins
 /// plus churn-heavy seed-corpus payloads) keeps the generator
 /// and pins examinable: payloads are prep-skipped as Generated
 /// and contribute no churn to the reviewable set, so bucket
@@ -932,8 +932,7 @@ async fn build_prep_rename_from_secret_and_reason_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate-hardening additions (tests track T-B3/P3a, security S-M3/S-m6,
-// spec M8/A15): serialized-bundle leakage scan, strict loader pin,
+// Gate-hardening additions: serialized-bundle leakage scan, strict loader pin,
 // placeholder survival, deleted/mode-only handling, manifest cap.
 // ---------------------------------------------------------------------------
 
@@ -1140,7 +1139,7 @@ async fn serialized_bundle_never_carries_secret_bytes_and_placeholder_survives()
         "smuggled key nested in skipped_files must be rejected"
     );
 
-    // A15: the placeholder survives prep verbatim (it is not a
+    // The placeholder survives prep verbatim (it is not a
     // credential) and no static finding quotes it.
     let example = bundle
         .changed_files
@@ -1391,7 +1390,7 @@ fn priority_order_hunk_first_churn_desc_prod_before_tests_deleted_last() {
     );
 }
 
-// ---- #505 prep/mirror residual e2e pins ----
+// ---- prep/mirror residual e2e pins ----
 
 fn init_work_repo(root: &std::path::Path) -> std::path::PathBuf {
     let work = root.join("work");
@@ -1854,7 +1853,7 @@ async fn unknown_status_listing_records_unknown_status_placeholder() {
     use caduceus::review::engine::prep::build_prep_with_diff_names;
     use caduceus::worktree::GitRunner;
 
-    // #829 gen-2: an unknown name-status letter degrades the
+    // An unknown name-status letter degrades the
     // listing as UnknownStatus (parser pin in mirror_test); prep
     // records its own placeholder/reason for that cause instead
     // of the byte-cap truncation one, and the parsed prefix file
@@ -2229,7 +2228,7 @@ async fn mode_only_entries_bounded_by_changed_file_total() {
     use caduceus::review::engine::prep::build_prep;
     use caduceus::worktree::GitRunner;
 
-    // #829 gen-1 (on #984): mode-only entries count toward the
+    // Mode-only entries count toward the
     // inclusion bound (deleted entries alone are slot-free) —
     // a chmod-only PR past MAX_CHANGED_FILES must report
     // the excess skipped instead of fetching a diff per file

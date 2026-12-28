@@ -1,6 +1,6 @@
 //! Reusable Wiremock-backed GitHub API fixture.
 //!
-//! This is the v1.0 Phase 1.2 helper. Each `MockGitHub` owns a
+//! Each `MockGitHub` owns a
 //! running `MockServer` and exposes the small surface most tests
 //! need without hand-rolling `Mock::given(...).respond_with(...)`
 //! boilerplate.

@@ -358,6 +358,7 @@ impl ReqwestChatClient {
         })
     }
 
+    #[doc(hidden)]
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries;
         self
@@ -368,11 +369,13 @@ impl ReqwestChatClient {
         self
     }
 
+    #[doc(hidden)]
     pub fn with_retry_sleep_budget(mut self, budget: Duration) -> Self {
         self.retry_sleep_budget = budget;
         self
     }
 
+    #[doc(hidden)]
     pub fn with_ladder_ttl(mut self, ttl: Duration) -> Self {
         self.ladder_ttl = ttl;
         self

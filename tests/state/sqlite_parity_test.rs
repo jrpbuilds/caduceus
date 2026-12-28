@@ -526,7 +526,7 @@ fn remigration_does_not_roll_back_live_sqlite_meta() {
         let store = MetaStore::open_sqlite(&dir).expect("open sqlite meta");
         store
             .update(|m| {
-                m.last_outcome = Some(TickOutcome::Idle304);
+                m.last_outcome = Some(TickOutcome::IdleEmpty);
                 m.last_error = Some("live".to_string());
             })
             .expect("store live meta");
@@ -536,7 +536,7 @@ fn remigration_does_not_roll_back_live_sqlite_meta() {
 
     let store = MetaStore::open_sqlite(&dir).expect("reopen sqlite meta");
     let snapshot = store.snapshot();
-    assert_eq!(snapshot.last_outcome, Some(TickOutcome::Idle304));
+    assert_eq!(snapshot.last_outcome, Some(TickOutcome::IdleEmpty));
     assert_eq!(snapshot.last_error.as_deref(), Some("live"));
 }
 

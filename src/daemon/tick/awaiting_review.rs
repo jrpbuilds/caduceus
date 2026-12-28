@@ -233,7 +233,7 @@ pub(crate) fn dummy_rate_limit_info(
 pub fn exit_code_for(outcome: &TickOutcome) -> u8 {
     match outcome {
         TickOutcome::Processed => 0,
-        TickOutcome::Idle304 | TickOutcome::IdleEmpty => 0,
+        TickOutcome::IdleEmpty => 0,
         TickOutcome::SkippedConcurrent => 0,
         TickOutcome::SkippedCadence => 0,
         TickOutcome::RateLimited => 0,

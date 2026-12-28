@@ -498,7 +498,7 @@ fn shared_tempdir_paths_are_distinct_under_parallel_same_label() {
 }
 
 // -----------------------------------------------------------------------
-// Tempdir cleanup (#752): registered dirs removed at exit; stale
+// Tempdir cleanup: registered dirs removed at exit; stale
 // dead-pid dirs swept so killed test processes leave no litter.
 // -----------------------------------------------------------------------
 
@@ -577,7 +577,7 @@ fn sweep_respects_fresh_stamp_then_sweeps_once_stamp_removed() {
 }
 
 // -----------------------------------------------------------------------
-// FakeClock fixture contract (moved from src/ in burn-down slice 2)
+// FakeClock fixture contract (moved from src/)
 // -----------------------------------------------------------------------
 
 #[test]

@@ -111,29 +111,24 @@ impl StateMeta {
 /// Outcome of the most recent tick.
 ///
 /// The variant set is the contractually-documented one.
-/// `Idle304` and `IdleEmpty` split the legacy `Idle` variant
-/// on whether every poll response reused the persistent HTTP
-/// cache. `SkippedConcurrent` and `SkippedCadence` replace
+/// `SkippedConcurrent` and `SkippedCadence` replace
 /// the older `Concurrent` and `Cadence` aliases so the
 /// orchestrator's perspective is always the actionable one.
 /// - The `SkippedCadence` outcome is what the daemon returns
 ///   when the configured `poll_interval_seconds` has not
 ///   elapsed since the last tick; the older `Cadence` variant
 ///   is retained as a low-level meta-layer alias.
-/// - The `Idle304` outcome is reserved for the "all polls
-///   reused the conditional GET cache" case. Otherwise, an
-///   idle poll finishes as `IdleEmpty`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TickOutcome {
     /// A worker run completed successfully (code ticket or dry-run
     /// preview).
     Processed,
-    /// Every poll response was a cached 304 — no eligible
-    /// entry exists.
-    Idle304,
-    /// At least one poll response was a fresh 200 with no
-    /// eligible entry.
+    /// The tick processed no work. Idle polls, including ticks
+    /// whose GitHub responses were all cached 304s, report this
+    /// outcome.
+    #[serde(alias = "idle304", alias = "idle_304")]
+    // v2 persisted cache-only polls as `idle304` (snake_case of Idle304)
     IdleEmpty,
     /// Another `caduceus` invocation holds the daemon.lock.
     SkippedConcurrent,
@@ -347,6 +342,7 @@ impl MetaStore {
 
     /// Clear the corrupt marker after a successful recovery. No-op
     /// for the SQLite backend.
+    #[doc(hidden)]
     pub fn clear_corrupt_marker(&self) -> CaduceusResult<()> {
         if let MetaStoreBackend::Json { corrupt_marker, .. } = &self.backend {
             if corrupt_marker.exists() {
@@ -358,6 +354,7 @@ impl MetaStore {
 
     /// Path to the corrupt marker (test seam). For SQLite, returns
     /// the state directory.
+    #[doc(hidden)]
     pub fn corrupt_marker_path(&self) -> &Path {
         match &self.backend {
             MetaStoreBackend::Json { corrupt_marker, .. } => corrupt_marker,
@@ -671,6 +668,7 @@ impl CadenceGate {
     /// `X-Poll-Interval` header on any response; the next
     /// precheck uses the longer of the configured and the
     /// server-suggested interval.
+    #[doc(hidden)]
     pub fn record_poll_interval(
         &self,
         now: DateTime<Utc>,
@@ -903,6 +901,8 @@ fn save_sqlite(conn: &Connection, state_dir: &Path, meta: &StateMeta) -> Caduceu
 }
 
 /// Append a diagnostic entry to *meta*, coalescing duplicates.
+/// Test-only: used by state tests to seed diagnostic entries.
+#[doc(hidden)]
 pub fn append_diagnostic(
     meta: &mut StateMeta,
     code: impl Into<String>,

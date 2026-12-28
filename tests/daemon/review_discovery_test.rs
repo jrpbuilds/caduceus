@@ -1598,7 +1598,7 @@ async fn request_paths(server: &MockServer) -> Vec<String> {
 
 #[tokio::test]
 async fn tick_polls_pulls_and_never_issues() {
-    // P6-2 (#956): the ticket-label issue poll is deleted, so a
+    // The ticket-label issue poll is deleted, so a
     // tick never requests /issues; review discovery still polls
     // /pulls.
     let base = tempdir("tick-order");
@@ -1810,7 +1810,7 @@ fn finish_tick_outcome_persists_success_path_remaining_zero_and_blocks_precheck(
 }
 
 // ---------------------------------------------------------------------------
-// #874 — CI-rejected heads route to gate recheck, not dedup
+// CI-rejected heads route to gate recheck, not dedup
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------

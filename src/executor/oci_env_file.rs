@@ -20,7 +20,7 @@
 //!   BEFORE any container exists. Canonical `CADUCEUS_*` values are
 //!   newline-normalized upstream at resolution (`sandbox_spec`),
 //!   so this rejection is the fail-closed backstop for operator
-//!   `pass_env` values, which are never normalized (design D3).
+//!   `pass_env` values, which are never normalized.
 //! - **Deletion**: `Drop` removes the file; the lifecycle guard
 //!   (`oci_lifecycle`'s lifecycle core) drops the handle immediately
 //!   after the `create` CLI call returns on every path (success,
@@ -28,7 +28,7 @@
 //!   with the values already gone from disk.
 //!
 //! `Debug` prints the path only — never the contents (the contents
-//! ARE the values; spec R6).
+//! ARE the values.
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -120,7 +120,7 @@ impl OciEnvFile {
             if value.contains('\n') || value.contains('\r') {
                 // A newline-bearing value cannot survive the
                 // line-based env-file format: fail closed, naming the
-                // variable — never its value (design D3).
+                // variable — never its value.
                 return Err(CaduceusError::Config(format!(
                     "environment variable {key} contains a newline and \
                      cannot be transported in the OCI env file"
@@ -174,7 +174,7 @@ impl OciEnvFile {
 
 impl std::fmt::Debug for OciEnvFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Path only — never contents (spec R6).
+        // Path only — never contents.
         f.debug_struct("OciEnvFile")
             .field("path", &self.path)
             .finish()

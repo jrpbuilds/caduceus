@@ -159,7 +159,7 @@ pub fn validate_no_host_escalation(spec: &SandboxSpec) -> CaduceusResult<()> {
     // default isolated bridge (NAT'd outbound egress, never host).
     // The match is exhaustive over the closed enum, so a hypothetical
     // future host-representing variant fails to compile here until
-    // this guard is deliberately re-reviewed (SAN-NET-4).
+    // this guard is deliberately re-reviewed.
     match spec.network() {
         NetworkMode::None | NetworkMode::Unrestricted => {}
     }

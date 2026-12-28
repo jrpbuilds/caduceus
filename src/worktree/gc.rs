@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use crate::github::issue::IssueKey;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::repo::review_worktree::parse_watched_repo;
 
 /// Worktree GC entry point shared by both `caduceus worktree-gc`
 /// `caduceus worktree-gc` — sweep stale worktrees across the
@@ -573,14 +574,4 @@ fn mtime_of(path: &Path) -> Option<DateTime<Utc>> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?;
     Some(mtime.into())
-}
-
-/// Parse a `watched_repos` entry like `owner/repo` into
-/// `(owner, repo)`.
-fn parse_watched_repo(s: &str) -> Option<(String, String)> {
-    let (owner, repo) = s.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-    Some((owner.to_string(), repo.to_string()))
 }

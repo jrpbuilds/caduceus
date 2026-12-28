@@ -22,7 +22,7 @@ use crate::infra::error::CaduceusResult;
 /// the probed runtime facts, and the executor spec. It performs no
 /// I/O and no subprocess calls; the argv renderer and the lifecycle
 /// runner consume its output. The only environment access is the
-/// `pass_env` filter below (spec R4).
+/// `pass_env` filter below.
 pub fn resolve(
     sandbox: &SandboxConfig,
     runtime: &RuntimeFacts,
@@ -35,7 +35,7 @@ pub fn resolve(
 /// [`resolve`] with an injected parent-environment map
 /// (`BTreeMap<OsString, OsString>`): the `pass_env` filter consults
 /// ONLY this map — never `std::env` — so resolution is deterministic
-/// and directly testable (spec R3; design D3).
+/// and directly testable.
 pub fn resolve_with_env(
     sandbox: &SandboxConfig,
     runtime: &RuntimeFacts,

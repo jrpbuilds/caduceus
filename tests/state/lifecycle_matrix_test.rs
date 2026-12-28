@@ -1,6 +1,6 @@
 //! Auto-merge refusal pin. (The lifecycle-matrix store tests in
-//! this file were retired with the issue queue store in P6-3b,
-//! #958; the audit-hook pin survives.)
+//! this file were retired with the issue queue store; the
+//! audit-hook pin survives.)
 
 use caduceus::runtime::audit::refuse_auto_merge;
 

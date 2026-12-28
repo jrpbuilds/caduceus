@@ -20,11 +20,10 @@ use crate::scheduler::circuit::{CircuitState, ExhaustedEntry};
 /// contract. The grep-time evidence (`grep -RE '/pulls/.*/merge'
 /// src/`) must return zero production hits; this function is the
 /// one explicit refuse-list entry in the GitHub client.
+#[doc(hidden)]
 pub fn refuse_auto_merge() -> CaduceusResult<()> {
     Err(CaduceusError::Other(
-        "auto-merge is refused: human review is required for all PR merges \
-  (FINAL-001 AC-04)"
-            .to_string(),
+        "auto-merge is refused: human review is required for all PR merges".to_string(),
     ))
 }
 
@@ -74,7 +73,7 @@ pub fn emit_needs_attention(scope: &str, scope_id: &str, reason: &str, entry: &E
 /// emit logic. Names are asserted against the literals by the
 /// catalog test; `review_failed_verdict` and
 /// `review_execution_failed` are deliberately distinct strings and
-/// never conflated (AC3).
+/// never conflated.
 ///
 /// Out of catalog: `review_skipped_pr_closed_unmerged`
 /// (`crate::review::finalize::EVENT_SKIPPED_PR_CLOSED_UNMERGED`) is a

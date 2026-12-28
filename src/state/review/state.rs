@@ -632,8 +632,8 @@ impl ReviewStore {
             // Queued entries: the existing entry is REPLACED below
             // (same key, new generation) instead of returning
             // `AlreadyPresent`. The auto path always sets
-            // `AutoDiscovery` and always hits this check (AC2: polling
-            // never triggers same-SHA re-review).
+            // `AutoDiscovery` and always hits this check: polling
+            // never triggers same-SHA re-review.
             if reason == EnqueueReason::AutoDiscovery {
                 if let Some(existing) = queue.entries.get(&key) {
                     if existing.phase.is_active()
@@ -932,8 +932,8 @@ impl ReviewStore {
     /// Terminal NeedsAttention transition (mutation violation):
     /// phase → `NeedsAttention` with block metadata;
     /// `attempts` is NOT incremented (retry cannot fix a contract
-    /// violation, AC4); the claim is released. The caller
-    /// (`finish_mutation_violation` /) must NOT tear down the
+    /// violation); the claim is released. The caller
+    /// (`finish_mutation_violation`) must NOT tear down the
     /// review worktree on this route — the hint points at it as
     /// forensic evidence.
     pub fn route_review_to_needs_attention(
@@ -1230,7 +1230,7 @@ impl ReviewStore {
         })
     }
 
-    // same-SHA dedup (AC5)
+    // same-SHA dedup
 
     /// True when the exact `(repo, pr, head_sha)` is already
     /// completed (`ReviewState.last_reviewed_head_sha == Some(sha)`),
@@ -1586,6 +1586,7 @@ impl ReviewStore {
     }
 
     /// All rows for one repository (append order).
+    #[doc(hidden)]
     pub fn history_for_repository(
         &self,
         repo: &RepositoryId,

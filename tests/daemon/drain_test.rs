@@ -119,13 +119,13 @@ async fn drain_timeout_when_workers_exceed_deadline() {
     // worker is still in-flight — the drain didn't wait long enough
     // to acquire the permit, but it completed without panicking.
     // (The outstanding-permit timeout warning is logged inside
-    // the pool; the pool tracks permits, not run ids — #878.)
+    // the pool; the pool tracks permits, not run ids.)
     assert_eq!(pool.state(), PoolState::Draining);
 }
 
 #[tokio::test]
 async fn drain_waits_for_in_flight_permit_despite_free_slot() {
-    // #878 regression pin: with one of two permits held and one
+    // Regression pin: with one of two permits held and one
     // free, drain must keep waiting for the held permit. The
     // pre-fix loop dropped each acquired permit immediately, so
     // it cycled the free permit and returned at once while a

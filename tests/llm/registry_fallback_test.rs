@@ -1,4 +1,4 @@
-//! models.dev registry fallback pins (#823): alias rule set
+//! models.dev registry fallback pins: alias rule set
 //! (exact / vendor-scoped / explicit-alias-table /
 //! bare-with-distinct-price uniqueness, `:free` strip at list
 //! price, dated suffixes never stripped), registry cache TTL (≤7d usable, older
@@ -165,7 +165,7 @@ fn alias_bare_uniqueness_free_strip_and_misses() {
 
 #[test]
 fn alias_table_resolves_deepseek_deployment_alias() {
-    // Explicit-table step (#823 sub-rule): the gateway
+    // Explicit-table step: the gateway
     // deployment alias `deepseek-flash-latest` resolves via
     // its canonical registry id, still under distinct-price
     // uniqueness; an absent target misses by design.
@@ -213,7 +213,7 @@ fn alias_table_resolves_deepseek_deployment_alias() {
 
 #[test]
 fn registry_tiers_map_to_context_tiers_at_declared_threshold() {
-    // Boundary (#822/#823): registry tiers land in the
+    // Boundary: registry tiers land in the
     // fetched-card context_tiers mechanism (strictly-greater
     // selection downstream) — never in the inclusive
     // hand-written long_context field.

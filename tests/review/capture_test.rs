@@ -1,10 +1,10 @@
-//! Capture seam tests (2.1 slice 5, Step F): pure assembly
+//! Capture seam tests: pure assembly
 //! from fabricated cluster/verifier/decision triples, the
 //! fail-soft store, and hygiene pins (N1/N2), over the
 //! production `assemble_capture`/`persist_capture` seams.
-//! End-to-end T1/T2 through `run_engine` ride slice-6
+//! End-to-end capture through `run_engine` rides later
 //! wiring; the identity recomputation here pins the
-//! assembly tap slice 6 will call.
+//! assembly tap that wiring will call.
 
 use caduceus::llm::capabilities::is_snapshot_excluded_name;
 use caduceus::llm::types::ReasoningEffort;
@@ -357,7 +357,7 @@ fn c1_error_rows_capture_class_strings() {
     }
 }
 
-/// C2 · Guarded-marker capture reason (#542 re-pointed): the
+/// C2 · Guarded-marker capture reason (re-pointed): the
 /// wiring producer marks the decision `StaticPathGuard`
 /// (mirrored here on the capture-bound copy, after the
 /// decision is taken), and capture echoes it verbatim as
@@ -449,7 +449,7 @@ fn c2_static_path_guard_capture_reason() {
     );
 }
 
-/// #542 pin 2 · Capture inversion: a guarded finding whose
+/// Capture inversion: a guarded finding whose
 /// decision the producer did NOT mark now echoes the plain
 /// decision reason — the deleted capture-side heuristic must
 /// not survive as a fallback re-deriving the guard.
@@ -499,7 +499,7 @@ fn unmarked_guarded_decision_echoes_static_exempt() {
 }
 
 /// C3/F7b · Static tier recorded per representative and per
-/// member, serialised from slice-2 cluster state.
+/// member, serialised from cluster state.
 #[test]
 fn c3_static_tier_recorded_per_rep_and_member() {
     let tier_b_rep = finding(
@@ -1143,7 +1143,7 @@ fn identity_recomputation_from_capture_fields() {
     );
 }
 
-/// #541 pin 6 · `span_read` threading: each row carries its
+/// `span_read` threading: each row carries its
 /// own cluster's `VerifiedCluster.span_read`, dropped rows
 /// included, keyed by the same zip that pairs the row with
 /// its source cluster (provenance checked via `finding_id`).
@@ -1293,7 +1293,7 @@ fn span_read_threads_to_persisted_dropped_and_static_rows() {
     );
 }
 
-/// #541 pin 7 (capture half) · Wire byte shape: every
+/// Wire byte shape: every
 /// outcome and failure leg serialises snake_case externally
 /// tagged, the record stamps literal schema version 4
 /// (v2 span_read shape, v3 lane strata, v4 loop stats) and
@@ -1411,7 +1411,7 @@ fn assert_stamp_is_current(dir: &std::path::Path) {
     );
 }
 
-/// #542 pins 5–9 · SCHEMA stamp machine: future stamp skips
+/// SCHEMA stamp machine: future stamp skips
 /// even with unparseable run files; absent+future refuses
 /// without creating a stamp; absent+clean stamps current;
 /// older stamp upserts to current on a clean scan;
@@ -1530,7 +1530,7 @@ fn schema_stamp_machine_cells() {
     }
 }
 
-/// #581 AC1 · self-heal: a record stamped below the current
+/// Self-heal: a record stamped below the current
 /// writer (schema 0, no `finder_lane_loop_stats` key) under
 /// stamp "0" — the clean scan persists and upserts the stamp
 /// to current; the historical row stays untouched generic JSON
@@ -1555,7 +1555,7 @@ fn v0_record_in_dir_self_heals_under_v1_writer() {
     assert_eq!(kept, v0, "historical v0 row untouched");
 }
 
-/// #581 AC4 (shape half) · The serialised stats row carries
+/// The serialised stats row carries
 /// exactly the counts/enums key set — `lane` is the only
 /// string field, so no args/pattern/pair-key/result text can
 /// ride the stats surface.
@@ -1647,7 +1647,7 @@ fn v12_loop_stats_serialise_counts_only_keys() {
     );
 }
 
-/// #542 (A1 S1/S2) · A planted symlink at the stamp path is
+/// A planted symlink at the stamp path is
 /// never followed: the read treats it as absent and the
 /// upsert's atomic rename replaces the link itself, leaving
 /// the link target byte-identical.
@@ -1680,7 +1680,7 @@ fn schema_stamp_symlink_is_replaced_never_followed() {
     assert_stamp_is_current(&dir);
 }
 
-/// #542 · A non-regular stamp (FIFO) is never opened for
+/// A non-regular stamp (FIFO) is never opened for
 /// the read: the metadata guard requires a regular file,
 /// so the FIFO stamp is treated as absent — clean scan,
 /// persist proceeds, and the upsert rename replaces the
@@ -1708,7 +1708,7 @@ fn schema_stamp_fifo_is_scan_fallback_never_opened() {
     assert_stamp_is_current(&dir);
 }
 
-/// #542 pin 11 · Dir-reason split: an uncreatable capture dir
+/// Dir-reason split: an uncreatable capture dir
 /// (read-only parent) reports `capture_dir_unavailable` —
 /// the create branch only; serialize/write failures stay
 /// `capture_write_failed` (H4) and symlink/not-dir stays
@@ -1736,7 +1736,7 @@ fn uncreatable_capture_dir_is_unavailable() {
     );
 }
 
-/// #542 pin 10 · Effort × span_read cross-matrix: distinct
+/// Effort × span_read cross-matrix: distinct
 /// effort **and** distinct `span_read` outcomes per row,
 /// paired by finding id through the assembly zip, so row
 /// *i* cannot inherit cluster *i−1*'s effort or span
@@ -1908,7 +1908,7 @@ fn verifier_effort_matrix_threads_per_row() {
     );
 }
 
-/// #542 pin 12 · `union_n` sameness: a heavy cluster over
+/// `union_n` sameness: a heavy cluster over
 /// the evidence cap records the capped count identically
 /// in the row, the cluster field, and the gate input built
 /// from the same expression. Nothing about the quantity
@@ -2025,7 +2025,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         lane: "security".to_string(),
         reason: "skipped_deadline".to_string(),
     }];
-    // #581: one stats row per usage split, same lane order
+    // One stats row per usage split, same lane order
     // (the skipped lane has neither split nor stats row).
     let lane_loop_stats = vec![
         CaptureLaneLoopStats::from_tap(
@@ -2725,7 +2725,7 @@ fn pooled_attribution_pairs_by_lane_id_not_position() {
     );
 }
 
-/// CAD-119 read-compat: a pre-legs TokenUsage payload (the
+/// Read-compat: a pre-legs TokenUsage payload (the
 /// prompt/completion/total trio only, as persisted by
 /// capture schemas up to v6) deserialises with every
 /// disjoint leg and cost witness absent and
@@ -2757,7 +2757,7 @@ fn token_usage_old_shape_deserialises_with_absent_legs() {
 
 #[test]
 fn prep_facts_map_onto_record_fields() {
-    // L2-S5 (CAD-111): assembly threads prep facts onto the
+    // Assembly threads prep facts onto the
     // v12 record fields verbatim.
     let rep = finding(
         "f_s5",
@@ -2848,7 +2848,7 @@ fn from_tap_leaves_examined_priority_count_zero() {
 
 #[test]
 fn v12_prep_fields_deserialise_when_absent() {
-    // L2-S5 wire compat (CAD-111): pre-v12 captures lack the
+    // Wire compat: pre-v12 captures lack the
     // prep-fact keys; serde defaults read them as zero/false
     // on both saved types, while current serialisation
     // carries every key.
@@ -3181,7 +3181,7 @@ fn stripped_payload_reads_with_defaults() {
     assert_eq!(stats_row.examined_priority_count, 0);
 }
 
-// --- H0-ECHO pins (CAD-191, design §6/§A.7) ---
+// H0-ECHO pins
 
 /// Strip every echo key from a serialised record value (E1
 /// fixture builder): models an unstamped row.
@@ -3392,7 +3392,7 @@ fn e1_stripped_rows_decode_with_echo_defaults() {
 
 /// E2/E3: skip-at-default wire shape — zero-echo rows carry no
 /// new keys; stamped rows carry exactly the stamped keys
-/// (documents the §5.3 backward-decode loss window).
+/// (documents the backward-decode loss window).
 #[test]
 fn e2_e3_skip_at_default_and_stamped_keys() {
     let zero_usage = TokenUsage::default();

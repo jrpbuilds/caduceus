@@ -79,7 +79,7 @@ fn is_static(finding: &Finding) -> bool {
 }
 
 /// Tier-A static members outrank every other lane member for
-/// the representative slot (D7-7(i)): an exempt Tier-A row
+/// the representative slot: an exempt Tier-A row
 /// at 95 beats a verified LLM row at 100.
 fn tier_priority(finding: &Finding) -> u8 {
     match static_tier_for(&finding.source_finder) {
@@ -88,10 +88,9 @@ fn tier_priority(finding: &Finding) -> u8 {
     }
 }
 
-/// D-S1b record owns this predicate (brief DV-1): exempt-all
-/// default = any static tier. Flip to B =
-/// `tier == Some(Tier::A)`; flip to C = `false`. One-fn
-/// change + pins; no schema impact.
+/// This predicate owns the exempt-all default: any static tier.
+/// Flip to B = `tier == Some(Tier::A)`; flip to C = `false`.
+/// One-fn change + pins; no schema impact.
 pub(crate) fn exemption_applies(tier: Option<Tier>) -> bool {
     tier.is_some()
 }
@@ -158,10 +157,10 @@ fn merge_into(representative: &mut Finding, member: &Finding, exempt: bool) {
     // `Cluster::members`, which carries the member verbatim).
     // Remediation/repro/evidence: representative wins; first
     // non-empty member value fills an empty slot — unless the
-    // representative is exempt (D7-7(ii)), where no member
+    // representative is exempt, where no member
     // value may ride the exempt row. Exempt rows are
     // `StaticExempt` pass-throughs that never reach the gate,
-    // so the G20 evidence union (which exists so a verifiable
+    // so the evidence union (which exists so a verifiable
     // representative's union is non-empty) does not apply:
     // the exempt row keeps only its own evidence, and sibling
     // snippets stay on the carried member.

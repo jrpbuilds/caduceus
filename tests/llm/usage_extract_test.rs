@@ -1,8 +1,8 @@
-//! Canonical usage-leg extraction (CAD-119): recorded-shape
+//! Canonical usage-leg extraction: recorded-shape
 //! fixtures for the Tier 1 OpenAI-wire endpoints (Experiential,
 //! OpenRouter, LiteLLM standard shape) driven through the real
 //! client parse path. Fixtures are docs-derived shapes (the
-//! §3 worked-example token shape: prompt 1000 incl. 200 cached,
+//! worked-example token shape: prompt 1000 incl. 200 cached,
 //! completion 50 incl. 10 reasoning, total 1050).
 //!
 //! Tier-2 DeepSeek direct, Z.ai, Mistral, xAI, and OpenAI shapes below are synthetic
@@ -98,9 +98,9 @@ async fn experiential_full_details_derive_complete_legs() {
 
 #[tokio::test]
 async fn missing_write_leg_stamps_cache_write_absent_reason() {
-    // T5d (#737): the finder-shaped gap — cache read reported,
+    // T5d: the finder-shaped gap — cache read reported,
     // cache write never reported — names its missing leg.
-    // Under conditional completeness (#753) the reported legs
+    // Under conditional completeness the reported legs
     // sum to the total (identity pins the write leg at zero),
     // so the flag reads complete; the T5d codes still name the
     // absence (non-empty reasons do not imply incompleteness).
@@ -161,7 +161,7 @@ async fn total_mismatch_stamps_legs_sum_mismatch_only() {
 
 #[tokio::test]
 async fn output_absent_stamps_output_visible_absent_in_order() {
-    // Gen-2 pin (#737 T5d): completion absent while prompt/total
+    // T5d pin: completion absent while prompt/total
     // are reported — the output leg cannot be derived, so its
     // code lands between cache_write_absent and reasoning_absent
     // in the documented emission order (reasoning itself is
@@ -187,7 +187,7 @@ async fn output_absent_stamps_output_visible_absent_in_order() {
 
 #[tokio::test]
 async fn no_total_skips_sum_mismatch_code() {
-    // Gen-2 pin (#737 T5d): without a total witness there is
+    // T5d pin: without a total witness there is
     // nothing to mismatch against — absent legs are named, but
     // no legs_sum_mismatch is emitted.
     let usage = usage_of(json!({
@@ -223,7 +223,7 @@ async fn complete_legs_stamp_no_reasons_and_reported_write_round_trips() {
 
 #[tokio::test]
 async fn wire_tool_calls_stamp_distinct_ids_on_usage() {
-    // T5a (#737): the per-response count rides the usage row —
+    // T5a: the per-response count rides the usage row —
     // distinct ids after accumulation (a chunked repeat of
     // call_1 does not double-count).
     let server = MockServer::start().await;
@@ -255,7 +255,7 @@ async fn wire_tool_calls_stamp_distinct_ids_on_usage() {
     assert_eq!(usage.tool_calls, 2, "distinct parsed tool calls");
 }
 
-/// Gen-1 api-compat pin (#737): the six T5 fields skip
+/// Api-compat pin: the six T5 fields skip
 /// serialisation at their defaults, so a default usage row
 /// keeps the pre-T5 wire shape an older v3 reader accepts
 /// under `deny_unknown_fields`; stamped rows round-trip.
@@ -597,7 +597,7 @@ async fn deepseek_chat_cold_request_reports_zero_hit() {
 
 #[tokio::test]
 async fn deepseek_top_level_hit_miss_without_details_stays_unknown() {
-    // Contingency pin (prep §7.1): if any live DeepSeek variant
+    // Contingency pin: if any live DeepSeek variant
     // emits only the top-level hit/miss fields without
     // prompt_tokens_details, extraction keeps legs unknown
     // rather than guessing — the slice then escalates to a core
@@ -677,7 +677,7 @@ async fn zai_cached_present_shape_derives_legs_and_judges_computed() {
 
 #[tokio::test]
 async fn zai_details_absent_prices_prompt_at_input_superset() {
-    // Degraded/trio-only shape (prep §4 twin): cached reporting
+    // Degraded/trio-only shape: cached reporting
     // is intermittent, so absence keeps both cache legs
     // unknown and judging prices the whole prompt at the input
     // rate (rung-3 superset estimate, labelled Estimated).
@@ -844,7 +844,7 @@ async fn xai_disjoint_reasoning_shape_derives_legs_and_judges_computed() {
     // reasoning sits OUTSIDE completion (disjoint reading);
     // core reconciliation picks it against total_tokens.
     // No cache_write_tokens (implicit) keeps Estimated —
-    // unlike the #643 disjoint fixture, which reported 0.
+    // unlike the disjoint fixture, which reported 0.
     let usage = usage_of(json!({
         "prompt_tokens": 32,
         "completion_tokens": 9,
@@ -1046,7 +1046,7 @@ async fn openai_details_absent_degrades_to_estimated_superset() {
 
 #[tokio::test]
 async fn openai_long_context_shape_judges_at_long_tier() {
-    // Synthetic counts (no live >272k capture — prep §7.3):
+    // Synthetic counts (no live >272k capture):
     // billable input 300000 ≥ 272000 selects the long tier
     // for every leg of the response.
     let usage = usage_of(json!({
@@ -1156,7 +1156,7 @@ async fn legs_incomplete_reason_classifies_shapes() {
 
 #[tokio::test]
 async fn disclosure_identity_agrees_with_repaired_flag() {
-    // AC3 (#738): Slice A disclosure in
+    // Disclosure in
     // `billed_equivalent_tokens` is retained unchanged. On
     // every shape where its identity speaks to derivation
     // completeness, it now agrees with the repaired extract

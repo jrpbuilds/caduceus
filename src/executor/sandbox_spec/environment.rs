@@ -17,7 +17,7 @@ use crate::worker::worker_contract::{
 /// config load. PR-path names (`CADUCEUS_WORK_TARGET`, `CADUCEUS_PR_*`)
 /// are emitted by `resolve_with_env` for PR targets but are not
 /// reserved here — the canonical layer overrides any colliding
-/// `pass_env` entry anyway (design D3 step 3).
+/// `pass_env` entry anyway.
 pub const CANONICAL_ENV_KEYS: &[&str] = &[
     "CADUCEUS_RUN_ID",
     "CADUCEUS_ISSUE_ID",
@@ -85,8 +85,7 @@ pub const HOST_LLM_API_KEY_ENV: &str = "CADUCEUS_LLM_API_KEY";
 /// resolve and run instead of hard-failing at env-file creation.
 /// Content fidelity is unaffected: the full multi-line prompt is
 /// written into the worktree by `write_prompt`, and operator
-/// `pass_env` values are never normalized (they fail closed,
-/// design D3).
+/// `pass_env` values are never normalized (they fail closed).
 pub(super) fn normalize_canonical_value(value: &str) -> String {
     value.replace("\r\n", "\n").replace(['\n', '\r'], " ")
 }
@@ -108,7 +107,7 @@ pub(super) fn resolve_environment(
     //     Stored as a sorted map so the env-file byte layout is
     //     deterministic.
     //
-    //     `pass_env` resolution (spec R4, FROZEN v1): each entry is
+    //     `pass_env` resolution: each entry is
     //     an EXACT daemon-environment variable name. PRESENT ⇒ its
     //     value is included; ABSENT ⇒ a typed error FAILS the run
     //     BEFORE container create — never warn-and-skip. One
@@ -178,7 +177,7 @@ pub(super) fn resolve_environment(
         }
         // Resolved entries go in first; the canonical + compat writes
         // below are authoritative even if a reserved-key collision
-        // somehow bypassed config validation (design D3 step 3).
+        // somehow bypassed config validation.
         environment.insert(name.clone(), value.to_string());
     }
 
@@ -198,8 +197,7 @@ pub(super) fn resolve_environment(
     //     full multi-line content still reaches the worker verbatim
     //     through the prompt file written into the worktree
     //     (`write_prompt`). Operator `pass_env` values are NOT
-    //     normalized — a newline-bearing one fails closed above
-    //     (design D3).
+    //     normalized — a newline-bearing one fails closed above.
     //     Issue arm: the historical 10-name canonical contract
     //     byte-for-byte (including the OCI-only compat
     //     `CADUCEUS_ISSUE_ID`); PR arm: the `pr` mode marker plus
@@ -282,7 +280,7 @@ pub(super) fn resolve_environment(
         environment.insert(key, normalize_canonical_value(&value));
     }
     // Binary-worker conditional keys (authoritative over any
-    // colliding `pass_env` entry, D3 step 3): where the host
+    // colliding `pass_env` entry): where the host
     // tail wrote the prep input envelope and where the
     // read-only mirror is mounted. Harness resolutions never
     // emit either key.

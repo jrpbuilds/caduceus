@@ -7,11 +7,8 @@
 
 use caduceus::config::{Config, RawConfig};
 use caduceus::error::VoiceError;
-// P6-1 voice re-pin: validators are pinned at their keeper-side
-// home (`github::client::voice`), not the deletion-side finalize
-// module (which re-exports them until P6-2).
 use caduceus::github::client::voice::{
-    first_forbidden_term, terminal_from_voice, validate_comment, validate_pr_body,
+    first_forbidden_term, super_err_from_voice, validate_comment, validate_pr_body,
     validate_pr_title, validate_public_text, DEFAULT_COMMENT_MAX_BYTES, DEFAULT_PR_BODY_MAX_BYTES,
     DEFAULT_PR_TITLE_MAX_BYTES,
 };
@@ -203,7 +200,7 @@ comment_forbidden_strings: ["foo", "", "bar"]
 #[test]
 fn rejected_pr_body_never_reaches_post_helper() {
     // The validator must reject the body before any HTTP layer is
-    // reached. The orchestrator (Phase 6) routes every outbound
+    // reached. The orchestrator routes every outbound
     // PR-body / PR-title / comment through `check_voice_or_error`
     // first; this test exercises the validator chokepoint
     // directly. A real HTTP integration that would otherwise
@@ -248,7 +245,7 @@ fn check_voice_or_error_helpers_share_the_validator() {
 #[test]
 fn success_path_voice_validator_does_not_block_legitimate_text() {
     // Validator lets legitimate text through. The downstream
-    // HTTP helpers (Phase 6 finalization) compose this
+    // HTTP helpers compose this
     // chokepoint with the typed `Client`; this test pins
     // the validator's pass-through behaviour.
     let cfg = sample_config(&["forbidden"]);
@@ -260,23 +257,23 @@ fn success_path_voice_validator_does_not_block_legitimate_text() {
         .expect("legitimate PR body");
 }
 
-// terminal_from_voice conversion
+// super_err_from_voice conversion
 
 #[test]
-fn terminal_from_voice_forbidden_carries_term() {
+fn super_err_from_voice_forbidden_carries_term() {
     let v = VoiceError::Forbidden {
         found: "secret".to_string(),
     };
-    let err = terminal_from_voice(v);
+    let err = super_err_from_voice(v);
     let msg = format!("{err:?}");
     assert!(msg.contains("forbidden term matched"), "got: {msg}");
     assert!(msg.contains("secret"), "got: {msg}");
 }
 
 #[test]
-fn terminal_from_voice_too_long_carries_limit() {
+fn super_err_from_voice_too_long_carries_limit() {
     let v = VoiceError::TooLong { limit: 4096 };
-    let err = terminal_from_voice(v);
+    let err = super_err_from_voice(v);
     let msg = format!("{err:?}");
     assert!(msg.contains("exceeds limit"), "got: {msg}");
     assert!(msg.contains("4096"), "got: {msg}");

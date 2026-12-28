@@ -1,9 +1,9 @@
-//! G-4 derivation pins (Phase 4 PR-A1c, design §11 W-C26..W-C37):
+//! Check-outcome derivation pins:
 //! pure-function mapping from persisted blobs to check outcomes.
 //! Summary fixture literals mirror the daemon-generated segments
 //! in `engine::synth::summary_coverage` verbatim (verified at
 //! build base): the partial segment and the scope-zero coverage
-//! line. G-4a adopted: warning count = Warning + Suggestion.
+//! line. Warning count = Warning + Suggestion.
 
 use caduceus::review::check_outcome::derive_check_outcome;
 use caduceus::review::{
@@ -133,7 +133,7 @@ fn w_c27_pass_clean_zero_findings() {
 
 #[test]
 fn w_c28_suggestions_only_are_pass_warnings() {
-    // G-4a adopted: Suggestion findings count as warnings.
+    // Suggestion findings count as warnings.
     let r = review(
         CLEAN_SUMMARY,
         vec![finding(Severity::Suggestion), finding(Severity::Suggestion)],
@@ -174,7 +174,7 @@ fn w_c30_degraded_pass() {
 
 #[test]
 fn w_c30b_degraded_usd_coverage_note_only_counts() {
-    // G-4c adopted: USD-note-only degraded_reason is Degraded
+    // USD-note-only degraded_reason is Degraded
     // (sticky-consistent; no string matching at finalize).
     let mut m = meta();
     m.degraded_reason =
@@ -205,7 +205,7 @@ fn w_c31_partial_segment_is_partial() {
 
 #[test]
 fn w_c32_provisional_only_folds_to_partial() {
-    // G-4b adopted: gate never ran, clean segment, scope > 0,
+    // Gate never ran, clean segment, scope > 0,
     // no degraded -> Partial (never a Provisional/in_progress
     // outcome at finalize).
     let mut m = meta();

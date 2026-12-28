@@ -1,32 +1,30 @@
 #!/usr/bin/env python3
-"""#581 soak aggregates (read-only).
+"""Soak aggregates (read-only).
 
 Reads retained capture JSONs (`run-*.json`) from the dogfood
-capture dir and prints the #581 calibration report tables as
+capture dir and prints the calibration report tables as
 markdown. Stdlib only; opens files read-only; prints aggregates
 only (no prompts, args, or finding text).
 
-Ported from the store skeleton `internal/soak-581-aggregation-
-skeleton.py` (#688) so soak aggregation is reproducible in-repo;
-cohort and table definitions are unchanged.
+Ported from the store skeleton so soak aggregation is
+reproducible in-repo; cohort and table definitions are unchanged.
 
 Cohorts (never silently pooled):
   PRIMARY   schema >= 8 with finder_lane_loop_stats rows
             (current-detector era; v9 is additive over v8)
   CONTRAST  schema 4..7, census lines only
-  Literal #581 AC cohort = schema >= 4 with stats rows.
+  Literal AC cohort = schema >= 4 with stats rows.
 
 Tier span: bucket_token_wall echoes budgets.max_tokens
 (mod.rs), so under the Recommended preset the wall value IS
 the bucket: B0 2_200_000 (micro, the old "Small"), B1
 3_100_000 (standard, old "Medium"), B2 4_000_000, B3
-5_300_000 (loop.rs BUCKET_* since the #608 re-rate,
+5_300_000 (loop.rs BUCKET_* since the re-rate,
 2026-12-19). Pre-re-rate captures carry the old walls
 (1_300_000 / 1_800_000 / 2_600_000 / 3_400_000) and classify
 to the same buckets via the legacy map entries. Off-grid
 walls (Frugal-scaled) or 0 (uncapped) are labelled as such;
-the host-side preset stamp (refresh packet P3) confirms
-presets.
+the host-side preset stamp confirms presets.
 
 Usage: soak_581_aggregates.py [CAPTURE_DIR]
 Default dir: $CADUCEUS_CAPTURE_DIR or
@@ -50,7 +48,7 @@ BUCKET_BY_WALL = {
     3_100_000: "B1 standard (old Medium)",
     4_000_000: "B2 large",
     5_300_000: "B3 heavy",
-    # Pre-#608 re-rate walls (retained captures; same buckets).
+    # Pre-re-rate walls (retained captures; same buckets).
     1_300_000: "B0 micro (old Small)",
     1_800_000: "B1 standard (old Medium)",
     2_600_000: "B2 large",

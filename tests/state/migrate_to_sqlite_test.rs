@@ -157,7 +157,7 @@ fn migrate_populated_state_creates_sqlite_store() {
 #[test]
 fn migrate_preserves_json_state_files() {
     let dir = state_dir();
-    // A legacy queue `state.json` is an ignored fossil since P6-3b;
+    // A legacy queue `state.json` is an ignored fossil;
     // the migrator must still leave it untouched on disk.
     let state_body = serde_json::json!({
         "version": 1,

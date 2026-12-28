@@ -146,8 +146,8 @@ fn assert_check_defaults(state: &ReviewState) {
     assert_eq!(state.check_next_attempt_at, None);
 }
 
-/// One pre-A1a `review_state.json` row (no `check_*` keys), exactly
-/// the fields a pre-A1a binary emits.
+/// One pre-check-fields `review_state.json` row (no `check_*` keys), exactly
+/// the fields a pre-check-fields binary emits.
 fn pre_field_row_json(owner: &str, repo_name: &str, pr: u64, generation: u64) -> String {
     format!(
         r#"{{"repository":{{"owner":"{owner}","repo":"{repo_name}"}},"pull_request":{pr},"last_reviewed_head_sha":null,"last_verdict":null,"last_reviewed_at":null,"sticky_comment_id":null,"last_run_id":null,"review_generation":{generation},"publication_state":"pending","publication_attempt_count":0,"next_publish_at":null,"last_publish_error":null}}"#
@@ -418,7 +418,7 @@ fn conclusion_row12_deadline() {
 #[test]
 fn partial_with_fail_is_failure() {
     // Hard rule: partial never overrides Fail — the FSM re-checks
-    // has_fail even when A1c misconstructs the outcome.
+    // has_fail even when the outcome is misconstructed.
     let (fields, effect) = transition(
         &running(SHA_A, 1, 42),
         &complete(
@@ -689,7 +689,7 @@ fn supersede_terminal_noop() {
 
 #[test]
 fn cancel_from_queued_local() {
-    // G-3 resolved per spec: operator-cancel pre-create is a
+    // Operator-cancel pre-create is a
     // local-only terminal (no GitHub object).
     let (fields, effect) = transition(
         &queued(SHA_A, 1),
@@ -703,7 +703,7 @@ fn cancel_from_queued_local() {
 
 #[test]
 fn deadline_from_queued_create_first() {
-    // G-2 resolved per spec: from queued the deadline path is
+    // From queued the deadline path is
     // create-first-then-complete, never a silent local drop.
     let input = queued(SHA_A, 1);
     let (fields, effect) = transition(

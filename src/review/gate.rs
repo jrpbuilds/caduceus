@@ -6,7 +6,7 @@
 //! The gate consumes the post-conversion effective severity and
 //! must not branch on category: category ceilings are
 //! conversion acts, never banding acts. Decision rows are
-//! first-match, rows 1–11 per the slice-0 spec.
+//! first-match.
 
 use crate::review::{Category, Finding, GateStratum, Severity, Verification, VerifierOutcome};
 
@@ -15,7 +15,7 @@ pub const GATE_HIGH_MIN: u8 = 70;
 /// Production drop-band minimum confidence (inclusive-persist).
 pub const GATE_DROP_MIN: u8 = 40;
 
-/// Parameterised band pair (D7-4). Precondition for [`gate`]:
+/// Parameterised band pair. Precondition for [`gate`]:
 /// `drop_min <= high_min <= 100`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateBands {
@@ -72,7 +72,7 @@ pub enum VerifierHalf {
     Error(GateErrorClass),
 }
 
-/// Caller-fabricated evidence inputs (D7-3).
+/// Caller-fabricated evidence inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateEvidence {
     pub representative_resolved: bool,
@@ -158,8 +158,7 @@ pub struct GateDecision {
     pub final_confidence: Option<u8>,
     /// `None` only for the legacy pass-through. Note: `GateOff`
     /// also marks the precondition-violation fallback in `gate()`;
-    /// wiring-slice stratum metrics must not read it as a genuine
-    /// gate-off row.
+    /// stratum metrics must not read it as a genuine gate-off row.
     pub gate_stratum: Option<GateStratum>,
     pub reason: GateReason,
     /// Category mismatch retained over an already-capping band
@@ -167,7 +166,7 @@ pub struct GateDecision {
     pub secondary_reason: Option<GateReason>,
 }
 
-/// Producer predicate for the slice-2 static path guard: a
+/// Producer predicate for the static path guard: a
 /// merge-conflict-marker row proposed at Blocking whose
 /// effective severity was downgraded to Warning. The caller
 /// (engine wiring) resolves `proposed` through the

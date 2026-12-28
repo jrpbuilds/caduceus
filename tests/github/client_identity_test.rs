@@ -1,7 +1,7 @@
 //! Repository-identity URL parsing helpers in
 //! `src/github/client/client_identity.rs`. Moved verbatim out of the
 //! inline `#[cfg(test)]` module in `client_core.rs` when the client
-//! was split (#895).
+//! was split.
 
 use url::Url;
 
@@ -68,7 +68,7 @@ fn path_has_repos_segment_requires_a_following_segment() {
 
 #[test]
 fn path_has_repositories_segment_requires_numeric_id() {
-    // CAD-152 numeric pagination shape (refusal lane under
+    // Numeric pagination shape (refusal lane under
     // App auth when no hint supplies an identity).
     assert!(path_has_repositories_segment(&parsed(
         "/repositories/1298625952/pulls"

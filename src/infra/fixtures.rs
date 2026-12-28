@@ -1,22 +1,18 @@
 //! Cross-document fixtures — the canonical lists that documentation
-//! and the Rust daemon must agree on.
+//! and the Rust daemon must agree on. Gated behind `test-seams`:
+//! consumed only by `tests/architecture/docs_contract_test.rs`, never
+//! by production code.
 //!
-//! These lists are the **single source of truth** for cross-document
-//! pinning. Public docs and the daemon's `Config` all derive their
-//! names from this module.
-//!
-//! The companion test (`tests/architecture/docs_contract_test.rs`)
-//! loads `README.md` and asserts that public artifacts reference
-//! these names verbatim. The set is exhaustive on the daemon side:
-//! every key listed here has a matching `pub` field on
-//! `crate::infra::config::Config` and every env var listed here is
+//! The companion test loads `README.md` and asserts that public
+//! artifacts reference these names verbatim. The set is exhaustive on
+//! the daemon side: every key listed here has a matching `pub` field
+//! on `crate::infra::config::Config` and every env var listed here is
 //! emitted (or denied) by the OCI environment assembly /
 //! `crate::worker::worker_contract::denied_name`.
 //!
-//! **Edit discipline.** These fixtures are part of the early-release normative
-//! contract. Changing them requires updating the cross-document test in
-//! `tests/architecture/docs_contract_test.rs` *and* the related public
-//! documentation. Don't add to this list casually.
+//! **Edit discipline.** Changing these fixtures requires updating the
+//! cross-document test in `tests/architecture/docs_contract_test.rs`
+//! *and* the related public documentation.
 
 /// Canonical `Config` field names. Mirrors the public surface of
 /// `crate::infra::config::Config`. These names appear in

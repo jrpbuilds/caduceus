@@ -7,7 +7,7 @@
 //! the fork head SHA is fetched into it, the review worktree
 //! materialises against the quarantine mirror, the fake executor
 //! writes the scripted PASS result (former `review_harness.py`
-//! contract, replicated in-process since P6-4),
+//! contract, replicated in-process),
 //! the run reaches `Done`, and the quarantine clone is removed at
 //! terminal status.
 //!
@@ -214,7 +214,7 @@ async fn fork_review_lifecycle_end_to_end() {
         "no review worktrees may survive a Done run"
     );
 
-    // Phase 3 — finalizer publishes the PASS sticky comment.
+    // Then the finalizer publishes the PASS sticky comment.
     let fstats = h.drive_finalize().await;
     assert_eq!(fstats.published, 1, "PASS publication succeeds");
     let s = state(&h);

@@ -4,7 +4,6 @@ use crate::github::issue::IssueKey;
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult, VoiceError};
 
-use super::client_core::Client;
 /// Lookup result for an issue summary by key.
 #[derive(Debug)]
 pub struct IssueSummary {
@@ -14,9 +13,9 @@ pub struct IssueSummary {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Outcome of a PR create-or-reuse call. The `mode`
-/// records which path the orchestrator took: a fresh
-/// POST or a single-matching reuse.
+/// Outcome of a PR create-or-reuse call. `reused` records which
+/// path the orchestrator took: a fresh POST or a single-matching
+/// reuse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullRequest {
     pub number: u64,
@@ -67,12 +66,6 @@ pub fn super_err_from_voice(err: VoiceError) -> CaduceusError {
     }
 }
 
-/// Backwards-compatible alias for [`Client`].
-pub type HttpClient = Client;
-
-// Public-voice validation core: keeper-side definitions moved
-// from `crate::finalize::voice` so the review publish path does
-// not depend on the deletion-side finalize module.
 /// Default outbound-comment max bytes when the operator has not
 /// overridden the limit. GitHub caps comment bodies at 65 536 bytes
 /// in API v3; the daemon defaults to the same number so a comment
@@ -128,28 +121,20 @@ pub fn first_forbidden_term(text: &str, forbidden: &[String]) -> Option<String> 
         .map(|t| t.to_lowercase())
 }
 
-/// Convenience wrapper: validate a PR title. Uses the documented
-/// 256-byte default unless *limit_bytes* overrides it.
+/// Convenience wrapper: validate a PR title against the documented
+/// 256-byte default.
 pub fn validate_pr_title(text: &str, cfg: &Config) -> Result<(), VoiceError> {
     validate_public_text(text, cfg, DEFAULT_PR_TITLE_MAX_BYTES)
 }
 
-/// Convenience wrapper: validate a PR body. Uses 65 536-byte
-/// default unless *limit_bytes* overrides it.
+/// Convenience wrapper: validate a PR body against the 65 536-byte
+/// default.
 pub fn validate_pr_body(text: &str, cfg: &Config) -> Result<(), VoiceError> {
     validate_public_text(text, cfg, DEFAULT_PR_BODY_MAX_BYTES)
 }
 
-/// Convenience wrapper: validate a generic GitHub comment. Uses the
-/// 65 536-byte default unless *limit_bytes* overrides it.
+/// Convenience wrapper: validate a generic GitHub comment against
+/// the 65 536-byte default.
 pub fn validate_comment(text: &str, cfg: &Config) -> Result<(), VoiceError> {
     validate_public_text(text, cfg, DEFAULT_COMMENT_MAX_BYTES)
-}
-
-/// Map a [`VoiceError`] to a [`CaduceusError::Cancelled`]-style
-/// terminal error. The queue's retry-or-fail logic treats this as
-/// a hard failure (no retry). Used by the finalization helpers
-/// when they receive a `VoiceError::Forbidden` or `VoiceError::TooLong`.
-pub fn terminal_from_voice(err: VoiceError) -> CaduceusError {
-    super_err_from_voice(err)
 }

@@ -1,6 +1,6 @@
-//! #747 prime trim pins: large-diff (B2/B3-edge) preps stub
+//! Prime trim pins: large-diff (B2/B3-edge) preps stub
 //! prime diff sections past `PRIME_TRIM_BUDGET_BYTES`; B0/B1
-//! primes assemble unchanged. Candidate pending the #740
+//! primes assemble unchanged. Candidate pending the
 //! paired-replay adoption gate.
 
 use caduceus::review::engine::finder::build_messages;
@@ -115,7 +115,7 @@ fn prime_trim_stubs_beyond_budget_on_many_files() {
         "trimmed file still named"
     );
     assert!(
-        user.contains("trimmed in prime under the large-diff candidate (#747)"),
+        user.contains("trimmed in prime under the large-diff candidate"),
         "stub footer present"
     );
     assert!(
@@ -203,7 +203,7 @@ fn prime_trim_is_prefix_not_first_fit() {
 
 #[test]
 fn prime_trim_orders_source_before_fixture_bulk() {
-    // Fast-follow (#747): prep order is churn-descending, so a
+    // Fast-follow: prep order is churn-descending, so a
     // huge fixture diff otherwise rides verbatim first (the
     // first-file exemption) and crowds source out of the
     // budget. Under the trim, path-class order puts source

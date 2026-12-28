@@ -391,7 +391,7 @@ async fn run_lifecycle_core(
                 tracing::warn!(
                     run_id = %input.run_id,
                     error = %err,
-                    "oci_runs Exited update failed; continuing to diagnostic capture and teardown (CAD-161)"
+                    "oci_runs Exited update failed; continuing to diagnostic capture and teardown"
                 );
             }
             (
@@ -454,7 +454,7 @@ async fn run_lifecycle_core(
                 error = %err,
                 engine_log = %run_dir.join("engine.log").display(),
                 diagnostic_tail = tail_for_log.as_deref().unwrap_or(""),
-                "OCI wait failed; retaining engine log for diagnosis (CAD-161)"
+                "OCI wait failed; retaining engine log for diagnosis"
             );
             let removed =
                 teardown_container(input, state, adapter, &container_id, cfg, false).await;
@@ -501,7 +501,7 @@ async fn run_lifecycle_core(
             disk_pressure = outcome.disk_pressure,
             engine_log = %run_dir.join("engine.log").display(),
             diagnostic_tail = tail_for_log.as_deref().unwrap_or(""),
-            "OCI run ended abnormally; retaining engine log for diagnosis (CAD-161)"
+            "OCI run ended abnormally; retaining engine log for diagnosis"
         );
     }
 
@@ -865,7 +865,7 @@ pub async fn reconcile_installation(
     daemon_id: &str,
     cancellation: CancellationToken,
 ) -> CaduceusResult<()> {
-    // Spec NB1: a no-sandbox config (in-process engine under the
+    // A no-sandbox config (in-process engine under the
     // default oci executor) loads legitimately; reconciliation
     // has no engine config and no containers could exist under
     // it. Skip instead of panicking in `cfg.sandbox()`.
@@ -1069,6 +1069,7 @@ async fn list_labeled_containers(
 
 /// Find labeled containers with no live non-terminal row. The discovery
 /// query uses the same quoted template as the reconciliation path.
+#[doc(hidden)]
 pub async fn find_orphans(
     cfg: &Config,
     state: &dyn OciRunState,

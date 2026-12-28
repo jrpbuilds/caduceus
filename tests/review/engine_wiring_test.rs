@@ -1,6 +1,6 @@
-//! Slice-6 wiring pins (Step G + F-tail): `run_engine` stage
+//! Wiring pins: `run_engine` stage
 //! entry, verifier+gate composition, usage stage-join, degraded
-//! join, capture recompute (T1/T2), and the A9 stamp arms.
+//! join, capture recompute, and the stamp arms.
 //! Every assert message is static text by repo rule.
 
 use caduceus::infra::config::Config;
@@ -262,7 +262,7 @@ fn assert_invariant(result: &ReviewResult) {
     );
 }
 
-/// A9 — the six DV-6 stamp arms over wired `run_engine` runs.
+/// The six stamp arms over wired `run_engine` runs.
 #[tokio::test]
 async fn a9_rubric_stamp_iff_gate_entered() {
     // Arm 1 · entered + verified.
@@ -884,7 +884,7 @@ async fn l2_exhaustion_degraded_scrubbed() {
 }
 
 /// D4 ownership: wired Verifiable rows always carry a verifier
-/// half — the slice-0 precondition fallback (GateOff label on
+/// half — the precondition fallback (GateOff label on
 /// a verifiable row) is unreachable through `run_engine`.
 #[tokio::test]
 async fn d4_verifiable_rows_never_gateoff_fallback() {
@@ -935,7 +935,7 @@ async fn d4_verifiable_rows_never_gateoff_fallback() {
     }
 }
 
-/// Slice-1 N2 re-check once wired: the capped-category
+/// N2 re-check once wired: the capped-category
 /// conversion (tests Blocking→Warning) is the severity the
 /// gate consumes; the proposal rides through untouched.
 #[tokio::test]
@@ -1012,7 +1012,7 @@ fn parse_error_class(token: &str) -> GateErrorClass {
 }
 
 /// T1 recompute: rebuild the gate input from the capture row,
-/// re-run slice-0 `gate` + `apply_decision`, and compare the
+/// re-run `gate` + `apply_decision`, and compare the
 /// gate-owned fields against the blob row.
 fn recompute_applied(blob_row: &Finding, cluster: &CaptureCluster) -> Finding {
     let row: &CaptureRow = &cluster.representative;
@@ -1703,7 +1703,7 @@ async fn f5_6_guarded_marker_capture_reason() {
     );
 }
 
-/// F7 · Slice-6 conjoining cell: one persisted exempt row
+/// F7 conjoining cell: one persisted exempt row
 /// carries gate, verifier absence, static source and the
 /// capture tier together.
 #[tokio::test]
@@ -1740,7 +1740,7 @@ async fn f7_exempt_row_fields_conjoin() {
     );
 }
 
-/// L2-S5 wiring (CAD-111): `run_engine` threads prep facts
+/// Wiring: `run_engine` threads prep facts
 /// onto the capture record and fills each lane row's
 /// `examined_priority_count` from the tap read set ∩ the
 /// priority set. Priority cap 4 of 6 reviewable files

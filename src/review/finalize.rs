@@ -1,5 +1,5 @@
-//! Resume-safe review publication finalizer (—
-//! `docs/architecture/auto-review.md`;).
+//! Resume-safe review publication finalizer.
+//! See `docs/architecture/auto-review.md`.
 //!
 //! The finalizer owns the publication FSM
 //! `Pending → Publishing → Published | FailedRetryable` for the sticky
@@ -7,14 +7,14 @@
 //! in review history **before any GitHub call**; publication is
 //! presentation only. A restart mid-publish resumes from the persisted
 //! `publication_state` — the model is NEVER re-run because publication
-//! failed (AC1).
+//! failed.
 //!
 //! # FSM step (`finalize_review`)
 //!
 //! 1. Generation guard: a completing run whose generation is
 //!    older than the current `ReviewState.review_generation` is
 //!    suppressed — recorded in history only, never published
-//!    (`review_publication_suppressed_stale_generation`, AC2). The
+//!    (`review_publication_suppressed_stale_generation`). The
 //!    suppression is a non-transition: the current generation owns the
 //!    presentation.
 //! 2. Pre-state guards: `Published` → already final; `FailedRetryable`
@@ -54,7 +54,7 @@
 //! precisely the crash-recovery case, and the two must not be
 //! confusable.
 //!
-//! # Crash recovery (AC5)
+//! # Crash recovery
 //!
 //! `publication_state` IS the resume checkpoint: the poll re-enters any
 //! non-terminal row whose retry debt elapsed (`Publishing` with no
@@ -479,7 +479,7 @@ pub async fn finalize_review(
         return Ok(FinalizeOutcome::NoState);
     };
 
-    // Generation guard (AC2). `run_generation >
+    // Generation guard. `run_generation >
     // review_generation` is impossible under the monotonic admission
     // CAS — treat as NoState (corrupt) rather than publishing.
     if due.run_generation > state.review_generation {
@@ -635,7 +635,7 @@ pub async fn finalize_review(
     };
 
     // Sticky terminal saves run first (byte-unchanged); the check
-    // lane pass follows and can never alter this outcome (R-ISO-1).
+    // lane pass follows and can never alter this outcome.
     // Gone-state arms override the seed disposition to external
     // invalidation; the defensive suppression arm skips the lane.
     let mut lane_external = false;
@@ -872,7 +872,7 @@ fn finalize_without_publication(
     }
 }
 
-/// Retryable-failure save (AC1, AC4): `FailedRetryable` + persisted
+/// Retryable-failure save: `FailedRetryable` + persisted
 /// exponential backoff + truncated error. The model is never re-run.
 fn save_retryable(
     store: &ReviewStore,

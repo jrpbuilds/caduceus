@@ -40,7 +40,6 @@ fn empty_config(state_dir: &std::path::Path) -> Config {
 fn exit_code_mapping_table_is_canonical() {
     use caduceus::tick::exit_code_for_tests;
     assert_eq!(exit_code_for_tests(&TickOutcome::Processed), 0);
-    assert_eq!(exit_code_for_tests(&TickOutcome::Idle304), 0);
     assert_eq!(exit_code_for_tests(&TickOutcome::IdleEmpty), 0);
     assert_eq!(exit_code_for_tests(&TickOutcome::SkippedConcurrent), 0);
     assert_eq!(exit_code_for_tests(&TickOutcome::SkippedCadence), 0);
@@ -240,10 +239,6 @@ fn tick_outcome_variants_serialise_snake_case() {
     assert_eq!(
         serde_json::to_string(&TickOutcome::Processed).unwrap(),
         "\"processed\""
-    );
-    assert_eq!(
-        serde_json::to_string(&TickOutcome::Idle304).unwrap(),
-        "\"idle304\""
     );
     assert_eq!(
         serde_json::to_string(&TickOutcome::IdleEmpty).unwrap(),
@@ -828,7 +823,7 @@ fn lease_row_exists(state_dir: &Path, key: &str) -> bool {
     .is_ok()
 }
 
-/// #580 · The tick lease sweep derives its grace as
+/// The tick lease sweep derives its grace as
 /// `max(worker_lease_ttl_seconds, run_timeout_seconds)`
 /// plus the supervisor-teardown allowance: a row past that
 /// combined cutoff is swept; rows inside either component
@@ -891,7 +886,7 @@ async fn lease_retention_sweep_on_tick_uses_max_grace_plus_teardown() {
     assert!(lease_row_exists(&state_dir, "tick-gc/fresh"));
 }
 
-/// #580 · A failing lease sweep (here: `leases` replaced by
+/// A failing lease sweep (here: `leases` replaced by
 /// a view so the DELETE errors) is swallowed — the tick
 /// still completes normally.
 #[tokio::test]
@@ -1126,7 +1121,7 @@ async fn successful_tick_projects_next_allowed_poll_one_interval_ahead() {
 
 #[tokio::test]
 async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
-    // Loop-mode retention + P6-3b fossil-ignore: a task already in
+    // Loop-mode retention + fossil-ignore: a task already in
     // the shared JoinSet must survive iterations untouched (not
     // drained), while legacy issue-queue fossils (`state.json`,
     // `claims/`) are ignored entirely — the tick never reads,
@@ -1179,7 +1174,7 @@ async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
     }
     cfg.api_base = server.uri();
 
-    // Fossil issue-queue state, as left by a pre-P6-3b binary: the
+    // Fossil issue-queue state, as left by an older binary: the
     // tick must neither read nor modify these bytes.
     let fossil_entry = |number: u64| {
         format!(
@@ -1574,9 +1569,9 @@ fn tick_error_exits_only_for_terminal_class() {
         caduceus::tick::tick_error_exits(&CaduceusError::Config("bad key".to_string())),
         "config errors are deterministic local: exit immediately"
     );
-    // #801/#833: GitHubApi 401 is a deterministic remote
+    // GitHubApi 401 is a deterministic remote
     // failure (dead credential) and exits immediately.
-    // 404 no longer does (#833): per-repo poll 404s are
+    // 404 no longer does: per-repo poll 404s are
     // diagnosed per-repo inside the poll, and any other
     // escaping 404 warn-and-continues under the
     // wall-clock window instead of exiting at once.
@@ -1603,8 +1598,8 @@ fn tick_error_exits_only_for_terminal_class() {
     );
 }
 
-/// Settable clock for the wall-clock streak-bound pins
-/// (#801): the test advances it explicitly (plus a slow
+/// Settable clock for the wall-clock streak-bound pins:
+/// the test advances it explicitly (plus a slow
 /// background advancer so the cadence gate, which also
 /// reads `services.clock`, stays satisfied at poll=1).
 struct StepClock(std::sync::Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>);
@@ -1617,13 +1612,13 @@ impl caduceus::Clock for StepClock {
 
 #[tokio::test]
 async fn run_with_config_long_lived_exits_after_error_window() {
-    // #801: the long-lived loop's continuous-error bound is
+    // The long-lived loop's continuous-error bound is
     // wall-clock (60min on `services.clock`), not a tick
-    // count. Phase 1: a plain transient 500 fails every
+    // count. First: a plain transient 500 fails every
     // tick at poll=1 (repository-discovery API: no watched repos
     // configured, so every tick paginates /user/repos); after >30
     // tick-count bound) the loop must STILL be alive inside
-    // the window. Phase 2: the fake clock jumps past 60min
+    // the window. Then: the fake clock jumps past 60min
     // and the next error exits Err so the
     // supervisor/operator sees the failure.
     let base = tempfile::Builder::new()
@@ -1681,7 +1676,7 @@ async fn run_with_config_long_lived_exits_after_error_window() {
                 true,
                 clock,
             ));
-            // Phase 1: wait for >30 failing polls, then
+            // First: wait for >30 failing polls, then
             // assert the loop is still alive.
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             loop {
@@ -1703,7 +1698,7 @@ async fn run_with_config_long_lived_exits_after_error_window() {
                 !handle.is_finished(),
                 "loop must survive >30 consecutive errors inside the wall-clock window"
             );
-            // Phase 2: jump past the window; the next error
+            // Then: jump past the window; the next error
             // must exit.
             *clock_cell.lock().expect("step clock mutex") += chrono::Duration::seconds(3601);
             tokio::time::timeout(Duration::from_secs(30), handle)
@@ -1771,7 +1766,7 @@ async fn run_with_config_long_lived_exits_on_corrupt_state() {
 
 #[tokio::test]
 async fn run_with_config_long_lived_continues_after_tick_errors() {
-    // Regression (#750 crash-loop): a tick whose GitHub poll
+    // Regression: a tick whose GitHub poll
     // fails with an untyped 403 (no Retry-After header, no
     // secondary-limit message -> GitHubApi ->
     // Infrastructure) must warn-and-continue in the
@@ -2065,7 +2060,7 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
 
 #[tokio::test]
 async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
-    // #801 survival pin (discriminating): GitHub secondary
+    // Survival pin (discriminating): GitHub secondary
     // rate limits arrive as 403 + Retry-After. The client
     // types them RateLimited, which the tick classifies as
     // a non-fatal Ok outcome, so the loop's error streak
@@ -2130,7 +2125,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
                 true,
                 clock,
             ));
-            // Phase 1: two paced polls (the cadence gate
+            // First: two paced polls (the cadence gate
             // admits the second only once the fake clock
             // passes the 120s Retry-After gate).
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
@@ -2153,7 +2148,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
                 !handle.is_finished(),
                 "typed rate-limit ticks must not exit the loop"
             );
-            // Phase 2: jump far past the 60-minute error
+            // Then: jump far past the 60-minute error
             // window. Typed RateLimited ticks return Ok, so
             // no streak accrues and the loop survives; an
             // untyped GitHubApi 403 regression would exit

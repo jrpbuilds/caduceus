@@ -8,10 +8,10 @@
 //! stage exits + Tier-G emission. The B4 bootstrap/margin/
 //! decision fns are copy-small mirrors of
 //! `tests/replay/stats.rs` (sibling module shared with
-//! `eval_harness_test.rs`, #740 box 2). Captures are handled as
+//! `eval_harness_test.rs`). Captures are handled as
 //! `serde_json::Value` at the selector ingestion boundary
 //! (schema-version gated); the metrics path parses typed
-//! `CaptureRecord` (version gate retained, #740 box 2).
+//! `CaptureRecord` (version gate retained).
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -32,8 +32,8 @@ use std::collections::BTreeMap;
 
 // ------------------------------------------------------------ price card
 
-/// Per-mille leg weights from the price card (Tomas enforcemnt
-/// design §1/§3). Fixture defaults = catalogue fallbacks.
+/// Per-mille leg weights from the price card.
+/// Fixture defaults = catalogue fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PriceCard {
     finder_read_milli: i64,
@@ -995,8 +995,8 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
         median(&vals)
     };
     // Pooled h (token-weighted over the same pair set as the
-    // median h_of above): Jake-directed gate statistic (#740
-    // box 2) — the stage-factor identity is token-weighted,
+    // median h_of above): gate statistic — the stage-factor
+    // identity is token-weighted,
     // so the gate reads pooled; median stays as side-readout.
     let pooled_of = |which: u8| -> Option<f64> {
         let (mut read, mut denom) = (0.0f64, 0.0f64);
@@ -1086,7 +1086,7 @@ fn aggregates(pairs: &[PairMetrics], seed: u64) -> Aggregates {
 
 // SplitMix64 + cluster bootstrap: copy-small mirror of the B4
 // machinery in eval_harness_test.rs (f64 deltas here vs bool
-// hit-pairs there); PRNG shared via `stats` (#740 box 2).
+// hit-pairs there); PRNG shared via `stats`.
 fn paired_delta_bootstrap(
     clusters: &[(String, Vec<f64>)],
     iterations: usize,
@@ -1994,7 +1994,7 @@ fn stage_exit_rules() {
     assert!(pass && unmet.is_empty(), "{unmet:?}");
 
     // S2->S3 blocked by golds, then by price card. Report is
-    // evaluated under the S2 spec (60% counted clears the
+    // evaluated under the S2 rule (60% counted clears the
     // S2 63%-claim bar at 80% = 50.4%).
     let mut agg_s2 = agg_base();
     agg_s2.counted_saving_pct = Some(60.0);

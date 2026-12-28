@@ -35,7 +35,7 @@ pub use crate::github::ci_status::{
 pub use crate::github::client::{
     cache_key, check_voice_or_error, is_valid_etag, poll_interval_from_headers,
     rate_limit_from_headers, super_err_from_voice, AuthProvider, CacheEntry, Client,
-    GitHubAppProvider, HttpCache, HttpClient, IssueSummary, PullRequest, RateLimitInfo, Response,
+    GitHubAppProvider, HttpCache, IssueSummary, PullRequest, RateLimitInfo, Response,
     StaticTokenProvider, VoiceChannel, ACCEPT_VALUE, ANON_CACHE_DISCRIMINANT,
     GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION_VALUE, HTTP_CACHE_MAX_BYTES,
     HTTP_CACHE_MAX_ENTRIES, MAX_BODY_BYTES, MAX_REDIRECTS, USER_AGENT_PREFIX,

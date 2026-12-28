@@ -313,7 +313,10 @@ fn github_app_probe_target(
 }
 
 /// Parse a `watched_repos` entry (`owner/repo` or a github.com
-/// URL) into its owner/repo pair for probe targeting.
+/// URL) into its owner/repo pair for probe targeting. Diverges
+/// from `repo::review_worktree::parse_watched_repo` intentionally:
+/// probe targets may arrive as full URLs from operator config,
+/// while worktree paths only ever see the bare `owner/repo` form.
 fn parse_watched_repo(entry: &str) -> Option<(String, String)> {
     let trimmed = entry.trim().trim_end_matches('/');
     let path = match trimmed.split_once("://") {

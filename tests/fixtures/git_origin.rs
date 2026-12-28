@@ -1,7 +1,6 @@
 //! Disposable local Git origin fixture.
 //!
-//! Used by Phase 2.6 ("Harden every Git invocation") and Phase 7.5
-//! ("Release canary") to exercise the daemon's `git fetch`, `git
+//! Used to exercise the daemon's `git fetch`, `git
 //! push`, and `git clone` paths against a real on-disk bare
 //! repository without ever touching github.com. The bare repo
 //! lives in a `tempfile::TempDir`, which means the test process

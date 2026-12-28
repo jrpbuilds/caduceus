@@ -4,7 +4,7 @@
 //! binary (either from `CARGO_BIN_EXE_caduceus` or by walking up
 //! from `current_exe()`) and computes its SHA-256 digest. (The
 //! `__worker-supervisor` launcher died with the supervisor in
-//! P6-4; locate/hash remain for fixture self-tests.)
+//! the supervisor removal; locate/hash remain for fixture self-tests.)
 //!
 //! The contract surface from `CONTRACTS.md`:
 //!
@@ -14,10 +14,9 @@
 //! * **CI-004** — locate returns the same binary that ships in
 //!   production.
 
-// Module-level allow retained per #623 item-3 decision
-// (2026-12-18): shared fixture compiled into multiple test
-// binaries; items unused in a given binary are normal. See
-// `tests/fixtures/mod.rs` for the standing policy.
+// Module-level allow retained: shared fixture compiled into
+// multiple test binaries; items unused in a given binary are
+// normal. See `tests/fixtures/mod.rs` for the standing policy.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};

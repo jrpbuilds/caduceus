@@ -546,10 +546,10 @@ async fn sweep_on_absent_root_is_noop() {
 }
 
 // ---------------------------------------------------------------------------
-// CAD-152 credential pins: quarantine clone/fetch resolve per-repo
+// Credential pins: quarantine clone/fetch resolve per-repo
 // App credentials through the git-transport pipe (same fail-closed
-// semantics as `BareMirror` fetch, #674); without an App block the
-// seeded broker is unchanged. Wire shape mirrors the #674 git-pipe
+// semantics as `BareMirror` fetch); without an App block the
+// seeded broker is unchanged. Wire shape mirrors the git-pipe
 // pins in tests/github/app_provider_test.rs: real git against a
 // 401 git-http mock; recorded Basic headers prove carriage/denial.
 // ---------------------------------------------------------------------------
@@ -893,7 +893,7 @@ async fn broken_app_config_clone_denied_never_seeded() {
     let root = tempdir("q-cred-clone-broken");
     let cfg = cred_runner_cfg(&root, &server.uri(), true, true);
     // PEM env deliberately unset at construction: provider cannot
-    // be built → deny outright (#674 broken-config contract).
+    // be built → deny outright (broken-config contract).
     let runner = temp_env::with_var("CADUCEUS_GITHUB_APP_PRIVATE_KEY", None::<&str>, || {
         GitRunner::new(&cfg)
     });

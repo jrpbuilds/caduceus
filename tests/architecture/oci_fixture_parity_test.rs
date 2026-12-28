@@ -14,7 +14,7 @@
 //!    Containerfile never references the reference image path or name.
 //! 3. The reference image never references the fixture image.
 //! 4. `caduceus-env.sh --names-only` matches
-//!    `CANONICAL_ENV_KEYS` (design D3) — the helper mirrors the Rust
+//!    `CANONICAL_ENV_KEYS` — the helper mirrors the Rust
 //!    constant.
 
 use std::collections::BTreeSet;

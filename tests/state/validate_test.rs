@@ -28,7 +28,7 @@ fn write_executable(path: &Path, body: &str) {
 
 // Worker command: non-empty and resolvable
 
-// Worker script argument readability (P6-1/L8: filename-generic)
+// Worker script argument readability (filename-generic)
 
 // Git on PATH
 

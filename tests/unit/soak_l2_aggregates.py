@@ -2,8 +2,8 @@
 """L2 lab-soak aggregates (B4, read-only, offline).
 
 Reads `l2-lab-soak-run/1` JSONL rows written by the B3 lab
-runner (`tests/eval/lab_soak_test.rs`, PR #762) and prints the
-soak-plan §5 measurement tables as markdown: per-arm defect
+runner (`tests/eval/lab_soak_test.rs`) and prints the
+measurement tables as markdown: per-arm defect
 found/missed with Wilson CIs (pooled + per-case, by tercile/
 kind/zone), paired arm deltas, nudge-compliance reconstruction,
 spend sums, and the J-B pass criteria evaluated as labelled
@@ -232,8 +232,8 @@ def _billed_equiv_one(
     """Billed-equivalent input-rate tokens for one usage row.
 
     Complete when the disjoint legs are all reported or the
-    reported legs reconcile with the reported total (Slice A
-    identity-keyed rule, #741); otherwise falls back to counted
+    reported legs reconcile with the reported total (identity-keyed
+    rule); otherwise falls back to counted
     prompt+completion and flags incomplete.
     """
     prompt = usage.get("prompt_tokens")
@@ -515,7 +515,7 @@ def evaluate_criteria(
     compliance: Mapping[str, Any],
     spend: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """J-B pass criteria (plan §5) as labelled provisional readouts.
+    """J-B pass criteria as labelled provisional readouts.
 
     Synthetic lab evidence only: at GT1 N_real=0 these booleans
     are interim screening signals, never adoption certificates.
@@ -543,7 +543,7 @@ def evaluate_criteria(
         ),
     }
     # Criterion 2: nudge compliance (proxy), stratified by
-    # zone (B6 plan §6 freeze: never pool zones silently —
+    # zone (never pool zones silently —
     # a pooled pass hiding a zero-examined Zone B fails).
     rate = compliance.get("compliance_proxy_rate")
     zone_rates = {

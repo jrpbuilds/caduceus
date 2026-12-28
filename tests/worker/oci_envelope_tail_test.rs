@@ -1,5 +1,5 @@
-//! #712 host-tail intake pins (BH-E / BH-CAP / BH-F /
-//! BH-P / BH-PREP from the slice-3/4 test matrix): the
+//! Host-tail intake pins (BH-E / BH-CAP / BH-F /
+//! BH-P / BH-PREP): the
 //! container-written result envelope is untrusted input.
 //! Every hostile mutation rejects before anything
 //! persists; the valid base envelope intakes, re-scrubs,

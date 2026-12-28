@@ -4,9 +4,9 @@
 Outputs live under tests/eval/fixtures/seed-corpus/ and are
 generator-owned: never hand-edit them; edit the case specs
 here and regenerate. Every case is origin=synthetic (real
-history seed remains operator-local Slice B work, never
+history seed remains operator-local work, never
 committed). Canonical JSON everywhere: sorted keys, compact
-separators, UTF-8, one trailing newline (freeze spec section 3).
+separators, UTF-8, one trailing newline.
 """
 
 import hashlib
@@ -548,7 +548,7 @@ SPECS = [
 
 
 # --- L2 composite large-F cases (SYN-L2-A1..14, SYN-L2-B1..6) ---
-# Gate B2 (l2-nudge-soak-evidence-plan section 3/5; tick T1=B):
+# Gate B2:
 # many reviewable filler files + 5 seeded defects per case at
 # controlled priority ranks, so the L2 soak (B3) can measure
 # whether priority ordering + coverage nudge bury low-rank
@@ -889,7 +889,7 @@ def build():
             meta["synthetic_fork"] = True
         if spec.get("zone"):
             # L2 composite expectations (B2): the soak runner (B3)
-            # and Hana's S5 v11 capture fields (changed_files F,
+            # and the capture fields (changed_files F,
             # total_churn C, reviewable_files, priority_set_size)
             # meet here — reviewable_f/total_churn are the frozen
             # generator-side values those capture fields must

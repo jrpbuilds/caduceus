@@ -652,7 +652,7 @@ fn engine_mode_fact_flows_into_identity() {
     assert_eq!(spec.identity().userns, None);
 }
 
-// Host-escalation deny (design D2)
+// Host-escalation deny
 
 /// (a) A host-backed mount whose host path is named `docker.sock` /
 /// `podman.sock` is rejected at resolution time, before any container

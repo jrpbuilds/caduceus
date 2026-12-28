@@ -403,7 +403,7 @@ fn resolve_or_err(cfg: Config, env: &dyn TokenEnv, runner: &dyn GhRunner) -> Cad
 
 #[test]
 fn token_source_names_are_stable_snake_case() {
-    // #547: the log-facing source names are a stable contract
+    // The log-facing source names are a stable contract
     // (github_token_resolved events carry exactly these).
     assert_eq!(TokenSource::ExplicitConfig.as_str(), "explicit_config");
     assert_eq!(TokenSource::CaduceusEnv.as_str(), "caduceus_env");
@@ -414,7 +414,7 @@ fn token_source_names_are_stable_snake_case() {
 #[test]
 #[serial]
 fn resolve_github_token_logs_source_without_value() {
-    // #547: the resolve_github_token choke point logs the
+    // The resolve_github_token choke point logs the
     // resolution event naming only the source rung — never
     // the token value.
     let root = tempdir("token-log-source");
@@ -462,7 +462,7 @@ fn auth_plan_prefers_github_app_over_static_chain() {
         installation_id: Some(194573525),
     });
     // PEM loading does not parse the key (that is the provider's
-    // job in slice 2), so a sentinel body suffices — and keeps
+    // job of the provider), so a sentinel body suffices — and keeps
     // PEM-shaped strings out of the tree.
     let env = MapEnv::with(&[
         ("CADUCEUS_GITHUB_TOKEN", "static-token-value"),
@@ -678,7 +678,7 @@ fn wide_key_file_modes_refused_at_load() {
 
 #[test]
 fn env_sourced_key_load_ignores_file_modes() {
-    // Env-sourced keys are unaffected by the S3.3 file-mode
+    // Env-sourced keys are unaffected by the file-mode
     // refusal: no file is consulted on that path at all.
     let cfg = GitHubAppConfig {
         app_id: 7,

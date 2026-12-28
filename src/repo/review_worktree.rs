@@ -93,12 +93,12 @@ impl ReviewWorktree {
     ///
     /// Flow: (1) validate inputs; (2) SHA-anchored re-fetch via
     /// `BareMirror::fetch_sha` (idempotent; surfaces
-    /// `HeadShaUnavailable` here — AC 4); (3) resolve the review dir
+    /// `HeadShaUnavailable` here); (3) resolve the review dir
     /// (per the dir shape); (4) refuse existing path (`WorktreeReuseAfterFailure`);
     /// (5) `git worktree add --detach <path> <head_sha>` from the
     /// mirror (umask 0o022 → restore); (6) write the metadata sidecar
     /// (metadata sidecar); (7) verify `HEAD == head_sha` via
-    /// `git -C <path> rev-parse HEAD` (AC 1 enforcement at runtime);
+    /// `git -C <path> rev-parse HEAD` (HEAD SHA enforcement at runtime);
     /// (8) return the handle. A failure between (5) and (7) tears the
     /// worktree down — no half-materialised state.
     /// Create a review worktree against `mirror` at the standard
@@ -112,7 +112,7 @@ impl ReviewWorktree {
         run_id: &str,
         target: &ReviewTarget,
     ) -> CaduceusResult<Self> {
-        // D3: resolve the namespaced review dir under the storage root.
+        // Resolve the namespaced review dir under the storage root.
         let worktree_path = review_worktree_path(
             mirror,
             &target.repository.owner,
@@ -144,10 +144,10 @@ impl ReviewWorktree {
         crate::review::validate_review_target(target)?;
 
         // the SHA-anchored re-fetch happens before any path work;
-        // HeadShaUnavailable surfaces at this boundary (AC 4).
+        // HeadShaUnavailable surfaces at this boundary.
         mirror.fetch_sha(runner, &target.head_sha).await?;
 
-        // D4: refuse to reuse a path from a prior attempt.
+        // Refuse to reuse a path from a prior attempt.
         if worktree_path.exists() {
             return Err(CaduceusError::WorktreeReuseAfterFailure {
                 run_id: run_id.to_string(),
@@ -222,7 +222,7 @@ impl ReviewWorktree {
             created_at,
         };
 
-        // D2: write the metadata sidecar. On failure, tear the
+        // Write the metadata sidecar. On failure, tear the
         // checkout down — no half-materialised state.
         let metadata = ReviewWorktreeMetadata {
             schema_version: REVIEW_WORKTREE_SCHEMA_VERSION,
@@ -251,8 +251,8 @@ impl ReviewWorktree {
             });
         }
 
-        // AC 1 enforcement at runtime: the checked-out HEAD must equal
-        // the requested head_sha.
+        // HEAD SHA enforcement at runtime: the checked-out HEAD must
+        // equal the requested head_sha.
         let head_output = runner
             .run_args(
                 "review-head-verify",
@@ -311,7 +311,7 @@ impl ReviewWorktree {
 
     /// Remove: `git worktree remove --force` from the mirror +
     /// filesystem fallback + `worktree prune`. No branch ref can
-    /// exist (nothing created one), so "no leftover refs" (AC 5)
+    /// exist (nothing created one), so "no leftover refs"
     /// holds by construction; tests assert it anyway.
     pub async fn remove(runner: &GitRunner, worktree: &Self) -> CaduceusResult<()> {
         let path_str = worktree.path.to_string_lossy().into_owned();
@@ -498,7 +498,7 @@ fn validate_review_worktree_metadata(meta: &ReviewWorktreeMetadata) -> CaduceusR
 }
 
 /// Sweep stale review worktrees across the configured repositories
-/// (AC 5 second half).
+/// after a review run finishes.
 ///
 /// For each watched repo the sweep:
 ///
@@ -945,8 +945,10 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
 }
 
 /// Parse a `watched_repos` entry like `owner/repo` into
-/// `(owner, repo)`.
-fn parse_watched_repo(s: &str) -> Option<(String, String)> {
+/// `(owner, repo)`. Does not handle URL-form entries; callers
+/// passing URLs (e.g. readiness probes) need the URL-stripping
+/// variant.
+pub(crate) fn parse_watched_repo(s: &str) -> Option<(String, String)> {
     let (owner, repo) = s.split_once('/')?;
     if owner.is_empty() || repo.is_empty() {
         return None;

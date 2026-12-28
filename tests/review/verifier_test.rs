@@ -1,7 +1,7 @@
-//! Blinded verifier tests (2.1 slice 4, Step C): scripted
+//! Blinded verifier tests: scripted
 //! capturing fake over a real mirror driving the production
-//! `verify_cluster`/`verify_clusters` seam. Pins C1–C22 from
-//! the slice-4 test spec (assembly inventory/blinding, secret
+//! `verify_cluster`/`verify_clusters` seam. Pins C1–C22
+//! (assembly inventory/blinding, secret
 //! threading, redact-before-truncate bounds, strict decode,
 //! repair-once no-echo, taxonomy, batch accounting).
 
@@ -392,7 +392,7 @@ impl caduceus::llm::client::ChatClient for ProseThenSlowClient {
     }
 }
 
-/// Deadline race pin (#835): a verifier send slower than the
+/// Deadline race pin: a verifier send slower than the
 /// wall-clock deadline aborts at the deadline and reads as a
 /// `BudgetExhausted` row (finder-loop parity: a send error
 /// landing past the deadline reclassifies as deadline, with
@@ -426,7 +426,7 @@ async fn verifier_send_races_wall_clock_deadline() {
     assert_eq!(verified.sends, 1, "the raced send launched");
 }
 
-/// Deadline race pin (#835, repair arm): round 1 returns
+/// Deadline race pin (repair arm): round 1 returns
 /// undecodable prose at once (entering the repair round),
 /// but the repair send is slower than the wall-clock
 /// deadline — it aborts at the deadline and reads as a
@@ -592,8 +592,8 @@ async fn c1_c5_section_inventory_and_claim_last() {
 /// C6 · Per-datum fencing: breakout canaries (backtick runs,
 /// fake fence/heading lines) planted in snippet and claim
 /// title/body still parse back to exactly the C1 sections.
-/// The symbol is outside the closed inventory (build-spec
-/// §1.2): its text never reaches the request.
+/// The symbol is outside the closed inventory:
+/// its text never reaches the request.
 #[tokio::test]
 async fn c6_breakout_canaries_still_parse_to_inventory() {
     let root = tempdir("verifier");
@@ -1226,7 +1226,7 @@ async fn c12c_fence_cap_applies_post_escape() {
     );
 }
 
-/// C13 · #513 limitation cells at assembly (Bundle A landed):
+/// C13 limitation cells at assembly:
 /// BEGIN-line remainder and escaped-newline PEMs redact
 /// green; BEGIN-less window-start body material is the
 /// accepted-by-record residual (crit.2), pinned visibly so a
@@ -1570,7 +1570,7 @@ async fn c17_repair_once_no_echo() {
 
 /// C18 · Second failure ⇒ DecodeFailed row at the verifier
 /// boundary, with both replies' usage and the reported
-/// model recorded (capture strings assert at slice 5).
+/// model recorded (capture strings assert at capture time).
 #[tokio::test]
 async fn c18_second_decode_failure_row_accounting() {
     let root = tempdir("verifier");
@@ -1722,12 +1722,12 @@ impl caduceus::llm::client::ChatClient for SlowTransientClient {
 
 /// The transient resend honours the verifier deadline: when the
 /// deadline passes during the first (slow, transient) send, no
-/// resend launches. Under #835 the send itself races the
-/// wall-clock deadline, so it aborts at the deadline before
-/// the slow 503 lands and rows `BudgetExhausted` (finder-loop
-/// parity: any send error landing past the deadline reads as
-/// deadline) with the single launched send counted — this
-/// supersedes the pre-#835 `TransportTransient` row shape.
+/// resend launches. The send itself races the wall-clock
+/// deadline, so it aborts at the deadline before the slow 503
+/// lands and rows `BudgetExhausted` (finder-loop parity: any
+/// send error landing past the deadline reads as deadline)
+/// with the single launched send counted — this supersedes
+/// the earlier `TransportTransient` row shape.
 #[tokio::test]
 async fn transient_resend_honours_deadline() {
     let root = tempdir("verifier");
@@ -1971,7 +1971,7 @@ async fn c20_terminal_errors_propagate() {
     assert_eq!(client.captured().len(), 2, "sends stop at the terminal");
 }
 
-/// #584 pin · L4 repair guard sums the stage accumulation:
+/// L4 repair guard sums the stage accumulation:
 /// cluster 1 confirms at 600 countable tokens; cluster 2's
 /// first send (600, malformed) crosses the 1000 cap only
 /// stage-wide (600 + 600), so no repair send may fire, and
@@ -2034,7 +2034,7 @@ async fn l4_repair_guard_uses_stage_accumulation() {
     assert_eq!(client.captured().len(), 2, "initial sends only");
 }
 
-/// #584 pin · an incoming `stage_before` seeds the stage
+/// An incoming `stage_before` seeds the stage
 /// accumulator: 500 prior + a 600-token malformed first send
 /// crosses the 1000 cap, so no repair send fires.
 #[tokio::test]
@@ -2082,7 +2082,7 @@ async fn l4_stage_before_seeds_stage_accumulation() {
     assert_eq!(client.captured().len(), 1, "initial send only");
 }
 
-/// #594 pin · a seeded `stage_before` already at the cap
+/// A seeded `stage_before` already at the cap
 /// short-circuits at the loop top: every cluster is
 /// budget-rowed unsent and no send fires.
 #[tokio::test]
@@ -2200,7 +2200,7 @@ async fn c22_sibling_isolation_and_accounting() {
     assert_eq!(client.captured().len(), 3, "three sends in total");
 }
 
-/// #541 pin 1 · Read: the cited-span fence carries the exact
+/// Read: the cited-span fence carries the exact
 /// pre-change lines and the row records `Read`.
 #[tokio::test]
 async fn span_read_read_fence_and_field() {
@@ -2233,7 +2233,7 @@ async fn span_read_read_fence_and_field() {
     );
 }
 
-/// #541 pin 2 · Empty: citing beyond EOF still emits the
+/// Empty: citing beyond EOF still emits the
 /// (empty) span fence; the row records `Empty`.
 #[tokio::test]
 async fn span_read_empty_beyond_eof() {
@@ -2274,7 +2274,7 @@ async fn span_read_empty_beyond_eof() {
     );
 }
 
-/// #541 pin 3 · Partial at the 512-line collection cap, plus
+/// Partial at the 512-line collection cap, plus
 /// the EOF-exactly-at-cap twin that must read `Read`. The
 /// production window is ±10 lines unless `line_end` inflates
 /// it (line 600, line_end 1110 => window 590..=1120); a
@@ -2327,7 +2327,7 @@ async fn span_read_partial_at_cap_and_eof_at_cap_is_read() {
     }
 }
 
-/// #541 pin 4 (non-secret legs) · Failed reads emit zero
+/// Failed reads emit zero
 /// placeholder bytes: no span fence, no placeholder text,
 /// evidence and claim fences unchanged.
 #[tokio::test]
@@ -2487,7 +2487,7 @@ async fn harness_renamed_secret(root: &Path) -> Harness {
     }
 }
 
-/// #541 pin 4 (secret leg) · A path renamed from a secret
+/// A path renamed from a secret
 /// classifies `Failed(SecretDenied)` with the span fence
 /// absent and zero placeholder bytes.
 #[tokio::test]
@@ -2534,7 +2534,7 @@ async fn span_read_secret_denied_renamed_source() {
     );
 }
 
-/// #541 pin 5 · NotAttempted: pathless/line-less findings and
+/// NotAttempted: pathless/line-less findings and
 /// the pre-assembly deadline row. (The static-exempt wiring
 /// row is pinned in capture_test; the D1 post-assembly
 /// deadline is the next test.)
@@ -2599,7 +2599,7 @@ async fn span_read_not_attempted_pathless_and_preassembly_deadline() {
     assert!(client.captured().is_empty(), "request never sent");
 }
 
-/// #541 pin 5 (D1) · Deadline expiring after assembly attaches
+/// Deadline expiring after assembly attaches
 /// the computed outcome with attempts/sends still 0 and no
 /// send. Timing-based by necessity (the deadline is checked
 /// immediately before and after assembly, with the mirror
@@ -2637,7 +2637,7 @@ async fn span_read_d1_post_assembly_deadline_attaches_computed_outcome() {
     assert!(client.captured().is_empty(), "request never sent");
 }
 
-/// #541 pin 7 (verifier half) · Wire shape: externally
+/// Wire shape: externally
 /// tagged snake_case on both enums, exact strings.
 #[test]
 fn span_read_wire_shape_is_externally_tagged_snake_case() {
@@ -2672,7 +2672,7 @@ fn span_read_wire_shape_is_externally_tagged_snake_case() {
     }
 }
 
-/// #542 pin 10 (production constructors) · The success and
+/// The success and
 /// sent-error constructors record `Some(High)`; the budget
 /// constructor records `None`. Effort never gates a send:
 /// counts are exactly what the deadline/decode path dictates.

@@ -1,4 +1,4 @@
-//! OCI worker-run slice (#711): input/output envelope pins
+//! OCI worker-run pins: input/output envelope pins
 //! (I/B matrix cases), env-adapter pins (L cases), the C1
 //! omit-and-disclose parity pin, and binary smokes (W cases)
 //! for `caduceus worker-run`.
@@ -45,7 +45,7 @@ const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
 const SECRET: &str = "sk-test-SECRET-DO-NOT-LEAK-12345";
 /// Unshaped exact value: no credential pattern matches it, so
 /// only the value layer can redact it — and only when it is
-/// the engine secret. Pins the residual C1 delta (#775).
+/// the engine secret. Pins the residual C1 delta.
 const PLAIN_MARKER: &str = "plain-host-value-canary-9876";
 const DIFF: &str = "--- a/code.txt\n+++ b/code.txt\n@@ -1,2 +1,3 @@\n line one\n+sk-test-SECRET-DO-NOT-LEAK-12345\n line three\n";
 
@@ -428,7 +428,7 @@ fn worker_seeds_client_ladder_from_envelope() {
 #[test]
 fn ladder_seed_parity_derivation_to_client() {
     // Both dispatch arms derive seeds through `seeded_levels`
-    // (#905 parity): a persisted live bump for the verifier
+    // (dispatch parity): a persisted live bump for the verifier
     // must arrive at the worker client at the same rung the
     // in-process arm would seed, and a rotated key seeds nil.
     const ORIGIN: &str = "http://127.0.0.1:9/v1";
@@ -647,8 +647,8 @@ fn tool_messages_contain_secret(calls: &[ChatRequest], secret: &str) -> bool {
     })
 }
 
-/// C1 omit-and-disclose parity pin (#710 ruling, as amended
-/// by #775): the exact-value layer redacts the engine secret
+/// C1 omit-and-disclose parity pin: the exact-value layer
+/// redacts the engine secret
 /// only when one is present (host-shaped), never worker-side
 /// (`secret: None`); the secret-independent pattern layer
 /// masks credential-shaped values in BOTH modes. The plain
@@ -854,7 +854,7 @@ async fn binary_worker_run_happy_path() {
     assert!(!capture_run_id.is_empty());
     assert_ne!(capture_run_id, envelope.run_id);
 
-    // Output-envelope shape pins for slice 3's parser:
+    // Output-envelope shape pins for the host parser:
     // exact top-level key set, unknown keys refused,
     // missing binding fields refused.
     let value: serde_json::Value = serde_json::from_str(&text).expect("value");
@@ -981,7 +981,7 @@ async fn binary_worker_run_bad_head_sha_refused() {
 
 #[tokio::test]
 async fn binary_worker_run_prep_schema_version_mismatch_refused() {
-    // #829 gen-2: a prep bundle stamped with any schema_version
+    // A prep bundle stamped with any schema_version
     // other than PREP_BUNDLE_SCHEMA_VERSION is refused at the
     // envelope boundary with a clear error; the current version
     // passes the gate (control leg gets past it and fails or
@@ -1109,7 +1109,7 @@ async fn binary_worker_run_stamps_usd_meta_from_wire_posture() {
 
 #[tokio::test]
 async fn worker_run_stamps_usd_from_fetched_posture_wire() {
-    // #824 AC2: cache → merged map → wire → worker meta. The
+    // Cache → merged map → wire → worker meta. The
     // fetched leg proves a card that exists ONLY in the
     // gateway pricing cache prices the worker's judged USD;
     // the override leg proves a hand-written card beats the
@@ -1366,7 +1366,7 @@ fn apply_usd_posture_preserves_token_ceiling_fallback() {
 
 #[test]
 fn budgets_wire_omits_absent_usd_posture_and_reads_legacy_shape() {
-    // Gen-1 warning pins (#821): a no-posture wire must serialize
+    // A no-posture wire must serialize
     // WITHOUT the USD keys (byte-compatible with older
     // deny_unknown_fields worker images), and a legacy budgets
     // object lacking both keys must deserialize to None/empty.

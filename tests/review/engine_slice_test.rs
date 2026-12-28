@@ -1,7 +1,5 @@
-//! Single-finder slice tests (Phase 1 §1.4; step-spec name
-//! `engine_finder_test.rs` — shipped as `engine_slice_test.rs`,
-//! deviation noted for matrix tracing per T-m5): scripted fake
-//! ChatClient over a real mirror. Pins the two-zone prompt,
+//! Single-finder tests: scripted fake ChatClient over a real
+//! mirror. Pins the two-zone prompt,
 //! candidate decode + repair retry, evidence resolution,
 //! drop histogram, voice drop, style downgrade, and the
 //! static-lane merge.
@@ -65,7 +63,7 @@ fn commit_all(dir: &Path, message: &str) -> String {
 }
 
 /// Shared-fake construction with this home's exhausted-
-/// finder template (usage-carrying), migrated in Slice A C1.
+/// finder template (usage-carrying), migrated in eval core C1.
 fn laned_fake(
     correctness: Vec<ChatResponse>,
     security: Vec<ChatResponse>,
@@ -298,7 +296,7 @@ async fn no_findings_passes_with_one_call() {
     let review = result.review.expect("review");
     assert!(review.findings.is_empty());
     assert_eq!(client.requests.lock().expect("lock").len(), 3);
-    // #571 item 4: every finder lane was served by the
+    // Every finder lane was served by the
     // empty-finder template (all queues scripted empty), so
     // the scripted counter excludes all three calls explicitly.
     assert_eq!(client.request_count(), 3);
@@ -312,7 +310,7 @@ async fn no_findings_passes_with_one_call() {
 
 #[tokio::test]
 async fn counter_pair_counts_scripted_and_excludes_template_and_synth() {
-    // #571 item 4: counter pair end-to-end through run_engine.
+    // Counter pair end-to-end through run_engine.
     // Expected counts written from the scenario, not derived
     // from the counters: 3 finder calls (1 scripted security +
     // 2 empty-template correctness/performance) + 1 scripted
@@ -532,9 +530,9 @@ async fn style_blocking_is_downgraded_to_warning() {
     );
 }
 
-/// One-candidate conversion probe (slice-1 A5 matrix homes per
-/// R7): scripts a single finder candidate at conf 70 through
-/// `run_engine` and asserts the wire row's severity, proposal
+/// One-candidate conversion probe: scripts a single finder
+/// candidate at conf 70 through `run_engine` and asserts the
+/// wire row's severity, proposal
 /// stamp, and untouched confidence. Messages are static text.
 async fn assert_conversion(
     label: &str,
@@ -722,8 +720,7 @@ async fn static_lane_merges_even_when_llm_finds_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate-hardening additions (tests track T-B1/T-M2, security S-B1/B3/M4/M6,
-// spec B2/M5): multi-file harness, planted Tier A cases, per-candidate
+// Gate-hardening additions: multi-file harness, planted Tier A cases, per-candidate
 // isolation matrix, and prompt-surface pins.
 // ---------------------------------------------------------------------------
 
@@ -1531,7 +1528,7 @@ async fn finder_cited_credential_line_is_redacted_in_snippet_and_fields() {
 
 #[tokio::test]
 async fn finder_prompt_diff_redacts_credential_lines() {
-    // P1 egress (#775): a credential shape committed in a
+    // P1 egress: a credential shape committed in a
     // changed file's diff must be masked in the finder prompt
     // itself (untrusted_block pattern pass), not only in
     // daemon-minted snippets after the model cites the line.
@@ -1598,7 +1595,7 @@ async fn finder_prompt_diff_redacts_credential_lines() {
 
 #[tokio::test]
 async fn finder_prompt_heading_redacts_credential_shaped_paths() {
-    // P1 egress (#775 fold): headings embed changed-file
+    // P1 egress fold: headings embed changed-file
     // paths; a credential-shaped filename must be masked in
     // the heading too, with backtick sanitisation intact.
     let root = tempdir("slice-finder-heading-canary");
@@ -1774,7 +1771,7 @@ async fn operator_instruction_lands_in_trusted_zone_before_schema() {
     let client = laned_fake(vec![], vec![], vec![], vec![]);
     let mut inp = inputs(&h.cfg);
     inp.instruction = Some("Always check the ``` fences first".to_string());
-    // Pin the #614 retention call for the current finder slug:
+    // Pin the retention call for the current finder slug:
     // deepseek-flash-latest lists "none" among its supported
     // reasoning efforts, so strict emission keeps sending it.
     inp.model = "deepseek-flash-latest".to_string();
@@ -2361,7 +2358,7 @@ fn prompt_backstop_cut_floors_to_char_boundary_with_multibyte_tail() {
 
 #[tokio::test]
 async fn finding_text_with_token_shape_is_redacted_at_minting() {
-    // A1(a) finder-side pin: a candidate whose model text carries
+    // Finder-side pin: a candidate whose model text carries
     // a token shape publishes neither the shape nor the raw
     // candidate text anywhere in the persisted document.
     let root = tempdir("slice-token-mint");
@@ -2396,14 +2393,14 @@ async fn finding_text_with_token_shape_is_redacted_at_minting() {
 }
 
 // ---------------------------------------------------------------------------
-// #507: per-candidate decode isolation
+// Per-candidate decode isolation
 // ---------------------------------------------------------------------------
 
 const VALID_CANDIDATE: &str = r#"{"severity":"blocking","category":"security","confidence":90,"title":"hardcoded secret","body":"a secret in source","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":"use env"}"#;
 
 #[tokio::test]
 async fn malformed_candidates_drop_without_consuming_repair() {
-    // #507: unknown-field and u8-overflow items drop as counted
+    // Unknown-field and u8-overflow items drop as counted
     // invalid_candidate on the first pass; the valid item still
     // publishes and no repair reply is requested.
     let root = tempdir("slice-decode-mixed");
@@ -2442,7 +2439,7 @@ async fn malformed_candidates_drop_without_consuming_repair() {
 
 #[tokio::test]
 async fn all_malformed_candidates_degrade_not_execution_error() {
-    // #507: every item malformed behaves like all-semantic-
+    // Every item malformed behaves like all-semantic-
     // dropped (one repair retry, then an Ok degraded outcome),
     // never an execution error.
     let root = tempdir("slice-decode-allbad");
@@ -2478,9 +2475,9 @@ async fn all_malformed_candidates_degrade_not_execution_error() {
 
 #[tokio::test]
 async fn root_unknown_field_isolates_after_repair() {
-    // #507 root strictness unchanged at lane level — an unknown
+    // Root strictness unchanged at lane level — an unknown
     // root field is a document fault, repaired once, then the
-    // lane fails exactly as before (#519 recovery must not
+    // lane fails exactly as before (recovery must not
     // accept it: two sends on the lane prove the repair path).
     // Order-5 flip (recorded in the PR body): the faulted lane
     // isolates instead of execution-erroring the whole run.
@@ -2541,13 +2538,13 @@ async fn root_unknown_field_isolates_after_repair() {
 }
 
 // ---------------------------------------------------------------------------
-// #514 review pins: duplicate fields, root arms, repair recovery,
+// Review pins: duplicate fields, root arms, repair recovery,
 // drop-label hardening
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn duplicate_field_item_drops_valid_sibling_publishes() {
-    // A3 M1: an item with a duplicated key is rejected by the
+    // An item with a duplicated key is rejected by the
     // strict per-item decode (RawValue preserves both pairs);
     // the valid sibling publishes first-pass.
     let root = tempdir("slice-decode-dup");
@@ -2582,8 +2579,8 @@ async fn duplicate_field_item_drops_valid_sibling_publishes() {
 
 #[tokio::test]
 async fn findings_not_array_root_isolates_after_repair() {
-    // A3 m2 root fault unchanged at lane level (type-error arm:
-    // repair once, then the lane fails; #519 recovery requires
+    // Root fault unchanged at lane level (type-error arm:
+    // repair once, then the lane fails; recovery requires
     // an array value and must not accept this shape). Order-5
     // flip (recorded in the PR body): the faulted lane isolates
     // instead of aborting the whole run.
@@ -2645,7 +2642,7 @@ async fn findings_not_array_root_isolates_after_repair() {
 
 #[tokio::test]
 async fn syntax_broken_item_drops_and_valid_sibling_publishes() {
-    // #519 (flips the A3 m3 whole-doc pin): an item with invalid
+    // Flips the whole-doc pin: an item with invalid
     // JSON *syntax* (trailing comma) drops as a counted
     // invalid_candidate via bounded item recovery; the valid
     // sibling publishes first-pass with zero repair calls.
@@ -2751,7 +2748,7 @@ async fn recovery_scanner_ignores_delimiters_inside_strings() {
 
 #[tokio::test]
 async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
-    // #519: output truncated mid-item (EOF inside the final
+    // Output truncated mid-item (EOF inside the final
     // item, array and root unclosed) still yields the decodable
     // siblings; the partial tail drops as invalid_candidate.
     let root = tempdir("slice-decode-truncated");
@@ -2801,7 +2798,7 @@ async fn truncated_final_syntax_item_drops_and_sibling_publishes() {
 
 #[tokio::test]
 async fn repair_reply_recovers_from_all_malformed() {
-    // A3 m4: first reply all-malformed, repair reply valid ⇒
+    // First reply all-malformed, repair reply valid ⇒
     // publishes; the failed attempt's drops do not leak into
     // the final summary accounting.
     let root = tempdir("slice-decode-recover");
@@ -2834,7 +2831,7 @@ async fn repair_reply_recovers_from_all_malformed() {
 
 #[tokio::test]
 async fn undecodable_label_redacts_flattens_and_bounds() {
-    // A1 major 2 + A3 m1: malformed-item labels are credential-
+    // Malformed-item labels are credential-
     // redacted, control-flattened, 80-byte bounded, and fall
     // back to the placeholder when no usable title exists.
     // Labels are observed in the single-shot repair prompt.
@@ -2855,7 +2852,7 @@ async fn undecodable_label_redacts_flattens_and_bounds() {
             })
             .expect("repair request");
         // User messages only: the failed reply is echoed
-        // verbatim as an assistant message (#829 F1 parity at
+        // verbatim as an assistant message (F1 parity at
         // all repair sites), so the raw-token invariant scopes
         // to what we author — prime + hardened repair note.
         second
@@ -2941,7 +2938,7 @@ async fn undecodable_label_redacts_flattens_and_bounds() {
 
 #[tokio::test]
 async fn semantic_drop_label_redacts_and_flattens() {
-    // A1 major 2, semantic sites: a decodable candidate whose
+    // Semantic sites: a decodable candidate whose
     // title carries a token shape + newline, dropped for
     // confidence > 100, mints its repair label through the
     // same hardened helper.
@@ -2994,12 +2991,12 @@ async fn semantic_drop_label_redacts_and_flattens() {
 
 #[tokio::test]
 async fn single_shot_repair_note_wording_bound_and_position() {
-    // #829 F1 finder echo, single-shot side.
+    // F1 finder echo, single-shot side.
     //
     // The single-shot repair (`run_finder_single` in finder.rs)
     // echoes the failed assistant reply before the note, at
     // parity with both loop repair sites in loop.rs (loop echo
-    // pinned in engine_loop_test.rs). #840: the echo rides one
+    // pinned in engine_loop_test.rs). The echo rides one
     // bounded, scrubbed helper (256 KiB cap, credential-pattern
     // and secret-value scrub, truncation marker) — a clean
     // short reply passes through unchanged. This test pins the
@@ -3151,9 +3148,9 @@ async fn single_shot_repair_note_wording_bound_and_position() {
 
 #[tokio::test]
 async fn single_shot_decode_failure_echoes_failed_reply_before_note() {
-    // F1 decode branch (#829): a malformed single-shot reply is
+    // F1 decode branch: a malformed single-shot reply is
     // echoed immediately before the repair note on the retry
-    // request, mirroring the loop-side decode echo. #840: the
+    // request, mirroring the loop-side decode echo. The
     // echo is bounded and scrubbed; this clean short reply
     // passes through unchanged.
     let root = tempdir("slice-repair-echo-decode");
@@ -3252,7 +3249,7 @@ async fn finder_prompt_caps_prior_findings_at_100() {
 
 #[tokio::test]
 async fn static_report_counters_are_discarded_not_surfaced() {
-    // D7 (#829 S6, pin variant): run_engine merges only the
+    // D7 (pin variant): run_engine merges only the
     // static lane's findings; the StaticReport counters
     // (files_scanned / hits_dropped / files_over_budget) are
     // discarded — they surface in neither the published
@@ -3304,7 +3301,7 @@ async fn static_report_counters_are_discarded_not_surfaced() {
 
 #[tokio::test]
 async fn single_shot_repair_echo_bounds_and_scrubs() {
-    // #840 single-shot side: an oversized failed reply carrying
+    // Single-shot side: an oversized failed reply carrying
     // a credential pattern and the egress secret value is
     // echoed through the one bounded helper — scrubbed first,
     // then capped at 256 KiB with an explicit omission marker.

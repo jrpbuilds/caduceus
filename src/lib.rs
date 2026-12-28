@@ -34,6 +34,7 @@ pub mod worktree;
 // Infra re-exports
 pub use crate::infra::config;
 pub use crate::infra::error;
+#[cfg(feature = "test-seams")]
 pub use crate::infra::fixtures;
 pub use crate::infra::install;
 pub use crate::infra::logging;

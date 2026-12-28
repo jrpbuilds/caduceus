@@ -3,7 +3,7 @@
 //! Drives the binary against BOTH backends and checks dry-run
 //! locklessness, daemon.lock contention, claim-file refusal, phase
 //! guards, generation/publication semantics, envelope version, and
-//! (CAD-56 S2 / #476) multi-entry ambiguity refusal plus
+//! multi-entry ambiguity refusal plus
 //! NeedsAttention recovery.
 
 use std::fs;
@@ -452,7 +452,7 @@ fn remove_drops_queue_and_state_keeps_history() {
     }
 }
 
-/// CAD-88 S4 (#475): every review mutation `--json` payload —
+/// Every review mutation `--json` payload —
 /// dry-run or live — carries `action` + `dry_run` alongside the
 /// outcome fields under schema `review/1.0`, on both backends.
 /// Dropping the envelope merge (or either key) reddens the
@@ -630,7 +630,7 @@ fn seed_two_failed(store: &ReviewStore, repository: &RepositoryId, pr: u64) {
 
 #[test]
 fn ambiguous_entries_refuse_reset_and_reprocess_cli() {
-    // CAD-56 S2 (#476): two terminal entries for one (repo, pr)
+    // Two terminal entries for one (repo, pr)
     // must refuse through the CLI matcher (`find_unique_entry`) on
     // both commands, in dry-run and live modes, on both backends.
     // Degrading the matcher to first-match-wins fails this pin.
@@ -674,7 +674,7 @@ fn ambiguous_entries_refuse_reset_and_reprocess_cli() {
 
 #[test]
 fn ambiguous_entries_refuse_store_reset_and_reprocess() {
-    // Store-level twins (#476): direct `reset_review` /
+    // Store-level twins: direct `reset_review` /
     // `reprocess_review` calls refuse through
     // `find_unique_entry_mut` with the identical ambiguity message.
     for backend in [Backend::Json, Backend::Sqlite] {
@@ -682,7 +682,7 @@ fn ambiguous_entries_refuse_store_reset_and_reprocess() {
         let store = open_store(&dir, backend);
         let repository = repo("Owner", "Repo");
         seed_two_failed(&store, &repository, 32);
-        // #605: full-string equality on the store stderr field —
+        // Full-string equality on the store stderr field —
         // formatting drift in the shared ambiguity message (incl.
         // the joined key listing) must fail this pin.
         let key_a = review_queue_key(&target(&repository, 32, &"a".repeat(40)));
@@ -720,7 +720,7 @@ fn ambiguous_entries_refuse_store_reset_and_reprocess() {
 
 #[test]
 fn reset_needs_attention_to_queued_preserves_generation() {
-    // CAD-56 S2 (#476): NeedsAttention is the fourth terminal
+    // NeedsAttention is the fourth terminal
     // phase reset admits (Failed/Skipped landed earlier pins).
     for backend in [Backend::Json, Backend::Sqlite] {
         let dir = tempdir(&format!("review-reset-na-{backend:?}"));

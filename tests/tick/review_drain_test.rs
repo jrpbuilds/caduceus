@@ -314,12 +314,11 @@ async fn pool_saturation_requeues_review_with_backoff() {
     );
 }
 
-/// #615 slice 1 dispatch pin: a seeded-open LLM-provider circuit
-/// blocks the claim at the dispatch gate — the entry requeues
+/// Dispatch pin: a seeded-open LLM-provider circuit blocks the
+/// claim at the dispatch gate — the entry requeues
 /// infrastructure-classed (attempts untouched, backoff set) and
-/// the LLM endpoint is never called. Slice 1 is inert in
-/// production (nothing writes LLM rows yet); this pin proves
-/// the gate wiring itself.
+/// the LLM endpoint is never called. This pin proves the gate
+/// wiring itself.
 #[tokio::test]
 async fn llm_circuit_open_blocks_claim_before_engine() {
     let base = tempdir("review-drain-llm-circuit");
@@ -376,7 +375,7 @@ async fn llm_circuit_open_blocks_claim_before_engine() {
     );
 }
 
-/// #615 slice 3 dispatch pin: with threshold+K consecutive
+/// Dispatch pin: with threshold+K consecutive
 /// failures on a fresh probe mark, claimed entries sweep to
 /// NeedsAttention per-entry (attempts untouched, zero LLM calls).
 #[tokio::test]

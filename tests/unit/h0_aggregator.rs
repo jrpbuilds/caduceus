@@ -1,46 +1,43 @@
-//! H0-AGG capture aggregator (CAD-192 / issue #854): the
-//! measurement half of Phase 4 Train H. Pure projection and
+//! H0-AGG capture aggregator: the measurement half of the lab
+//! soak train. Pure projection and
 //! estimation over exported capture JSON plus operator inputs
 //! (regime timeline, prerequisite boundaries, gate parameters);
 //! no production behaviour depends on this module.
 //!
-//! Placement: test-side module per the Phase 4 spec H0-AGG row
-//! ("`tests/unit/` aggregator") and the aggregator design §8.
+//! Placement: test-side module (`tests/unit/` aggregator).
 //! The sibling `h0_aggregator_test.rs` includes this file via
 //! `#[path]` (the `tests/replay/stats.rs` precedent) and carries
 //! every pin; the env-gated `h0_tool_run` test in that file is
 //! the runnable tool entrance over real capture dirs.
 //!
-//! Normative design: `internal/phase4-design-h0-aggregator-2026-12-21.md`
-//! (estimators E1–E8, segmentation §2, N-table §5, bootstrap §6,
-//! gates §7, pins §9). Jake's 2026-12-21 rulings recorded in the
-//! spec H0-AGG/H2 rows pin: `N_min_gate = 20`, the CI-bound rule
-//! (pass ⇔ CI95 lower ≥ threshold; decline ⇔ CI95 upper <
-//! threshold; straddle ⇒ `unmeasurable:ci_straddle`), thresholds
-//! as labelled priors (B3 10%, HP 15%, HPREP 1%, HV 20%), the
-//! {5,10,15,25}% sensitivity sweep, and the H2 trigger
-//! (Δ CI95 lower > 0 AND Δ ≥ 10% of the lane-0 median first-send
-//! `cache_read`).
+//! Estimators E1–E8, segmentation, N-table, bootstrap, gates,
+//! and pins. Jake's 2026-12-21 rulings pin: `N_min_gate = 20`,
+//! the CI-bound rule (pass ⇔ CI95 lower ≥ threshold; decline ⇔
+//! CI95 upper < threshold; straddle ⇒ `unmeasurable:ci_straddle`),
+//! thresholds as labelled priors (B3 10%, HP 15%, HPREP 1%,
+//! HV 20%), the {5,10,15,25}% sensitivity sweep, and the H2
+//! trigger (Δ CI95 lower > 0 AND Δ ≥ 10% of the lane-0 median
+//! first-send `cache_read`).
 //!
-//! Field-name reality on the stacked base (capture schema v15,
-//! `cursor/h0-echo-bf3b`): per-lane `tool_exec_ms`/`model_send_ms`/
+//! Field-name reality on the stacked base (capture schema v15):
+//! per-lane `tool_exec_ms`/`model_send_ms`/
 //! `batch_saving_ms` (Option) + `tool_rounds`, per-run
 //! `prep_ms`/`prep_listing_ms`/`prep_fetch_ms`/`verifier_ms`/
 //! `synth_ms` (Option), per-response `http_attempts`/
 //! `retry_sleep_ms`, and the closed-set `route_class` echo
 //! (`"local" | "private" | "public"`, empty = unstamped — never a
 //! raw origin). Schema v15 ships the `system_template_sha256`
-//! (record) and per-lane `system_message_sha256` stamps
-//! (J-7d), so the template axis reads `hash_unavailable`
+//! (record) and per-lane `system_message_sha256` stamps,
+//! so the template axis reads `hash_unavailable`
 //! only for pre-stamp (empty-hash) rows; the aggregator
 //! reads the fields when present and never recomputes
 //! them. There is no per-lane
 //! `retry_sleep_ms` aggregate on the stats row, so E8b sums the
 //! per-response stamps over the lane split.
 //!
-//! Prerequisite state (design §1.2.2 / probe H-P2): #745/#746/
-//! #748 are draft PRs, not on this base, and #835/S4 is a
-//! local-only stack. The aggregator therefore measures the
+//! Prerequisite state: the blob-cache,
+//! diet, and deadline-race prerequisites are not on this base.
+//! The aggregator therefore measures the
 //! current-main regime (`evict_rewrite@160k`, single-entry blob
 //! cache, unraced sends — stamped in every report header via
 //! [`ShapeAxes`]) and supports the prerequisite boundary table
@@ -58,8 +55,8 @@ use serde_json::Value;
 // ---------------------------------------------------------------------------
 // Statistics primitives. Verbatim copies of the `tests/replay/stats.rs`
 // mirrors (repo precedent: copy-small with seeded pins proving
-// equivalence; this module cannot import a test crate). The §9
-// pin 8 exact-CI test proves the semantics match.
+// equivalence; this module cannot import a test crate). The
+// exact-CI pin proves the semantics match.
 // ---------------------------------------------------------------------------
 
 struct SplitMix64(u64);
@@ -116,13 +113,13 @@ fn percentile(sorted: &[f64], q: f64) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
-// Parameters (design §1.2.4 gate parameter block, echoed verbatim
+// Parameters (gate parameter block, echoed verbatim
 // into every report header so a verdict reproduces from the
 // report alone).
 // ---------------------------------------------------------------------------
 
 /// Gate thresholds. The four priors are Jake-confirmed labelled
-/// priors (2026-12-21); `h2_delta_frac` is the spec H2 trigger
+/// priors (2026-12-21); `h2_delta_frac` is the H2 trigger
 /// fraction of the lane-0 median.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct GateThresholds {
@@ -145,7 +142,7 @@ impl Default for GateThresholds {
     }
 }
 
-/// The measured base's shape axes (design §1.2.2(d)): no single
+/// The measured base's shape axes: no single
 /// branch combines all prerequisites yet, so the header stamps
 /// what was actually measured instead of a bare gate SHA.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -158,7 +155,7 @@ pub struct ShapeAxes {
 impl Default for ShapeAxes {
     /// Current-main regime on the stacked base: single-entry
     /// blob cache, rewriting diet at the 160 KiB plateau,
-    /// no deadline-raced sends (#748/#745/#746/#835 not landed).
+    /// no deadline-raced sends (prerequisites not landed).
     fn default() -> Self {
         Self {
             blob_cache: "single-entry (current main; #748 not landed)".to_string(),
@@ -173,7 +170,7 @@ pub struct AggregatorParams {
     /// Gate/base SHA the baselines were measured at (header stamp).
     pub gate_sha: String,
     /// Bootstrap seed; one fresh `SplitMix64(seed)` stream per
-    /// cell-statistic (design §6 discipline pin).
+    /// cell-statistic (bootstrap discipline pin).
     pub seed: u64,
     /// Bootstrap replicates B (design pins 2000).
     pub bootstrap_b: usize,
@@ -189,19 +186,19 @@ pub struct AggregatorParams {
     pub first_send_floor: usize,
     pub thresholds: GateThresholds,
     pub shape_axes: ShapeAxes,
-    /// Core-pack token reference for the E6 ceiling read (§1.2.3).
+    /// Core-pack token reference for the E6 ceiling read.
     /// A reference input, not a measurement; labelled as such.
     pub core_pack_tokens: Option<u64>,
     pub core_pack_bytes: Option<u64>,
     /// Configured capture retention (days), when supplied.
     pub retention_days: Option<u32>,
-    /// #835/S4 deadline-raced sends deployed? HV caps at
-    /// `unmeasurable:prereq_835` until this is true (design §7.2).
+    /// Deadline-raced sends deployed? HV caps at
+    /// `unmeasurable:prereq_835` until this is true.
     pub prereq_835_deployed: bool,
     /// HP re-gate basis: the S statistic must be measured
     /// post-H1. Pre-H1 S prints as a labelled screen only.
     pub hp_baseline_post_h1: bool,
-    /// PR-HP-SHADOW net-positive leg, when the shadow slice has
+    /// Shadow-pass net-positive leg, when the shadow pass has
     /// produced a verdict on the batched baseline.
     pub hp_shadow_net_positive: Option<bool>,
 }
@@ -277,8 +274,8 @@ fn validate_params(params: &AggregatorParams) -> Result<(), AggregateError> {
 }
 
 // ---------------------------------------------------------------------------
-// Operator inputs: regime timeline (deploy instants, design §1.2.1)
-// and prerequisite boundary table (§1.2.2), validated fail-hard.
+// Operator inputs: regime timeline (deploy instants)
+// and prerequisite boundary table, validated fail-hard.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -366,7 +363,7 @@ fn timeline_sha256(timeline: &[RegimeEntry]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Lab entrance (design §1.4, §8.1): ordered.tap rows are mechanics
+// Lab entrance: ordered.tap rows are mechanics
 // evidence only. The aggregator consumes the duration shape for
 // the modelled E2 fallback and prints batch mechanics; lab
 // numbers are structurally barred from gate verdicts.
@@ -441,11 +438,11 @@ fn lab_mechanics(taps: &[LabTapRow], digest_regimes: &[(String, String)]) -> Lab
     }
 }
 
-/// Modelled E2 fallback (design §3.3): Monte-Carlo over the
+/// Modelled E2 fallback: Monte-Carlo over the
 /// cell's production batch distribution and the unit-mean TAP
 /// shape rescaled to the cell per-call mean μ. Deterministic
 /// (own fixed stream); labelled modelled everywhere and barred
-/// from passing PR-H1-ON (`unmeasurable:modelled_only`).
+/// from passing the default-on gate (`unmeasurable:modelled_only`).
 fn modelled_expected_saving_share(
     batch_sizes: &[u32],
     tap_durations_ms: &[u64],
@@ -491,7 +488,7 @@ fn modelled_expected_saving_share(
 }
 
 // ---------------------------------------------------------------------------
-// Generic-JSON projection (design §1.1 decoding rule): unknown
+// Generic-JSON projection (decoding rule): unknown
 // fields ignored, never `deny_unknown_fields`. A file that is
 // not a JSON object, lacks `run_id`, or lacks
 // `finder_lane_usage_responses` is `parse_excluded`, never fatal.
@@ -537,7 +534,7 @@ fn get_opt_str(value: &Value, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-/// One projected per-response usage row (design §4.1 inputs).
+/// One projected per-response usage row.
 /// Only the fields the estimators read are projected.
 #[derive(Clone, Copy, Debug, Default)]
 struct UsageRow {
@@ -584,7 +581,7 @@ fn project_usage(value: &Value) -> Option<UsageRow> {
     })
 }
 
-/// Per-response cache classification (design §4.1), recomputed;
+/// Per-response cache classification, recomputed;
 /// stamps are never trusted for the headline ratio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RespClass {
@@ -644,7 +641,7 @@ struct CacheSums {
     legs_cache_read: u64,
     legs_denom: u64,
     /// Both-present sums including invalid rows, for the
-    /// disjoint-legs provider-shape anomaly check (design §4.1:
+    /// disjoint-legs provider-shape anomaly check:
     /// the headline R over measurable rows cannot exceed 1 by
     /// construction, so the anomaly is read off the raw sums).
     anomaly_cache_read: u64,
@@ -686,7 +683,7 @@ impl CacheSums {
     }
 
     /// Headline R: token-weighted share of prompt served from
-    /// prefix cache over measurable responses (design §4.1).
+    /// prefix cache over measurable responses.
     fn headline_ratio(&self) -> Option<f64> {
         if self.measurable_prompt == 0 {
             None
@@ -748,10 +745,10 @@ struct ProjectedLane {
     model_used: String,
     /// Projected responses in capture order (`None` = blind row).
     responses: Vec<Option<UsageRow>>,
-    /// Raw elements for the lane-concat cross-check (§3.4).
+    /// Raw elements for the lane-concat cross-check.
     raw_responses: Vec<Value>,
     stats: Option<LaneStats>,
-    /// Per-lane system hash when a future slice stamps it.
+    /// Per-lane system hash when a later stamp records it.
     system_message_sha256: String,
     /// True when the lane arrived via a usage row (launched);
     /// stats-only lanes never launched a send split.
@@ -831,7 +828,7 @@ impl ClusterBucket {
 
 /// Lane ordinal from the shipped lane table (definition order,
 /// never completion order). Unknown lanes take their capture
-/// position and flag a table mismatch (design §2.7).
+/// position and flag a table mismatch.
 fn lane_ordinal(lane_id: &str, position: usize) -> (usize, bool) {
     let table = caduceus::review::engine::lanes::LANES;
     match table.iter().position(|def| def.id == lane_id) {
@@ -1034,8 +1031,8 @@ fn unanimous_model(run: &ProjectedRun) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Segmentation (design §2) and per-cell accumulation (§8 steps
-// 4–6). Sufficient statistics accumulate only into full-key
+// Segmentation and per-cell accumulation.
+// Sufficient statistics accumulate only into full-key
 // cells; no code path sums across an axis value into a verdict.
 // ---------------------------------------------------------------------------
 
@@ -1165,7 +1162,7 @@ struct LaneAccum {
     first_prime_bytes: Vec<u64>,
     /// (started_ts, first cache_read, first prompt, kind) per
     /// first-response event: 0 measurable, 1 blind, 2 invalid.
-    /// Carries timestamps so cache-family expiry (§7.3) can
+    /// Carries timestamps so cache-family expiry can
     /// filter the H2 Δ groups and blind rates per run.
     first_events: Vec<(Option<i64>, u64, u64, u8)>,
 }
@@ -1269,7 +1266,7 @@ impl CellAccum {
     }
 }
 
-/// Recomputed per-lane cache-leg sums (design §4.3 cross-check
+/// Recomputed per-lane cache-leg sums (cross-check
 /// against the stamped aggregates; present legs only).
 fn recomputed_lane_legs(lane: &ProjectedLane) -> (u64, u64) {
     let mut read = 0u64;
@@ -1286,7 +1283,7 @@ fn recomputed_lane_legs(lane: &ProjectedLane) -> (u64, u64) {
 /// its echo state.
 fn accumulate_run(cell: &mut CellAccum, run: &ProjectedRun, bucket: Bucket) -> (bool, EchoState) {
     // Timing sums: each aggregate is Some only when every lane
-    // row echoes it (design §1.3 presence rule; None is never 0,
+    // row echoes it (presence rule; None is never 0,
     // except echoed Some(0) which sums legitimately).
     let n_lanes = run.lanes.len();
     let sum_all = |pick: &dyn Fn(&LaneStats) -> Option<u64>| -> Option<u64> {
@@ -1443,7 +1440,7 @@ fn accumulate_run(cell: &mut CellAccum, run: &ProjectedRun, bucket: Bucket) -> (
         cell.concat_mismatches += 1;
     }
     // Skipped / failed lanes: counted from the capture arrays,
-    // never invented as sends (design §4.4).
+    // never invented as sends.
     for (idx, lane_id) in run.skip_lane_ids.iter().enumerate() {
         let (ordinal, _) = lane_ordinal(lane_id, CADUCEUS_LANE_FALLBACK_BASE + idx);
         if lane_id.is_empty() {
@@ -1458,7 +1455,7 @@ fn accumulate_run(cell: &mut CellAccum, run: &ProjectedRun, bucket: Bucket) -> (
         }
         cell.lane_mut(lane_id, ordinal, "").failed += 1;
     }
-    // Sum-of-parts reconciliation (design §3.4), concurrency-
+    // Sum-of-parts reconciliation, concurrency-
     // corrected: finder lanes run concurrently, so their
     // walls overlap and a serial sum routinely exceeds the
     // run wall on healthy captures. The impossible-echo
@@ -1500,7 +1497,7 @@ fn accumulate_run(cell: &mut CellAccum, run: &ProjectedRun, bucket: Bucket) -> (
             cell.reconcile_violations.push(run.run_id.clone());
         }
     }
-    // PR-H5a full (AGG-1..7): provenance is read as stamped,
+    // Provenance is read as stamped,
     // never recomputed. Absent binary joins the
     // provenance_unavailable cohort; a stamped regime that
     // contradicts the timeline segment is a mismatch (the
@@ -1567,7 +1564,7 @@ fn accumulate_run(cell: &mut CellAccum, run: &ProjectedRun, bucket: Bucket) -> (
 const CADUCEUS_LANE_FALLBACK_BASE: usize = 1000;
 
 // ---------------------------------------------------------------------------
-// Estimators (design §3, §6). Ratio-of-sums over runs is the only
+// Estimators. Ratio-of-sums over runs is the only
 // gating aggregation; medians are continuity descriptives.
 // ---------------------------------------------------------------------------
 
@@ -1580,8 +1577,8 @@ pub struct RatioStat {
     pub zero_denominator: usize,
 }
 
-/// Bootstrap replicates for a ratio-of-sums statistic over runs
-/// (design §6): resample runs with replacement, `idx =
+/// Bootstrap replicates for a ratio-of-sums statistic over runs:
+/// resample runs with replacement, `idx =
 /// next_u64() % n`, fresh stream per call so (cell, statistic)
 /// results are independent of iteration order. Runs are sorted
 /// by `run_id` by the collectors.
@@ -1633,7 +1630,7 @@ fn ratio_stat(pairs: &[(u64, u64)], seed: u64, replicates: usize) -> RatioStat {
     }
 }
 
-/// Expiry eligibility (design §7.3): a run started before a
+/// Expiry eligibility: a run started before a
 /// boundary instant is excluded from that boundary's estimator
 /// family. Runs without a parseable start cannot be segmented
 /// and are excluded whenever a boundary applies.
@@ -1751,7 +1748,7 @@ pub struct BatchReport {
     pub hist_4: usize,
     pub hist_5plus: usize,
     /// Legacy continuity mean executed_calls/rounds_run over
-    /// the cell (labelled biased; never gates — design §3.3).
+    /// the cell (labelled biased; never gates).
     pub legacy_mean_executed_per_round: Option<f64>,
     pub batch_coverage: Option<f64>,
     pub zero_call_count: usize,
@@ -1799,8 +1796,8 @@ fn batch_report(cell: &CellAccum) -> BatchReport {
 }
 
 // ---------------------------------------------------------------------------
-// Report model (design §8.3 sidecar + §5 N-table). One verdict
-// per gate owner (§7.2); aggregates only — no titles, evidence,
+// Report model (sidecar + N-table). One verdict
+// per gate owner; aggregates only — no titles, evidence,
 // prompts, or row content ever enter this structure.
 // ---------------------------------------------------------------------------
 
@@ -2000,7 +1997,7 @@ pub struct PrereqBoundaryEcho {
 }
 
 impl Report {
-    /// Structured sidecar (design §8.3). Non-finite CI sentinels
+    /// Structured sidecar. Non-finite CI sentinels
     /// are `None` here and serialise as JSON null, rendered
     /// `unmeasurable` in markdown.
     pub fn to_json(&self) -> Value {
@@ -2031,11 +2028,11 @@ fn suppress(stat: &mut RatioStat, suppressed: bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Cell reports and gate verdicts (design §5, §7). Verdict words:
+// Cell reports and gate verdicts. Verdict words:
 // build | arm | redesign | decline | unmeasurable:<reason>.
-// B3 pass ⇒ `arm` (PR-H1-ON eligibility; the post-merge dogfood
+// B3 pass ⇒ `arm` (default-on eligibility; the post-merge dogfood
 // readout is owed outside this report). HP pass needs both legs:
-// S post-H1 plus a positive PR-HP-SHADOW net (supplied via
+// S post-H1 plus a positive shadow-pass net (supplied via
 // params); S alone passing yields `arm` pending the shadow leg.
 // ---------------------------------------------------------------------------
 
@@ -2337,7 +2334,7 @@ fn primary_cell_key(
         if !latest.route_class.is_empty() && cell.key.route_class != latest.route_class {
             continue;
         }
-        // PR-H5a full (AGG-3/AGG-4): a cell whose stamped
+        // A cell whose stamped
         // provenance contradicts the timeline, or straddles
         // a digest/regime boundary, never hosts a verdict.
         if cell.provenance_timeline_mismatch > 0 || cell.straddle {
@@ -2430,7 +2427,7 @@ fn unmeasurable_gate(
     }
 }
 
-/// Under-floor reason with the §7.3 expiry refinement: when
+/// Under-floor reason with the expiry refinement: when
 /// expiry filtering alone pushed an otherwise-measurable cell
 /// under the floor, the reason is `expiry`, not `n`.
 fn under_floor_reason(
@@ -2488,7 +2485,7 @@ fn eval_b3(
             ),
         );
     }
-    // Bucket guard (§7.2): a bucket carrying ≥25% of the cell's
+    // Bucket guard: a bucket carrying ≥25% of the cell's
     // attributable wall must itself clear N_min_gate.
     let mut bucket_wall: BTreeMap<Bucket, (u64, usize)> = BTreeMap::new();
     for run in &cell.runs {
@@ -2863,7 +2860,7 @@ fn eval_h2(
             );
         }
     }
-    // Cache-family expiry (§7.3) filters the Δ groups and blind
+    // Cache-family expiry filters the Δ groups and blind
     // rates per run via the timestamped first-send events.
     let mut ord0: Vec<u64> = Vec::new();
     let mut later: Vec<u64> = Vec::new();
@@ -2987,7 +2984,7 @@ fn eval_h2(
 }
 
 // ---------------------------------------------------------------------------
-// Pipeline (design §8): enumerate → dedupe → project → segment →
+// Pipeline: enumerate → dedupe → project → segment →
 // accumulate → N-table identity → estimators → bootstrap →
 // gates → render. Fail-soft per file; fail-hard on the
 // accounting identity, timeline validation, and param sanity.
@@ -3089,7 +3086,7 @@ pub fn aggregate(
         }
     }
 
-    // Accounting identity (fail-hard, design §8 step 7).
+    // Accounting identity (fail-hard).
     let partitioned = accounting.parse_excluded
         + accounting.duplicate_run_id
         + accounting.mixed_model_excluded
@@ -3109,7 +3106,7 @@ pub fn aggregate(
         )));
     }
 
-    // PR-H5a full (AGG-4): one stamped worker-binary digest
+    // One stamped worker-binary digest
     // mapping to two stamped regimes is a straddle — the
     // digest-to-regime function the timeline boundaries
     // claim does not hold in the stamps. Keyed on stamps
@@ -3387,7 +3384,7 @@ pub fn aggregate_dirs(
 }
 
 // ---------------------------------------------------------------------------
-// Markdown render (design §8 step 11 physical order: header →
+// Markdown render (physical order: header →
 // accounting → N-table → coverage → estimators → bootstrap CIs →
 // gate verdicts → sensitivity sweep → reconciliation anomalies →
 // expiry notes → lab mechanics → ceiling sentence).

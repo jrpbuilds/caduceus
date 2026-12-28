@@ -80,9 +80,9 @@ fn json_shape_keeps_readiness_and_diagnostic_sections_distinct() {
 
 #[test]
 fn resolved_engine_prints_derived_kind_and_stays_optional_in_json() {
-    // #728 doctor AC: the resolved engine kind is derived at
-    // the executor seam and printed by doctor; reports that
-    // never populate it (dispatch path) omit the field.
+    // The resolved engine kind is derived at the executor seam
+    // and printed by doctor; reports that never populate it
+    // (dispatch path) omit the field.
     let mut report = assemble_report(checks(CheckStatus::Pass));
     let value = serde_json::to_value(&report).expect("serialize report");
     assert!(
@@ -495,7 +495,7 @@ async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
     );
 }
 
-// GitHub App doctor probe (slice 3).
+// GitHub App doctor probe.
 
 #[derive(Default)]
 struct MapEnv {
@@ -657,7 +657,7 @@ fn github_app_diagnostic_renders_in_human_report() {
 
 #[test]
 fn tick_freshness_threshold_matches_legacy_surface() {
-    // P6-1/L9: the deleted Python surface used 30 minutes.
+    // The deleted Python surface used 30 minutes.
     assert_eq!(TICK_FRESHNESS_STALE_SECONDS, 1800);
 }
 

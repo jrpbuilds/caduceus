@@ -59,7 +59,7 @@ fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
 /// Write a minimal YAML config the CLI accepts. The config
 /// points `state_dir` at *state_dir* and carries a sandbox
 /// image (the `_worker_script` parameter is retained for
-/// call-site stability; P6-4 deleted the host worker command
+/// call-site stability; the host worker command was deleted
 /// it used to name).
 fn write_config(state_dir: &Path, _worker_script: &Path, poll_interval_seconds: u64) -> PathBuf {
     let config_path = state_dir.join("config.yaml");
@@ -76,7 +76,7 @@ fn write_config(state_dir: &Path, _worker_script: &Path, poll_interval_seconds: 
 /// acquire it and spawn the worker through the canonical
 /// supervisor path.
 fn seed_queued(state_dir: &Path, k: &IssueKey) {
-    // Fossil queue state: ignored by the daemon since P6-3b.
+    // Fossil queue state: ignored by the daemon.
     let body = serde_json::json!({
         "version": 2,
         "entries": {
@@ -300,7 +300,7 @@ fn idle_cancellation_does_not_mutate_state() {
     // the structured log file — the `run` handler now calls
     // `logging::init` right after config resolution, before any
     // tick work — and the installation identity file (since
-    // P6-4 every daemon is OCI-shaped, so load always
+    // Every daemon is OCI-shaped, so load always
     // establishes `installation_uuid`) during its first tick;
     // those are not state mutations attributable to the
     // cancellation. The contract is: the queued entry is not

@@ -490,7 +490,7 @@ pub async fn run_with_config_and_clock(
 // the top slot so the cadence gate still arms.
 fn fold_rank(outcome: TickOutcome) -> u8 {
     match outcome {
-        TickOutcome::IdleEmpty | TickOutcome::Idle304 => 0,
+        TickOutcome::IdleEmpty => 0,
         TickOutcome::Processed => 1,
         TickOutcome::Cancelled => 2,
         TickOutcome::Failed => 3,

@@ -279,7 +279,7 @@ jobs:
     # branch-protection check; existing required names are unchanged.
     name: oci-reference-image
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - name: checkout
         uses: actions/checkout@v7
@@ -467,6 +467,23 @@ jobs:
             echo "sentinel-read must fail when the sentinel is missing" >&2
             exit 1
           fi
+      - name: install stable Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+      - name: rust contract smoke — reference_image_contract_smoke
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --test oci_reference_image_smoke_test --run-ignored all
 
   oci-worker-image:
     # V3 production worker image (issue #713): build the

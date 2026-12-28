@@ -1,4 +1,4 @@
-//! Phase 2.2 step-1 lane pins: recording fake with per-lane
+//! Lane pins: recording fake with per-lane
 //! queues and in-flight tracking, over a real mirror. Pins
 //! the exhaustive category partition, off-lane drop accounting
 //! and its precedence over the stage-2 tests cap, the per-lane
@@ -74,7 +74,7 @@ fn commit_all(dir: &Path, message: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Order-4 scripting port (rebase onto the #566 shared
+/// Order-4 scripting port (rebase onto the shared
 /// fake): insert a transport-failure step into a lane
 /// queue at a call index — that call errors instead of
 /// consuming a scripted reply, and later calls pop the
@@ -120,7 +120,7 @@ fn lane_index_of(request: &ChatRequest) -> usize {
     }
 }
 
-/// Lane-name inject adapter for the Order-5 WA-3 cells:
+/// Lane-name inject adapter for the deadline cells:
 /// queue one transport error as the lane's first step.
 fn inject_error(client: &FakeClient, lane_id: &str, error: CaduceusError) {
     let lane = match lane_id {
@@ -184,7 +184,7 @@ impl ChatClient for PanicLaneClient {
     }
 }
 
-/// Per-lane delay port (rebase onto the #566 shared fake):
+/// Per-lane delay port (rebase onto the shared fake):
 /// sleeps the lane's scripted delay inside the future
 /// before yielding the delegated result — errors
 /// included — so completion order can be scrambled
@@ -1002,7 +1002,7 @@ async fn lane_pool_reuse_deadlock_absent() {
 /// refusing: findings empty, the degraded aggregate names
 /// every lane's deadline skip, and the summary leads
 /// Incomplete. The reserved-literal asserts below pin the
-/// WA-3 strings retained byte-exact.
+/// reserved strings retained byte-exact.
 #[tokio::test]
 async fn expired_deadline_at_entry_publishes_honest_partial() {
     let root = tempdir("lanes-expired-deadline");
@@ -1781,7 +1781,7 @@ async fn prose_tool_round_harvests_no_salvage() {
     );
 }
 
-/// L4 S4 gen-1 pin (PR #686): salvage captures past the
+/// L4 S4 pin: salvage captures past the
 /// per-lane keep cap are recorded as over_cap drops, not
 /// silently discarded — two harvest rounds of 20 candidates
 /// keep 25 and drop-account the other 15.
@@ -1863,7 +1863,7 @@ async fn salvage_over_cap_records_drop_accounting() {
     );
 }
 
-/// L4 S4 gen-3 pin (PR #686): per-item decode failures in a
+/// L4 S4 pin: per-item decode failures in a
 /// harvested document ride the failure's suspect counter,
 /// so capture accounting matches the salvaged drops.
 #[tokio::test]
@@ -2329,7 +2329,7 @@ async fn o6_mixed_ok_capture_splits_concatenate() {
     );
 }
 
-/// Tier-A static trigger line for the WA-3 static-publish
+/// Tier-A static trigger line for the static-publish
 /// cells (private-key rule fires on any added line).
 const STATIC_TIER_A_LINE: &str = concat!(
     "    const KEY: &str = \"-----BEGIN RSA PRIVATE ",
@@ -2585,7 +2585,7 @@ async fn p12_all_failed_static_tier_a_publishes_static_only() {
     assert!(_capture.lane_skips.is_empty(), "no lane skipped");
 }
 
-/// P12 twin (lead §12): all lanes deadline-skipped pre-launch
+/// P12 twin: all lanes deadline-skipped pre-launch
 /// + Tier-A static hit ⇒ static-only publish with the N=0
 /// skipped-clause aggregate (not the legacy join).
 #[tokio::test]
@@ -2809,9 +2809,9 @@ async fn mixed_run_golden_first_ok_model_and_usage() {
 /// (degraded-Ok, Rule 3) ⇒ publishes with empty wire
 /// failures and the deduped note join: identical per-lane
 /// notes collapse to one clause with their lane count,
-/// distinct notes keep first-seen order — never the WA-3
-/// Err, never skipped clauses. Under S3 the pool
-/// cap (300) binds below the summed walls (360), so the
+/// distinct notes keep first-seen order — never the reserved
+/// Err, never skipped clauses. The pool cap (300) binds below
+/// the summed walls (360), so the
 /// slowest lane in poll order pool-drains below its own
 /// wall while the lanes that reached theirs keep the
 /// `tokens` note (wall-first labelling).
@@ -3275,7 +3275,7 @@ async fn o6_lane_merged_at_cap_records_zero_truncation() {
 
 // ── Order 7 P18: gate-stamp passthrough cells ─────────────────────
 //
-// Pre-recorded flake policy (order-7 pack §3 / A1 S4, recorded
+// Pre-recorded flake policy (recorded
 // before the first run of these cells): the rerun budget for
 // assertion-class failures is ZERO — a red cell is investigated
 // and dispositioned by error shape, never rerun-to-green. Only
@@ -3290,7 +3290,7 @@ use std::sync::Mutex;
 /// Permit-gated finder double for P18: each lane's response is
 /// held until the test releases that lane's `Notify` permit, so
 /// completion order is injected data set before the run — never
-/// `sleep` or wall-clock (A1 S3). The shared delayed
+/// `sleep` or wall-clock. The shared delayed
 /// `FakeClient` remains the semaphore-peak cell only.
 struct GatedFake {
     correctness: Mutex<VecDeque<ChatResponse>>,
@@ -3432,7 +3432,7 @@ fn p18_usage_response(body: &str, model: &str, prompt_tokens: u64) -> ChatRespon
 }
 
 /// One P18 run under an injected lane-release order: scripted
-/// distinct finding, usage, and model per lane (A1 S2 shapes),
+/// distinct finding, usage, and model per lane,
 /// released in `order` while `run_engine` is joined
 /// concurrently. Assertions over the run are sorted multisets
 /// (titles, lane stamps, prompt tokens) — per-lane
@@ -3519,10 +3519,10 @@ async fn p18_run(
     (result, capture, completion, verifier_calls)
 }
 
-/// P18 (order-7 pack §2, A1 S3): with ≥1 Ok lane the capture
+/// P18: with ≥1 Ok lane the capture
 /// stamp is the full biconditional `rubric_version=Some(1) ⟺
 /// gate_ran`, under two injected completion orders. Distinct
-/// per-lane outcomes (A1 S2) so a duplicated delivery cannot
+/// per-lane outcomes so a duplicated delivery cannot
 /// masquerade as a lane-attributed run.
 #[tokio::test]
 async fn gate_stamp_passthrough_not_reset_by_lanes() {

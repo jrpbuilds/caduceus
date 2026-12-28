@@ -71,7 +71,7 @@ pub fn render(spec: &SandboxSpec, engine: SandboxEngine) -> Vec<String> {
 /// Render the full `create` argv for the given engine, appending each
 /// env-file path in slice order after the tmpfs mounts.
 ///
-/// Transport precedence (frozen,; design D4): when at
+/// Transport precedence (frozen): when at
 /// least one env file is supplied, the file is **authoritative** and
 /// carries ALL OCI environment values — zero `-e` tokens are emitted,
 /// so no environment value can reach argv. The `-e` fallback below
@@ -219,7 +219,7 @@ pub fn render_with_env_files(
     // authoritative (it is built from the same `spec.environment`),
     // and emitting `-e` alongside it would put environment values
     // back into argv, violating the frozen no-values-in-argv
-    // invariant (design D4).
+    // invariant.
     if env_files.is_empty() {
         // `resolve` guarantees the canonical CADUCEUS_* entries; the
         // fallbacks are a non-panicking safety net for a

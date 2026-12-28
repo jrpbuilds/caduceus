@@ -4,9 +4,12 @@ This page is the certification report for the live adversarial Docker
 suite and its CI gating model. It answers three questions: **what is
 proven**, **on which engines/modes**, and **what the CI gates are**.
 The checklist→test mapping below is asserted mechanically by
-`tests/executor/certification_mapping_test.rs` (every mapped function
-name must exist in the suite source), so the table cannot drift from
-the code.
+`tests/executor/certification_mapping_test.rs`. That test requires
+each mapped function to exist in the suite source, to be registered
+as a Cargo `[[test]]` target, to carry `#[test]` or `#[tokio::test]`,
+and to have no unconditional `#[ignore]` (including
+`#[ignore = "..."]`). Conditional `#[cfg_attr(..., ignore)]` remains
+allowed for env-gated live tests.
 
 ## What is proven
 
@@ -157,10 +160,13 @@ the image's own contract helpers.
 ## Flake-budget / quarantine discipline
 
 A flaky live test is **quarantined, never deleted**: add a tracking
-issue, `#[ignore = "flaky: <issue>"]` the test, and keep the mapping
-entry (the mapping test allows `#[ignore]`d entries). The quarantine
-must not become permanent — the tracking issue stays open and the
-release certification leg still runs the full suite (quarantine is a
+issue and keep the mapping entry. The mapping test rejects an
+unconditional `#[ignore]` or `#[ignore = "..."]` on a mapped test, so
+quarantine cannot hide a mapped case behind a bare ignore. Env-gated
+`#[cfg_attr(..., ignore)]` remains acceptable for live tests that CI
+runs with the isolation env var set. The quarantine must not become
+permanent — the tracking issue stays open and the release
+certification leg still runs the full suite (quarantine is a
 PR-gate mitigation, not a coverage reduction).
 
 ## Residual risk (explicit)

@@ -1,4 +1,4 @@
-//! Phase 0.2 auth seam: `AuthProvider` + `StaticTokenProvider`
+//! Auth seam: `AuthProvider` + `StaticTokenProvider`
 //! behaviour (repo-agnostic bearer, stable non-secret cache
 //! discriminant, redacted `Debug`) and the inert-client surface.
 //! Wire behaviour is pinned by `github_client_test` and

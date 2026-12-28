@@ -1,5 +1,5 @@
-//! `caduceus logs` (P6-1/L9) and the standalone default
-//! `state_dir` (P6-1/L5), exercised through the real binary.
+//! `caduceus logs` and the standalone default
+//! `state_dir`, exercised through the real binary.
 //!
 //! Hermeticity: each test writes a minimal config pointing
 //! `state_dir` (and optionally `log_path`) at a scratch directory
@@ -230,7 +230,7 @@ fn default_state_dir_is_standalone_xdg_state() {
     let home = dir.join("home");
     fs::create_dir_all(&home).expect("create home");
     // Minimal config WITHOUT state_dir (wrapper shape still legal
-    // pre-P6-6).
+    // before the state-dir default change).
     let config = write_config(&dir, None);
 
     let output = Command::new(env!("CARGO_BIN_EXE_caduceus"))

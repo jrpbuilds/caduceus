@@ -1,5 +1,5 @@
-//! USD ceiling judging (CAD-119): pure pricing-engine pins
-//! (fairness ladder, §3 worked example, rounding, mix-weighted
+//! USD ceiling judging: pure pricing-engine pins
+//! (fairness ladder, worked example, rounding, mix-weighted
 //! conversion) plus engine-level launch/pre-gate pins through
 //! a trimmed copy of the synth_ceiling harness.
 
@@ -44,7 +44,7 @@ fn standard_card() -> UsdRates {
     }
 }
 
-/// §3 worked-example shape: prompt 1,000,000 (200,000 cached),
+/// Worked-example shape: prompt 1,000,000 (200,000 cached),
 /// completion 50,000 (10,000 reasoning), no cache writes.
 fn worked_example_usage() -> TokenUsage {
     TokenUsage {
@@ -285,7 +285,7 @@ fn unavailable_counter_counts_only_rateless_token_basis_responses() {
 
 #[tokio::test]
 async fn engine_meta_persists_usd_ceiling_pooled_and_source_splits() {
-    // #658 footer wiring pin: a ceiling-set run with one judged
+    // Footer wiring pin: a ceiling-set run with one judged
     // source per stage — finder Computed ($0.3012), verifier
     // Upstream ($0.50), synth Estimated ($0.36) — persists all
     // five meta usd_* scalars. Every value is distinct, so any
@@ -362,7 +362,7 @@ async fn engine_meta_persists_usd_ceiling_pooled_and_source_splits() {
 #[test]
 fn partial_legs_price_at_superset_quantities() {
     // Trio only (details absent): prompt×input + completion×output
-    // = $0.36 on the §3 shape (round numbers: 1,000,000×$0.30/M +
+    // = $0.36 on the worked-example shape (round numbers: 1,000,000×$0.30/M +
     // 50,000×$1.20/M), labelled estimated.
     let usage = TokenUsage {
         prompt_tokens: Some(1_000_000),
@@ -410,7 +410,7 @@ fn blind_responses_are_unavailable_not_computed_zero() {
     assert_eq!(source, CostSource::Unavailable);
 }
 
-/// T5f decision pin (#737): `reported_charged_micro_usd` is
+/// T5f decision pin: `reported_charged_micro_usd` is
 /// KEPT as divergence telemetry and pinned unread — varying
 /// it (absent, zero, huge) moves neither the judged figure
 /// nor the billed-equivalent figure on a complete-legs row.
@@ -531,7 +531,7 @@ fn per_response_rounding_is_half_up() {
 
 #[test]
 fn affordable_conversion_uses_accumulated_mix() {
-    // §3: $1.1988 remaining at the run's mix ($0.3012 / 1.05M
+    // $1.1988 remaining at the run's mix ($0.3012 / 1.05M
     // tokens) affords ≈4.18M tokens — not the 0.999M a max-rate
     // conversion would allow.
     let affordable = affordable_tokens(1_198_800, &standard_card(), 301_200, 1_050_000);
@@ -574,7 +574,7 @@ fn format_micro_usd_trims_trailing_zeros() {
 
 #[test]
 fn format_micro_usd_cents_rounds_half_up_at_boundaries() {
-    // #811 compact judged line: always 2dp, thousands-grouped,
+    // Compact judged line: always 2dp, thousands-grouped,
     // half-up at the half-cent with carry into dollars.
     assert_eq!(format_micro_usd_cents(0), "0.00");
     assert_eq!(format_micro_usd_cents(4_999), "0.00");

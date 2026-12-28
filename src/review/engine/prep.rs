@@ -513,6 +513,7 @@ pub async fn build_prep_timed(
 /// the seam that lets tests drive the truncated-listing
 /// degraded path without generating a >16 MiB listing.
 /// Production callers use [`build_prep`] (const cap).
+#[doc(hidden)]
 pub async fn build_prep_with_diff_names_cap(
     mirror: &BareMirror,
     runner: &GitRunner,
@@ -529,6 +530,7 @@ pub async fn build_prep_with_diff_names_cap(
 /// that lets tests drive degradation causes real git cannot emit
 /// (an unknown status letter) at the manifest level.
 /// Production callers use [`build_prep`].
+#[doc(hidden)]
 pub async fn build_prep_with_diff_names(
     mirror: &BareMirror,
     runner: &GitRunner,
@@ -619,7 +621,7 @@ async fn build_prep_inner(
         // Rename-from-lockfile/vendor: the orig path
         // is classified too, or a renamed lockfile/vendor file
         // leaks its diff under a clean name (the secret-origin
-        // check above is the M8 special case of the same rule).
+        // check above is the secret-origin special case of the same rule).
         if let Some(reason) = name.orig_path.as_deref().and_then(classify_path_skip) {
             skipped_files.push(SkippedFile {
                 path: name.path,

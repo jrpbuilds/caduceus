@@ -1,4 +1,4 @@
-//! Ambient global-config neutralisation pin (#763):
+//! Ambient global-config neutralisation pin:
 //! `GIT_CONFIG_NOSYSTEM=1` alone does not stop git
 //! reading `~/.gitconfig` (or the XDG global file), so a
 //! URL-scoped credential helper planted there shadowed
@@ -233,7 +233,7 @@ async fn explicit_global_config_env_is_respected() {
     );
 }
 
-/// #786 pin: the seeded-token credential broker's token
+/// The seeded-token credential broker's token
 /// file and helper script live in a daemon-private
 /// per-invocation directory (`<state_dir>/cred-tmp/<ulid>/`,
 /// 0700) — never the shared temp dir — with the token file
@@ -355,7 +355,7 @@ async fn credential_files_live_in_daemon_private_cred_tmp() {
     );
 }
 
-// ---------- stale cred-tmp reaping (#834) ----------
+// ---------- stale cred-tmp reaping ----------
 
 #[cfg(unix)]
 const REAP_TEST_ULID: &str = "01AN4Z07BY79KA1307SR9X4MV3";

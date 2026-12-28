@@ -86,6 +86,7 @@ pub fn verify_digest(image: &NormalizedImage, expected_ref: &str) -> CaduceusRes
 /// The two-argument form is a public test seam. The production orchestrator
 /// uses the reference-aware helper below so operator errors identify the
 /// configured reference exactly.
+#[doc(hidden)]
 pub fn verify_arch(image: &NormalizedImage, host: &HostPlatform) -> CaduceusResult<()> {
     verify_arch_for_reference(image, host, &image.id)
 }
@@ -186,28 +187,8 @@ struct ImageAttempt {
     timings: ProvenanceTimings,
 }
 
-/// Ensure the image is pulled, inspected, verified, and audited.
-pub async fn ensure_image(
-    engine: SandboxEngine,
-    image_ref: &str,
-    policy: OciPullPolicy,
-    host: &HostPlatform,
-    run_dir: &Path,
-    run_id: &str,
-) -> CaduceusResult<NormalizedImage> {
-    ensure_image_with_adapter(
-        OciImageAdapter::new(engine),
-        engine,
-        image_ref,
-        policy,
-        host,
-        run_dir,
-        run_id,
-    )
-    .await
-}
-
 /// Test seam for driving the complete orchestrator with an offline fake CLI.
+#[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub async fn ensure_image_with_adapter(
     adapter: OciImageAdapter,

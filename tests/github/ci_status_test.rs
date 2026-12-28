@@ -296,7 +296,7 @@ fn timed_out_and_startup_failure_are_failure() {
 
 #[test]
 fn cancelled_and_stale_alone_are_transient_pending() {
-    // #874: a cancelled/stale attempt was superseded, not red. On
+    // A cancelled/stale attempt was superseded, not red. On
     // its own it must never roll up Failure (which the discovery
     // gate durably records against the SHA).
     for conclusion in ["cancelled", "stale"] {
@@ -313,7 +313,7 @@ fn cancelled_and_stale_alone_are_transient_pending() {
 
 #[test]
 fn cancelled_first_attempt_shape_is_pending_not_failure() {
-    // The #873 shape: first attempt cancelled within seconds of
+    // Cancelled-first-attempt shape: first attempt cancelled within seconds of
     // the draft->ready transition while a sibling check is still
     // running. Pending admits; Failure wedged the SHA for good.
     assert_eq!(
@@ -545,7 +545,7 @@ async fn check_runs_304_preserves_link_for_page_two() {
 }
 
 // ---------------------------------------------------------------------------
-// Self-exclusion (Phase 4 PR-A1c): own slug+name runs never gate.
+// Self-exclusion: own slug+name runs never gate.
 // ---------------------------------------------------------------------------
 
 #[test]

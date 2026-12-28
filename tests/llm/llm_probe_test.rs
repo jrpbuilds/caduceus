@@ -1,5 +1,5 @@
-//! #504 capability probe pins (brief §4 matrix + A3 strengthened
-//! shapes + A1 security-checklist seams + S7 advisory):
+//! Capability probe pins (matrix + strengthened
+//! shapes + security-checklist seams + advisory):
 //! P-01 strict pass (twin-paired), P-02a/b FAIL-DROP split,
 //! P-03 persistence round-trip (zero strict sends + counter
 //! delta), P-04 all-fail, P-05/P-06 tools, P-07 unreachable,
@@ -9,13 +9,13 @@
 //! two-model rows/caps, P-18 shipped params on every tier,
 //! P-19 text-tier criterion both directions, P-F1 temp
 //! hardening, P-F2 snapshot enumeration, P-CO concurrent
-//! writers (the #504 merge half; tick coalescing lands with
-//! #503), S2 final-path symlink, S3 key derivation, S4 load
+//! writers (the merge half; tick coalescing lands later),
+//! S2 final-path symlink, S3 key derivation, S4 load
 //! robustness, S8 strike zeroing/display, S9 persist failure,
 //! S13 foreign-origin prune, and the cleartext-HTTP advisory.
 //!
-//! P-12 (tick-entry persistence through the real `per_review`
-//! seam, expecting v3 rows) lands with the #503 stack — here
+//! Tick-entry persistence through the real `per_review`
+//! seam, expecting v3 rows, lands later — here
 //! only its P-03 round-trip form is landable.
 //!
 //! Global invariants on every case: the sentinel key and its
@@ -507,7 +507,7 @@ async fn p04_all_tiers_fail_decode_level3_row_written() {
 }
 
 // ---------------------------------------------------------------------
-// CAD-56 S1 (#526): all-structured-fail-loud names its diagnostic
+// All-structured-fail-loud names its diagnostic
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -819,7 +819,7 @@ async fn p06_forced_tool_fallback_pass() {
 }
 
 // ---------------------------------------------------------------------
-// P-07 unreachable gateway (closed D7-10 cell: no row)
+// P-07 unreachable gateway (closed cell: no row)
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -1697,7 +1697,7 @@ fn p_f2_snapshot_copy_set_is_exact() {
 }
 
 // ---------------------------------------------------------------------
-// P-CO concurrent writers (the #504 merge half of P-CO)
+// P-CO concurrent writers (the merge half of P-CO)
 // ---------------------------------------------------------------------
 
 #[test]
@@ -1845,7 +1845,7 @@ async fn s4_unknown_schema_refuses_persist_bytes_unchanged() {
 }
 
 // ---------------------------------------------------------------------
-// CAD-82 S3 (#527): capabilities dropped-rows count surfaced
+// Capabilities dropped-rows count surfaced
 // ---------------------------------------------------------------------
 
 #[tokio::test]
@@ -2541,7 +2541,7 @@ async fn envelope_shape_and_zeroed_strike_fields() {
 }
 
 // ---------------------------------------------------------------------
-// S5 canary poison sweep (allowlist §3) + S6 exact wire bodies (§4)
+// S5 canary poison sweep (allowlist) + S6 exact wire bodies
 // ---------------------------------------------------------------------
 
 const CANARY: &str = "CANARY-SECRET-7f39";
@@ -2703,7 +2703,7 @@ async fn s5_canary_poison_never_reaches_any_surface() {
 }
 
 /// Sets an env var for the scope and restores the prior value
-/// on drop — including panic unwind (A3 m1: a bare `set_var`
+/// on drop — including panic unwind (a bare `set_var`
 /// would leak the marker into sibling tests sharing the process).
 struct EnvGuard {
     key: &'static str,

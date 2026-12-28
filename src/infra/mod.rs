@@ -7,6 +7,7 @@
 pub mod config;
 pub mod disk;
 pub mod error;
+#[cfg(feature = "test-seams")]
 pub mod fixtures;
 pub mod install;
 pub mod logging;

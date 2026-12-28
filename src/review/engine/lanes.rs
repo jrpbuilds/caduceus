@@ -15,8 +15,8 @@
 
 use crate::review::Category;
 
-/// Per-lane keep-cap in conversion (the DV-4 split: the
-/// merged 100 truncate stays dedupe-side).
+/// Per-lane keep-cap in conversion. The merged 100 truncate
+/// stays dedupe-side.
 pub const MAX_FINDINGS_PER_LANE: usize = 25;
 
 /// One finder lane: identity (`id` is stamped verbatim as
@@ -88,8 +88,8 @@ pub fn lane_for(category: Category) -> &'static LaneDef {
 /// producer: lanes launch concurrently (the semaphore
 /// admits every lane, `permits == LANES.len()`), so
 /// review spend at lane launch is ~0 and a skip would
-/// never fire — J1(b) rejected the shared ceiling cell
-/// such a check would have read. The D6 review ceiling
+/// never fire — concurrent launch rejected the shared ceiling
+/// cell such a check would have read. The review ceiling
 /// instead caps each lane's token wall at construction
 /// and binds at the pre-gate/pre-synth launch points in
 /// `mod.rs`. The variant and its stratum string ship so

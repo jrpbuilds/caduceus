@@ -15,7 +15,7 @@ pub const GITHUB_APP_PRIVATE_KEY_ENV: &str = "CADUCEUS_GITHUB_APP_PRIVATE_KEY";
 pub enum TokenSource {
     /// Token already present on the `Config` (resolved at load
     /// or preset by the caller); the YAML rung that used to
-    /// populate it was deleted in S3.2b.
+    /// populate it was deleted.
     ExplicitConfig,
     CaduceusEnv,
     GithubEnv,
@@ -198,7 +198,7 @@ pub fn resolve_auth_plan(
 /// `github_token` rung: points at the App config / env
 /// migration paths
 /// only — never the configured value.
-pub const GITHUB_TOKEN_RUNG_REMOVED_MESSAGE: &str = "`github_token` was removed from the config in Phase 3 (S3.2b): never store tokens in YAML — configure the GitHub App (`github_app` block) or set `CADUCEUS_GITHUB_TOKEN` in the environment instead";
+pub const GITHUB_TOKEN_RUNG_REMOVED_MESSAGE: &str = "`github_token` was removed from the config: never store tokens in YAML — configure the GitHub App (`github_app` block) or set `CADUCEUS_GITHUB_TOKEN` in the environment instead";
 
 /// Deprecation warning emitted when the `gh auth token` rung
 /// resolves a token: the rung is deprecated with load-time
@@ -230,12 +230,11 @@ pub fn resolve_token_chain(
         Ok(out) if out.exit_status == 0 => {
             let trimmed = out.stdout.trim().to_string();
             if is_token_usable(&trimmed) {
-                // S3.2a load-time deprecation warning (spec
-                // R27 as amended): fires on every resolution
-                // that lands on the `gh` rung (config load,
-                // client construction, and readiness all
-                // funnel through this chain) so the signal
-                // persists until the operator migrates.
+                // Load-time deprecation warning: fires on every
+                // resolution that lands on the `gh` rung (config load,
+                // client construction, and readiness all funnel through
+                // this chain) so the signal persists until the operator
+                // migrates.
                 // Behaviour is otherwise unchanged; the preset and
                 // env paths return above and never reach this
                 // branch. Config-load resolutions

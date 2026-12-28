@@ -272,6 +272,7 @@ impl CircuitStore {
     /// mark and later admissions observe it and block until an
     /// outcome lands. The caller owns the pending policy (which
     /// mark ages count as in-flight).
+    #[doc(hidden)]
     pub fn mark_forced_probe(
         &self,
         scope: &str,
@@ -677,6 +678,7 @@ impl CircuitStore {
 
     /// Find all circuits that have been open longer than the max
     /// degraded age. Returns a list of [`ExhaustedEntry`] values.
+    #[doc(hidden)]
     pub fn exhausted_to_needs_attention(
         &self,
         clock: &dyn Clock,

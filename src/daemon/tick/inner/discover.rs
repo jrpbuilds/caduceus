@@ -97,8 +97,8 @@ pub(super) async fn review_discovery_and_finalize(
     //      Runs only when a `review:` block is present (and not in dry run).
     //      Per-repo failures log-and-continue; a step-level error is
     //      classified, logged, and folded into the tick's final
-    //      `last_error` / `http_status` — the drain below ALWAYS runs
-    //      (AC2/AC3). Never returns early.
+    //      `last_error` / `http_status` — the drain below ALWAYS runs.
+    //      Never returns early.
     let mut pr_step_error: Option<CaduceusError> = None;
     let ar_enabled = cfg.review().is_some();
     let mut review_store_open: Option<Result<crate::state::review::ReviewStore, CaduceusError>> =
@@ -276,7 +276,7 @@ pub(super) async fn review_discovery_and_finalize(
     // The review store (when 5.5 opened one) feeds the review-claim
     // drain below; a failed open just disables the review arm — 5.5
     // already logged it and folded the error into the tick's
-    // `last_error` slots (AC3: the drain never starves).
+    // `last_error` slots: the drain never starves.
     let review_store: Option<Arc<crate::state::review::ReviewStore>> = match review_store_open {
         Some(Ok(store)) => Some(Arc::new(store)),
         _ => None,

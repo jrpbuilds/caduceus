@@ -1,6 +1,6 @@
-//! P12 (#779): `doctor --config-check` warns when the resolved
+//! `doctor --config-check` warns when the resolved
 //! verifier model equals the resolved finder model — either set
-//! explicitly equal, or reached via the R04 fallback
+//! explicitly equal, or reached via the unset-verifier fallback
 //! (`CADUCEUS_LLM_MODEL_VERIFIER` unset) — on the in_process
 //! engine path where these env vars resolve the verifier.
 //! Advisory only: exit code and resolution are unchanged.
@@ -170,7 +170,7 @@ fn run_config_check_raw(
 
 #[test]
 fn absent_engine_key_warns_as_in_process_after_flip() {
-    // §2.5 flip: a review section WITHOUT an engine key
+    // Default flip: a review section WITHOUT an engine key
     // resolves to the in_process default, so the verifier
     // advisory fires exactly as under explicit in_process.
     let out = run_config_check_raw(
@@ -190,7 +190,7 @@ fn absent_engine_key_warns_as_in_process_after_flip() {
 
 #[test]
 fn https_base_url_names_egress_under_in_process_only() {
-    // §2.5 flip egress naming: a set https base URL is named
+    // Default-flip egress naming: a set https base URL is named
     // as the in-process egress destination; explicit oci
     // stays silent.
     let out = run_config_check_raw(

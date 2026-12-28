@@ -560,8 +560,11 @@ fn oci_mount_enumeration_two_writable_surfaces() {
 /// Rootful Docker: the worker runs as `--user <owner-uid>:<gid>`, so
 /// a file the container writes into `/workspace` appears host-side
 /// owned by the worktree owner, and host finalize (commit/push from
-/// the same worktree) would succeed. Skips with a notice when the
-/// host engine is not rootful Docker.
+/// the same worktree) would succeed. After the container write this
+/// canary alone replaces the shared fake `.git` pointer with a real
+/// repository so host `git status` can see the worker-owned file.
+/// Other isolation fixtures keep the fake pointer. Skips with a
+/// notice when the host engine is not rootful Docker.
 #[test]
 #[cfg_attr(not(env = "CADUCEUS_RUN_ISOLATION_TESTS"), ignore)]
 fn rootful_docker_identity_canary() {
@@ -589,16 +592,29 @@ fn rootful_docker_identity_canary() {
             .uid(),
         "host-side canary owner must equal the worktree owner"
     );
-    // Host finalize would run from this worktree: prove git is usable
-    // on files the worker wrote (the worktree's `.git` is untouched).
+    // The container run needs the file-shaped `.git` mount point, so
+    // convert only after the write. `make_worktree` stays unchanged
+    // for the other isolation fixtures.
+    let worktree = fx.worktree.to_str().expect("utf8 worktree");
+    std::fs::remove_file(fx.worktree.join(".git")).expect("remove fake git pointer");
+    run_or_die(
+        Command::new("git").args(["-C", worktree, "init"]),
+        "git init canary worktree",
+    );
     let git_status = Command::new("git")
-        .args(["-C", fx.worktree.to_str().expect("utf8 worktree"), "status"])
+        .args(["-C", worktree, "status", "--porcelain"])
         .output()
         .expect("git status");
-    eprintln!(
-        "host git status (expected to fail on the fake worktree; the \
-         point is the worktree itself is intact): {:?}",
-        git_status.status
+    assert!(
+        git_status.status.success(),
+        "git status must succeed on the worktree after container write; \
+         stderr: {}",
+        String::from_utf8_lossy(&git_status.stderr)
+    );
+    let status_stdout = String::from_utf8_lossy(&git_status.stdout);
+    assert!(
+        status_stdout.lines().any(|line| line.contains("canary")),
+        "container-written canary must be visible to git; status: {status_stdout}"
     );
 }
 

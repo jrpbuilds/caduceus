@@ -850,7 +850,7 @@ pub(crate) async fn run_review_claim(
 /// heartbeat for review runs to service during the engine
 /// awaits (the guard claim is in-memory; worker runs await
 /// identically).
-/// Abort and await the merge watch (NB2): every exit path after
+/// Abort and await the merge watch: every exit path after
 /// spawn must stop it — dropping the JoinHandle would detach a
 /// poller that outlives the claim until the tick token fires.
 async fn stop_merge_watch(merge_watch: &mut Option<super::merge_watch::MergeWatch>) {
@@ -911,9 +911,9 @@ impl Drop for CapabilityFlushGuard {
             entry.live_level = self.client.model_ladder_level(&entry.model);
             entry.now.clone_from(&now);
         }
-        // REV524-F4: the strike signal describes finder
-        // behaviour — scoped to the finder-model entry only;
-        // the verifier entry flushes with zero.
+        // The strike signal describes finder behaviour — scoped
+        // to the finder-model entry only; the verifier entry
+        // flushes with zero.
         crate::llm::capabilities::apply_finder_strike_scope(
             &mut entries,
             &self.finder_model,
@@ -1062,14 +1062,14 @@ fn record_llm_failure(
 /// (no Ok lane reported), mirroring the engine reap's
 /// lane-order partition, AND the publish reviewed nothing
 /// (findings empty). The findings gate keeps the
-/// static-only and S4-salvage posting shapes on their
-/// pre-S5 success+Done routes — only the nothing-reviewed
-/// shape that the retired WA-3 refusal owned inherits
+/// static-only and salvage posting shapes on their
+/// earlier success+Done routes — only the nothing-reviewed
+/// shape that the retired refusal owned inherits
 /// failure routing. Returns the dominant scheduler
 /// class — first failure in lane order (the retired
 /// NoPublish source seat), all-skipped runs on the old
 /// deadline-Other → Worker seat — or `None` for ordinary
-/// publishes. The wire class strings are the closed O-5
+/// publishes. The wire class strings are the closed
 /// trio aligned with classify_error for lane-realistic
 /// variants (synth::lane_failure_class).
 fn zero_ok_dominant_class(
@@ -1176,7 +1176,7 @@ async fn run_review_claim_in_process(
         }
     };
 
-    // Verifier model resolved beside the finder model (VM3):
+    // Verifier model resolved beside the finder model:
     // unresolvable or malformed takes the same Terminal route
     // before prep burns effort — never a silent fallback to
     // unverified. (`require_verifier_model` falls back to the
@@ -1485,7 +1485,7 @@ async fn run_review_claim_in_process(
     // it publishes below, but it is NOT provider success:
     // record by the dominant lane class (first failure in
     // lane order, the old NoPublish source seat) so the
-    // circuit keeps the pre-S5 semantics exactly.
+    // circuit keeps the earlier nothing-reviewed semantics.
     let zero_ok_class = match &engine_result {
         Ok((result, capture)) => {
             let findings_empty = result

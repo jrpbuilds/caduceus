@@ -27,8 +27,8 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 /// GitHub App credentials for installation-token authentication.
 /// When a `github_app` block is present, App auth takes
 /// precedence over the static token chain (`resolve_auth_plan`);
-/// the API client's `GitHubAppProvider` (following slice) then
-/// exchanges app JWTs for per-installation tokens. Key material
+/// the API client's `GitHubAppProvider` then exchanges app JWTs
+/// for per-installation tokens. Key material
 /// itself is never stored in YAML: `private_key_path` names a
 /// `.pem` file on disk and `private_key_env` names the
 /// environment variable holding the PEM.
@@ -403,6 +403,7 @@ impl SandboxConfig {
     /// `verifier_model`, else `model`, else `None`.
     /// Resolution-side only — an undeclared verifier emits no
     /// `CADUCEUS_SANDBOX_VERIFIER_MODEL` key.
+    #[doc(hidden)]
     pub fn resolved_verifier_model(&self) -> Option<&str> {
         self.verifier_model.as_deref().or(self.model.as_deref())
     }
@@ -930,6 +931,8 @@ pub struct Config {
     pub run_timeout_seconds: u64,
     pub http_timeout_seconds: u64,
     pub git_timeout_seconds: u64,
+    /// Reserved: parsed and validated (> 0) but not consumed by any
+    /// daemon code path.
     pub transcript_max_bytes: u64,
     pub run_retention_days: u64,
     /// Age bound (days) for review-history rows; the newest row
@@ -1007,7 +1010,8 @@ pub struct Config {
     /// Maximum number of pages to follow during paginated API
     /// discovery. Default 20.
     pub discovery_max_pages: u32,
-    /// TTL in seconds for scheduler leases. Default 60.
+    /// Reserved: parsed and validated but not consumed by any daemon
+    /// code path.
     pub scheduler_lease_ttl_seconds: u64,
     /// TTL in seconds for the per-repo worker lease enforced by
     /// `Pool::admit` across the host. Bounds the worst-case leak
@@ -1017,8 +1021,8 @@ pub struct Config {
     /// keep overlapping cron ticks from exceeding
     /// `worker_parallelism`.
     pub worker_lease_ttl_seconds: u64,
-    /// Maximum time in milliseconds for a scheduler transaction.
-    /// Default 100.
+    /// Reserved: parsed and validated but not consumed by any daemon
+    /// code path.
     pub scheduler_transaction_budget_ms: u64,
     /// Timeout in seconds for graceful worker drain on shutdown.
     /// Default 30.
@@ -1154,6 +1158,7 @@ impl LlmConfig {
     }
 
     /// Verifier model, falling back to the base model.
+    #[doc(hidden)]
     pub fn model_for_verifier(&self) -> Option<&str> {
         self.verifier_model.as_deref().or(self.model.as_deref())
     }
@@ -2745,6 +2750,7 @@ impl Config {
     /// process-env `CADUCEUS_DRY_RUN` read is a backwards-compat
     /// anomaly, not a pattern to copy. Production callers must use
     /// [`Config::load_with_context`].
+    #[doc(hidden)]
     pub fn load_with_paths(env: Option<&Path>, standalone: Option<&Path>) -> CaduceusResult<Self> {
         let sources = resolve_sources(env, standalone)?;
         let raw = load_raw_from_candidates(&sources)?;

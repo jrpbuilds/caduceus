@@ -1,5 +1,5 @@
 //! Shared statistics primitives for the eval/replay test
-//! binaries (#740 box 2 productionisation): deterministic
+//! binaries: deterministic
 //! PRNG, margin, median, percentile bounds, Tier-G decision.
 //! Moved verbatim from the copy-small mirrors that lived in
 //! `paired_replay_test.rs` and `eval_harness_test.rs`;

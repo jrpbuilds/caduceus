@@ -1,4 +1,4 @@
-# Review test fixtures + harnesses (issue #327)
+# Review test fixtures + harnesses
 
 Shared fixtures and harnesses for the Auto Review test suite. Spec:
 `docs/architecture/auto-review.md` §4.4, §15, §16.
@@ -35,7 +35,7 @@ and caps pages. `mount_paged` matches page 1 with
 ### Review worker harness — now the Rust `FakeExecutor`
 
 The former `tests/fixtures/review_harness.py` subprocess harness
-was deleted in P6-4 (#959) with the worker supervisor. Its
+was deleted with the worker supervisor. Its
 contract — assert the rendered `worker-prompt.md` §1–§6 order,
 inject the daemon's `ReviewResult v<N>` version, write the
 scripted `worker-result.json` (`pass` / `fail` / `inconsistent` /

@@ -73,7 +73,7 @@ fn missing_poll_interval_header_falls_back_to_configured() {
     // does not carry `X-Poll-Interval`, the daemon uses the
     // configured floor. We test the underlying helper directly
     // because the integration path lives in the daemon's run
-    // loop, which is owned by Phase 5.
+    // loop.
     use caduceus::github::poll_interval_from_headers;
     use reqwest::header::HeaderMap;
     let headers = HeaderMap::new();

@@ -1,5 +1,4 @@
-//! Contract smoke tests for the locally built reference worker image
-//! (task 7.1; spec WR-2/WR-3/WR-4).
+//! Contract smoke tests for the locally built reference worker image.
 //!
 //! Builds `oci-images/worker-reference-image` with `docker build
 //! --pull` once and runs the contract scenarios against the image: the
@@ -8,10 +7,11 @@
 //! unwritable targets), every certification probe, and the arbitrary
 //! `--entrypoint` argv contract.
 //!
-//! The test skips with a printed notice when Docker is unavailable, so
-//! hosts without a daemon still run the rest of the suite. Set
-//! `CADUCEUS_SKIP_OCI_SMOKE=1` to skip explicitly (same pattern as
-//! `CADUCEUS_SKIP_LIFECYCLE`).
+//! The test is `#[ignore]`d by default so hosts without Docker skip
+//! it rather than passing vacuously. On a Docker host, run
+//! `cargo nextest run --locked --test oci_reference_image_smoke_test
+//! --run-ignored all`. CI runs that command from the
+//! `oci-reference-image` job.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -46,9 +46,6 @@ fn repo_root() -> PathBuf {
 }
 
 fn skip_reason() -> Option<&'static str> {
-    if std::env::var("CADUCEUS_SKIP_OCI_SMOKE").as_deref() == Ok("1") {
-        return Some("CADUCEUS_SKIP_OCI_SMOKE=1");
-    }
     let info = Command::new("docker").arg("info").output();
     match info {
         Ok(output) if output.status.success() => None,
@@ -127,10 +124,13 @@ fn build_image() {
 }
 
 #[test]
+#[ignore = "requires Docker daemon; run with --ignored on a Docker host"]
 fn reference_image_contract_smoke() {
     if let Some(reason) = skip_reason() {
-        println!("skipped: {reason}");
-        return;
+        panic!(
+            "reference image smoke test requires Docker: {reason}. \
+             Run on a host with a Docker daemon."
+        );
     }
 
     build_image();
@@ -139,7 +139,7 @@ fn reference_image_contract_smoke() {
     let out = TempDir::new().expect("output tempdir");
 
     // ------------------------------------------------------------------
-    // WR-2: contract helper reads the canonical CADUCEUS_* environment.
+    // Contract helper reads the canonical CADUCEUS_* environment.
     // ------------------------------------------------------------------
     let names = run_container(
         ws.path(),
@@ -215,7 +215,7 @@ fn reference_image_contract_smoke() {
     );
 
     // ------------------------------------------------------------------
-    // WR-3: result writer honors CADUCEUS_RESULT_PATH with a
+    // Result writer honors CADUCEUS_RESULT_PATH with a
     // schema-valid document (validated by the daemon's own parser).
     // ------------------------------------------------------------------
     let issue = IssueKey::parse("owner/repo#1").expect("valid issue key");
@@ -282,7 +282,7 @@ fn reference_image_contract_smoke() {
     );
 
     // ------------------------------------------------------------------
-    // WR-4: certification probes.
+    // Certification probes.
     // ------------------------------------------------------------------
     std::fs::write(ws.path().join("sentinel.txt"), "smoke-sentinel-42\n").expect("write sentinel");
 

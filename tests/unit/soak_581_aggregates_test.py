@@ -1,4 +1,4 @@
-"""Fixture pins for the #581 soak aggregates script (#688).
+"""Fixture pins for the soak aggregates script.
 
 Synthetic capture JSON only — no live daemon data. Pins cohort
 selection (PRIMARY schema >= 8, literal AC schema >= 4, eras never
@@ -205,7 +205,7 @@ def test_bucket_label_off_grid_and_uncapped() -> None:
     assert bucket_label(3_100_000) == "B1 standard (old Medium)"
     assert bucket_label(4_000_000) == "B2 large"
     assert bucket_label(5_300_000) == "B3 heavy"
-    # Pre-#608 re-rate walls classify to the same buckets.
+    # Pre-re-rate walls classify to the same buckets.
     assert bucket_label(1_300_000) == "B0 micro (old Small)"
     assert bucket_label(1_800_000) == "B1 standard (old Medium)"
     assert bucket_label(2_600_000) == "B2 large"
