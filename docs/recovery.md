@@ -130,10 +130,10 @@ automatic GC; see the [CLI reference](cli.md).
 For a manual snapshot, copy sparingly: the snapshot copy set =
 config + `state.db`(+WAL) only (`config.yaml`, `state.db`, and
 `state.db-wal` when present). Everything else stays behind — the
-exclude classes cover the regenerable `llm-capabilities.json`
-cache, daemon-private `caduceus_env_*.env` files, `capture/`, and
-`oci-runs/`. Copy while the daemon is stopped so `state.db` and
-its WAL are consistent.
+exclude list incl. capabilities/env/capture artefacts covers the
+regenerable `llm-capabilities.json` cache, daemon-private
+`caduceus_env_*.env` files, `capture/`, and `oci-runs/`. Copy while
+the daemon is stopped so `state.db` and its WAL are consistent.
 
 ## When to file a bug
 
