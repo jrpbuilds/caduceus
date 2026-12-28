@@ -1,0 +1,547 @@
+{
+  "run": {
+    "eval_set_version": "2026-12-28-v1",
+    "caduceus_sha": "SYNTHETIC-SMOKE",
+    "finder_model": "synthetic-finder",
+    "verifier_model": "synthetic-verifier",
+    "prompt_hash": "synthetic-smoke",
+    "config_hash": "synthetic-smoke",
+    "synthetic_smoke": true,
+    "note": "Synthetic smoke inputs for CI paired-diff rendering only; not an eval run, no accuracy claims, zero spend."
+  },
+  "prs": [
+    {
+      "pr": 613,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-613-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "613-D1"
+        }
+      ]
+    },
+    {
+      "pr": 655,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-655-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "655-D1"
+        }
+      ]
+    },
+    {
+      "pr": 674,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-674-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "674-D1"
+        },
+        {
+          "id": "s-674-1",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "674-D2"
+        }
+      ]
+    },
+    {
+      "pr": 693,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-693-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "693-D1"
+        }
+      ]
+    },
+    {
+      "pr": 718,
+      "cost_usd": 3.0,
+      "latency_s": 660,
+      "finder_candidates": 40,
+      "verifier_killed": 18,
+      "findings": [
+        {
+          "id": "s-718-0",
+          "confidence": 74,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "718-D1"
+        }
+      ]
+    },
+    {
+      "pr": 768,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-768-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "768-D1"
+        }
+      ]
+    },
+    {
+      "pr": 806,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-806-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "806-D1"
+        },
+        {
+          "id": "s-806-1",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "806-D2"
+        }
+      ]
+    },
+    {
+      "pr": 828,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-828-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "828-D1"
+        }
+      ]
+    },
+    {
+      "pr": 843,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-843-fp",
+          "confidence": 48,
+          "severity": "warning",
+          "gate_action": "persist",
+          "label": "false_positive",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 919,
+      "cost_usd": 3.0,
+      "latency_s": 660,
+      "finder_candidates": 60,
+      "verifier_killed": 28,
+      "findings": [
+        {
+          "id": "s-919-0",
+          "confidence": 74,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "919-D1"
+        },
+        {
+          "id": "s-919-nit",
+          "confidence": 62,
+          "severity": "suggestion",
+          "gate_action": "persist",
+          "label": "style_or_nit",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 996,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-996-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "996-D1"
+        },
+        {
+          "id": "s-996-1",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "996-D2"
+        }
+      ]
+    },
+    {
+      "pr": 1118,
+      "cost_usd": 3.0,
+      "latency_s": 660,
+      "finder_candidates": 45,
+      "verifier_killed": 24,
+      "findings": [
+        {
+          "id": "s-1118-0",
+          "confidence": 51,
+          "severity": "warning",
+          "gate_action": "persist",
+          "label": "false_positive",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 1157,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-1157-nit",
+          "confidence": 52,
+          "severity": "suggestion",
+          "gate_action": "persist",
+          "label": "style_or_nit",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 537,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 579,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-579-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "579-D1"
+        }
+      ]
+    },
+    {
+      "pr": 645,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-645-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "645-D1"
+        }
+      ]
+    },
+    {
+      "pr": 720,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-720-fp",
+          "confidence": 55,
+          "severity": "warning",
+          "gate_action": "persist",
+          "label": "false_positive",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 722,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-722-dropped",
+          "confidence": 90,
+          "severity": "blocking",
+          "gate_action": "drop",
+          "label": "false_positive",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 727,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 732,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-732-fp",
+          "confidence": 44,
+          "severity": "warning",
+          "gate_action": "persist",
+          "label": "false_positive",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 774,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-774-nit",
+          "confidence": 62,
+          "severity": "suggestion",
+          "gate_action": "persist",
+          "label": "style_or_nit",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 793,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 800,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 838,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 886,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 949,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 1022,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 749,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 990,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 847,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-847-nit",
+          "confidence": 48,
+          "severity": "suggestion",
+          "gate_action": "persist",
+          "label": "style_or_nit",
+          "matched_defect_id": null
+        }
+      ]
+    },
+    {
+      "pr": 750,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 916,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 1011,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 888,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 891,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 842,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 770,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 772,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": []
+    },
+    {
+      "pr": 725,
+      "cost_usd": 0.75,
+      "latency_s": 330,
+      "finder_candidates": 6,
+      "verifier_killed": 3,
+      "findings": [
+        {
+          "id": "s-725-0",
+          "confidence": 82,
+          "severity": "blocking",
+          "gate_action": "persist",
+          "label": "true_defect",
+          "matched_defect_id": "725-S1"
+        }
+      ]
+    }
+  ]
+}

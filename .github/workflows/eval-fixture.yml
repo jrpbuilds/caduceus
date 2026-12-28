@@ -1,0 +1,69 @@
+# Zero-spend regression-fixture smoke for the frozen eval fixture.
+#
+# Runs the scorer's unit tests, its inline synthetic example, and a paired
+# diff over the synthetic smoke pair (fixture files marked
+# synthetic_smoke: true). This renders the paired-diff path on prompt /
+# gate / config / eval changes with no LLM spend. It is NOT an eval run,
+# carries no accuracy claims, and is not a certification gate: live
+# capture-only evals are run out-of-band by the operator with
+# tests/eval/run_eval.py (see tests/eval/fixture/eval-set.md).
+name: eval-fixture
+
+on:
+  pull_request:
+    paths:
+      - 'src/review/packs/**'
+      - 'src/review/engine/**'
+      - 'src/review/gate.rs'
+      - 'src/infra/config/**'
+      - 'tests/eval/**'
+      - '.github/workflows/eval-fixture.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-fixture-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  eval-fixture-smoke:
+    name: eval fixture smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+      - name: install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.x"
+      - name: sync locked Python dependencies
+        run: uv sync --frozen --group test
+      - name: run eval scorer unit tests
+        run: uv run pytest -q tests/unit/score_eval_test.py
+      - name: run scorer synthetic example
+        run: uv run python3 tests/eval/score_eval.py --example
+      - name: paired diff smoke to job summary
+        run: |
+          set -euo pipefail
+          {
+            echo "### Eval fixture paired diff (synthetic smoke)"
+            echo
+            echo "Zero-spend regression fixture smoke diff on synthetic"
+            echo "inputs (synthetic_smoke: true). Not an eval run, no"
+            echo "accuracy claims, not a certification gate; live"
+            echo "capture-only evals run out-of-band via"
+            echo "tests/eval/run_eval.py."
+            echo
+            uv run python3 tests/eval/score_eval.py \
+              --ground-truth tests/eval/fixture/eval-ground-truth.json \
+              --baseline tests/eval/fixture/baseline-synthetic.json \
+              --findings tests/eval/fixture/candidate-synthetic.json \
+              --markdown
+          } >> "$GITHUB_STEP_SUMMARY"

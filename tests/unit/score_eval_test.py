@@ -1,0 +1,740 @@
+"""Fixture and tool pins for the eval scoring pipeline.
+
+Covers the five audited score_eval.py fixes (unplanted seeded exclusion,
+explicit gate_action split, hardened validation, zero-cost rendering,
+grade-C-excluding cost denominator), the paired --baseline diff, the
+run_eval.py capture adapter and blind exporter, and the integrity of the
+committed fixture itself. Synthetic inputs only — no live daemon data and
+no accuracy claims.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.eval import run_eval, score_eval
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FIXTURE_DIR = REPO_ROOT / "tests" / "eval" / "fixture"
+GROUND_TRUTH = FIXTURE_DIR / "eval-ground-truth.json"
+
+
+def _defect(did: str, status: str = "historical", primary: bool = True,
+            grade: str = "A") -> dict[str, Any]:
+    return {"id": did, "summary": f"defect {did}", "status": status,
+            "evidence_grade": grade, "primary": primary}
+
+
+def _gt_pr(pr: int, stratum: str, defects: list[dict[str, Any]],
+           stress: bool = False) -> dict[str, Any]:
+    return {"pr": pr, "stratum": stratum, "stress": stress,
+            "base_sha": "a" * 40, "head_sha": "b" * 40, "defects": defects}
+
+
+def _finding(fid: str, label: str, confidence: int | None = None,
+             gate_action: str | None = None,
+             matched: str | None = None, **over: Any) -> dict[str, Any]:
+    f: dict[str, Any] = {"id": fid, "label": label,
+                         "matched_defect_id": matched}
+    if confidence is not None:
+        f["confidence"] = confidence
+    if gate_action is not None:
+        f["gate_action"] = gate_action
+    f.update(over)
+    return f
+
+
+def _run_pr(pr: int, findings: list[dict[str, Any]],
+            candidates: int | None = 5, killed: int | None = 2,
+            cost: float | None = 1.0,
+            latency: float | None = 300.0) -> dict[str, Any]:
+    return {"pr": pr, "cost_usd": cost, "latency_s": latency,
+            "finder_candidates": candidates, "verifier_killed": killed,
+            "findings": findings}
+
+
+def _run(prs: list[dict[str, Any]], version: str = "v-test",
+         **over: Any) -> dict[str, Any]:
+    run = {"eval_set_version": version, "caduceus_sha": "test-sha",
+           "finder_model": "f", "verifier_model": "v",
+           "prompt_hash": "p", "config_hash": "c"}
+    run.update(over)
+    return {"run": run, "prs": prs}
+
+
+def _gt(prs: list[dict[str, Any]], version: str | None = "v-test",
+        **over: Any) -> dict[str, Any]:
+    gt: dict[str, Any] = {"eval_set_version": version, "prs": prs}
+    gt.update(over)
+    return gt
+
+
+# ---------------------------------------------------------------------------
+# Audited fix 1: unplanted seeded defects
+# ---------------------------------------------------------------------------
+
+def test_unplanted_defects_excluded_from_recall_and_counted() -> None:
+    gt = _gt([
+        _gt_pr(1, "bug", [_defect("1-D1")]),
+        _gt_pr(2, "seeded", [_defect("2-S1", status="planted")]),
+        _gt_pr(3, "seeded", [_defect("3-S1", status="proposed-not-planted")]),
+        _gt_pr(4, "seeded", [_defect("4-S1", status="proposed-not-planted")]),
+    ])
+    run = _run([
+        _run_pr(1, [_finding("a", "true_defect", 80, "persist", "1-D1")]),
+        _run_pr(2, [_finding("b", "true_defect", 80, "persist", "2-S1")]),
+        _run_pr(3, []),
+        _run_pr(4, []),
+    ])
+    result = score_eval.score(gt, run)
+    assert result["recall"] == (2, 2)
+    assert result["recall_all_defects_incl_grade_c"] == (2, 2)
+    assert result["unplanted_seeded_defects"] == 2
+    assert result["unplanted_seeded_ids"] == ["3-S1", "4-S1"]
+
+
+def test_matching_an_unplanted_defect_is_rejected() -> None:
+    gt = _gt([
+        _gt_pr(1, "bug", [_defect("1-D1")]),
+        _gt_pr(2, "seeded", [_defect("2-S1", status="proposed-not-planted")]),
+    ])
+    run = _run([
+        _run_pr(1, []),
+        _run_pr(2, [_finding("x", "true_defect", 80, "persist", "2-S1")]),
+    ])
+    errors = score_eval.validate(gt, run)
+    assert any("unplanted" in e and "2-S1" in e for e in errors)
+
+
+# ---------------------------------------------------------------------------
+# Audited fix 2: explicit gate_action drives the posted/dropped split
+# ---------------------------------------------------------------------------
+
+def test_gate_action_overrides_the_confidence_heuristic() -> None:
+    gt = _gt([_gt_pr(1, "clean", [])])
+    run = _run([
+        _run_pr(1, [
+            _finding("low-persist", "false_positive", 30, "persist"),
+            _finding("high-drop", "false_positive", 90, "drop"),
+            _finding("no-action-low", "false_positive", 39),
+            _finding("no-action-high", "false_positive", 41),
+        ]),
+    ])
+    result = score_eval.score(gt, run)
+    # explicit persist posts at confidence 30 despite the <40 heuristic;
+    # explicit drop holds at confidence 90; absent gate_action falls back
+    # to the heuristic (39 drops, 41 posts)
+    assert result["posted_findings"] == 2
+    assert result["dropped_findings"] == 2
+    assert result["precision_overall"]["total"] == 2
+    bands = {name for name, bp in result["precision_by_band"].items()}
+    assert "mid40-69" in bands and "dropped<40" not in bands
+
+
+def test_dropped_findings_never_reach_precision_or_recall() -> None:
+    gt = _gt([_gt_pr(1, "bug", [_defect("1-D1")])])
+    run = _run([
+        _run_pr(1, [
+            _finding("hit", "true_defect", 85, "persist", "1-D1"),
+            _finding("kill", "false_positive", 90, "drop"),
+        ]),
+    ])
+    result = score_eval.score(gt, run)
+    assert result["precision_overall"]["material"] == (1, 1)
+    assert result["fp_per_pr"] == (0, 1)
+    assert result["dropped_findings"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Audited fix 3: validation hardening
+# ---------------------------------------------------------------------------
+
+def test_duplicate_prs_rejected_in_ground_truth_and_run() -> None:
+    gt = _gt([_gt_pr(1, "clean", []), _gt_pr(1, "clean", [])])
+    run = _run([_run_pr(1, [])])
+    assert any("duplicate PR" in e for e in score_eval.validate(gt, run))
+
+    gt_ok = _gt([_gt_pr(1, "clean", [])])
+    run_dup = _run([_run_pr(1, []), _run_pr(1, [])])
+    assert any("duplicate PR" in e
+               for e in score_eval.validate(gt_ok, run_dup))
+
+
+def test_matched_defect_id_on_non_true_defect_rejected() -> None:
+    gt = _gt([_gt_pr(1, "bug", [_defect("1-D1")])])
+    run = _run([
+        _run_pr(1, [_finding("n", "style_or_nit", 60, "persist", "1-D1")]),
+    ])
+    assert any("not true_defect" in e for e in score_eval.validate(gt, run))
+
+
+@pytest.mark.parametrize("bad", [101, -1, True, "82"])
+def test_bad_confidence_rejected(bad: Any) -> None:
+    gt = _gt([_gt_pr(1, "clean", [])])
+    run = _run([_run_pr(1, [_finding("f", "false_positive", bad, "persist")])])
+    assert any("confidence" in e for e in score_eval.validate(gt, run))
+
+
+def test_killed_exceeding_candidates_rejected() -> None:
+    gt = _gt([_gt_pr(1, "clean", [])])
+    run = _run([_run_pr(1, [], candidates=3, killed=4)])
+    assert any("exceeds" in e for e in score_eval.validate(gt, run))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("finder_candidates", -1),
+    ("verifier_killed", -2),
+    ("cost_usd", -0.5),
+    ("latency_s", -3),
+    ("cost_usd", True),
+    ("latency_s", "300"),
+])
+def test_negative_or_non_numeric_counts_costs_latency_rejected(
+        field: str, value: Any) -> None:
+    gt = _gt([_gt_pr(1, "clean", [])])
+    run_pr = _run_pr(1, [])
+    run_pr[field] = value
+    run = _run([run_pr])
+    assert any(field in e for e in score_eval.validate(gt, run))
+
+
+def test_invalid_gate_action_rejected() -> None:
+    gt = _gt([_gt_pr(1, "clean", [])])
+    run = _run([
+        _run_pr(1, [_finding("f", "false_positive", 50, "auto")]),
+    ])
+    assert any("gate_action" in e for e in score_eval.validate(gt, run))
+
+
+def test_version_mismatch_refused() -> None:
+    gt = _gt([_gt_pr(1, "clean", [])], version="v1")
+    run = _run([_run_pr(1, [])], version="v2")
+    assert any("mismatch" in e for e in score_eval.validate(gt, run))
+
+
+# ---------------------------------------------------------------------------
+# Audited fix 4: zero cost renders $0.00, never n/a
+# ---------------------------------------------------------------------------
+
+def test_zero_cost_renders_dollars() -> None:
+    gt = _gt([_gt_pr(1, "bug", [_defect("1-D1")])])
+    run = _run([
+        _run_pr(1, [_finding("a", "true_defect", 80, "persist", "1-D1")],
+                cost=0.0, latency=0.0),
+    ])
+    result = score_eval.score(gt, run)
+    assert result["cost_usd_total"] == 0.0
+    assert result["cost_per_scan_usd"] == 0.0
+    assert result["cost_per_true_finding_usd"] == 0.0
+    assert result["cost_per_recalled_defect_usd"] == 0.0
+    text = score_eval.render(result)
+    assert "$0.00" in text
+    assert "per true finding n/a" not in text
+    assert "per recalled defect n/a" not in text
+
+
+def test_missing_cost_still_renders_na() -> None:
+    gt = _gt([_gt_pr(1, "bug", [_defect("1-D1")])])
+    run = _run([
+        _run_pr(1, [_finding("a", "true_defect", 80, "persist", "1-D1")],
+                cost=None),
+    ])
+    text = score_eval.render(score_eval.score(gt, run))
+    assert "Cost:" not in text
+
+
+# ---------------------------------------------------------------------------
+# Audited fix 5: cost per recalled defect aligns with headline recall
+# ---------------------------------------------------------------------------
+
+def test_cost_per_recalled_defect_excludes_grade_c_only_recall() -> None:
+    gt = _gt([
+        _gt_pr(1, "bug", [_defect("1-D1", grade="C", primary=False)]),
+        _gt_pr(2, "clean", []),
+    ])
+    run = _run([
+        _run_pr(1, [_finding("a", "true_defect", 80, "persist", "1-D1")]),
+        _run_pr(2, []),
+    ])
+    result = score_eval.score(gt, run)
+    assert result["recall"] == (0, 0)
+    assert result["recall_all_defects_incl_grade_c"] == (1, 1)
+    assert result["cost_per_recalled_defect_usd"] is None
+
+
+def test_cost_per_recalled_defect_counts_primary_recall() -> None:
+    gt = _gt([
+        _gt_pr(1, "bug", [_defect("1-D1")]),
+        _gt_pr(2, "bug", [_defect("2-D1", grade="C", primary=False)]),
+    ])
+    run = _run([
+        _run_pr(1, [_finding("a", "true_defect", 80, "persist", "1-D1")]),
+        _run_pr(2, [_finding("b", "true_defect", 80, "persist", "2-D1")]),
+    ], )
+    result = score_eval.score(gt, run)
+    # denominator is recalled primary defects (1), not all recalled (2)
+    assert result["recall"] == (1, 1)
+    assert result["cost_per_recalled_defect_usd"] == pytest.approx(2.0)
+
+
+# ---------------------------------------------------------------------------
+# Paired --baseline diff
+# ---------------------------------------------------------------------------
+
+def _paired_fixture() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    gt = _gt([
+        _gt_pr(1, "bug", [_defect("1-D1")]),
+        _gt_pr(2, "bug", [_defect("2-D1")], stress=True),
+        _gt_pr(3, "seeded", [_defect("3-S1", status="planted")]),
+        _gt_pr(4, "clean", []),
+    ])
+    base = _run([
+        _run_pr(1, [_finding("a", "true_defect", 80, "persist", "1-D1")]),
+        _run_pr(2, [_finding("b", "true_defect", 74, "persist", "2-D1")]),
+        _run_pr(3, [_finding("c", "true_defect", 76, "persist", "3-S1")]),
+        _run_pr(4, [_finding("d", "false_positive", 55, "persist")]),
+    ], version="v-test")
+    cand = _run([
+        _run_pr(1, []),
+        _run_pr(2, [_finding("b", "true_defect", 74, "persist", "2-D1")]),
+        _run_pr(3, [_finding("c", "true_defect", 76, "persist", "3-S1")]),
+        _run_pr(4, [_finding("d", "false_positive", 55, "persist")]),
+    ], version="v-test")
+    return gt, base, cand
+
+
+def test_paired_diff_reports_flips_and_stress_split() -> None:
+    gt, base, cand = _paired_fixture()
+    comparison = score_eval.compare(gt, base, cand)
+    assert comparison["gained_defects"] == []
+    assert comparison["lost_defects"] == ["1-D1"]
+    assert comparison["recall"]["baseline"] == [3, 3]
+    assert comparison["recall"]["candidate"] == [2, 3]
+    assert comparison["regression_flags"] != []
+    # stress PR 2 keeps its recall; the flip happened on a standard PR
+    assert comparison["by_stress"]["stress"]["recall"]["baseline"] == [1, 1]
+    assert comparison["by_stress"]["stress"]["recall"]["candidate"] == [1, 1]
+    assert comparison["by_stress"]["standard"]["recall"]["candidate"] == [1, 2]
+
+
+def test_paired_diff_text_markdown_json_output(capsys: Any,
+                                               tmp_path: Path) -> None:
+    gt, base, cand = _paired_fixture()
+    gt_path, base_path, cand_path = tmp_path / "gt.json", tmp_path / "b.json", tmp_path / "c.json"
+    for path, data in ((gt_path, gt), (base_path, base), (cand_path, cand)):
+        path.write_text(json.dumps(data))
+    rc = score_eval.main(["--ground-truth", str(gt_path),
+                          "--baseline", str(base_path),
+                          "--findings", str(cand_path)])
+    assert rc == 0
+    text = capsys.readouterr().out
+    assert "paired diff" in text
+    assert "Lost:   1-D1" in text
+
+    rc = score_eval.main(["--ground-truth", str(gt_path),
+                          "--baseline", str(base_path),
+                          "--findings", str(cand_path), "--markdown"])
+    markdown = capsys.readouterr().out
+    assert rc == 0
+    assert "| Metric | Baseline | Candidate | Delta |" in markdown
+    assert "not** an accuracy certification" in markdown
+
+    rc = score_eval.main(["--ground-truth", str(gt_path),
+                          "--baseline", str(base_path),
+                          "--findings", str(cand_path), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["lost_defects"] == ["1-D1"]
+    assert "delta_pp" in payload["material_precision"]
+
+
+def test_paired_diff_fail_on_regression_exit(tmp_path: Path) -> None:
+    gt, base, cand = _paired_fixture()
+    gt_path, base_path, cand_path = tmp_path / "gt.json", tmp_path / "b.json", tmp_path / "c.json"
+    for path, data in ((gt_path, gt), (base_path, base), (cand_path, cand)):
+        path.write_text(json.dumps(data))
+    rc = score_eval.main(["--ground-truth", str(gt_path),
+                          "--baseline", str(base_path),
+                          "--findings", str(cand_path),
+                          "--fail-on-regression"])
+    assert rc == 3
+
+
+def test_paired_diff_fail_on_regression_passes_when_stable(
+        tmp_path: Path) -> None:
+    gt, base, _ = _paired_fixture()
+    gt_path, base_path, cand_path = tmp_path / "gt.json", tmp_path / "b.json", tmp_path / "c.json"
+    for path, data in ((gt_path, gt), (base_path, base), (cand_path, base)):
+        path.write_text(json.dumps(data))
+    rc = score_eval.main(["--ground-truth", str(gt_path),
+                          "--baseline", str(base_path),
+                          "--findings", str(cand_path),
+                          "--fail-on-regression"])
+    assert rc == 0
+
+
+def test_paired_diff_refuses_version_mismatch(tmp_path: Path) -> None:
+    gt, base, _ = _paired_fixture()
+    cand = _run([_run_pr(1, []), _run_pr(2, []), _run_pr(3, []),
+                 _run_pr(4, [])], version="other-version")
+    gt_path, base_path, cand_path = tmp_path / "gt.json", tmp_path / "b.json", tmp_path / "c.json"
+    for path, data in ((gt_path, gt), (base_path, base), (cand_path, cand)):
+        path.write_text(json.dumps(data))
+    rc = score_eval.main(["--ground-truth", str(gt_path),
+                          "--baseline", str(base_path),
+                          "--findings", str(cand_path)])
+    assert rc == 2
+
+
+def test_compare_refuses_baseline_candidate_version_skew() -> None:
+    gt, base, _ = _paired_fixture()
+    gt["eval_set_version"] = None
+    base["run"]["eval_set_version"] = "v-a"
+    cand = json.loads(json.dumps(base))
+    cand["run"]["eval_set_version"] = "v-b"
+    with pytest.raises(SystemExit):
+        score_eval.compare(gt, base, cand)
+
+
+# ---------------------------------------------------------------------------
+# run_eval.py --from-captures
+# ---------------------------------------------------------------------------
+
+def _row(rid: str, gate: str, *, verdict: str | None = None,
+         gate_reason: str = "gate", conf: int = 77, sev: str = "warning",
+         with_body: bool = True) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "finding_id": rid,
+        "source_finder": "core",
+        "category": "correctness",
+        "title": f"row {rid}",
+        "path": "src/x.rs",
+        "line": 10,
+        "line_end": 12,
+        "symbol": None,
+        "evidence": [{"path": "src/x.rs", "line_start": 10, "line_end": 12,
+                      "snippet": "let x = 1;"}],
+        "proposed_severity": sev,
+        "effective_severity": sev,
+        "finder_confidence": conf,
+        "evidence_resolved": True,
+        "union_n": 1,
+        "verifier": ({"verdict": verdict, "confidence": 80,
+                      "rationale": "", "category_agrees": True}
+                     if verdict else None),
+        "verifier_error": None,
+        "span_read": "not_attempted",
+        "verify_attempts": 1,
+        "verify_sends": 1,
+        "verifier_model_reported": None,
+        "verifier_effort": None,
+        "gate_action": gate,
+        "gate_reason": gate_reason,
+        "gate_secondary_reason": None,
+        "gate_stratum": "gated",
+        "persisted_severity": sev if gate == "persist" else None,
+        "persisted_confidence": conf if gate == "persist" else None,
+        "final_confidence": conf,
+    }
+    if with_body:
+        row["body"] = "long explanation"
+    return row
+
+
+def _capture(pr: int, *, rows: list[dict[str, Any]], finder_drops: int = 0,
+             micro_usd: int = 1_500_000,
+             config_hash: str | None = "cfg-posture") -> dict[str, Any]:
+    persisted = [r for r in rows if r["gate_action"] == "persist"]
+    rec: dict[str, Any] = {
+        "capture_schema_version": 1,
+        "run_id": f"run-{pr}",
+        "engine_version": "caduceus-engine-3",
+        "gate_ran": True,
+        "degraded": False,
+        "started_at": "2026-12-28T10:00:00Z",
+        "finished_at": "2026-12-28T10:05:00Z",
+        "clusters": [{"representative": r, "members": [],
+                      "static_tier": None,
+                      "representative_evidence_resolved": True,
+                      "evidence_union_n": 1} for r in persisted],
+        "dropped": [r for r in rows if r["gate_action"] == "drop"],
+        "finder_drops": [{"reason": "trim", "label": "x"}] * finder_drops,
+        "pooled_judged_micro_usd": micro_usd,
+        "pull_request": pr,
+        "system_template_sha256": "tpl-hash",
+    }
+    if config_hash is not None:
+        rec["config_posture_sha256"] = config_hash
+    return rec
+
+
+def _capture_gt() -> dict[str, Any]:
+    return {"eval_set_version": "v-test",
+            "prs": [_gt_pr(613, "bug", [_defect("613-D1")]),
+                    _gt_pr(720, "clean", [])]}
+
+
+def test_from_captures_maps_counts_cost_latency_and_findings(
+        tmp_path: Path, capsys: Any) -> None:
+    cap_dir = tmp_path / "capture"
+    cap_dir.mkdir()
+    rows = [
+        _row("keep-1", "persist", conf=82, sev="blocking"),
+        _row("kill-1", "drop", verdict="refuted", gate_reason="refuted"),
+        _row("kill-2", "drop", verdict="uncertain",
+             gate_reason="below_drop_band"),
+        _row("kept-drop", "drop", verdict="confirmed", gate_reason="gate"),
+    ]
+    (cap_dir / "SCHEMA").write_text("1")
+    (cap_dir / "run-1.json").write_text(json.dumps(
+        _capture(613, rows=rows, finder_drops=2)))
+    (cap_dir / "run-2.json").write_text("{ not json")
+    (cap_dir / "run-3.json").write_text(json.dumps(
+        _capture(9999, rows=[])))
+    (cap_dir / "run-4.json").write_text(json.dumps(
+        _capture(720, rows=[_row("keep-720", "persist", conf=55)])))
+    gt_path = tmp_path / "gt.json"
+    gt_path.write_text(json.dumps(_capture_gt()))
+    out = tmp_path / "run.json"
+
+    rc = run_eval.main([
+        "--from-captures", str(cap_dir), "--output", str(out),
+        "--eval-set-version", "v-test", "--ground-truth", str(gt_path),
+    ])
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "not in ground truth" in err
+    assert "corrupt capture" in err
+
+    data = json.loads(out.read_text())
+    assert data["run"]["eval_set_version"] == "v-test"
+    assert data["run"]["caduceus_sha"] == "caduceus-engine-3"
+    assert data["run"]["prompt_hash"] == "tpl-hash"
+    assert data["run"]["config_hash"] == "cfg-posture"
+    assert [e["pr"] for e in data["prs"]] == [613, 720]
+    entry = data["prs"][0]
+    assert entry["finder_candidates"] == 4 + 2  # rows + finder drops
+    assert entry["verifier_killed"] == 2  # refuted + below_drop_band only
+    assert entry["cost_usd"] == 1.5
+    assert entry["latency_s"] == 300.0
+    posted = [f for f in entry["findings"] if f["gate_action"] == "persist"]
+    assert len(posted) == 1
+    assert posted[0]["id"] == "keep-1"
+    assert posted[0]["confidence"] == 82
+    assert posted[0]["severity"] == "blocking"
+    assert posted[0]["title"] == "row keep-1"
+    assert posted[0]["body"] == "long explanation"
+    assert posted[0]["path"] == "src/x.rs"
+    assert posted[0]["line"] == 10
+    assert posted[0]["evidence"][0]["snippet"] == "let x = 1;"
+    assert all(f["label"] is None for f in entry["findings"])
+    dropped = [f for f in entry["findings"] if f["gate_action"] == "drop"]
+    assert len(dropped) == 3
+
+
+def test_from_captures_tolerates_schema1_without_optional_fields(
+        tmp_path: Path) -> None:
+    cap_dir = tmp_path / "capture"
+    cap_dir.mkdir()
+    (cap_dir / "run-9.json").write_text(json.dumps(
+        _capture(720, rows=[_row("keep-9", "persist", with_body=False)],
+                 config_hash=None)))
+    out = tmp_path / "run.json"
+    rc = run_eval.main(["--from-captures", str(cap_dir),
+                        "--output", str(out),
+                        "--eval-set-version", "v-test"])
+    assert rc == 0
+    data = json.loads(out.read_text())
+    assert data["run"]["config_hash"] == ""
+    finding = data["prs"][0]["findings"][0]
+    assert "body" not in finding or finding["body"] is None
+    assert finding["confidence"] == 77
+
+
+def test_from_captures_skips_unstamped_and_bad_records(
+        tmp_path: Path, capsys: Any) -> None:
+    cap_dir = tmp_path / "capture"
+    cap_dir.mkdir()
+    rec = _capture(613, rows=[])
+    rec["pull_request"] = 0
+    (cap_dir / "run-0.json").write_text(json.dumps(rec))
+    (cap_dir / "run-bad.json").write_text("[]")
+    out = tmp_path / "run.json"
+    rc = run_eval.main(["--from-captures", str(cap_dir),
+                        "--output", str(out),
+                        "--eval-set-version", "v-test"])
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "unstamped" in err
+    assert "not a JSON object" in err
+    assert json.loads(out.read_text())["prs"] == []
+
+
+# ---------------------------------------------------------------------------
+# run_eval.py --blind-export
+# ---------------------------------------------------------------------------
+
+def _blind_input() -> dict[str, Any]:
+    return _run([
+        _run_pr(613, [_finding("f1", None, 82, "persist", path="src/x.rs",
+                               line=10,
+                               **{"title": "Blocking race in scheduler",
+                                  "body": "confidence: 82, high band, >=70",
+                                  "severity": "blocking",
+                                  "source_finder": "core",
+                                  "remediation": "fix it",
+                                  "verifier": {"verdict": "confirmed"},
+                                  "gate_reason": "gate",
+                                  "evidence": [
+                                      {"path": "src/x.rs", "line_start": 1,
+                                       "line_end": 2,
+                                       "snippet": "mid band 40-69 <40"}]})]),
+        _run_pr(720, [_finding("f2", None, 55, "persist", path="src/y.rs",
+                               line=20,
+                               **{"title": "Suggestion about naming",
+                                  "body": "warning: check this"})]),
+    ], version="v-test")
+
+
+def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path) -> None:
+    src = tmp_path / "run.json"
+    blind = tmp_path / "blind.json"
+    key = tmp_path / "key.json"
+    src.write_text(json.dumps(_blind_input()))
+    rc = run_eval.main(["--blind-export", str(src), str(blind),
+                        "--key-out", str(key)])
+    assert rc == 0
+
+    data = json.loads(blind.read_text())
+    assert data["run"]["blind_export"] is True
+    assert data["run"]["eval_set_version"] == "v-test"
+    items = data["items"]
+    assert [i["item_id"] for i in items] == [1, 2]
+    assert all("pr" not in i for i in items)
+
+    finding = items[0]["findings"][0]
+    for stripped in ("confidence", "band", "severity", "verifier",
+                     "gate_action", "gate_reason", "source_finder",
+                     "remediation"):
+        assert stripped not in finding, stripped
+    assert finding["label"] is None
+    assert finding["path"] == "src/x.rs"
+
+    blob = json.dumps(items).lower()
+    for leak in ("blocking", "warning", "suggestion", "confidence: 82",
+                 "confidence 82", "high band", "mid band", ">=70", "40-69",
+                 "<40"):
+        assert leak not in blob, leak
+    assert "[scrubbed]" in blob
+
+    sealed = json.loads(key.read_text())
+    assert sealed == {"1": 613, "2": 720}
+
+
+def test_blind_export_without_key_out_omits_pr_identity(tmp_path: Path) -> None:
+    src = tmp_path / "run.json"
+    blind = tmp_path / "blind.json"
+    src.write_text(json.dumps(_blind_input()))
+    assert run_eval.main(["--blind-export", str(src), str(blind)]) == 0
+    blob = blind.read_text()
+    assert "613" not in blob
+    assert "720" not in blob
+
+
+# ---------------------------------------------------------------------------
+# run_eval.py --diff-baseline delegation
+# ---------------------------------------------------------------------------
+
+def test_diff_baseline_delegates_to_scorer(tmp_path: Path, capsys: Any) -> None:
+    rc = run_eval.main([
+        "--diff-baseline", str(GROUND_TRUTH),
+        str(FIXTURE_DIR / "baseline-synthetic.json"),
+        str(FIXTURE_DIR / "candidate-synthetic.json"),
+    ])
+    assert rc == 0
+    assert "paired diff" in capsys.readouterr().out
+
+
+def test_diff_baseline_markdown_flag_passthrough(tmp_path: Path,
+                                                 capsys: Any) -> None:
+    rc = run_eval.main([
+        "--diff-baseline", str(GROUND_TRUTH),
+        str(FIXTURE_DIR / "baseline-synthetic.json"),
+        str(FIXTURE_DIR / "candidate-synthetic.json"), "--markdown",
+    ])
+    assert rc == 0
+    assert "## Eval fixture paired diff" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Committed fixture integrity
+# ---------------------------------------------------------------------------
+
+def test_fixture_ground_truth_integrity() -> None:
+    gt = json.loads(GROUND_TRUTH.read_text())
+    assert gt["eval_set_version"] == "2026-12-28-v1"
+    prs = gt["prs"]
+    assert len(prs) == 39
+    entries = {e["pr"]: e for e in prs}
+    assert len(entries) == 39
+    assert 817 not in entries
+
+    hex40 = set("0123456789abcdef")
+    for pr, entry in entries.items():
+        for key in ("base_sha", "head_sha"):
+            sha = entry[key]
+            assert len(sha) == 40 and set(sha) <= hex40, (pr, key)
+        if entry["stratum"] == "clean":
+            assert entry["defects"] == [], pr
+        assert isinstance(entry["stress"], bool)
+    assert {pr for pr, e in entries.items() if e["stress"]} == \
+        {718, 919, 1118}
+
+    defect_ids = [d["id"] for e in prs for d in e["defects"]]
+    assert len(defect_ids) == len(set(defect_ids))
+    planted = [d for e in prs for d in e["defects"]
+               if d["status"] == "planted"]
+    assert [d["id"] for d in planted] == ["725-S1"]
+    for d in planted:
+        patch = FIXTURE_DIR / d["patch_file"]
+        assert patch.is_file()
+        digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+        assert digest == d["patch_sha256"]
+
+
+def test_synthetic_smoke_pair_scores_clean_end_to_end(
+        capsys: Any, tmp_path: Path) -> None:
+    gt = json.loads(GROUND_TRUTH.read_text())
+    base = json.loads((FIXTURE_DIR / "baseline-synthetic.json").read_text())
+    cand = json.loads((FIXTURE_DIR / "candidate-synthetic.json").read_text())
+    assert base["run"]["synthetic_smoke"] is True
+    assert cand["run"]["synthetic_smoke"] is True
+    assert score_eval.validate(gt, base) == []
+    assert score_eval.validate(gt, cand) == []
+
+    gt_path, base_path, cand_path = (tmp_path / "gt.json", tmp_path / "b.json",
+                                     tmp_path / "c.json")
+    for path, data in ((gt_path, gt), (base_path, base), (cand_path, cand)):
+        path.write_text(json.dumps(data))
+    assert score_eval.main(["--ground-truth", str(gt_path),
+                            "--findings", str(base_path)]) == 0
+    capsys.readouterr()
+    assert score_eval.main(["--ground-truth", str(gt_path),
+                            "--baseline", str(base_path),
+                            "--findings", str(cand_path)]) == 0
+    out = capsys.readouterr().out
+    assert "Gained: 645-D1" in out
+    assert "Lost:   1118-D1" in out
+
+
+def test_scorer_example_exits_zero(capsys: Any) -> None:
+    assert score_eval.main(["--example"]) == 0
+    assert "paired" not in capsys.readouterr().out.lower()
+    assert score_eval.main(["--example", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run"]["eval_set_version"] == "synthetic-example"
