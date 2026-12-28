@@ -87,9 +87,11 @@ jobs:
           set -euo pipefail
           # Native git-diff scope detection (no third-party filter
           # action). The Rust jobs are needed unless EVERY changed
-          # file is provably docs / Python surface. Anything
-          # else — including paths this list does not know about —
-          # runs the full suite. When in doubt, run it. Workflow
+          # file is provably Python / packaging / non-ci workflow
+          # surface. Docs and markdown are Rust-relevant: tests pin
+          # operator docs and README contracts. Anything else —
+          # including paths this list does not know about — runs
+          # the full suite. When in doubt, run it. Workflow
           # files other than ci.yml itself are provably non-Rust
           # (they cannot affect cargo outcomes), so they join the
           # allowlist explicitly; ci.yml stays relevant so edits to
@@ -104,7 +106,7 @@ jobs:
               packaging/config.yaml)
                 rust_needed=true
                 ;;
-              *.md|docs/*|packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
+              packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
                 ;;
               *)
                 rust_needed=true
@@ -168,9 +170,11 @@ jobs:
           set -euo pipefail
           # Native git-diff scope detection (no third-party filter
           # action). The Rust jobs are needed unless EVERY changed
-          # file is provably docs / Python surface. Anything
-          # else — including paths this list does not know about —
-          # runs the full suite. When in doubt, run it. Workflow
+          # file is provably Python / packaging / non-ci workflow
+          # surface. Docs and markdown are Rust-relevant: tests pin
+          # operator docs and README contracts. Anything else —
+          # including paths this list does not know about — runs
+          # the full suite. When in doubt, run it. Workflow
           # files other than ci.yml itself are provably non-Rust
           # (they cannot affect cargo outcomes), so they join the
           # allowlist explicitly; ci.yml stays relevant so edits to
@@ -185,7 +189,7 @@ jobs:
               packaging/config.yaml)
                 rust_needed=true
                 ;;
-              *.md|docs/*|packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
+              packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
                 ;;
               *)
                 rust_needed=true
