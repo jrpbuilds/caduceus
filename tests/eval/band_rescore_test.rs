@@ -512,6 +512,12 @@ fn build_report_renders_full_json_for_fixture_dir() {
     assert_eq!(report.inputs.parsed, 2);
     assert_eq!(report.inputs.unparseable, 1);
     assert_eq!(report.inputs.captures_outside_cohorts, 1);
+    let leaf = dir
+        .file_name()
+        .expect("temp dir has a file name")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(report.inputs.dirs, vec![leaf]);
     assert_eq!(report.cohorts.len(), 1);
     assert_eq!(report.cohorts[0].name, "primary-schema13");
     let text = render_report(&report).expect("render");
@@ -522,6 +528,67 @@ fn build_report_renders_full_json_for_fixture_dir() {
     assert!(line.contains("primary-schema13"));
     assert!(line.contains("identity matched 1/1"));
     std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
+fn build_report_serializes_absolute_dirs_as_leaf_names_only() {
+    // An absolute operator-local path must never leak into the
+    // published report: only the final path component is serialized
+    // (#1159).
+    let base =
+        std::env::temp_dir().join(format!("caduceus-band-rescore-leaf-{}", std::process::id()));
+    let nested = base.join("operator-local").join("capture-dir");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    let record = capture_with(json!({
+        "clusters": [cluster_row("a", "warning", 85, "confirmed", 90, 85)],
+    }));
+    std::fs::write(
+        nested.join("run-01TESTRUN00000000000000000.json"),
+        serde_json::to_string(&record).expect("serialize"),
+    )
+    .expect("write");
+    let report = build_report(std::slice::from_ref(&nested)).expect("report");
+    assert_eq!(report.inputs.dirs, vec!["capture-dir".to_string()]);
+    let text = render_report(&report).expect("render");
+    assert!(!text.contains("operator-local"));
+    assert!(!text.contains(&base.display().to_string()));
+    std::fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[test]
+fn build_report_never_serializes_unnamed_capture_paths() {
+    // A path ending in `..` has no file_name(); the fallback must
+    // emit a fixed placeholder, never the raw absolute path (#1161
+    // warning round 1).
+    let base = std::env::temp_dir().join(format!(
+        "caduceus-band-rescore-dotdot-{}",
+        std::process::id()
+    ));
+    let operator_local = base.join("operator-local");
+    let captures = operator_local.join("captures");
+    std::fs::create_dir_all(&captures).expect("mkdir");
+    let record = capture_with(json!({
+        "clusters": [cluster_row("a", "warning", 85, "confirmed", 90, 85)],
+    }));
+    std::fs::write(
+        operator_local.join("run-01TESTRUN00000000000000000.json"),
+        serde_json::to_string(&record).expect("serialize"),
+    )
+    .expect("write");
+    // `captures/..` resolves to `operator_local` for read_dir but
+    // file_name() returns None for the trailing `..`.
+    let dotdot = captures.join("..");
+    assert!(
+        dotdot.file_name().is_none(),
+        "path ending in .. has no file_name"
+    );
+    let report = build_report(std::slice::from_ref(&dotdot)).expect("report");
+    assert_eq!(report.inputs.dirs, vec!["unnamed-capture-dir".to_string()]);
+    let text = render_report(&report).expect("render");
+    assert!(!text.contains("operator-local"));
+    assert!(!text.contains(&base.display().to_string()));
+    assert!(!text.contains(&dotdot.display().to_string()));
+    std::fs::remove_dir_all(&base).expect("cleanup");
 }
 
 /// Operator entrance: set `CADUCEUS_BAND_RESCORE_CAPTURE_DIRS`

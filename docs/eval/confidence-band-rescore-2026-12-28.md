@@ -309,8 +309,9 @@ CADUCEUS_BAND_RESCORE_CAPTURE_DIRS="<backup-capture-dir>:<capture-dir>" \
 Pins: `cargo nextest run --locked --all-targets -E 'binary(band_rescore_test)'`.
 The report JSON is deterministic (fixed seed, BTreeMap ordering, no
 timestamps): re-running over the same captures regenerates it
-byte-identically, except that the published `inputs.dirs` entries are
-reduced to their final path component.
+byte-identically. `inputs.dirs` entries are reduced to their final
+path component by the tool itself, so the published JSON is the
+tool's native output.
 
 ## Sources
 
