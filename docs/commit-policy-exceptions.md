@@ -17,8 +17,8 @@ Remediation chosen: **documented exception** (this file).
 
 History rewrite was rejected:
 
-- [docs/recovery.md](recovery.md) governs daemon state (`state.json` /
-  `state.db` corruption, queue reset, lock cleanup); it documents no
+- [docs/recovery.md](recovery.md) governs daemon state (`state.db` and
+  review-store corruption, review reset, lock cleanup); it documents no
   procedure for rewriting git history on `main`.
 - Rewriting the subject of `48ccea3` requires a force-push to `main`,
   which would invalidate CI statuses and daemon checkpoints anchored to
