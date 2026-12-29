@@ -23,6 +23,8 @@ use std::process::Command;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "../review/event_capture.rs"]
+mod event_capture;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -886,10 +888,7 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
 
     let remote = h.remote_url();
     let fork_remote = h.remote_url();
-    let log = tempfile::NamedTempFile::new().expect("event log");
-    let writer = std::sync::Mutex::new(log.reopen().expect("event writer"));
-    let _guard = tracing::subscriber::set_default(build_test_subscriber(writer));
-    tracing::callsite::rebuild_interest_cache();
+    let log = event_capture::Capture::start();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -911,16 +910,7 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
         "fork durable rejection cleared when rollup is no longer failing"
     );
 
-    let body = std::fs::read_to_string(log.path()).expect("read events");
-    let events: Vec<_> = body
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log"))
-        .filter(|line| {
-            line["fields"]["event"]
-                .as_str()
-                .is_some_and(|name| name.starts_with("review_"))
-        })
-        .collect();
+    let events = log.events("review_");
     let names: Vec<_> = events
         .iter()
         .map(|line| line["fields"]["event"].as_str().unwrap())

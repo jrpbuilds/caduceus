@@ -27,6 +27,8 @@ use chrono::{Duration, TimeZone, Utc};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "../review/event_capture.rs"]
+mod event_capture;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -294,27 +296,10 @@ impl StepHarness {
     }
 
     async fn run_expect_event(&self, event: &str, author: &str) -> ReviewRerunStats {
-        let log = tempfile::NamedTempFile::new().expect("event log");
-        let writer = std::sync::Mutex::new(log.reopen().expect("event writer"));
-        let subscriber = caduceus::infra::logging::build_test_subscriber(writer);
-        // A parallel poll can register the callsite first on a thread with no subscriber.
-        // Two live dispatches make tracing consult both interests instead of caching that
-        // thread's lack of interest for every poll.
-        let _uncaptured = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let log = event_capture::Capture::start();
         let stats = self.run_rerun().await;
 
-        let body = std::fs::read_to_string(log.path()).expect("read events");
-        let events: Vec<_> = body
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log"))
-            .filter(|line| {
-                line["fields"]["event"]
-                    .as_str()
-                    .is_some_and(|name| name.starts_with("review_rerun_"))
-            })
-            .collect();
+        let events = log.events("review_rerun_");
         assert_eq!(
             events.len(),
             1,

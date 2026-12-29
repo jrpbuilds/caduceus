@@ -33,6 +33,8 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "../review/event_capture.rs"]
+mod event_capture;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -970,25 +972,8 @@ impl StepHarness {
     }
 }
 
-fn capture_discovery() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
-    let log = tempfile::NamedTempFile::new().expect("event log");
-    let writer = std::sync::Mutex::new(log.reopen().expect("event writer"));
-    let guard = tracing::subscriber::set_default(build_test_subscriber(writer));
-    tracing::callsite::rebuild_interest_cache();
-    (log, guard)
-}
-
-fn discovery_events(log: &tempfile::NamedTempFile, expected: &[&str]) -> Vec<serde_json::Value> {
-    let body = std::fs::read_to_string(log.path()).expect("read events");
-    let events: Vec<_> = body
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log"))
-        .filter(|line| {
-            line["fields"]["event"]
-                .as_str()
-                .is_some_and(|name| name.starts_with("review_"))
-        })
-        .collect();
+fn discovery_events(log: &event_capture::Capture, expected: &[&str]) -> Vec<serde_json::Value> {
+    let events = log.events("review_");
     let names: Vec<_> = events
         .iter()
         .map(|line| line["fields"]["event"].as_str().unwrap())
@@ -1262,7 +1247,7 @@ async fn no_new_shas_means_no_mirror_and_no_writes() {
 
     let queue_before = store.review_queue_snapshot().expect("snapshot");
 
-    let (log, _guard) = capture_discovery();
+    let log = event_capture::Capture::start();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -1321,7 +1306,7 @@ async fn stale_sha_event_then_admission() {
         .await;
 
     let remote_url = h.remote_url();
-    let (log, _guard) = capture_discovery();
+    let log = event_capture::Capture::start();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -1467,7 +1452,7 @@ async fn draft_pr_skips_with_event_and_no_admission() {
         .mount(&h.server)
         .await;
 
-    let (log, _guard) = capture_discovery();
+    let log = event_capture::Capture::start();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
