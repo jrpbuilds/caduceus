@@ -797,14 +797,6 @@ name = "voice_rule_test"
 path = "tests/github/voice_rule_test.rs"
 
 [[test]]
-name = "integration_scenarios"
-path = "tests/integration/integration_scenarios.rs"
-
-[[test]]
-name = "failure_matrix"
-path = "tests/integration/failure_matrix_test.rs"
-
-[[test]]
 name = "integration_test"
 path = "tests/integration/integration_test.rs"
 

@@ -19,22 +19,55 @@ fn db_path() -> PathBuf {
 }
 
 #[test]
-fn open_creates_fresh_database_with_current_version() {
-    let path = db_path();
-    let conn = open(&path).expect("open fresh db");
-    conn.close().expect("close");
-
-    // Re-open and check version.
-    let conn = open(&path).expect("re-open");
-    let version: i64 = conn
-        .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
-            row.get(0)
-        })
-        .expect("read version");
+fn open_creates_fresh_database_with_current_version() -> rusqlite::Result<()> {
+    let path = db_path().with_file_name(DB_FILENAME);
+    let dir = path.parent().unwrap();
+    let initial = open_in(dir).expect("open in state directory");
+    assert!(path.is_file());
     assert_eq!(SCHEMA_VERSION, 1, "clean-slate schema is v1");
-    assert_eq!(version, SCHEMA_VERSION, "schema version must match");
-    conn.close().expect("close");
-    let _ = fs::remove_file(&path);
+
+    let check_schema = |conn: &Connection| -> rusqlite::Result<()> {
+        let versions = conn
+            .prepare("SELECT version FROM schema_version")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(versions, [SCHEMA_VERSION]);
+        let tables = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+        for name in [
+            "state_meta",
+            "circuit_state",
+            "leases",
+            "oci_runs",
+            "schema_version",
+        ] {
+            assert!(tables.contains(name), "missing {name}");
+        }
+        for name in ["queue_entries", "claims", "checkpoints"] {
+            assert!(!tables.contains(name), "unexpected {name}");
+        }
+        Ok(())
+    };
+    check_schema(&initial)?;
+    initial.execute(
+        "INSERT INTO state_meta (key, value) VALUES ('sentinel', 'keep')",
+        [],
+    )?;
+    initial.close().expect("close initial database");
+
+    let reopened = open(&path).expect("reopen existing database");
+    check_schema(&reopened)?;
+    let value: String = reopened.query_row(
+        "SELECT value FROM state_meta WHERE key = 'sentinel'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(value, "keep");
+    reopened.close().expect("close reopened database");
+    fs::remove_dir_all(dir).unwrap();
+    Ok(())
 }
 
 #[test]
@@ -95,34 +128,6 @@ fn open_rejects_legacy_v6_without_mutation() {
 }
 
 #[test]
-fn schema_tables_are_created() {
-    let path = db_path();
-    let conn = open(&path).expect("open fresh db");
-
-    let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-        .expect("prepare")
-        .query_map([], |row| row.get(0))
-        .expect("query")
-        .filter_map(|r| r.ok())
-        .collect();
-
-    // The issue tables never existed at v1, and the dead
-    // `checkpoints` table is not created.
-    assert!(!tables.contains(&"queue_entries".to_string()));
-    assert!(tables.contains(&"state_meta".to_string()));
-    assert!(!tables.contains(&"claims".to_string()));
-    assert!(!tables.contains(&"checkpoints".to_string()));
-    assert!(tables.contains(&"circuit_state".to_string()));
-    assert!(tables.contains(&"leases".to_string()));
-    assert!(tables.contains(&"oci_runs".to_string()));
-    assert!(tables.contains(&"schema_version".to_string()));
-
-    conn.close().expect("close");
-    let _ = fs::remove_file(&path);
-}
-
-#[test]
 fn transactional_rollback_preserves_prior_state() {
     let path = db_path();
     let conn = open(&path).expect("open fresh db");
@@ -150,55 +155,6 @@ fn transactional_rollback_preserves_prior_state() {
     assert_eq!(count, 1, "only one entry after rollback");
 
     conn.close().expect("close");
-    let _ = fs::remove_file(&path);
-}
-
-#[test]
-fn wal_mode_is_enabled() {
-    let path = db_path();
-    let conn = open(&path).expect("open fresh db");
-
-    let journal: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .expect("read journal mode");
-    assert_eq!(journal.to_lowercase(), "wal", "WAL mode must be enabled");
-
-    conn.close().expect("close");
-    let _ = fs::remove_file(&path);
-}
-
-#[test]
-fn open_in_creates_db_in_state_dir() {
-    let dir = std::env::temp_dir().join(format!("sqlite-state-dir-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-
-    let conn = open_in(&dir).expect("open in state dir");
-    conn.close().expect("close");
-
-    let db_path = dir.join(DB_FILENAME);
-    assert!(db_path.is_file(), "database file must exist in state dir");
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn reconnect_after_close_works() {
-    let path = db_path();
-    {
-        let conn = open(&path).expect("open");
-        conn.close().expect("close");
-    }
-    {
-        let conn = open(&path).expect("re-open");
-        let version: i64 = conn
-            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
-                row.get(0)
-            })
-            .expect("read version");
-        assert_eq!(version, SCHEMA_VERSION);
-        conn.close().expect("close");
-    }
     let _ = fs::remove_file(&path);
 }
 

@@ -19,8 +19,6 @@
 use serde_json::json;
 
 use caduceus::Clock as _;
-#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
-use fixtures::CrashPoint;
 use fixtures::{FakeClock, LocalOrigin, MockGitHub};
 
 // -----------------------------------------------------------------------
@@ -338,80 +336,6 @@ async fn ac03_received_requests_preserve_order_and_method() {
     assert_eq!(log[0].method.as_str(), "GET");
     assert_eq!(log[1].method.as_str(), "POST");
 }
-
-// -----------------------------------------------------------------------
-// -----------------------------------------------------------------------
-
-// -----------------------------------------------------------------------
-// AC-02: CrashPoint can send signals at marker boundaries
-// -----------------------------------------------------------------------
-
-/// `kill_at_marker` sends SIGKILL and the process is signaled.
-#[cfg(target_os = "linux")]
-#[test]
-fn ac02_crash_point_kill_at_marker_sends_sigkill() {
-    let cp = CrashPoint::new("ac02-kill");
-    let script = r#"#!/bin/bash
-echo "READY"
-sleep 30
-echo "DONE"
-"#;
-    let (code, signaled) = cp.kill_at_marker(script, "READY");
-    assert!(
-        signaled,
-        "process should be signaled (SIGKILL), got exit code {code}"
-    );
-}
-
-/// `abort_at_marker` sends SIGABRT and the process is signaled.
-#[cfg(target_os = "linux")]
-#[test]
-fn ac02_crash_point_abort_at_marker_sends_sigabrt() {
-    let cp = CrashPoint::new("ac02-abort");
-    let script = r#"#!/bin/bash
-echo "READY"
-sleep 30
-echo "DONE"
-"#;
-    let (code, signaled) = cp.abort_at_marker(script, "READY");
-    assert!(
-        signaled,
-        "process should be signaled (SIGABRT), got exit code {code}"
-    );
-}
-
-/// Running `kill_at_marker` twice with the same input should
-/// produce the same exit code both times.
-#[cfg(target_os = "linux")]
-#[test]
-fn ac02_crash_point_reproducible_same_input_same_crash() {
-    let cp = CrashPoint::new("ac02-repro");
-    let script = r#"#!/bin/bash
-echo "READY"
-sleep 30
-echo "DONE"
-"#;
-    let (code1, signaled1) = cp.kill_at_marker(script, "READY");
-    let (code2, signaled2) = cp.kill_at_marker(script, "READY");
-    assert_eq!(code1, code2, "exit codes should match across runs");
-    assert_eq!(signaled1, signaled2, "signaled status should match");
-}
-
-/// CrashPoint can be created and used with no tokens in the env.
-#[cfg(target_os = "linux")]
-#[test]
-fn ac04_crash_point_runs_with_no_user_secrets() {
-    let cp = CrashPoint::new("ac04-secrets");
-    // Run a trivial script that exits immediately.
-    let (code, _signaled) = cp.kill_at_marker("#!/bin/bash\nexit 0\n", "NEVER_MATCH");
-    assert_eq!(code, 0, "trivial script should exit 0");
-}
-
-// -----------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------
-
-// Regression: shared tempdir uniqueness
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;

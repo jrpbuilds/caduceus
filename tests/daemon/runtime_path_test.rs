@@ -1,12 +1,9 @@
 //! The acceptance checks in this file:
 //!
 //! - **2.8-AC-02** — Match all abnormal outcomes to the contract.
-//!   Verified by `tests/integration_test.rs` scenario_corrupt_state_json
-//!   (worker does not launch when state is corrupt, exit 1) and the
-//!   existing worker-timeout test suite (5 tests covering deadline
-//!   enforcement, process-tree cleanup, and distinct outcome
-//!   classification). This file adds a fast-path assertion that
-//!   the StatusDiagnostic mapping is exhaustive.
+//!   The CLI tests in tests/integration/integration_test.rs distinguish corrupt active
+//!   metadata, which stops discovery, from ignored legacy state. Worker timeout tests
+//!   cover deadline enforcement and cleanup. This file checks status diagnostics.
 //! - **2.8-AC-03** — Confirm Task 2.4's independent review artifact
 //!   covers the exact worker-lifecycle implementation commit. The
 //!   review artifact at `handoffs/2.4-human-review.md` names commit
