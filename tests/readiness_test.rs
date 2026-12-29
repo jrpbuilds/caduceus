@@ -4,7 +4,8 @@ use caduceus::executor::oci_platform::host_platform;
 use caduceus::readiness::{
     assemble_report, probe_github_app, render_human, run_live_with_options, tick_freshness_at,
     tick_freshness_report, CheckId, CheckResult, CheckStatus, DiagnosticCanary, DiagnosticStatus,
-    GithubAppDiagnostic, ProbeOptions, ReadinessVerdict, TICK_FRESHNESS_STALE_SECONDS,
+    GithubAppDiagnostic, ProbeOptions, ReadinessReport, ReadinessVerdict,
+    TICK_FRESHNESS_STALE_SECONDS,
 };
 use caduceus::state::meta::MetaStore;
 use chrono::{DateTime, Utc};
@@ -741,6 +742,176 @@ fn tick_freshness_report_reads_sqlite_backend() {
     let report = tick_freshness_report(&cfg).expect("freshness from sqlite store");
     assert_eq!(report.last_tick_started_at, Some(started));
     assert!(!report.stale, "60s-old tick must be fresh: {report:?}");
+}
+
+const WORKER_KEY: &str = "CADUCEUS_WORKER_LLM_API_KEY";
+const SENTINEL: &str = "doctor-worker-key-sentinel";
+
+fn doctor_json(root: &Path, userns_remap: bool) -> (Option<i32>, ReadinessReport) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for name in ["state", "repos", "projects"] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join(name))
+            .expect("private doctor directory");
+    }
+    let image = format!("placeholder/worker@sha256:{}", "0".repeat(64));
+    let config = root.join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "state_dir: ~/state
+repo_storage_root: ~/repos
+sandbox:
+  engine: docker
+  image: {image}
+  reserved_host_disk_mb: 0
+  network: unrestricted
+  pass_env: [{WORKER_KEY}]
+"
+        ),
+    )
+    .expect("write doctor config");
+
+    fake_engine_with_cgroup(root, true, userns_remap, false);
+    // The executor unlinks the worker env file immediately after create returns.
+    write_executable_script(
+        root,
+        "docker",
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+  network)
+    [ "$*" = "network inspect bridge" ] && : > bridge.probed
+    exec ./fake-engine "$@" ;;
+  info|image|pull) exec ./fake-engine "$@" ;;
+  create)
+    printf '%s\0' "$@" >> create.args
+    /usr/bin/env > engine.env
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = --env-file ]; then
+        /bin/cat "$2" >> worker.env
+      fi
+      shift
+    done
+    echo 'stub refused create' >&2
+    exit 1 ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .args(["doctor", "--json", "--canary-image", &image])
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("PATH", root)
+        .env("CADUCEUS_CONFIG", config)
+        .env(WORKER_KEY, SENTINEL)
+        .output()
+        .expect("run doctor");
+    let report: ReadinessReport = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid doctor JSON: {err}, status {}, stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_eq!(report.checks.len(), CheckId::ALL.len(), "{report:?}");
+    (output.status.code(), report)
+}
+
+#[test]
+fn doctor_json_reports_unsupported_namespace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (exit, report) = doctor_json(dir.path(), true);
+    assert_eq!(
+        (exit, report.verdict),
+        (Some(1), ReadinessVerdict::Unavailable),
+        "{report:?}"
+    );
+    for (id, status) in [
+        (CheckId::Engine, CheckStatus::Pass),
+        (CheckId::Mode, CheckStatus::Pass),
+        (CheckId::Namespace, CheckStatus::Fail),
+    ] {
+        assert_eq!(
+            report.checks.iter().find(|c| c.id == id).map(|c| c.status),
+            Some(status),
+            "{id}: {report:?}"
+        );
+    }
+    assert_eq!(
+        report.diagnostic_canary.unwrap().status,
+        DiagnosticStatus::Skip
+    );
+    assert!(!dir.path().join("create.args").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_json_isolates_canary_on_ready_host() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let (exit, report) = doctor_json(root, false);
+    assert_eq!(
+        (exit, report.verdict),
+        (Some(0), ReadinessVerdict::Ready),
+        "{report:?}"
+    );
+    for id in CheckId::ALL {
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.id == id && c.status == CheckStatus::Pass),
+            "{id}: {report:?}"
+        );
+    }
+    let canary = report.diagnostic_canary.expect("diagnostic canary");
+    assert_eq!(canary.status, DiagnosticStatus::Failure);
+    assert!(canary.detail.contains("stub refused create"), "{canary:?}");
+    assert!(
+        root.join("bridge.probed").exists(),
+        "configured sandbox must probe bridge"
+    );
+
+    let argv = std::fs::read_to_string(root.join("create.args")).expect("canary create argv");
+    let args: Vec<_> = argv.split_terminator('\0').collect();
+    assert_eq!(
+        args.iter()
+            .filter(|arg| matches!(arg.split('=').next(), Some("--network" | "--net")))
+            .count(),
+        1,
+        "expected exactly one network option: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|pair| pair == ["--network", "none"]),
+        "expected --network none: {args:?}"
+    );
+    assert_eq!(
+        args.iter()
+            .filter(|arg| arg.starts_with("--env-file"))
+            .count(),
+        1
+    );
+    let worker = std::fs::read_to_string(root.join("worker.env")).expect("canary env file");
+    assert!(worker
+        .lines()
+        .any(|line| line == "CADUCEUS_ISSUE_ID=caduceus/doctor#1"));
+    let engine = std::fs::read_to_string(root.join("engine.env")).expect("engine process env");
+    for (surface, observed) in [
+        ("argv", argv),
+        ("worker env", worker),
+        ("engine env", engine),
+    ] {
+        assert!(
+            !observed.contains(WORKER_KEY) && !observed.contains(SENTINEL),
+            "worker key leaked into {surface}"
+        );
+    }
 }
 
 #[test]
