@@ -739,6 +739,7 @@ async fn seed_tick_reviews(cfg: &Config, server: &MockServer, runner: &GitRunner
 async fn tick_overlaps_two_reviews_and_waits_for_a_join_before_the_third() {
     let server = MockServer::start().await;
     let mut cfg = claim_config(&tempdir("tick-overlap"), &server);
+    cfg.sandbox = None;
     cfg.worker_parallelism = 2;
     cfg.per_repo_parallelism = 2;
     cfg.max_reviews_per_tick = 3;
@@ -813,11 +814,12 @@ async fn tick_overlaps_two_reviews_and_waits_for_a_join_before_the_third() {
         release_second.send(()).unwrap();
         release_third.send(()).unwrap();
     };
-    let (outcome, ()) =
-        tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(tick, drive) })
-            .await
-            .unwrap_or_else(|_| panic!("tick stalled: {:?}", store.review_queue_snapshot()));
-    assert_eq!(outcome.unwrap(), TickOutcome::Processed);
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(async { tick.await.expect("dispatch tick") }, drive)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("tick stalled: {:?}", store.review_queue_snapshot()));
+    assert_eq!(outcome, TickOutcome::Processed);
     assert_eq!(executor.peak.load(Ordering::SeqCst), 2);
     assert_eq!(pool.state(), PoolState::Idle);
     check_workers(&[], &[1, 2, 3]);

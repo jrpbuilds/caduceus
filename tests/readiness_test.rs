@@ -393,12 +393,10 @@ fn sqlite_store_field_absent_without_sqlite_backend() {
 #[cfg(unix)]
 #[tokio::test]
 async fn live_probe_reports_sqlite_store_for_sqlite_backend() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut config = Config::test_defaults(dir.path());
-    std::fs::create_dir_all(&config.state_dir).expect("mkdir state dir");
+    let (_dir, mut config, options) = ready_fixture(true, false);
 
     // JSON backend: no store section.
-    let json_report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    let json_report = run_live_with_options(&config, &options).await;
     assert!(json_report.sqlite_store.is_none());
 
     // Seed an INCREMENTAL store and switch the backend.
@@ -415,7 +413,7 @@ async fn live_probe_reports_sqlite_store_for_sqlite_backend() {
     caduceus::store::checkpoint_wal(&config.state_dir).expect("checkpoint probe");
     config.state_backend = "sqlite".to_string();
 
-    let report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    let report = run_live_with_options(&config, &options).await;
     let store = report.sqlite_store.as_ref().expect("sqlite store reported");
     assert!(store.present);
     assert_eq!(store.auto_vacuum_mode, "incremental");
@@ -460,14 +458,12 @@ fn human_render_includes_disk_classes_and_degraded_log() {
 
 #[tokio::test]
 async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut config = Config::test_defaults(dir.path());
+    let (dir, mut config, options) = ready_fixture(true, false);
     // The processor log lives at a custom log_path: the probe
     // must scan the configured path, not the default
     // `<state_dir>/processor.log`.
     config.log_path = dir.path().join("custom").join("processor.log");
     std::fs::create_dir_all(config.log_path.parent().expect("log parent")).expect("mkdir log dir");
-    std::fs::create_dir_all(&config.state_dir).expect("mkdir state dir");
     std::fs::create_dir_all(config.state_dir.join("runs")).expect("mkdir runs");
     std::fs::write(
         config.state_dir.join("runs").join("run-1.log"),
@@ -477,7 +473,7 @@ async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
     std::fs::write(&config.log_path, "{\"event\":\"log_rotation_failed\"}\n")
         .expect("seed degraded marker");
 
-    let report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    let report = run_live_with_options(&config, &options).await;
     let runs = report
         .disk_classes
         .iter()
@@ -489,7 +485,7 @@ async fn live_probe_reports_disk_classes_and_degraded_processor_log() {
 
     // Healthy log: no processor_log section.
     std::fs::write(&config.log_path, "{\"event\":\"ok\"}\n").expect("seed healthy log");
-    let report = run_live_with_options(&config, &ProbeOptions::default()).await;
+    let report = run_live_with_options(&config, &options).await;
     assert!(
         report.processor_log.is_none(),
         "healthy log reports no section"

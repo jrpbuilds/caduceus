@@ -1548,6 +1548,7 @@ fn tick_cfg(base: &Path, api_base: &str, review: Option<ReviewConfig>) -> Config
         ..Default::default()
     };
     let mut cfg = Config::from_raw(raw, &ctx).expect("config");
+    cfg.sandbox = None;
     cfg.workdir_base = base.to_path_buf();
     cfg.api_base = api_base.to_string();
     cfg.review = review;

@@ -1,26 +1,18 @@
-//! Lifecycle tests for the OCI 5-step orchestration.
-//!
-//! Tests use unique keys per test for parallel safety and verify the
-//! typed errors, cancellation handling, cleanup guarantees, and the
-//! `ContainerRunRow.engine` column wiring from the canonical lifecycle's
-//! explicit `SandboxEngine` parameter.
+//! Lifecycle launch failures leave a durable row for startup recovery.
 
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use tokio_util::sync::CancellationToken;
 
 use caduceus::executor::oci_lifecycle;
 use caduceus::executor::sandbox_spec::{resolve, SandboxEngine};
-use caduceus::executor::ExecutorSpec;
-use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 
+#[path = "../fixtures/script.rs"]
+mod script;
 mod support;
-
-// FakeOciRunState — in-memory state for testing
 
 struct FakeOciRunState {
     rows: Mutex<Vec<ContainerRunRow>>,
@@ -78,59 +70,55 @@ impl OciRunState for FakeOciRunState {
     }
 }
 
-fn test_cfg() -> Config {
-    Config::test_defaults(Path::new("/tmp"))
+enum LaunchFailure {
+    MissingEngine,
+    DeniedCreate,
+    PreCancelled,
 }
 
-fn test_spec(run_id: &str) -> ExecutorSpec {
-    ExecutorSpec {
-        self_exe: Path::new("/usr/bin/caduceus").to_path_buf(),
-        target: caduceus::executor::WorkTarget::Issue(caduceus::executor::IssueWorkTarget {
-            key: IssueKey::parse("owner/repo#1").expect("valid key"),
-            title: "title".to_string(),
-            body: "body".to_string(),
-            labels: Vec::new(),
-            branch_name: "automation/issue-1".to_string(),
-        }),
-        worktree: Path::new("/tmp/worktree").to_path_buf(),
-        run_id: run_id.to_string(),
-        context_json: r#"{"x":1}"#.to_string(),
-        cancellation: CancellationToken::new(),
-    }
-}
-
-/// A minimal pre-rendered create argv. The lifecycle module consumes
-/// argv only — it never re-derives it (the renderer is the sole argv
-/// producer in the crate).
-fn create_argv() -> Vec<String> {
-    vec![
-        "docker".to_string(),
-        "create".to_string(),
-        "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-            .to_string(),
-        "bridge.py".to_string(),
-    ]
-}
-
-async fn run_lifecycle(
-    cfg: &Config,
-    input: &ExecutorSpec,
-    state: Arc<FakeOciRunState>,
-    engine: SandboxEngine,
-    argv: Vec<String>,
-    cancel: CancellationToken,
-    pressure: CancellationToken,
-) -> CaduceusResult<caduceus::executor::SupervisorOutcome> {
-    let worktree = cfg
-        .workdir_base
-        .join("owner")
-        .join("repo")
-        .join(&input.run_id);
-    let runtime = support::runtime_facts(cfg, &input.run_id, &worktree);
-    let resolved = resolve(cfg.sandbox(), &runtime, input)?;
+async fn failed_launch(engine: SandboxEngine, failure: LaunchFailure) -> ContainerRunRow {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = Config::test_defaults(root.path());
+    cfg.sandbox.as_mut().unwrap().engine = engine;
+    let run_id = "failed-launch";
+    let worktree = cfg.workdir_base.join("owner/repo").join(run_id);
+    let runtime = support::runtime_facts(&cfg, run_id, &worktree);
+    let input = support::executor_spec(&runtime);
+    let resolved = resolve(cfg.sandbox(), &runtime, &input).expect("sandbox resolves");
+    let mut argv = caduceus::executor::sandbox_renderer::render(&resolved, engine);
+    assert_eq!(argv[0], engine.binary_name());
+    let cancel = CancellationToken::new();
+    let (binary, expected_stderr) = match failure {
+        LaunchFailure::MissingEngine => {
+            let binary = std::path::absolute(root.path().join(engine.binary_name())).unwrap();
+            let missing = binary.symlink_metadata().unwrap_err();
+            assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+            (binary, missing.to_string())
+        }
+        LaunchFailure::DeniedCreate | LaunchFailure::PreCancelled => {
+            let binary = script::write_executable_script(
+                root.path(),
+                engine.binary_name(),
+                r#"#!/bin/sh
+set -eu
+[ "$1" != __caduceus_fixture_preflight__ ] || exit 0
+echo "$1" >> "${0%/*}/calls"
+[ "$1" = create ] || exit 1
+echo "fixture denied create" >&2
+exit 125
+"#,
+            );
+            if matches!(failure, LaunchFailure::PreCancelled) {
+                cancel.cancel();
+            }
+            (binary, "fixture denied create".to_owned())
+        }
+    };
+    argv[0] = binary.to_str().unwrap().to_owned();
+    let state = Arc::new(FakeOciRunState::new());
     let adapter = oci_lifecycle::OciAdapter::new(
         engine,
-        state,
+        state.clone(),
         cfg.state_dir.clone(),
         runtime.daemon_id,
         input.target.display(),
@@ -138,168 +126,76 @@ async fn run_lifecycle(
         argv,
         None,
     );
-    oci_lifecycle::run_oci_lifecycle(
+    let err = oci_lifecycle::run_oci_lifecycle(
         &resolved,
         &adapter,
-        &oci_lifecycle::LifecycleTimeouts::from_config(cfg),
+        &oci_lifecycle::LifecycleTimeouts::from_config(&cfg),
         cancel,
-        pressure,
-    )
-    .await
-}
-
-// cleanup_on_cancel_and_timeout (AC-03)
-
-/// Cancel mid-wait → no orphan container is left behind.
-#[tokio::test]
-async fn cleanup_on_cancel_and_timeout() {
-    // Without Docker, we expect the lifecycle to fail at the create
-    // step with a typed OCI error. The state row should be
-    // inserted (Created) before the error is returned.
-    let cfg = test_cfg();
-    let state = Arc::new(FakeOciRunState::new());
-    let spec = test_spec("lifecycle-cancel-001");
-    let cancel = CancellationToken::new();
-
-    let result = run_lifecycle(
-        &cfg,
-        &spec,
-        state.clone(),
-        SandboxEngine::Docker,
-        create_argv(),
-        cancel.clone(),
-        CancellationToken::new(),
-    )
-    .await;
-    assert!(result.is_err(), "expected error without Docker");
-
-    // The state row should have been inserted (Created) before the
-    // error occurred.
-    let row = state.get("lifecycle-cancel-001").expect("get row");
-    assert!(
-        row.is_some(),
-        "state row must exist after lifecycle attempt"
-    );
-    assert_eq!(
-        row.unwrap().state,
-        OciLifecycleState::Created,
-        "state must be Created"
-    );
-}
-
-// engine_unavailable_surfaces_structured
-
-/// Docker not running → `OciEngineUnavailable` or `OciCreateFailed`.
-#[tokio::test]
-async fn engine_unavailable_surfaces_structured() {
-    let cfg = test_cfg();
-    let state = Arc::new(FakeOciRunState::new());
-    let spec = test_spec("lifecycle-eng-001");
-    let cancel = CancellationToken::new();
-
-    let err = run_lifecycle(
-        &cfg,
-        &spec,
-        state.clone(),
-        SandboxEngine::Docker,
-        create_argv(),
-        cancel.clone(),
         CancellationToken::new(),
     )
     .await
-    .expect_err("expected error without Docker");
-
-    let is_oci_error = matches!(
-        &err,
-        CaduceusError::OciEngineUnavailable { .. }
-            | CaduceusError::OciCreateFailed { .. }
-            | CaduceusError::OciCliNotFound { .. }
-            | CaduceusError::OciPullFailed { .. }
-    );
-    assert!(is_oci_error, "expected a typed OCI error; got: {err:?}");
-}
-
-// stop_kill_remove_bounded
-
-/// Each step has the configured timeout — without Docker, the steps
-/// fail fast rather than hanging.
-#[tokio::test]
-async fn stop_kill_remove_bounded() {
-    // Without Docker, the lifecycle should fail at create step
-    // (fast), not hang.
-    let cfg = test_cfg();
-    let state = Arc::new(FakeOciRunState::new());
-    let spec = test_spec("lifecycle-bounded-001");
-    let cancel = CancellationToken::new();
-
-    // Use tokio::time::timeout to ensure we don't hang.
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        run_lifecycle(
-            &cfg,
-            &spec,
-            state.clone(),
-            SandboxEngine::Docker,
-            create_argv(),
-            cancel,
-            CancellationToken::new(),
-        ),
-    )
-    .await;
-
-    match result {
-        Ok(Err(e)) => {
-            // Expected — no Docker available.
-            let is_oci_error = matches!(
-                &e,
-                CaduceusError::OciEngineUnavailable { .. }
-                    | CaduceusError::OciCreateFailed { .. }
-                    | CaduceusError::OciCliNotFound { .. }
-                    | CaduceusError::OciPullFailed { .. }
-            );
-            assert!(is_oci_error, "expected typed OCI error; got: {e:?}");
+    .expect_err("launch must fail");
+    let calls = root.path().join("calls");
+    match failure {
+        LaunchFailure::DeniedCreate => {
+            assert_eq!(std::fs::read_to_string(calls).unwrap(), "create\n")
         }
-        Ok(Ok(outcome)) => {
-            // If Docker IS available, this should be a real outcome.
-            assert_eq!(outcome.status, 0, "expected exit code 0");
-        }
-        Err(_) => {
-            panic!("timeout: lifecycle hung");
+        LaunchFailure::PreCancelled | LaunchFailure::MissingEngine => {
+            assert!(!calls.try_exists().unwrap(), "unexpected engine invocation");
         }
     }
+    if matches!(failure, LaunchFailure::PreCancelled) {
+        assert!(matches!(err, CaduceusError::Cancelled), "{err:?}");
+    } else {
+        let CaduceusError::OciCreateFailed {
+            context: "create",
+            stderr,
+        } = &err
+        else {
+            panic!("expected structured create failure, got {err:?}");
+        };
+        assert_eq!(stderr.trim(), expected_stderr);
+    }
+    let row = state
+        .get(run_id)
+        .unwrap()
+        .expect("row inserted before launch");
+    assert_eq!(row.state, OciLifecycleState::Created);
+    assert_eq!(row.container_id, None);
+    assert!(
+        oci_lifecycle::RunLifecycleLock::try_acquire(&cfg.state_dir, run_id)
+            .unwrap()
+            .is_some(),
+        "startup recovery must be able to lock the failed run"
+    );
+    row
 }
 
-// lifecycle_wires_engine_into_state_row
+#[tokio::test]
+async fn cleanup_on_cancel_and_timeout() {
+    failed_launch(SandboxEngine::Docker, LaunchFailure::PreCancelled).await;
+}
 
-/// The engine passed to the lifecycle adapter feeds the
-/// `ContainerRunRow.engine` column — the same engine the renderer
-/// used, so the create argv and the state row cannot diverge.
+#[tokio::test]
+async fn engine_unavailable_surfaces_structured() {
+    let row = failed_launch(SandboxEngine::Docker, LaunchFailure::MissingEngine).await;
+    assert_eq!(row.engine, "Docker");
+}
+
+#[tokio::test]
+async fn stop_kill_remove_bounded() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        failed_launch(SandboxEngine::Docker, LaunchFailure::DeniedCreate),
+    )
+    .await
+    .expect("failed create must not hang in teardown");
+}
+
 #[tokio::test]
 async fn lifecycle_wires_engine_into_state_row() {
-    let cfg = test_cfg();
-    let state = Arc::new(FakeOciRunState::new());
-    let spec = test_spec("lifecycle-engine-row-001");
-    let cancel = CancellationToken::new();
-
-    // Podman engine: the renderer would have emitted `podman create`,
-    // and the state row must say "Podman".
-    let _ = run_lifecycle(
-        &cfg,
-        &spec,
-        state.clone(),
-        SandboxEngine::Podman,
-        create_argv(),
-        cancel,
-        CancellationToken::new(),
-    )
-    .await;
-
-    let row = state.get("lifecycle-engine-row-001").expect("get row");
-    let row = row.expect("row must be inserted before create");
-    assert_eq!(
-        row.engine, "Podman",
-        "ContainerRunRow.engine must match the engine passed to the adapter"
-    );
+    let row = failed_launch(SandboxEngine::Podman, LaunchFailure::DeniedCreate).await;
+    assert_eq!(row.engine, "Podman");
 }
 
 // crash_recovery
