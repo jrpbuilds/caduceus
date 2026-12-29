@@ -61,6 +61,7 @@ import math
 import statistics
 import sys
 from collections import Counter, defaultdict
+from fractions import Fraction
 
 LABELS = {"true_defect", "false_positive", "style_or_nit",
           "unverifiable_from_diff"}
@@ -98,6 +99,20 @@ def fmt_prop(k, n):
     if p is None:
         return f"{k}/{n} (n/a)"
     return f"{k}/{n} = {p:.1%} [95% CI {lo:.1%}-{hi:.1%}]"
+
+
+def fmt_per_pr(count, prs):
+    return f"{count}/{prs} = {count / prs:.2f}" if prs else f"{count}/{prs} (n/a)"
+
+
+def fmt_per_pr_delta(row):
+    delta = row["delta_per_pr"]
+    return f"{delta:+.4g}/PR" if delta is not None else "n/a"
+
+
+def fmt_per_pr_pair(row):
+    return (f"{fmt_per_pr(*row['baseline'])} -> {fmt_per_pr(*row['candidate'])} "
+            f"({fmt_per_pr_delta(row)})")
 
 
 def fmt_usd(value):
@@ -233,7 +248,6 @@ def score(gt, run):
 
     posted, dropped = [], []
     recalled, recalled_high = set(), set()
-    per_pr_fp, per_pr_fp_nit = [], []
     costs, latencies = [], []
     finder_total = killed_total = 0
     by_stratum = defaultdict(Counter)
@@ -250,7 +264,6 @@ def score(gt, run):
             latencies.append(entry["latency_s"])
         finder_total += entry.get("finder_candidates") or 0
         killed_total += entry.get("verifier_killed") or 0
-        fp = fp_nit = 0
         for f in entry.get("findings", []):
             f = dict(f, pr=pr, band=band(f.get("confidence")))
             if is_dropped(f):
@@ -259,16 +272,10 @@ def score(gt, run):
             posted.append(f)
             by_stratum[stratum_by_pr[pr]][f["label"]] += 1
             by_stress[group][f["label"]] += 1
-            if f["label"] == "false_positive":
-                fp += 1
-            if f["label"] in ("false_positive", "style_or_nit"):
-                fp_nit += 1
             if f["label"] == "true_defect" and f.get("matched_defect_id"):
                 recalled.add(f["matched_defect_id"])
                 if f["band"] == "high>=70":
                     recalled_high.add(f["matched_defect_id"])
-        per_pr_fp.append(fp)
-        per_pr_fp_nit.append(fp_nit)
 
     def precision(findings):
         decided = [f for f in findings if f["label"] != "unverifiable_from_diff"]
@@ -294,6 +301,11 @@ def score(gt, run):
     total_cost = sum(costs) if costs else None
     lat = sorted(latencies)
 
+    def per_pr_counts(counts, n_prs):
+        fp = counts["false_positive"]
+        return {"fp_per_pr": (fp, n_prs),
+                "fp_plus_nit_per_pr": (fp + counts["style_or_nit"], n_prs)}
+
     def stress_block(group):
         defects = [d for ids, flag in
                    ((defect_ids_by_pr[pr], stress_by_pr[pr]) for pr in gt_prs_ordered)
@@ -306,8 +318,7 @@ def score(gt, run):
         return {
             "prs": n_prs,
             "material_precision": (counts["true_defect"], decided_g),
-            "fp_per_pr": ((counts["false_positive"], n_prs) if n_prs
-                          else (0, 0)),
+            **per_pr_counts(counts, n_prs),
             "recall": (len(recalled & set(primary_g)), len(primary_g)),
         }
 
@@ -329,8 +340,7 @@ def score(gt, run):
         "recalled_primary": sorted(recalled_primary),
         "unplanted_seeded_defects": len(unplanted_seeded),
         "unplanted_seeded_ids": sorted(unplanted_seeded),
-        "fp_per_pr": (sum(per_pr_fp), len(per_pr_fp)),
-        "fp_plus_nit_per_pr": (sum(per_pr_fp_nit), len(per_pr_fp_nit)),
+        **per_pr_counts(by_stress[False] + by_stress[True], len(run["prs"])),
         "verifier_kill_rate": (killed_total, finder_total),
         "cost_usd_total": total_cost,
         "cost_per_scan_usd": (total_cost / len(costs)) if costs else None,
@@ -394,17 +404,12 @@ def render(r):
                       ("Stress PRs  (stress=true) ", "stress")):
         block = r["by_stress"][key]
         mat = block["material_precision"]
-        fp, n = block["fp_per_pr"]
-        fp_cell = f"{fp}/{n} = {fp / n:.2f}" if n else f"{fp}/{n} (n/a)"
         lines.append(f"  {name}: {block['prs']} PRs | material "
-                     f"{fmt_prop(*mat)} | FP/PR {fp_cell} | "
+                     f"{fmt_prop(*mat)} | FP/PR {fmt_per_pr(*block['fp_per_pr'])} | "
+                     f"FP+nit/PR {fmt_per_pr(*block['fp_plus_nit_per_pr'])} | "
                      f"recall {fmt_prop(*block['recall'])}")
-    fp, n = r["fp_per_pr"]
-    lines.append(f"False positives per PR: {fp}/{n} = {fp / n:.2f}" if n else
-                 "False positives per PR: n/a")
-    fp, n = r["fp_plus_nit_per_pr"]
-    lines.append(f"FP+nit per PR:          {fp}/{n} = {fp / n:.2f}" if n else
-                 "FP+nit per PR: n/a")
+    lines.append(f"False positives per PR: {fmt_per_pr(*r['fp_per_pr'])}")
+    lines.append(f"FP+nit per PR:          {fmt_per_pr(*r['fp_plus_nit_per_pr'])}")
     lines.append(f"Verifier kill rate: {fmt_prop(*r['verifier_kill_rate'])}")
     if r["cost_usd_total"] is not None:
         lines.append(f"Cost: total {fmt_usd(r['cost_usd_total'])} | per scan "
@@ -424,6 +429,13 @@ def render(r):
 
 def rate(k, n):
     return (k / n) if n else None
+
+
+def per_pr_delta(base, cand):
+    if not base[1] or not cand[1]:
+        return None
+    # Subtract before rounding so an exact +0.25 cannot trip the strict threshold.
+    return float(Fraction(*cand) - Fraction(*base))
 
 
 def compare(gt, base, cand):
@@ -453,6 +465,16 @@ def compare(gt, base, cand):
                 "delta_pp": (None if rb is None or rc is None
                              else 100.0 * (rc - rb))}
 
+    def count_deltas(b, c):
+        rows = {}
+        for key in ("fp_per_pr", "fp_plus_nit_per_pr"):
+            base_pair, cand_pair = b[key], c[key]
+            rows[key] = {"baseline": list(base_pair), "candidate": list(cand_pair),
+                         "baseline_rate": rate(*base_pair),
+                         "candidate_rate": rate(*cand_pair),
+                         "delta_per_pr": per_pr_delta(base_pair, cand_pair)}
+        return rows
+
     def scalar_delta(metric, pct=False):
         b, c = base_r[metric], cand_r[metric]
         out = {"baseline": b, "candidate": c,
@@ -472,7 +494,7 @@ def compare(gt, base, cand):
         return {"prs": [bs["prs"], cs["prs"]],
                 "material_precision": prop_delta(bs["material_precision"],
                                                  cs["material_precision"]),
-                "fp_per_pr": prop_delta(bs["fp_per_pr"], cs["fp_per_pr"]),
+                **count_deltas(bs, cs),
                 "recall": prop_delta(bs["recall"], cs["recall"])}
 
     comparison = {
@@ -488,9 +510,7 @@ def compare(gt, base, cand):
         "claim_truth_precision": prop_delta(
             base_r["precision_overall"]["claim_truth"],
             cand_r["precision_overall"]["claim_truth"]),
-        "fp_per_pr": prop_delta(base_r["fp_per_pr"], cand_r["fp_per_pr"]),
-        "fp_plus_nit_per_pr": prop_delta(base_r["fp_plus_nit_per_pr"],
-                                         cand_r["fp_plus_nit_per_pr"]),
+        **count_deltas(base_r, cand_r),
         "verifier_kill_rate": prop_delta(base_r["verifier_kill_rate"],
                                          cand_r["verifier_kill_rate"]),
         "cost_per_scan_usd": scalar_delta("cost_per_scan_usd", pct=True),
@@ -515,12 +535,12 @@ def regression_flags(base_r, cand_r):
             100.0 * (base_mat - cand_mat) > REGRESSION_MATERIAL_PP:
         flags.append(f"material precision dropped >{REGRESSION_MATERIAL_PP:g}pp: "
                      f"{base_mat:.1%} -> {cand_mat:.1%}")
-    base_fp = rate(*base_r["fp_per_pr"])
-    cand_fp = rate(*cand_r["fp_per_pr"])
-    if base_fp is not None and cand_fp is not None and \
-            cand_fp - base_fp > REGRESSION_FP_PER_PR:
+    delta = per_pr_delta(base_r["fp_per_pr"], cand_r["fp_per_pr"])
+    if delta is not None and delta > REGRESSION_FP_PER_PR:
+        base_fp = rate(*base_r["fp_per_pr"])
+        cand_fp = rate(*cand_r["fp_per_pr"])
         flags.append(f"FP/PR increased >{REGRESSION_FP_PER_PR:g}: "
-                     f"{base_fp:.2f} -> {cand_fp:.2f}")
+                     f"{base_fp:.4g} -> {cand_fp:.4g}")
     return flags
 
 
@@ -532,6 +552,10 @@ def render_compare_markdown(c):
 
     def delta_cell(d):
         return f"{d:+.1f}pp" if d is not None else "n/a"
+
+    def count_row(label, row):
+        return (f"| {label} | {fmt_per_pr(*row['baseline'])} | "
+                f"{fmt_per_pr(*row['candidate'])} | {fmt_per_pr_delta(row)} |")
 
     def usd_cell(row):
         b, c = row["baseline"], row["candidate"]
@@ -572,12 +596,8 @@ def render_compare_markdown(c):
         f"{prop_cell(mat['candidate'])} | {delta_cell(mat['delta_pp'])} |",
         f"| Claim-truth precision | {prop_cell(claim['baseline'])} | "
         f"{prop_cell(claim['candidate'])} | {delta_cell(claim['delta_pp'])} |",
-        f"| FP/PR | {prop_cell(c['fp_per_pr']['baseline'])} | "
-        f"{prop_cell(c['fp_per_pr']['candidate'])} | "
-        f"{delta_cell(c['fp_per_pr']['delta_pp'])} |",
-        f"| FP+nit/PR | {prop_cell(c['fp_plus_nit_per_pr']['baseline'])} | "
-        f"{prop_cell(c['fp_plus_nit_per_pr']['candidate'])} | "
-        f"{delta_cell(c['fp_plus_nit_per_pr']['delta_pp'])} |",
+        count_row("FP/PR", c["fp_per_pr"]),
+        count_row("FP+nit/PR", c["fp_plus_nit_per_pr"]),
         f"| Verifier kill rate | {prop_cell(kill['baseline'])} | "
         f"{prop_cell(kill['candidate'])} | {delta_cell(kill['delta_pp'])} |",
         f"| Cost per scan | {usd_cell(c['cost_per_scan_usd'])} | | |",
@@ -592,8 +612,8 @@ def render_compare_markdown(c):
                      f"{prop_cell(block['material_precision']['baseline'])} -> "
                      f"{prop_cell(block['material_precision']['candidate'])} "
                      f"({delta_cell(block['material_precision']['delta_pp'])}) | "
-                     f"FP/PR {prop_cell(block['fp_per_pr']['baseline'])} -> "
-                     f"{prop_cell(block['fp_per_pr']['candidate'])} | "
+                     f"FP/PR {fmt_per_pr_pair(block['fp_per_pr'])} | "
+                     f"FP+nit/PR {fmt_per_pr_pair(block['fp_plus_nit_per_pr'])} | "
                      f"recall {prop_cell(block['recall']['baseline'])} -> "
                      f"{prop_cell(block['recall']['candidate'])}")
         lines.append("")
@@ -638,12 +658,8 @@ def render_compare_text(c):
         f"{fmt_prop(*claim['candidate'])} "
         + (f"({claim['delta_pp']:+.1f}pp)" if claim["delta_pp"] is not None
            else ""),
-        f"FP/PR:                 "
-        f"{fmt_prop(*c['fp_per_pr']['baseline'])} -> "
-        f"{fmt_prop(*c['fp_per_pr']['candidate'])}",
-        f"FP+nit/PR:             "
-        f"{fmt_prop(*c['fp_plus_nit_per_pr']['baseline'])} -> "
-        f"{fmt_prop(*c['fp_plus_nit_per_pr']['candidate'])}",
+        f"FP/PR:                 {fmt_per_pr_pair(c['fp_per_pr'])}",
+        f"FP+nit/PR:             {fmt_per_pr_pair(c['fp_plus_nit_per_pr'])}",
         f"Verifier kill rate:    "
         f"{fmt_prop(*c['verifier_kill_rate']['baseline'])} -> "
         f"{fmt_prop(*c['verifier_kill_rate']['candidate'])}",
@@ -662,8 +678,8 @@ def render_compare_text(c):
         lines.append(f"  {label}: material "
                      f"{fmt_prop(*block['material_precision']['baseline'])} -> "
                      f"{fmt_prop(*block['material_precision']['candidate'])} | "
-                     f"FP/PR {fmt_prop(*block['fp_per_pr']['baseline'])} -> "
-                     f"{fmt_prop(*block['fp_per_pr']['candidate'])} | "
+                     f"FP/PR {fmt_per_pr_pair(block['fp_per_pr'])} | "
+                     f"FP+nit/PR {fmt_per_pr_pair(block['fp_plus_nit_per_pr'])} | "
                      f"recall {fmt_prop(*block['recall']['baseline'])} -> "
                      f"{fmt_prop(*block['recall']['candidate'])}")
     lines.append(f"Gained: {', '.join(c['gained_defects']) or 'none'}")
@@ -800,7 +816,7 @@ def main(argv=None):
         return 2
     result = score(gt, run)
     if args.json:
-        # tuples serialise as [k, n] pairs; CIs recomputable via wilson()
+        # Only proportion pairs support Wilson intervals. Counts per PR can exceed one.
         print(json.dumps(result, indent=2, default=str))
     else:
         print(render(result))

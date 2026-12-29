@@ -339,7 +339,9 @@ def test_paired_diff_reports_flips_and_stress_split() -> None:
     assert comparison["lost_defects"] == ["1-D1"]
     assert comparison["recall"]["baseline"] == [3, 3]
     assert comparison["recall"]["candidate"] == [2, 3]
-    assert comparison["regression_flags"] != []
+    assert {flag.split(":")[0] for flag in comparison["regression_flags"]} == {
+        "primary recall dropped", "material precision dropped >5pp",
+    }
     # stress PR 2 keeps its recall; the flip happened on a standard PR
     assert comparison["by_stress"]["stress"]["recall"]["baseline"] == [1, 1]
     assert comparison["by_stress"]["stress"]["recall"]["candidate"] == [1, 1]
@@ -375,6 +377,95 @@ def test_paired_diff_text_markdown_json_output(capsys: Any,
     assert rc == 0
     assert payload["lost_defects"] == ["1-D1"]
     assert "delta_pp" in payload["material_precision"]
+
+
+@pytest.mark.parametrize("prs", [1, 6])
+@pytest.mark.parametrize("output", ["text", "markdown", "json"])
+def test_paired_per_pr_outputs(prs: int, output: str, tmp_path: Path,
+                               capsys: Any) -> None:
+    gt = _gt([_gt_pr(i, "clean", [], stress=i == 0) for i in range(prs)])
+    base = _run([_run_pr(i, []) for i in range(prs)])
+    cand = _run([_run_pr(i, []) for i in range(prs)])
+    base["prs"][0]["findings"] = [_finding("old", "false_positive")]
+    cand["prs"][0]["findings"] = [
+        _finding("a", "false_positive"), _finding("b", "false_positive"),
+        *[_finding(f"nit{i}", "style_or_nit") for i in range(3)],
+        _finding("drop", "false_positive", gate_action="drop"),
+    ]
+    args = ["--diff-baseline"]
+    for name, data in (("gt", gt), ("base", base), ("cand", cand)):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(data))
+        args.append(str(path))
+    if output != "text":
+        args.append(f"--{output}")
+    assert run_eval.main(args) == 0
+    out = capsys.readouterr().out
+    if output == "json":
+        paired = json.loads(out)
+        for block, n in ((paired, prs), (paired["by_stress"]["stress"], 1)):
+            for key, count in (("fp_per_pr", 2), ("fp_plus_nit_per_pr", 5)):
+                assert block[key] == {
+                    "baseline": [1, n], "candidate": [count, n],
+                    "baseline_rate": 1 / n, "candidate_rate": count / n,
+                    "delta_per_pr": (count - 1) / n,
+                }
+        assert paired["claim_truth_precision"]["delta_pp"] == pytest.approx(60)
+        assert bool(paired["regression_flags"]) == (prs == 1)
+        return
+
+    if output == "text":
+        assert "0/5 = 0.0% [95% CI" in out
+    stress = next(line for line in out.splitlines() if "Stress (stress=true)" in line)
+    for label, count in (("FP/PR", 2), ("FP+nit/PR", 5)):
+        baseline = f"1/{prs} = {1 / prs:.2f}"
+        candidate = f"{count}/{prs} = {count / prs:.2f}"
+        delta = f"{(count - 1) / prs:+.4g}/PR"
+        if output == "markdown":
+            assert f"| {label} | {baseline} | {candidate} | {delta} |" in out
+        else:
+            row = next(line for line in out.splitlines() if line.startswith(f"{label}:"))
+            assert row.split(":", 1)[1].strip() == f"{baseline} -> {candidate} ({delta})"
+        assert f"{label} 1/1 = 1.00 -> {count}/1 = {count:.2f} (+{count - 1}/PR)" in stress
+
+
+def test_per_pr_empty_population() -> None:
+    paired = score_eval.compare(_gt([]), _run([]), _run([]))
+    assert paired["regression_flags"] == []
+    for block in (paired, *paired["by_stress"].values()):
+        for key in ("fp_per_pr", "fp_plus_nit_per_pr"):
+            assert block[key] == {
+                "baseline": [0, 0], "candidate": [0, 0],
+                "baseline_rate": None, "candidate_rate": None, "delta_per_pr": None,
+            }
+    text = score_eval.render_compare_text(paired)
+    markdown = score_eval.render_compare_markdown(paired)
+    for label in ("FP/PR", "FP+nit/PR"):
+        row = next(line for line in text.splitlines() if line.startswith(f"{label}:"))
+        assert row.endswith("0/0 (n/a) -> 0/0 (n/a) (n/a)")
+        assert f"| {label} | 0/0 (n/a) | 0/0 (n/a) | n/a |" in markdown
+
+
+@pytest.mark.parametrize("count,expected_exit", [(214, 0), (215, 3)])
+def test_fp_regression_boundary(count: int, expected_exit: int, tmp_path: Path,
+                                capsys: Any) -> None:
+    # 214/400 - 114/400 rounds above 0.25 if the rates are divided first.
+    def scans(fps: int) -> dict[str, Any]:
+        return _run([_run_pr(i, [_finding(str(i), "false_positive")] if i < fps else [])
+                     for i in range(400)])
+
+    gt = _gt([_gt_pr(i, "clean", []) for i in range(400)])
+    args = ["--fail-on-regression", "--json"]
+    for option, data in (("ground-truth", gt), ("baseline", scans(114)),
+                         ("findings", scans(count))):
+        path = tmp_path / f"{option}.json"
+        path.write_text(json.dumps(data))
+        args.extend([f"--{option}", str(path)])
+    assert score_eval.main(args) == expected_exit
+    paired = json.loads(capsys.readouterr().out)
+    assert paired["fp_per_pr"]["delta_per_pr"] == (count - 114) / 400
+    assert [flag.split(":")[0] for flag in paired["regression_flags"]] == (
+        ["FP/PR increased >0.25"] if expected_exit else [])
 
 
 def test_paired_diff_fail_on_regression_exit(tmp_path: Path) -> None:
