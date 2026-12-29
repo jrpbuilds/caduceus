@@ -1833,58 +1833,61 @@ async fn run_with_config_long_lived_continues_after_tick_errors() {
     assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }
 
-/// Minimal `docker` PATH shim for the reconcile pin below: `ps`
-/// echoes `$STUB_PS_OUTPUT`, `stop`/`kill`/`rm` touch marker files
-/// beside the script, `inspect` reports absence (exit 1).
-struct ReconcileStub {
-    _dir: tempfile::TempDir,
-    stopped: std::path::PathBuf,
-}
-
-impl ReconcileStub {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().expect("stub tempdir");
-        let script = "#!/bin/sh\n\
-            DIR=\"$(dirname \"$0\")\"\n\
-            case \"$1\" in\n\
-              ps) if [ -n \"$STUB_PS_OUTPUT\" ]; then printf \"%s\\n\" \"$STUB_PS_OUTPUT\"; fi ;;\n\
-              stop) touch \"$DIR/stopped\" ;;\n\
-              kill) touch \"$DIR/killed\" ;;\n\
-              rm) touch \"$DIR/removed\" ;;\n\
-              inspect) echo \"not found\" >&2; exit 1 ;;\n\
-              *) exit 0 ;;\n\
-            esac\n";
-        let path = dir.path().join("docker");
-        std::fs::write(&path, script).expect("write docker stub");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod docker stub");
-        }
-        let old_path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{old_path}", dir.path().display()));
-        Self {
-            stopped: dir.path().join("stopped"),
-            _dir: dir,
-        }
+fn reconcile_stub() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("stub tempdir");
+    let script = "#!/bin/sh\n\
+        DIR=\"$(dirname \"$0\")\"\n\
+        case \"$1\" in\n\
+          ps) if [ -f \"$DIR/ps-output\" ]; then cat \"$DIR/ps-output\"; fi ;;\n\
+          stop) touch \"$DIR/stopped\" ;;\n\
+          kill) touch \"$DIR/killed\" ;;\n\
+          rm) touch \"$DIR/removed\" ;;\n\
+          inspect) echo \"not found\" >&2; exit 1 ;;\n\
+          *) exit 0 ;;\n\
+        esac\n";
+    let path = dir.path().join("docker");
+    std::fs::write(&path, script).expect("write docker stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod docker stub");
     }
-}
-
-impl Drop for ReconcileStub {
-    fn drop(&mut self) {
-        if let Ok(path) = std::env::var("PATH") {
-            let stub_dir = self._dir.path().to_string_lossy().to_string();
-            let filtered: Vec<&str> = path.split(':').filter(|p| *p != stub_dir).collect();
-            std::env::set_var("PATH", filtered.join(":"));
-        }
-        std::env::remove_var("STUB_PS_OUTPUT");
-    }
+    dir
 }
 
 #[tokio::test]
-#[serial_test::serial]
 async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
+    const STUB_DIR: &str = "_CADUCEUS_TEST_RECONCILE_STUB_DIR";
+    const VERIFIED: &str = "verified straggler survival and startup teardown";
+
+    // Other ticks can launch docker concurrently. Only the exact child may see the stub.
+    let Some(stub_dir) = std::env::var_os(STUB_DIR) else {
+        let stub = reconcile_stub();
+        let path = std::env::var_os("PATH").expect("PATH");
+        let paths = std::iter::once(stub.path().to_owned()).chain(std::env::split_paths(&path));
+        let output = Command::new(std::env::current_exe().expect("tick test executable"))
+            .args([
+                "--exact",
+                "oci_reconcile_first_iteration_only_spares_cohort_straggler",
+                "--nocapture",
+            ])
+            .env(STUB_DIR, stub.path())
+            .env("PATH", std::env::join_paths(paths).expect("stub PATH"))
+            .output()
+            .expect("run reconciliation child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.lines().any(|line| line == VERIFIED),
+            "reconciliation child failed or did not run ({}):\n{}\n{stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    };
+    let stub_dir = Path::new(&stub_dir);
+    let stopped = stub_dir.join("stopped");
+
     // Regression pin for the 137 supervision deaths (Owen/Marta):
     // a run dispatched in cohort N that is still Running when
     // iteration N+1 starts must NOT be torn down by step 3.1
@@ -1918,7 +1921,6 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
         .await;
     cfg.api_base = server.uri();
 
-    let stub = ReconcileStub::new();
     let client = Client::with_config(&cfg).expect("client builds");
     let clock: Arc<dyn caduceus::orchestration::Clock> = Arc::new(SystemClock);
     let pool = Arc::new(
@@ -1992,10 +1994,11 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
         worker_command_sha256: "test-command-sha".to_string(),
     })
     .expect("insert straggler row");
-    std::env::set_var(
-        "STUB_PS_OUTPUT",
-        format!("live-container\t{daemon_id}\tstraggler-run"),
-    );
+    std::fs::write(
+        stub_dir.join("ps-output"),
+        format!("live-container\t{daemon_id}\tstraggler-run\n"),
+    )
+    .expect("publish straggler to docker stub");
 
     // Iteration 2 (first=false): reconcile must be gated off — no
     // stop argv, row untouched, carried task still supervised.
@@ -2015,7 +2018,7 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     .expect("iteration 2 must not time out")
     .expect("iteration 2 succeeds");
     assert!(
-        !stub.stopped.exists(),
+        !stopped.exists(),
         "iteration 2 must not stop the still-running straggler's container"
     );
     let row = dao
@@ -2050,7 +2053,7 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     .expect("control iteration must not time out")
     .expect("control iteration succeeds");
     assert!(
-        stub.stopped.exists(),
+        stopped.exists(),
         "first-iteration control must run startup reconciliation teardown"
     );
 
@@ -2058,6 +2061,7 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     while let Some(joined) = set.join_next().await {
         let _ = joined.expect("carried task did not panic");
     }
+    eprintln!("{VERIFIED}");
 }
 
 #[tokio::test]
