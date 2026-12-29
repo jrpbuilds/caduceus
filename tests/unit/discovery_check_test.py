@@ -43,12 +43,30 @@ def case(path, name="works", *, line=2, column=4, ignored=False):
         "helper! { [({ #[test] fn hidden() {} })] }\n#[test]\n",
         "/* outer /* inner */ #[test] fn hidden() {} */\n#[test]\n",
         "/* /* λ */ */ #[test] ",
+        pytest.param("#[test]\npub ", id="pub"),
+        pytest.param("#[test]\npub(crate)", id="pub-crate"),
+        pytest.param("#[test]\npub(super) ", id="pub-super"),
+        pytest.param("#[test]\npub(self) ", id="pub-self"),
+        pytest.param("#[test]\npub(in\n    crate :: outer /* λ */) ", id="pub-in"),
+        pytest.param("#[tokio::test]\npub(crate) async ", id="pub-async"),
+        pytest.param("#[test]\nextern ", id="extern"),
+        pytest.param('#[test]\npub extern "C" ', id="pub-extern-abi"),
     ],
 )
-def test_direct_test_after_other_items(tmp_path, before):
-    path = source(tmp_path, "lost_test.rs", before + "fn works() {}\n#[cfg(unix)] fn later() {}")
+def test_direct_test_after_other_items(tmp_path, capsys, before):
+    before = "mod outer {\n" + before
+    path = source(
+        tmp_path, "tests/net/lost_test.rs", before + "fn works() {}\n#[cfg(unix)] fn later() {}\n}"
+    )
     line = before.count("\n") + 1
     column = len(before.rpartition("\n")[2]) + 4
+
+    (unowned,) = discovery.check(tmp_path, [], {})
+    assert "tests/net/lost_test.rs: no Cargo target or listed test owns this file" in unowned
+    target = ("test/suite", path)
+    (duplicate,) = discovery.check(tmp_path, [target], {target: aliases(path, line, column)})
+    assert f"tests/net/lost_test.rs:{line}:{column} works: registered 2 times" in duplicate
+    assert not capsys.readouterr().err
     assert list(discovery.direct_tests(path)) == [(line, column, "works")]
 
 
