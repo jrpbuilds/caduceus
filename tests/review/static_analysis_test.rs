@@ -1051,6 +1051,99 @@ fn extended_redactor_strips_pgp_block_shapes() {
     );
 }
 
+#[test]
+fn redact_escaped_pem_inside_an_open_block() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+
+    let begin = "-----BEGIN RSA PRIVATE KEY-----";
+    let end = "-----END RSA PRIVATE KEY-----";
+    let text = format!("{begin}\n{begin}\\nBODY\\n{end}\nafter");
+
+    assert_eq!(
+        redact_all_credential_patterns(&text),
+        format!("«redacted»\n«redacted»{end}\nafter")
+    );
+}
+
+#[test]
+fn redact_pem_with_stray_suffixes_before_markers() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+
+    let suffix = "PRIVATE KEY-----";
+    let begin = format!("-----BEGIN RSA {suffix}");
+    let end = format!("-----END RSA {suffix}");
+    let text = format!("{suffix} {begin}FIRSTBODY\nSECONDBODY {suffix} {end}TAIL\nafter");
+
+    assert_eq!(
+        redact_all_credential_patterns(&text),
+        format!("{suffix} «redacted»«redacted»\n«redacted»{end}«redacted»\nafter")
+    );
+}
+
+#[test]
+fn redact_pem_requires_a_suffix_after_the_prefix() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+
+    let stray_begin = "PRIVATE KEY----- -----BEGIN";
+    let begin = "-----BEGIN RSA PRIVATE KEY-----";
+    let end = "-----END RSA PRIVATE KEY-----";
+    let text = format!(
+        "{stray_begin}\nbefore\n{begin}\nPRIVATE KEY----- -----END\nSTILLBODY\n{end}\nafter"
+    );
+
+    assert_eq!(
+        redact_all_credential_patterns(&text),
+        format!("{stray_begin}\nbefore\n«redacted»\n«redacted»\n«redacted»\n{end}\nafter")
+    );
+}
+
+#[test]
+fn redact_single_line_pem_before_a_pgp_block() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+
+    let begin = "-----BEGIN RSA PRIVATE KEY-----";
+    let end = "-----END RSA PRIVATE KEY-----";
+    let pgp_begin = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
+    let pgp_end = "-----END PGP PRIVATE KEY BLOCK-----";
+    let text = format!("é{begin}\\nBODY\\n{end}🦀{pgp_begin}MOREBODY{pgp_end}\nafter");
+
+    assert_eq!(
+        redact_all_credential_patterns(&text),
+        "é«redacted»«redacted»\nafter"
+    );
+}
+
+#[test]
+fn redact_pem_keeps_block_open_after_same_line_end_then_begin() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+
+    let begin = "-----BEGIN RSA PRIVATE KEY-----";
+    let end = "-----END RSA PRIVATE KEY-----";
+    let cases = [
+        (
+            format!("{begin}BODYONE{end} {begin}"),
+            "«redacted»«redacted»".to_string(),
+        ),
+        (
+            format!("{begin}\n{end} {begin}"),
+            format!("«redacted»\n{end}«redacted»"),
+        ),
+        (
+            format!("{begin}BODYONE{end} {begin}BODYTWO{end} {begin}"),
+            "«redacted»«redacted»".to_string(),
+        ),
+    ];
+
+    for (prefix, redacted_prefix) in cases {
+        let text = format!("{prefix}\nLEAKCANDIDATE\n{end}\nafter");
+        assert_eq!(
+            redact_all_credential_patterns(&text),
+            format!("{redacted_prefix}\n«redacted»\n{end}\nafter"),
+            "case: {prefix}"
+        );
+    }
+}
+
 /// Exact scan-window edges: the
 /// 8 KiB window pin previously bracketed the bound only loosely
 /// (hit at ~4000 fires, hit at ~9000 does not). A credential

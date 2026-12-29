@@ -73,58 +73,64 @@ pub fn scrub(value: &str) -> String {
     redact_token_shapes(&scrubbed)
 }
 
+fn find_marker_span(line: &str, prefix: &str) -> Option<(usize, usize)> {
+    let start = line.find(prefix)?;
+    let remainder = &line[start..];
+    let end = remainder
+        .match_indices("PRIVATE KEY")
+        .find_map(|(offset, label)| {
+            let suffix_start = offset + label.len();
+            let suffix = ["-----", " BLOCK-----"]
+                .into_iter()
+                .find(|&suffix| remainder[suffix_start..].starts_with(suffix))?;
+            Some(suffix_start + suffix.len())
+        })?;
+    Some((start, start + end))
+}
+
+fn pem_body_continues(mut remainder: &str, mut in_body: bool) -> bool {
+    loop {
+        let prefix = if in_body { "-----END" } else { "-----BEGIN" };
+        let Some((_, end)) = find_marker_span(remainder, prefix) else {
+            return in_body;
+        };
+        remainder = &remainder[end..];
+        in_body = !in_body;
+    }
+}
+
 /// Redact PEM / OpenPGP private-key body lines and same-line remainders
 /// with `marker`. Shared with the publication redactor.
 pub(crate) fn redact_pem_bodies_with_marker(text: &str, marker: &str) -> String {
     if !text.contains("PRIVATE KEY") {
         return text.to_string();
     }
-    let is_begin = |line: &str| {
-        line.contains("-----BEGIN")
-            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
-    };
-    let is_end = |line: &str| {
-        line.contains("-----END")
-            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
-    };
-    let marker_end = |line: &str| -> usize {
-        if let Some(i) = line.find("PRIVATE KEY BLOCK-----") {
-            i + "PRIVATE KEY BLOCK-----".len()
-        } else {
-            line.find("PRIVATE KEY-----")
-                .map(|i| i + "PRIVATE KEY-----".len())
-                .unwrap_or(line.len())
-        }
-    };
     let mut in_body = false;
     let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
         if in_body {
-            if is_end(line) {
-                in_body = false;
-                let start = line.find("-----END").unwrap_or(0);
-                let end = marker_end(line);
+            if let Some((start, end)) = find_marker_span(line, "-----END") {
+                let remainder = &line[end..];
+                in_body = pem_body_continues(remainder, false);
                 let mut rendered = String::new();
                 if !line[..start].trim().is_empty() {
                     rendered.push_str(marker);
                 }
                 rendered.push_str(&line[start..end]);
-                if !line[end..].trim().is_empty() {
+                if !remainder.trim().is_empty() {
                     rendered.push_str(marker);
                 }
                 out.push(rendered);
             } else {
                 out.push(marker.to_string());
             }
-        } else if is_begin(line) {
-            let end = marker_end(line);
-            if line[end..].trim().is_empty() {
+        } else if let Some((_, end)) = find_marker_span(line, "-----BEGIN") {
+            let remainder = &line[end..];
+            if remainder.trim().is_empty() {
                 in_body = true;
                 out.push(line.to_string());
-            } else if is_end(&line[end..]) {
-                out.push(format!("{}{marker}", &line[..end]));
             } else {
-                in_body = true;
+                in_body = pem_body_continues(remainder, true);
                 out.push(format!("{}{marker}", &line[..end]));
             }
         } else {
