@@ -297,6 +297,10 @@ impl StepHarness {
         let log = tempfile::NamedTempFile::new().expect("event log");
         let writer = std::sync::Mutex::new(log.reopen().expect("event writer"));
         let subscriber = caduceus::infra::logging::build_test_subscriber(writer);
+        // A parallel poll can register the callsite first on a thread with no subscriber.
+        // Two live dispatches make tracing consult both interests instead of caching that
+        // thread's lack of interest for every poll.
+        let _uncaptured = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
         let stats = self.run_rerun().await;
