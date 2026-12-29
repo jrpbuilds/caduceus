@@ -134,6 +134,7 @@ async fn run_tick(
     h: &LifecycleHarness,
 ) -> caduceus::error::CaduceusResult<caduceus::meta::TickOutcome> {
     let mut cfg = h.cfg.clone();
+    cfg.sandbox = None;
     cfg.poll_interval_seconds = 0;
     let services = h.services.clone();
     let pool = Arc::clone(&services.pool);

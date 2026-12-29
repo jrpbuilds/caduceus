@@ -61,6 +61,7 @@ fn tick_cfg(base: &std::path::Path, api_base: &str, review: Option<ReviewConfig>
         ..Default::default()
     };
     let mut cfg = Config::from_raw(raw, &ctx).expect("config");
+    cfg.sandbox = None;
     cfg.workdir_base = base.to_path_buf();
     cfg.api_base = api_base.to_string();
     cfg.review = review;
@@ -688,10 +689,23 @@ async fn corrupt_circuit_row_requeues_claimed_review() {
         .expect("seed corrupt circuit row");
     }
 
-    let _ = run_tick(cfg.clone(), &server, make_pool(&cfg)).await;
+    run_tick(cfg.clone(), &server, make_pool(&cfg))
+        .await
+        .expect("tick must reach circuit admission");
 
-    let phases = review_phases(&cfg.state_dir);
-    assert_eq!(phases, vec![ReviewPhase::Queued]);
+    let queue = ReviewStore::open(&cfg.state_dir)
+        .unwrap()
+        .review_queue_snapshot()
+        .unwrap();
+    assert_eq!(queue.entries.len(), 1);
+    let entry = queue.entries.values().next().unwrap();
+    assert_eq!(entry.phase, ReviewPhase::Queued);
+    assert!(entry.next_attempt_at.is_some(), "missing retry after claim");
+    let error = entry.last_error.as_deref().expect("missing requeue reason");
+    assert!(
+        error.contains("unknown circuit state: not-a-state"),
+        "{error}"
+    );
     assert_eq!(
         leftover_review_claims(&cfg.state_dir),
         0,

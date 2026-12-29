@@ -337,6 +337,7 @@ fn tick_config(
         ..Default::default()
     };
     let mut cfg = Config::from_raw(raw, &ctx).expect("config");
+    cfg.sandbox = None;
     cfg.workdir_base = base.to_path_buf();
     cfg
 }
