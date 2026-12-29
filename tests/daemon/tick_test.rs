@@ -439,7 +439,7 @@ async fn run_tick(
 async fn auto_gc_removes_stale_worktree_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let bare = base.path().join("owner.git");
     let clone = base.path().join("owner").join("r");
@@ -471,7 +471,7 @@ async fn auto_gc_removes_stale_worktree_on_tick() {
 async fn retention_prunes_old_backups_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-retention-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let state_dir = base.path().join("state");
 
@@ -500,7 +500,7 @@ async fn retention_prunes_old_backups_on_tick() {
 async fn orphan_temp_artifacts_recovered_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-tmp-recovery-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let state_dir = base.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("mkdir state");
@@ -539,7 +539,7 @@ async fn orphan_temp_artifacts_recovered_on_tick() {
 async fn quarantine_marker_retention_sweep_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-quarantine-retention-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let state_dir = base.path().join("state");
     let removed_dir = state_dir.join("fork-quarantine").join(".removed");
@@ -579,7 +579,7 @@ async fn review_history_retention_sweep_on_tick() {
 
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-history-retention-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let mut cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
     cfg.state_backend = "sqlite".to_string();
@@ -642,7 +642,7 @@ async fn incremental_vacuum_sweep_on_tick() {
 
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-incremental-vacuum-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let mut cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
     cfg.state_backend = "sqlite".to_string();
@@ -710,7 +710,7 @@ async fn incremental_vacuum_sweep_on_tick() {
 async fn run_artifact_retention_sweep_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-runs-retention-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let state_dir = base.path().join("state");
     let runs_dir = state_dir.join("runs");
@@ -753,7 +753,7 @@ async fn run_artifact_retention_sweep_on_tick() {
 async fn oci_run_dir_retention_sweep_on_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-oci-runs-retention-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let state_dir = base.path().join("state");
     let oci_runs = state_dir.join("oci-runs");
@@ -807,7 +807,7 @@ fn lease_row_exists(state_dir: &Path, key: &str) -> bool {
 async fn lease_retention_sweep_on_tick_uses_max_grace_plus_teardown() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-lease-gc-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let state_dir = base.path().join("state");
 
@@ -867,7 +867,7 @@ async fn lease_retention_sweep_on_tick_uses_max_grace_plus_teardown() {
 async fn lease_gc_failure_does_not_abort_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-lease-gc-fail-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let state_dir = base.path().join("state");
 
@@ -894,7 +894,7 @@ async fn lease_gc_failure_does_not_abort_tick() {
 async fn auto_gc_disabled_leaves_stale_worktree_intact() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let bare = base.path().join("owner.git");
     let clone = base.path().join("owner").join("r");
@@ -921,7 +921,7 @@ async fn auto_gc_disabled_leaves_stale_worktree_intact() {
 async fn auto_gc_skips_when_daemon_lock_is_contended() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let bare = base.path().join("owner.git");
     let clone = base.path().join("owner").join("r");
@@ -951,7 +951,7 @@ async fn auto_gc_skips_when_daemon_lock_is_contended() {
 async fn auto_gc_does_not_run_on_cadence_skipped_tick() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let bare = base.path().join("owner.git");
     let clone = base.path().join("owner").join("r");
@@ -984,7 +984,7 @@ async fn auto_gc_does_not_run_on_cadence_skipped_tick() {
 async fn auto_gc_error_path_returns_normal_tick_outcome() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let bare = base.path().join("owner.git");
     let clone = base.path().join("owner").join("r");
@@ -1023,7 +1023,7 @@ fn read_state_meta(state_dir: &std::path::Path) -> caduceus::meta::StateMeta {
 async fn cadence_skipped_tick_keeps_last_tick_finished() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let bare = base.path().join("owner.git");
     let clone = base.path().join("owner").join("r");
@@ -1068,7 +1068,7 @@ async fn cadence_skipped_tick_keeps_last_tick_finished() {
 async fn successful_tick_projects_next_allowed_poll_one_interval_ahead() {
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("base");
     let bare = base.path().join("owner.git");
     let clone = base.path().join("owner").join("r");
@@ -1105,7 +1105,7 @@ async fn tick_inner_retains_carried_task_and_ignores_issue_entries() {
     // the entries being untouched.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-retain-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("tempdir");
     let root = base.path();
     let bare = root.join("owner").join("r.git");
@@ -1319,7 +1319,7 @@ async fn run_with_config_long_lived_cancels_promptly_when_idle() {
     // after token cancellation, without dispatching anything.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loopidle-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("tempdir");
     let root = base.path();
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
@@ -1388,7 +1388,7 @@ async fn live_loops_exclude_vacuum_rebuild_via_shared_loop_lock() {
     // only after every loop has exited.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-liveloop-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("tempdir");
     let root = base.path();
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
@@ -1597,7 +1597,7 @@ async fn run_with_config_long_lived_exits_after_error_window() {
     // supervisor/operator sees the failure.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loopwindow-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("tempdir");
     let root = base.path();
     let mut cfg = tick_config(root, vec![], None, None);
@@ -1696,7 +1696,7 @@ async fn run_with_config_long_lived_exits_on_corrupt_state() {
     // warn-looping forever.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loopcorrupt-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("tempdir");
     let root = base.path();
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
@@ -1753,7 +1753,7 @@ async fn run_with_config_long_lived_continues_after_tick_errors() {
     // keep covering the untyped path.)
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loop403-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("tempdir");
     let root = base.path();
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
@@ -2193,7 +2193,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
     // poll and exit on the next tick after the jump.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loopsecondary-")
-        .tempdir_in(std::env::current_dir().unwrap())
+        .tempdir()
         .expect("tempdir");
     let root = base.path();
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
