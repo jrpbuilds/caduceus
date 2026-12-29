@@ -38,8 +38,6 @@ mod git_origin;
 #[cfg(test)]
 mod github;
 #[cfg(test)]
-mod release_binary;
-#[cfg(test)]
 mod script;
 #[cfg(test)]
 mod tempdir;
@@ -73,9 +71,6 @@ pub use git_origin::LocalOrigin;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use github::{Counts, MockGitHub};
-#[cfg(test)]
-#[allow(unused_imports)]
-pub use release_binary::ReleaseBinary;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use script::write_executable_script;

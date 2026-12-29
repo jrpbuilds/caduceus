@@ -21,7 +21,7 @@ use serde_json::json;
 use caduceus::Clock as _;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use fixtures::CrashPoint;
-use fixtures::{FakeClock, LocalOrigin, MockGitHub, ReleaseBinary};
+use fixtures::{FakeClock, LocalOrigin, MockGitHub};
 
 // -----------------------------------------------------------------------
 // AC-01: Require no network or production credentials
@@ -397,33 +397,6 @@ echo "DONE"
     assert_eq!(signaled1, signaled2, "signaled status should match");
 }
 
-// -----------------------------------------------------------------------
-// AC-03: ReleaseBinary locates, hashes, and runs the supervisor
-// -----------------------------------------------------------------------
-
-/// `locate()` must return a path that exists and is a file.
-#[test]
-fn ac03_release_binary_locate_returns_existing_path() {
-    let path = ReleaseBinary::locate();
-    assert!(
-        path.is_file(),
-        "ReleaseBinary::locate() should return an existing file, got: {}",
-        path.display()
-    );
-}
-
-/// SHA-256 of the same binary must be stable across calls.
-#[test]
-fn ac03_release_binary_sha256_is_stable_across_calls() {
-    let path = ReleaseBinary::locate();
-    let hash1 = ReleaseBinary::sha256(&path);
-    let hash2 = ReleaseBinary::sha256(&path);
-    assert_eq!(hash1, hash2, "SHA-256 should be stable across calls");
-    assert_eq!(hash1.len(), 64, "SHA-256 hex should be 64 chars");
-}
-
-// All fixtures run with no user secrets in environment
-
 /// CrashPoint can be created and used with no tokens in the env.
 #[cfg(target_os = "linux")]
 #[test]
@@ -432,14 +405,6 @@ fn ac04_crash_point_runs_with_no_user_secrets() {
     // Run a trivial script that exits immediately.
     let (code, _signaled) = cp.kill_at_marker("#!/bin/bash\nexit 0\n", "NEVER_MATCH");
     assert_eq!(code, 0, "trivial script should exit 0");
-}
-
-/// ReleaseBinary can be located and hashed with no tokens in the env.
-#[test]
-fn ac04_release_binary_runs_with_no_user_secrets() {
-    let path = ReleaseBinary::locate();
-    let hash = ReleaseBinary::sha256(&path);
-    assert!(!hash.is_empty(), "SHA-256 hash should not be empty");
 }
 
 // -----------------------------------------------------------------------
