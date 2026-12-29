@@ -70,10 +70,13 @@ impl OciRunState for FakeOciRunState {
     }
 }
 
-async fn failed_launch(
-    engine: SandboxEngine,
-    cancel: CancellationToken,
-) -> (CaduceusError, ContainerRunRow) {
+enum LaunchFailure {
+    MissingEngine,
+    DeniedCreate,
+    PreCancelled,
+}
+
+async fn failed_launch(engine: SandboxEngine, failure: LaunchFailure) -> ContainerRunRow {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = Config::test_defaults(root.path());
     cfg.sandbox.as_mut().unwrap().engine = engine;
@@ -84,10 +87,19 @@ async fn failed_launch(
     let resolved = resolve(cfg.sandbox(), &runtime, &input).expect("sandbox resolves");
     let mut argv = caduceus::executor::sandbox_renderer::render(&resolved, engine);
     assert_eq!(argv[0], engine.binary_name());
-    let binary = script::write_executable_script(
-        root.path(),
-        engine.binary_name(),
-        r#"#!/bin/sh
+    let cancel = CancellationToken::new();
+    let (binary, expected_stderr) = match failure {
+        LaunchFailure::MissingEngine => {
+            let binary = std::path::absolute(root.path().join(engine.binary_name())).unwrap();
+            let missing = binary.symlink_metadata().unwrap_err();
+            assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+            (binary, missing.to_string())
+        }
+        LaunchFailure::DeniedCreate | LaunchFailure::PreCancelled => {
+            let binary = script::write_executable_script(
+                root.path(),
+                engine.binary_name(),
+                r#"#!/bin/sh
 set -eu
 [ "$1" != __caduceus_fixture_preflight__ ] || exit 0
 echo "$1" >> "${0%/*}/calls"
@@ -95,7 +107,13 @@ echo "$1" >> "${0%/*}/calls"
 echo "fixture denied create" >&2
 exit 125
 "#,
-    );
+            );
+            if matches!(failure, LaunchFailure::PreCancelled) {
+                cancel.cancel();
+            }
+            (binary, "fixture denied create".to_owned())
+        }
+    };
     argv[0] = binary.to_str().unwrap().to_owned();
     let state = Arc::new(FakeOciRunState::new());
     let adapter = oci_lifecycle::OciAdapter::new(
@@ -108,7 +126,6 @@ exit 125
         argv,
         None,
     );
-    let cancelled = cancel.is_cancelled();
     let err = oci_lifecycle::run_oci_lifecycle(
         &resolved,
         &adapter,
@@ -119,15 +136,25 @@ exit 125
     .await
     .expect_err("launch must fail");
     let calls = root.path().join("calls");
-    if cancelled {
-        assert!(!calls.exists(), "pre-cancelled launch reached the engine");
+    match failure {
+        LaunchFailure::DeniedCreate => {
+            assert_eq!(std::fs::read_to_string(calls).unwrap(), "create\n")
+        }
+        LaunchFailure::PreCancelled | LaunchFailure::MissingEngine => {
+            assert!(!calls.try_exists().unwrap(), "unexpected engine invocation");
+        }
+    }
+    if matches!(failure, LaunchFailure::PreCancelled) {
+        assert!(matches!(err, CaduceusError::Cancelled), "{err:?}");
     } else {
-        assert_eq!(std::fs::read_to_string(calls).unwrap(), "create\n");
-        assert!(
-            matches!(&err, CaduceusError::OciCreateFailed { context: "create", stderr }
-            if stderr.trim() == "fixture denied create"),
-            "{err:?}"
-        );
+        let CaduceusError::OciCreateFailed {
+            context: "create",
+            stderr,
+        } = &err
+        else {
+            panic!("expected structured create failure, got {err:?}");
+        };
+        assert_eq!(stderr.trim(), expected_stderr);
     }
     let row = state
         .get(run_id)
@@ -141,20 +168,17 @@ exit 125
             .is_some(),
         "startup recovery must be able to lock the failed run"
     );
-    (err, row)
+    row
 }
 
 #[tokio::test]
 async fn cleanup_on_cancel_and_timeout() {
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    let (err, _) = failed_launch(SandboxEngine::Docker, cancel).await;
-    assert!(matches!(err, CaduceusError::Cancelled), "{err:?}");
+    failed_launch(SandboxEngine::Docker, LaunchFailure::PreCancelled).await;
 }
 
 #[tokio::test]
 async fn engine_unavailable_surfaces_structured() {
-    let (_, row) = failed_launch(SandboxEngine::Docker, CancellationToken::new()).await;
+    let row = failed_launch(SandboxEngine::Docker, LaunchFailure::MissingEngine).await;
     assert_eq!(row.engine, "Docker");
 }
 
@@ -162,7 +186,7 @@ async fn engine_unavailable_surfaces_structured() {
 async fn stop_kill_remove_bounded() {
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        failed_launch(SandboxEngine::Docker, CancellationToken::new()),
+        failed_launch(SandboxEngine::Docker, LaunchFailure::DeniedCreate),
     )
     .await
     .expect("failed create must not hang in teardown");
@@ -170,7 +194,7 @@ async fn stop_kill_remove_bounded() {
 
 #[tokio::test]
 async fn lifecycle_wires_engine_into_state_row() {
-    let (_, row) = failed_launch(SandboxEngine::Podman, CancellationToken::new()).await;
+    let row = failed_launch(SandboxEngine::Podman, LaunchFailure::DeniedCreate).await;
     assert_eq!(row.engine, "Podman");
 }
 
