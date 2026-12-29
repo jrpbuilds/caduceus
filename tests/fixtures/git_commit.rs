@@ -1,4 +1,5 @@
-//! Fixture writes ignore ambient Git configuration overrides. Eval also clears slot 1.
+//! Fixture writes clear selected Git config variables. Eval also clears slot 1.
+//! Git can still read system and global files and inherit author and committer overrides.
 //! The final HEAD lookup inherits the caller's environment.
 
 use std::path::Path;
