@@ -79,6 +79,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: detect whether the Rust suite is needed (pull_request only)
         id: scope
         if: github.event_name == 'pull_request'
@@ -149,6 +150,20 @@ jobs:
           path: ${{ steps.attempts.outputs.path }}
           retention-days: 14
           if-no-files-found: error
+      - name: set up Python for Rust test discovery
+        if: steps.scope.outputs.rust_needed != 'false'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: check Rust test discovery
+        if: steps.scope.outputs.rust_needed != 'false'
+        run: |
+          set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN
+          inventory="$(mktemp -d "$RUNNER_TEMP/discovery.XXXXXXXX")"
+          cargo metadata --locked --no-deps --format-version 1 > "$inventory/metadata.json"
+          cargo test --locked --all-targets --no-run --message-format json > "$inventory/artifacts.jsonl"
+          python tests/unit/discovery_check.py "$inventory/metadata.json" "$inventory/artifacts.jsonl"
 
   clippy:
     name: clippy

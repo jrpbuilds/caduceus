@@ -84,6 +84,8 @@ def scope(repo, job, base="", head="", event="pull_request"):
         (".github/workflows/oci-live-nightly.yml", False, True),
         (".github/workflows/release.yml", False, True),
         (".github/workflows/new.yml", True, False),
+        ("tests/unit/discovery_check.py", True, False),
+        ("tests/unit/discovery_check_test.py", False, False),
         ("tests/unit/only.py", False, False),
         ("docs/testing.md", True, False),
         ("docs/certification/oci-certification.md", True, True),

@@ -66,6 +66,8 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: install stable Rust 1.97
         run: |
           set -euo pipefail
@@ -107,6 +109,18 @@ jobs:
           path: ${{ steps.attempts.outputs.path }}
           retention-days: 14
           if-no-files-found: error
+      - name: set up Python for Rust test discovery
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: check Rust test discovery
+        run: |
+          set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN
+          inventory="$(mktemp -d "$RUNNER_TEMP/discovery.XXXXXXXX")"
+          cargo metadata --locked --no-deps --format-version 1 > "$inventory/metadata.json"
+          cargo test --locked --all-targets --no-run --message-format json > "$inventory/artifacts.jsonl"
+          python tests/unit/discovery_check.py "$inventory/metadata.json" "$inventory/artifacts.jsonl"
 
 
 
