@@ -547,59 +547,73 @@ fn tempdir_owned_parent_removed_by_cleanup() {
     assert!(!parent.exists(), "cleanup must remove the owned parent");
 }
 
+// The shared tempdir fixture runs the ambient sweep on first use. These cases must
+// neither consult nor create its stamp.
 #[test]
-#[serial_test::serial]
 fn sweep_removes_dead_pid_dirs_and_spares_live_ones() {
-    // Dead pid: beyond any plausible pid_max, kill(pid, 0) is ESRCH.
-    let stale = std::env::temp_dir().join("caduceus-test-stale-999999999-0");
-    let _ = fs::remove_dir_all(&stale);
-    fs::create_dir_all(&stale).expect("create stale");
-    fs::write(stale.join("payload.txt"), b"x").expect("write stale payload");
-    let live = fixtures::tempdir("sweep-live");
-    fixtures::sweep_stale_tempdirs_forced();
+    let root = tempfile::tempdir().expect("private sweep root");
+    let stale = root.path().join("caduceus-test-stale-999999999-0");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("payload.txt"), b"x").unwrap();
+    let live = root
+        .path()
+        .join(format!("caduceus-test-sweep-live-{}-0", std::process::id()));
+    fs::create_dir(&live).unwrap();
+    fs::write(root.path().join("caduceus-test-sweep.lock"), b"fresh").unwrap();
+
+    fixtures::sweep_stale_tempdirs_forced(root.path(), true);
     assert!(!stale.exists(), "dead-pid dir must be swept");
-    assert!(live.exists(), "live-pid dir must survive the sweep");
-    fixtures::cleanup_tempdir_path(&live);
+    assert!(live.is_dir(), "live-pid dir must survive the sweep");
 }
 
 #[test]
 fn sweep_spares_unprefixed_entries_and_reaps_sweep_labelled_dirs() {
-    // Gen-1: a non-`caduceus-test-` entry with dead-pid-shaped
-    // trailing segments belongs to someone else — never swept.
-    let foreign = std::env::temp_dir().join("someone-elses-temp-999999999-0");
-    let _ = fs::remove_dir_all(&foreign);
-    fs::create_dir_all(&foreign).expect("create foreign");
-    // A helper dir whose label starts with `sweep-` is a normal
-    // tempdir (counter tail, no .lock) and must still be reaped.
-    let sweep_labelled = std::env::temp_dir().join("caduceus-test-sweep-foo-999999999-0");
-    let _ = fs::remove_dir_all(&sweep_labelled);
-    fs::create_dir_all(&sweep_labelled).expect("create sweep-labelled");
-    fixtures::sweep_stale_tempdirs_forced();
-    assert!(foreign.exists(), "unprefixed entry must survive the sweep");
+    let root = tempfile::tempdir().expect("private sweep root");
+    let foreign = root.path().join("someone-elses-temp-999999999-0");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("payload"), b"foreign").unwrap();
+    let sweep_labelled = root.path().join("caduceus-test-sweep-foo-999999999-0");
+    fs::create_dir(&sweep_labelled).unwrap();
+
+    fixtures::sweep_stale_tempdirs_forced(root.path(), true);
+    assert_eq!(
+        fs::read(foreign.join("payload")).expect("unprefixed entry must survive the sweep"),
+        b"foreign"
+    );
     assert!(
         !sweep_labelled.exists(),
         "sweep-prefixed label dir must be swept like any tempdir"
     );
-    let _ = fs::remove_dir_all(&foreign);
 }
 
 #[test]
-#[serial_test::serial]
 fn sweep_respects_fresh_stamp_then_sweeps_once_stamp_removed() {
-    // Wren nit (a): the stamp production path (non-forced sweep)
-    // is pinned here — a fresh stamp makes the sweep skip; once
-    // removed, the same call sweeps. Serial vs the forced-sweep
-    // pin above so the two cannot race each other's stale dirs.
-    let stale = std::env::temp_dir().join("caduceus-test-stampcheck-999999999-0");
-    let _ = fs::remove_dir_all(&stale);
-    fs::create_dir_all(&stale).expect("create stale");
-    let stamp = std::env::temp_dir().join("caduceus-test-sweep.lock");
-    fs::write(&stamp, b"").expect("write fresh stamp");
-    fixtures::sweep_stale_tempdirs();
-    assert!(stale.exists(), "fresh stamp must make the sweep skip");
-    let _ = fs::remove_file(&stamp);
-    fixtures::sweep_stale_tempdirs();
+    let sandbox = tempfile::tempdir().expect("private sweep sandbox");
+    let root = sandbox.path().join("root");
+    let neighbor = sandbox.path().join("neighbor");
+    let name = "caduceus-test-stampcheck-999999999-0";
+    let stale = root.join(name);
+    let sentinel = neighbor.join(name).join("payload");
+    fs::create_dir_all(&stale).unwrap();
+    fs::create_dir_all(neighbor.join(name)).unwrap();
+    fs::write(&sentinel, b"untouched").unwrap();
+    let stamp = root.join("caduceus-test-sweep.lock");
+    let other_stamp = neighbor.join("caduceus-test-sweep.lock");
+    fs::write(&other_stamp, b"neighbor").unwrap();
+    fs::write(&stamp, b"fresh").unwrap();
+
+    fixtures::sweep_stale_tempdirs_forced(&root, false);
+    assert!(stale.is_dir(), "fresh stamp must make the sweep skip");
+    assert_eq!(fs::read(&stamp).unwrap(), b"fresh");
+    fs::remove_file(&stamp).unwrap();
+    fixtures::sweep_stale_tempdirs_forced(&root, false);
     assert!(!stale.exists(), "sweep must run once the stamp is gone");
+    assert!(stamp.is_file(), "sweep must leave a fresh stamp");
+    assert_eq!(
+        fs::read(&sentinel).expect("neighbor must survive the sweep"),
+        b"untouched"
+    );
+    assert_eq!(fs::read(&other_stamp).unwrap(), b"neighbor");
 }
 
 // -----------------------------------------------------------------------

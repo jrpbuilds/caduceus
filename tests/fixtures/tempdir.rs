@@ -70,31 +70,15 @@ pub fn cleanup_tempdir_path(path: &Path) {
     let _ = std::fs::remove_dir_all(path);
 }
 
-/// Remove `caduceus-test-*` dirs whose embedded pid is dead
-/// (killed test processes whose atexit never ran), plus stale
-/// sweep lockfiles. Lockfile-guarded: exactly one live process
-/// sweeps at a time; others return immediately. Best-effort.
 pub fn sweep_stale_tempdirs() {
-    sweep_stale_tempdirs_inner(false);
+    sweep_stale_tempdirs_forced(&std::env::temp_dir(), false);
 }
 
-/// Test seam: sweep regardless of the freshness stamp/lockfile
-/// (parallel test processes would otherwise race the stamp).
-/// Removal itself is idempotent — concurrent sweeps of the same
-/// stale dir just error-and-ignore on the loser's side.
-pub fn sweep_stale_tempdirs_forced() {
-    sweep_stale_tempdirs_inner(true);
-}
-
-fn sweep_stale_tempdirs_inner(forced: bool) {
-    let base = std::env::temp_dir();
-    // Fixed name: mutual exclusion only works if every process
-    // contends on the SAME lockfile (a per-pid name never
-    // collides — the attempt-1 live hang, 2026-12-19).
+// All processes sharing a root must contend on the same stamp. Only tests with a
+// private root can safely bypass it.
+pub fn sweep_stale_tempdirs_forced(base: &Path, ignore_stamp: bool) {
     let lock_path = base.join("caduceus-test-sweep.lock");
-    // Forced (test seam): skip stamp/lock entirely; removals
-    // below are idempotent under concurrent sweeps.
-    let acquired = if forced {
+    let acquired = if ignore_stamp {
         Ok(())
     } else {
         std::fs::OpenOptions::new()
@@ -129,7 +113,7 @@ fn sweep_stale_tempdirs_inner(forced: bool) {
         }
     }
     let own_pid = std::process::id() as i32;
-    if let Ok(entries) = std::fs::read_dir(&base) {
+    if let Ok(entries) = std::fs::read_dir(base) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
