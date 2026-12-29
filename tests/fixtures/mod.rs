@@ -26,8 +26,6 @@
 #[cfg(test)]
 mod canonical;
 #[cfg(test)]
-mod crash_point;
-#[cfg(test)]
 mod fake_clock;
 #[cfg(test)]
 mod fake_llm;
@@ -50,9 +48,6 @@ pub use app_key::test_private_key_pem;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use canonical::{canonical_bytes, canonical_cases_bytes, sha256_hex, CanonError};
-#[cfg(test)]
-#[allow(unused_imports)]
-pub use crash_point::CrashPoint;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use fake_clock::FakeClock;
