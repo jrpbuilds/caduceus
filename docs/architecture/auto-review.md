@@ -30,8 +30,8 @@ category-partitioned LLM finder lanes — `core/correctness`,
 `core/security`, `core/performance` — each running its own finder loop
 over read-only mirror tools; candidate findings dedupe; then a blinded
 verifier — a fresh-context model re-reading the cited code — re-judges
-each candidate, and the banded gate turns the verifier half plus gate
-input into a Pass/Fail verdict. Verdicts derive from persisted rows only;
+each candidate, and the [verifier gate](../configuration.md) (`review.gate_mode`) turns the
+verifier half plus gate input into a Pass/Fail verdict. Verdicts derive from persisted rows only;
 capture records and sticky comments never mutate a verdict.
 
 ## Tick order (review-relevant steps)

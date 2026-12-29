@@ -59,14 +59,13 @@ section is present (see [Review engine](#review-engine)).
 - `state_backend` selects the store; `caduceus migrate-state --to-sqlite`
   flips it — see [recovery.md](recovery.md).
 - `run_timeout_seconds` replaces the 2.x `worker_timeout_seconds`.
-- `dry_run` (also `CADUCEUS_DRY_RUN`) skips discovery, rerun listening, dispatch, publication;
+- `dry_run` (also `CADUCEUS_DRY_RUN`) skips PR discovery, rerun listening, dispatch, publication;
   the tick still exercises config, auth, repo discovery. `max_reviews_per_tick: 0` means unbounded.
 - `feedback_author_allowlist` — exact GitHub `user.login` strings (not numeric IDs) whose
   comment matching `review.rerun_command` triggers re-review of the current head; bot comments
   are rejected before the allowlist check, even allowlisted bots. Empty or padded entries fail
   load; matching stays exact.
-- `comment_forbidden_strings` — outbound comment text carrying any
-  configured substring is rejected.
+- `comment_forbidden_strings` — outbound comment text with any configured substring is rejected.
 - `repo_storage_root` is created mode `0700`; a symlink is refused.
 
 Reference keys (defaults): `log_path` `<state_dir>/processor.log`,
@@ -163,15 +162,17 @@ Without a `github_app:` block the token chain resolves a PAT:
 - `gate_mode`: `severity_verdict` (default) persists a verifier-confirmed blocking finding at
   its severity when evidence resolved and category agrees; confidence is display-only above
   the drop floor. `confidence_bands` rolls back to the legacy banded gate (confirmed rows
-  capped below 70%).
+  capped below 70%). Unknown values fail load. Under `oci`, a worker whose stamped gate signal
+  differs from the host mode is rejected (worker error): roll worker image and host together.
 - `require_ci_pass` admits pending or absent CI immediately; `false` admits
   every head. `min_display_confidence` is display-only (no verdict effect).
 - `checks_enabled` gates the advisory check lane (also needs GitHub App
   auth and a non-fork PR; static PATs and fork PRs publish sticky only).
-- `usd_rates`: automatic sourcing runs only when `usd_pricing_lookup` resolves on (absent
-  follows `usd_ceiling`; explicit `true` works without one); hand-written cards override per
-  model id, must include `cache_read` under `usd_ceiling`/`show_spend`. Unpriced responses
-  count in `usd_unavailable_n`; `degraded_reason` stamps only with a ceiling or lookup `true`.
+- `usd_rates`: automatic sourcing (gateway fetch/models.dev) runs only when `usd_pricing_lookup`
+  resolves on (absent follows `usd_ceiling`; explicit `true` works without one); hand-written
+  cards override per model id, must include `cache_read` under `usd_ceiling`/`show_spend`.
+  Unpriced responses count in `usd_unavailable_n`; `degraded_reason` stamps only with a
+  ceiling or lookup `true`.
 
 | `usd_ceiling` | `usd_pricing_lookup` | Lookup |
 |---|---|---|
