@@ -80,12 +80,37 @@ fn assert_entry_phase(h: &LifecycleHarness, head_sha: &str, phase: ReviewPhase, 
     assert_eq!(entry.attempts, attempts, "attempts for head {head_sha}");
 }
 
-// ---------------------------------------------------------------------------
-// The full lifecycle (AC1 + AC2), parametrized by backend
-// ---------------------------------------------------------------------------
+async fn assert_same_head_poll(h: &LifecycleHarness) {
+    let queue = || h.store.review_queue_snapshot().expect("queue snapshot");
+    let history = || {
+        h.store
+            .history_for_pull_request(&h.repository(), harness::PR)
+            .expect("history")
+    };
+    let before = (state(h), queue(), history());
+    let start = h.gh.recorded_requests().await.len();
 
-/// Drive the complete FAIL → PASS lifecycle on one backend and return
-/// the finished harness so negative-path tests can continue from it.
+    // The second revision is still mounted. A skipped poll must actually read it.
+    let stats = h.drive_discovery().await;
+    assert_eq!(stats.admitted, 0);
+    assert_eq!(stats.skipped_already_complete, 1);
+    assert!(
+        h.gh.recorded_requests().await[start..]
+            .iter()
+            .any(|request| {
+                request.method.as_str() == "GET" && request.url.path() == "/repos/owner/r/pulls"
+            }),
+        "missing same-head pull request list"
+    );
+    assert_eq!(
+        (state(h), queue(), history()),
+        before,
+        "same-head poll changed durable data"
+    );
+    assert!(h.store.due_finalizations().expect("due scan").is_empty());
+    assert_sticky_publication(h).await;
+}
+
 async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
     let h = LifecycleHarness::start("lifecycle", backend).await;
     let repo = h.repository();
@@ -197,6 +222,7 @@ async fn lifecycle_json() {
         h.store.due_finalizations().expect("due scan").is_empty(),
         "no pending finalizations after PASS publication"
     );
+    assert_same_head_poll(&h).await;
 }
 
 #[tokio::test]
@@ -216,6 +242,7 @@ async fn lifecycle_sqlite() {
         h.store.due_finalizations().expect("due scan").is_empty(),
         "no pending finalizations after PASS publication"
     );
+    assert_same_head_poll(&h).await;
 }
 
 // Out-of-order completion: B completes before A

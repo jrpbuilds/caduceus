@@ -30,8 +30,11 @@ Any extra method or path fails the test, including a merge attempt at
 | FAIL publication | POST | `/repos/owner/r/issues/7/comments` |
 | PASS publication | PATCH | `/repos/owner/r/issues/comments/4242` |
 
-The PATCH targets the ID returned by the POST. A same-SHA poll admits no new work and
-leaves the sequence unchanged. When generation 2 completes first, generation 1 stays in
+The PATCH targets the ID returned by the POST. Both backends then list the same head again.
+Discovery skips the completed revision. The queue, history, review state and write sequence
+stay unchanged, with no finalization due.
+
+When generation 2 completes first, generation 1 stays in
 history and its stale finalization emits `review_publication_suppressed_stale_generation`
 without making any HTTP request.
 
@@ -84,7 +87,7 @@ publish-failure recovery mount uses the same priority mechanism.
 
 | Test | Backends | Coverage |
 |---|---|---|
-| `lifecycle_json` / `lifecycle_sqlite` | one each | full FAIL→PASS lifecycle |
+| `lifecycle_json` / `lifecycle_sqlite` | one each | FAIL→PASS and same-head poll |
 | `lifecycle_out_of_order` | both | B-before-A suppression |
 | `lifecycle_same_sha_repoll` | both | zero new admissions on same-SHA re-poll |
 | `lifecycle_publish_failure_resume` | both | resume publishes without a model re-run |
