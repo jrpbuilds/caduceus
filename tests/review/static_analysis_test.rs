@@ -327,6 +327,7 @@ fn multibyte_snippet_respects_byte_budget_and_validates() {
             finder_tool_calls: None,
             verifier_tool_calls: None,
             synth_tool_calls: None,
+            gate_mode: None,
         },
     };
     caduceus::review::validate_review_result(&doc).expect("assembled doc validates");

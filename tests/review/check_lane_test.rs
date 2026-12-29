@@ -107,6 +107,7 @@ fn meta_started(started_at: Option<DateTime<Utc>>) -> RunMeta {
         finder_tool_calls: None,
         verifier_tool_calls: None,
         synth_tool_calls: None,
+        gate_mode: None,
     }
 }
 
@@ -2483,6 +2484,7 @@ async fn w_e43_multibyte_summary_respects_byte_cap_and_reserve() {
         fork_policy: None,
         publication_mode: PublicationMode::Update,
         engine: caduceus::config::ReviewEngine::InProcess,
+        gate_mode: caduceus::config::GateMode::SeverityVerdict,
         require_ci_pass: true,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
@@ -2591,6 +2593,7 @@ fn enable_spend(cfg: &mut Config) {
         fork_policy: None,
         publication_mode: PublicationMode::Update,
         engine: caduceus::config::ReviewEngine::InProcess,
+        gate_mode: caduceus::config::GateMode::SeverityVerdict,
         require_ci_pass: true,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,

@@ -1785,6 +1785,7 @@ fn set_review_token_ceiling(h: &mut Harness, token_ceiling: u64) {
         fork_policy: None,
         publication_mode: caduceus::infra::config::PublicationMode::Update,
         engine: caduceus::infra::config::ReviewEngine::Oci,
+        gate_mode: caduceus::infra::config::GateMode::SeverityVerdict,
         require_ci_pass: true,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,

@@ -387,6 +387,7 @@ impl LifecycleHarness {
             fork_policy: None,
             publication_mode: PublicationMode::Update,
             engine: caduceus::config::ReviewEngine::Oci,
+            gate_mode: caduceus::config::GateMode::SeverityVerdict,
             require_ci_pass: false,
             cancel_if_merged: true,
             merge_poll_interval_seconds: 30,

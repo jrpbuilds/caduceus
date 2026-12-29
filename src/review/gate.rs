@@ -1,5 +1,5 @@
-//! Pure banded verifier gate: fabricated or
-//! produced inputs in, an exact [`GateDecision`] out. No I/O, no
+//! Pure verifier gate: fabricated or produced inputs in, an
+//! exact [`GateDecision`] out under one [`GateMode`]. No I/O, no
 //! client, no config, no clock, no run meta — run stamps attach
 //! at wiring time and never appear here.
 //!
@@ -8,6 +8,8 @@
 //! conversion acts, never banding acts. Decision rows are
 //! first-match.
 
+use serde::{Deserialize, Serialize};
+
 use crate::review::{Category, Finding, GateStratum, Severity, Verification, VerifierOutcome};
 
 /// Production high-band minimum confidence (inclusive).
@@ -15,8 +17,9 @@ pub const GATE_HIGH_MIN: u8 = 70;
 /// Production drop-band minimum confidence (inclusive-persist).
 pub const GATE_DROP_MIN: u8 = 40;
 
-/// Parameterised band pair. Precondition for [`gate`]:
-/// `drop_min <= high_min <= 100`.
+/// Parameterised band pair. Precondition for [`gate_with_mode`]:
+/// `drop_min <= high_min <= 100`. `high_min` is read only under
+/// [`GateMode::ConfidenceBands`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateBands {
     pub high_min: u8,
@@ -28,6 +31,38 @@ pub const PRODUCTION_BANDS: GateBands = GateBands {
     high_min: GATE_HIGH_MIN,
     drop_min: GATE_DROP_MIN,
 };
+
+/// Which regime [`gate_with_mode`] applies to a confirmed row.
+/// `SeverityVerdict` (default) persists a confirmed blocking row
+/// at its severity whenever the evidence resolved and the category
+/// agrees; confidence is recorded for display only. `ConfidenceBands`
+/// is the rollback: the pre-mode banded gate, byte-identical
+/// through [`gate`]. Rows 1–7 and the evidence/category caps are
+/// shared; only the confirmed-row handling differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateMode {
+    #[default]
+    SeverityVerdict,
+    ConfidenceBands,
+}
+
+impl GateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GateMode::SeverityVerdict => "severity_verdict",
+            GateMode::ConfidenceBands => "confidence_bands",
+        }
+    }
+
+    pub fn parse_wire(s: &str) -> Option<Self> {
+        match s {
+            "severity_verdict" => Some(GateMode::SeverityVerdict),
+            "confidence_bands" => Some(GateMode::ConfidenceBands),
+            _ => None,
+        }
+    }
+}
 
 /// Which regime produced a row, decided by the caller (dedupe /
 /// conversion), never by the gate.
@@ -120,6 +155,7 @@ pub enum GateReason {
     BandHold,
     SuggestionBandHold,
     ConfirmedHigh,
+    ConfirmedSeverity,
     EvidenceMissing,
     CategoryMismatch,
 }
@@ -138,6 +174,7 @@ impl GateReason {
             GateReason::BandHold => "band_hold",
             GateReason::SuggestionBandHold => "suggestion_band_hold",
             GateReason::ConfirmedHigh => "confirmed_high",
+            GateReason::ConfirmedSeverity => "confirmed_severity",
             GateReason::EvidenceMissing => "evidence_missing",
             GateReason::CategoryMismatch => "category_mismatch",
         }
@@ -160,6 +197,8 @@ pub struct GateDecision {
     /// also marks the precondition-violation fallback in `gate()`;
     /// stratum metrics must not read it as a genuine gate-off row.
     pub gate_stratum: Option<GateStratum>,
+    /// [`GateMode::as_str`] of the mode that produced this row.
+    pub gate_signal: &'static str,
     pub reason: GateReason,
     /// Category mismatch retained over an already-capping band
     /// reason; `None` otherwise.
@@ -204,6 +243,7 @@ fn band_reason(severity: Severity) -> GateReason {
 fn pass_through(
     input: &GateInput,
     stratum: Option<GateStratum>,
+    signal: &'static str,
     reason: GateReason,
 ) -> GateDecision {
     GateDecision {
@@ -212,12 +252,20 @@ fn pass_through(
         persisted_confidence: Some(input.finder_confidence),
         final_confidence: None,
         gate_stratum: stratum,
+        gate_signal: signal,
         reason,
         secondary_reason: None,
     }
 }
 
-/// Decide one row. First match wins, rows 1–11:
+/// Decide one row under [`GateMode::ConfidenceBands`] (the
+/// rollback; see [`gate_with_mode`]).
+pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
+    gate_with_mode(input, bands, GateMode::ConfidenceBands)
+}
+
+/// Decide one row. First match wins, rows 1–11 under
+/// [`GateMode::ConfidenceBands`]:
 ///
 /// 1. Legacy pass-through (stratum `None`)
 /// 2. Static-exempt pass-through
@@ -232,22 +280,34 @@ fn pass_through(
 /// 11. Category mismatch over row 9: primary when the cap bites
 ///     (Blocking), retained secondary when it does not
 ///     (Warning/Suggestion keep `ConfirmedHigh`)
-pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
+///
+/// Under [`GateMode::SeverityVerdict`] rows 1–7 and 10–11 are
+/// unchanged, and row 8 does not exist: a confirmed row at or
+/// above the drop band falls through to rows 9–11, where row 9
+/// persists the row unchanged with [`GateReason::ConfirmedSeverity`].
+pub fn gate_with_mode(input: &GateInput, bands: GateBands, mode: GateMode) -> GateDecision {
     debug_assert!(bands.drop_min <= bands.high_min && bands.high_min <= 100);
     debug_assert!(input.finder_confidence <= 100);
+    let signal = mode.as_str();
     match input.pre {
         PreGate::Legacy => {
-            return pass_through(input, None, GateReason::LegacyExcluded);
+            return pass_through(input, None, signal, GateReason::LegacyExcluded);
         }
         PreGate::StaticExempt => {
             return pass_through(
                 input,
                 Some(GateStratum::StaticExempt),
+                signal,
                 GateReason::StaticExempt,
             );
         }
         PreGate::GateOff => {
-            return pass_through(input, Some(GateStratum::GateOff), GateReason::GateOff);
+            return pass_through(
+                input,
+                Some(GateStratum::GateOff),
+                signal,
+                GateReason::GateOff,
+            );
         }
         PreGate::Verifiable => {}
     }
@@ -259,7 +319,12 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
         // GateOff stratum doubles as the fallback marker here (see
         // GateDecision::gate_stratum).
         debug_assert!(false, "verifiable row without verifier half");
-        return pass_through(input, Some(GateStratum::GateOff), GateReason::GateOff);
+        return pass_through(
+            input,
+            Some(GateStratum::GateOff),
+            signal,
+            GateReason::GateOff,
+        );
     };
     let d = input.effective_severity;
     match verifier {
@@ -269,6 +334,7 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
             persisted_confidence: Some(input.finder_confidence),
             final_confidence: None,
             gate_stratum: Some(GateStratum::VerifierError),
+            gate_signal: signal,
             reason: GateReason::VerifierError(*class),
             secondary_reason: None,
         },
@@ -290,6 +356,7 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
                 persisted_confidence: None,
                 final_confidence: Some(final_confidence),
                 gate_stratum: Some(GateStratum::Gated),
+                gate_signal: signal,
                 reason,
                 secondary_reason: None,
             };
@@ -299,18 +366,30 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
             if final_confidence < bands.drop_min {
                 return drop(GateReason::BelowDropBand);
             }
-            if *verdict == Verification::Uncertain || final_confidence < bands.high_min {
+            // Row 7 (plus row 8 under the banded rollback): the cap
+            // bites when the verdict is uncertain, or — only under
+            // `ConfidenceBands` — when a confirmed row sits below
+            // the high band.
+            let band_capped = match mode {
+                GateMode::SeverityVerdict => *verdict == Verification::Uncertain,
+                GateMode::ConfidenceBands => {
+                    *verdict == Verification::Uncertain || final_confidence < bands.high_min
+                }
+            };
+            if band_capped {
                 return GateDecision {
                     action: GateAction::Persist,
                     persisted_severity: Some(cap(d)),
                     persisted_confidence: Some(final_confidence),
                     final_confidence: Some(final_confidence),
                     gate_stratum: Some(GateStratum::Gated),
+                    gate_signal: signal,
                     reason: band_reason(d),
                     secondary_reason: mismatch_secondary,
                 };
             }
-            // Confirmed at or above the high band.
+            // Confirmed at or above the high band (banded) or at or
+            // above the drop band (severity-verdict).
             if !input.evidence.resolved() {
                 let reason = GateReason::EvidenceMissing;
                 return GateDecision {
@@ -319,6 +398,7 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
                     persisted_confidence: Some(final_confidence),
                     final_confidence: Some(final_confidence),
                     gate_stratum: Some(GateStratum::Gated),
+                    gate_signal: signal,
                     reason,
                     secondary_reason: mismatch_secondary,
                 };
@@ -332,6 +412,7 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
                     persisted_confidence: Some(final_confidence),
                     final_confidence: Some(final_confidence),
                     gate_stratum: Some(GateStratum::Gated),
+                    gate_signal: signal,
                     reason: GateReason::CategoryMismatch,
                     secondary_reason: None,
                 };
@@ -342,7 +423,11 @@ pub fn gate(input: &GateInput, bands: GateBands) -> GateDecision {
                 persisted_confidence: Some(final_confidence),
                 final_confidence: Some(final_confidence),
                 gate_stratum: Some(GateStratum::Gated),
-                reason: GateReason::ConfirmedHigh,
+                gate_signal: signal,
+                reason: match mode {
+                    GateMode::SeverityVerdict => GateReason::ConfirmedSeverity,
+                    GateMode::ConfidenceBands => GateReason::ConfirmedHigh,
+                },
                 secondary_reason: mismatch_secondary,
             }
         }

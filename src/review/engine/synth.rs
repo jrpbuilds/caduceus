@@ -1009,5 +1009,6 @@ pub fn build_meta(
         finder_tool_calls: stage_legs.finder_tool_calls,
         verifier_tool_calls: stage_legs.verifier_tool_calls,
         synth_tool_calls: stage_legs.synth_tool_calls,
+        gate_mode: None,
     }
 }

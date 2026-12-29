@@ -1887,6 +1887,10 @@ async fn run_review_claim_oci_binary(
             cfg.llm.verifier_model.as_deref(),
         )
     };
+    // Host-authoritative for the whole dispatch: the wire stamp the
+    // worker gates under, the posture hash, and the persisted
+    // capture's gate signal all read this one resolution.
+    let host_gate_mode = crate::infra::config::review_gate_mode(&cfg);
     let input_envelope = crate::executor::oci_tail::WorkerInputEnvelope {
         prep,
         voice: crate::executor::oci_tail::WorkerVoiceWire {
@@ -1917,6 +1921,12 @@ async fn run_review_claim_oci_binary(
             wire.coverage_token_nudge = crate::infra::config::coverage_token_nudge(&cfg);
             wire.saturation_clean_exit_guard =
                 crate::infra::config::saturation_clean_exit_guard(&cfg);
+            // Gate-mode parity: the worker gates under the host's
+            // regime. Only the rollback rides the wire, so default
+            // envelopes stay byte-identical to pre-mode envelopes.
+            if host_gate_mode == crate::infra::config::GateMode::ConfidenceBands {
+                wire.gate_mode = Some(host_gate_mode.as_str().to_string());
+            }
             wire
         },
         merge_base_sha: target.merge_base.clone(),
@@ -2047,14 +2057,13 @@ async fn run_review_claim_oci_binary(
 
     // Capture persistence is fail-soft and precedes the
     // history publish (in-process parity).
-    let host_gate_signal = crate::review::engine::capture::GATE_SIGNAL_CONFIDENCE_BANDS;
     let host_posture_sha256 = crate::review::engine::capture::config_posture_sha256_for_config(
         &cfg,
         &input_envelope.model,
         &input_envelope.verifier_model,
         crate::infra::config::coverage_token_nudge(&cfg),
         crate::infra::config::saturation_clean_exit_guard(&cfg),
-        host_gate_signal,
+        host_gate_mode.as_str(),
     );
     match crate::executor::oci_tail::persist_envelope_capture(
         guard.state_dir(),
@@ -2066,7 +2075,7 @@ async fn run_review_claim_oci_binary(
         exec_outcome.image_repo_digest.as_deref(),
         exec_outcome.image_pin_digest.as_deref(),
         Some(&host_posture_sha256),
-        Some(host_gate_signal),
+        Some(host_gate_mode.as_str()),
     ) {
         crate::review::engine::capture::CapturePersist::Written(_) => {}
         crate::review::engine::capture::CapturePersist::Skipped(reason) => {

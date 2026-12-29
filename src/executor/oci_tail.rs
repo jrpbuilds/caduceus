@@ -61,6 +61,7 @@ use crate::review::engine::synth::scrub_blob_field_capped;
 pub use crate::review::engine::worker_run::{
     WorkerBudgetsWire, WorkerInputEnvelope, WorkerOutputEnvelope, WorkerVoiceWire,
 };
+use crate::review::gate::GateMode;
 use crate::review::{
     validate_review_result, LaneFailureRecord, ReviewResult, TokenUsage, REVIEW_SCHEMA_VERSION,
 };
@@ -202,6 +203,7 @@ impl WorkerBudgetsWire {
             tool_batching: budgets.tool_batching,
             coverage_token_nudge: budgets.coverage_token_nudge,
             saturation_clean_exit_guard: budgets.saturation_clean_exit_guard,
+            gate_mode: None,
         }
     }
 }
@@ -1165,6 +1167,28 @@ pub fn validate_capture_coherence(
     }
     if let Some(signal) = &capture.gate_signal {
         required_bound_len("gate_signal", signal, 64)?;
+        if GateMode::parse_wire(signal).is_none() {
+            return Err(coherence_err(format!(
+                "gate_signal {signal:?} is outside the closed set"
+            )));
+        }
+    }
+    if let Some(mode) = &meta.gate_mode {
+        if GateMode::parse_wire(mode).is_none() {
+            return Err(coherence_err(format!(
+                "meta.gate_mode {mode:?} is outside the closed set"
+            )));
+        }
+    }
+    // The worker stamps both from one resolved mode; a divergence
+    // is a forged envelope, never a stale one (absent is tolerated
+    // for pre-mode workers).
+    if let (Some(signal), Some(mode)) = (&capture.gate_signal, &meta.gate_mode) {
+        if signal != mode {
+            return Err(coherence_err(format!(
+                "gate_signal {signal:?} != result meta gate_mode {mode:?}"
+            )));
+        }
     }
 
     // Per-row bounds + finding accounting: the union of

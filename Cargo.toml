@@ -573,6 +573,10 @@ name = "verifier_gate_test"
 path = "tests/review/verifier_gate_test.rs"
 
 [[test]]
+name = "gate_mode_test"
+path = "tests/review/gate_mode_test.rs"
+
+[[test]]
 name = "verifier_test"
 path = "tests/review/verifier_test.rs"
 

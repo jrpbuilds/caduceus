@@ -59,13 +59,11 @@ section is present (see [Review engine](#review-engine)).
 - `state_backend` selects the store; `caduceus migrate-state --to-sqlite`
   flips it — see [recovery.md](recovery.md).
 - `run_timeout_seconds` replaces the 2.x `worker_timeout_seconds`.
-- `dry_run` (also `CADUCEUS_DRY_RUN`) skips PR discovery, rerun listening, dispatch, and
-  publication; the tick still exercises config, auth, and repo discovery.
-  `max_reviews_per_tick: 0` means unbounded.
-- `feedback_author_allowlist` — exact GitHub `user.login` strings (not
-  numeric IDs) whose comment matching `review.rerun_command` triggers a
-  re-review of the current head; bot comments are rejected before the
-  allowlist check, even allowlisted bots. Empty or padded entries fail
+- `dry_run` (also `CADUCEUS_DRY_RUN`) skips discovery, rerun listening, dispatch, publication;
+  the tick still exercises config, auth, repo discovery. `max_reviews_per_tick: 0` means unbounded.
+- `feedback_author_allowlist` — exact GitHub `user.login` strings (not numeric IDs) whose
+  comment matching `review.rerun_command` triggers re-review of the current head; bot comments
+  are rejected before the allowlist check, even allowlisted bots. Empty or padded entries fail
   load; matching stays exact.
 - `comment_forbidden_strings` — outbound comment text carrying any
   configured substring is rejected.
@@ -130,6 +128,7 @@ Without a `github_app:` block the token chain resolves a PAT:
 | Key | Default | Meaning |
 |---|---|---|
 | `engine` | `in_process` | `in_process` or `oci`. |
+| `gate_mode` | `severity_verdict` | Verifier gate regime (see below). |
 | `instruction` | `""` | Operator text in the review prompt. |
 | `budget_preset` | `recommended` | `recommended`, `frugal`, or `expert`. |
 | `token_ceiling` | `6000000` | Per-review token ceiling. |
@@ -152,24 +151,27 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `usd_rates` | auto | Per-model rate-card override. |
 | `usd_pricing_lookup` | follows ceiling | Automatic rates sourcing on/off. |
 
-- `budget_preset`: `frugal` scales derived walls and halves the default ceiling (3000000);
-  `expert` keeps recommended walls and honours `limits:` (`rounds`, `calls`, `tokens`,
-  `tool_bytes`). An explicit `token_ceiling` always wins over the preset default.
+- `budget_preset`: `frugal` scales walls and halves the default ceiling (3000000); `expert`
+  keeps recommended walls and honours `limits:` (`rounds`, `calls`, `tokens`, `tool_bytes`).
+  Explicit `token_ceiling` always wins.
 - `max_changed_files`: raising the file cap does not raise examined coverage on its own; expect
   to raise `token_ceiling` alongside it (raw changed-file listing stays hard-capped at `1000`).
 - `fork_policy.allow_fork_prs` names watched base repos; every entry must also appear in
   `watched_repos`, and an empty list blocks all fork PRs.
 - `publication_mode`: `update` PATCHes one sticky comment, `new_comment` publishes per generation,
   `update_notify_on_change` PATCHes the sticky and adds a fresh comment when the verdict changes.
+- `gate_mode`: `severity_verdict` (default) persists a verifier-confirmed blocking finding at
+  its severity when evidence resolved and category agrees; confidence is display-only above
+  the drop floor. `confidence_bands` rolls back to the legacy banded gate (confirmed rows
+  capped below 70%).
 - `require_ci_pass` admits pending or absent CI immediately; `false` admits
   every head. `min_display_confidence` is display-only (no verdict effect).
 - `checks_enabled` gates the advisory check lane (also needs GitHub App
   auth and a non-fork PR; static PATs and fork PRs publish sticky only).
-- `usd_rates`: automatic sourcing (gateway fetch/models.dev) runs only when `usd_pricing_lookup`
-  resolves on (absent follows `usd_ceiling`; explicit `true` works without one); hand-written
-  cards override per model id, must include `cache_read` under `usd_ceiling`/`show_spend`.
-  Every unpriced response with token usage counts in persisted `usd_unavailable_n`;
-  `degraded_reason` stamps only with a ceiling set or `usd_pricing_lookup: true`.
+- `usd_rates`: automatic sourcing runs only when `usd_pricing_lookup` resolves on (absent
+  follows `usd_ceiling`; explicit `true` works without one); hand-written cards override per
+  model id, must include `cache_read` under `usd_ceiling`/`show_spend`. Unpriced responses
+  count in `usd_unavailable_n`; `degraded_reason` stamps only with a ceiling or lookup `true`.
 
 | `usd_ceiling` | `usd_pricing_lookup` | Lookup |
 |---|---|---|
@@ -236,14 +238,11 @@ unset) plus the `sandbox.model` / `sandbox.base_url` keys.
 
 ## Upgrading a 2.x config
 
-Flat YAML is the only format and unknown fields are rejected
-(`deny_unknown_fields`). There is no 2.x key mapping: a removed or
-renamed 2.x key, or the top-level `caduceus:` wrapper, fails load with
-serde's `unknown field` error. Write a fresh 3.0 file from this page and
-check it with `caduceus doctor --config-check`, which validates the YAML
-syntax and schema and prints LLM/engine advisories (exit `1` when the file
-fails to read, parse, or validate).
+Flat YAML only; unknown fields rejected (`deny_unknown_fields`). No 2.x key mapping: a
+removed/renamed 2.x key or the top-level `caduceus:` wrapper fails load with serde's
+`unknown field` error. Write a fresh 3.0 file from this page; check with
+`caduceus doctor --config-check` (validates YAML syntax/schema, prints LLM/engine advisories;
+exit `1` on read/parse/validate failure).
 
-Use a fresh `state_dir` too: 3.0 refuses pre-3.0 SQLite stores. The full
-upgrade path and the state move to `~/.local/state/caduceus` are in
-[migration.md](migration.md).
+Use a fresh `state_dir`: 3.0 refuses pre-3.0 SQLite stores. Full upgrade path and state move
+to `~/.local/state/caduceus` are in [migration.md](migration.md).

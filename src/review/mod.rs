@@ -1049,6 +1049,12 @@ pub struct RunMeta {
     pub verifier_tool_calls: Option<u64>,
     #[serde(default)]
     pub synth_tool_calls: Option<u64>,
+    /// Gate regime the run's rows were decided under
+    /// ([`crate::review::gate::GateMode::as_str`]); `None` on rows
+    /// decided before the mode was stamped. Rendered, never read
+    /// by enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_mode: Option<String>,
 }
 
 /// v3 review payload. `verdict` stays the wire copy of
@@ -1286,6 +1292,7 @@ pub fn migrate_v1_result(v1: ReviewResultV1) -> ReviewResult {
             finder_tool_calls: None,
             verifier_tool_calls: None,
             synth_tool_calls: None,
+            gate_mode: None,
         },
     }
 }

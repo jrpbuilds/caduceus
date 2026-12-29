@@ -339,6 +339,7 @@ async fn merged_pr_publishes_when_cancel_disabled() {
             fork_policy: None,
             publication_mode: PublicationMode::Update,
             engine: caduceus::config::ReviewEngine::Oci,
+            gate_mode: caduceus::config::GateMode::SeverityVerdict,
             require_ci_pass: false,
             cancel_if_merged: false,
             merge_poll_interval_seconds: 30,
@@ -1805,6 +1806,7 @@ fn new_comment_cfg(mut cfg: Config) -> Config {
         fork_policy: None,
         publication_mode: PublicationMode::NewComment,
         engine: caduceus::config::ReviewEngine::Oci,
+        gate_mode: caduceus::config::GateMode::SeverityVerdict,
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
@@ -1982,6 +1984,7 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
             finder_tool_calls: None,
             verifier_tool_calls: None,
             synth_tool_calls: None,
+            gate_mode: None,
         },
     };
     let row = ReviewHistoryRow {
@@ -2075,6 +2078,7 @@ fn provenance_cfg(mut cfg: Config, engine: caduceus::config::ReviewEngine) -> Co
         fork_policy: None,
         publication_mode: PublicationMode::Update,
         engine,
+        gate_mode: caduceus::config::GateMode::SeverityVerdict,
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
@@ -2140,6 +2144,7 @@ fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
             finder_tool_calls: None,
             verifier_tool_calls: None,
             synth_tool_calls: None,
+            gate_mode: None,
         },
     };
     ReviewHistoryRow {
@@ -2360,6 +2365,7 @@ fn spend_pin_meta() -> caduceus::review::RunMeta {
         finder_tool_calls: Some(9),
         verifier_tool_calls: Some(0),
         synth_tool_calls: Some(0),
+        gate_mode: None,
     }
 }
 
@@ -2392,6 +2398,7 @@ fn spend_pin_cfg(mut cfg: Config, show_spend: bool) -> Config {
         fork_policy: None,
         publication_mode: PublicationMode::Update,
         engine: caduceus::config::ReviewEngine::InProcess,
+        gate_mode: caduceus::config::GateMode::SeverityVerdict,
         require_ci_pass: false,
         cancel_if_merged: true,
         merge_poll_interval_seconds: 30,
