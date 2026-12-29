@@ -2229,10 +2229,6 @@ async fn in_process_missing_model_is_terminal() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// LLM circuit recording at the in-process engine arms
-// ---------------------------------------------------------------------------
-
 fn in_process_llm(fixture: &mut ClaimFixture) {
     fixture.cfg.review.as_mut().expect("review present").engine =
         caduceus::config::ReviewEngine::InProcess;
@@ -2297,11 +2293,20 @@ async fn run_claim_with_llm_binding(
     let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
         f: move |_spec: &ExecutorSpec| panic!("executor must not run on the in-process path"),
     });
+    run_bound_claim(fixture, guard, binding, mock).await
+}
+
+async fn run_bound_claim(
+    fixture: &ClaimFixture,
+    guard: &mut ReviewRunGuard,
+    binding: caduceus::daemon::tick::llm_circuit::LlmProbeBinding,
+    executor: Arc<dyn Executor>,
+) -> CaduceusResult<TickOutcome> {
     let services = Services::for_tests(
         Arc::new(SystemClock),
         Arc::clone(&fixture.client),
         fixture.runner.clone(),
-        mock,
+        executor,
         Arc::clone(&fixture.pool),
     );
     let admit = fixture
@@ -2386,10 +2391,130 @@ async fn llm_circuit_success_resets_failure_streak() {
     assert_eq!(row.opened_at, None);
 }
 
-/// Failure pin: provider 503 exhaustion classifies
-/// Infrastructure at the engine arm and records — the third
-/// consecutive failure opens the circuit (run still requeues,
-/// attempts untouched).
+fn assert_worker_retry(
+    fixture: &ClaimFixture,
+    outcome: TickOutcome,
+    cause: &str,
+    store: &Arc<std::sync::Mutex<CircuitStore>>,
+    before: &caduceus::scheduler::circuit::CircuitRecord,
+) {
+    assert_eq!(outcome, TickOutcome::Processed);
+    let entry = queue_entry(&fixture.store);
+    assert_eq!(entry.phase, ReviewPhase::Queued);
+    assert_eq!(entry.attempts, 1, "worker failure must spend one attempt");
+    assert!(entry.next_attempt_at.is_some());
+    assert_eq!(entry.last_run_id, None);
+    assert!(
+        entry
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains(cause)),
+        "expected {cause:?}, got {:?}",
+        entry.last_error
+    );
+    let after = llm_row(store, &before.scope_id);
+    assert_eq!(before.state, CircuitState::Closed);
+    assert_eq!(before.consecutive_failures, 2);
+    assert_eq!(
+        after.consecutive_failures, 2,
+        "worker failure changed the provider streak"
+    );
+    assert_eq!(after.state, CircuitState::Closed);
+    assert_eq!(after.opened_at, None);
+    assert_eq!(after.last_failure_at, before.last_failure_at);
+    assert_eq!(after.last_probe_at, before.last_probe_at);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_worker_envelope_decode_spends_only_a_worker_attempt() {
+    use caduceus::executor::oci_tail::{oci_run_output_dir, PREP_INPUT_FILE_NAME};
+    use caduceus::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV;
+
+    let (remote, base, _, head) = fresh_remote("claim-decode-git");
+    let mut fixture = claim_fixture(
+        "claim-decode",
+        remote,
+        base,
+        head.clone(),
+        pr_row_open(&head),
+    )
+    .await;
+    fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
+    fixture.cfg.llm.model = Some("fake-model".into());
+    let sandbox = fixture.cfg.sandbox.as_mut().unwrap();
+    sandbox.model = fixture.cfg.llm.model.clone();
+    sandbox.pass_env = vec![WORKER_LLM_API_KEY_ENV.into()];
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+    let before = llm_row(&store, &origin);
+
+    // An executor error bypasses circuit recording. Successful execution with malformed
+    // output reaches the host's binary-worker decoder and the shared classification guard.
+    let state_dir = fixture.cfg.state_dir.clone();
+    let executor = Arc::new(MockExecutor {
+        f: move |spec: &ExecutorSpec| {
+            let output = oci_run_output_dir(&state_dir, &spec.run_id);
+            assert!(output.join(PREP_INPUT_FILE_NAME).is_file());
+            let path = output.join("worker-result.json");
+            std::fs::write(&path, b"{").unwrap();
+            ok_outcome(path)
+        },
+    });
+    let outcome = run_bound_claim(
+        &fixture,
+        &mut fixture.new_guard(),
+        llm_binding(&store, &origin, None),
+        executor,
+    )
+    .await
+    .expect("claim routes a rejected envelope");
+    assert_worker_retry(
+        &fixture,
+        outcome,
+        "malformed envelope JSON",
+        &store,
+        &before,
+    );
+    assert!(history_rows(&fixture.store).is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_in_process_deadline_spends_only_a_worker_attempt() {
+    let (remote, base, _, head) = fresh_remote("claim-deadline-git");
+    let mut fixture = claim_fixture(
+        "claim-deadline",
+        remote,
+        base,
+        head.clone(),
+        pr_row_open(&head),
+    )
+    .await;
+    in_process_llm(&mut fixture);
+    // With an expired launch deadline every lane skips. The engine routes this as Worker.
+    fixture.cfg.run_timeout_seconds = 0;
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+    let before = llm_row(&store, &origin);
+    let outcome = run_claim_with_llm_binding(
+        &fixture,
+        &mut fixture.new_guard(),
+        llm_binding(&store, &origin, None),
+    )
+    .await
+    .expect("claim routes a zero-lane partial");
+    assert_worker_retry(&fixture, outcome, "skipped_deadline", &store, &before);
+    assert_eq!(history_rows(&fixture.store).len(), 1);
+    assert!(fixture
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|request| request.url.path() != "/v1/chat/completions"));
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
@@ -2406,6 +2531,9 @@ async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
     mount_llm_status(&fixture.server, 503).await;
     let (store, origin) = llm_circuit_parts(&fixture);
     seed_llm_failures(&store, &origin, 2);
+    let before = llm_row(&store, &origin);
+    assert_eq!(before.state, CircuitState::Closed);
+    assert_eq!(before.consecutive_failures, 2);
 
     let mut guard = fixture.new_guard();
     let outcome =
@@ -2420,6 +2548,32 @@ async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
     let entry = queue_entry(&fixture.store);
     assert_eq!(entry.phase, ReviewPhase::Queued, "infra failure requeues");
     assert_eq!(entry.attempts, 0, "run survival: attempts untouched");
+    assert!(entry.next_attempt_at.is_some());
+    assert_eq!(entry.last_run_id, None);
+
+    let lanes = caduceus::review::engine::lanes::LANES;
+    let rows = history_rows(&fixture.store);
+    assert_eq!(rows.len(), 1);
+    let result: caduceus::review::ReviewResult =
+        serde_json::from_str(&rows[0].result_json).unwrap();
+    assert_eq!(result.meta.lane_failures.len(), lanes.len());
+    for (failure, lane) in result.meta.lane_failures.iter().zip(lanes) {
+        assert_eq!(failure.lane, lane.id);
+        assert_eq!(failure.class, "infrastructure");
+        assert!(failure.message.contains("LLM API status 503"));
+        assert!(failure.message.contains("retry budget exhausted"));
+    }
+    // Group identical retries without coupling the test to the wording of lane prompts.
+    let mut sends = std::collections::HashMap::new();
+    for request in fixture.server.received_requests().await.unwrap() {
+        if request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions" {
+            *sends.entry(request.body).or_insert(0usize) += 1;
+        }
+    }
+    assert_eq!(sends.len(), lanes.len());
+    for count in sends.values() {
+        assert_eq!(*count, 1 + caduceus::llm::client::DEFAULT_MAX_RETRIES);
+    }
 
     let row = llm_row(&store, &origin);
     assert_eq!(row.state, CircuitState::Open, "third failure opens");
