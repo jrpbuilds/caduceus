@@ -20,22 +20,6 @@ use caduceus::error::CaduceusError;
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::FailureClass;
 
-fn empty_config(state_dir: &std::path::Path) -> Config {
-    let raw = RawConfig {
-        state_dir: Some(state_dir.to_path_buf()),
-        watched_repos: Some(Vec::new()),
-        sandbox: Some(RawSandboxConfig {
-            image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let ctx = LoadContext {
-        ..Default::default()
-    };
-    Config::from_raw(raw, &ctx).expect("config")
-}
-
 #[test]
 fn exit_code_mapping_table_is_canonical() {
     use caduceus::tick::exit_code_for_tests;
@@ -206,30 +190,17 @@ fn failure_class_predicates_agree_with_variant() {
 
 #[test]
 fn run_blocking_reports_failure_for_missing_state_dir() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let _cfg = empty_config(dir.path());
-    let bad_cfg = Config::from_raw(
-        RawConfig {
-            state_dir: Some(std::path::PathBuf::from(
-                "/nonexistent/caduceus-tick-test/xyz",
-            )),
-            sandbox: Some(RawSandboxConfig {
-                image: Some("caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        &LoadContext::default(),
-    )
-    .expect("config");
-    // run_blocking calls Client::with_config which fails
-    // because the state directory does not exist. The
-    // error is propagated as CaduceusError::StateCorrupt or
-    // a Config variant.
-    let res = caduceus::tick::run_blocking(bad_cfg, false);
-    // We don't care about the exact error variant — only
-    // that the controller didn't silently succeed.
-    let _ = res;
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("blocked");
+    let mut cfg = tick_config(&parent, Vec::new(), None, None);
+    cfg.api_base = "http://127.0.0.1:0".into();
+    // A file in the validated path blocks recursive cache creation even for root.
+    std::fs::write(parent, b"").unwrap();
+    let err = caduceus::tick::run_blocking(cfg, false).expect_err("state path is blocked");
+    assert!(
+        matches!(&err, CaduceusError::Io(e) if e.kind() == std::io::ErrorKind::NotADirectory),
+        "{err:?}"
+    );
 }
 
 #[test]
