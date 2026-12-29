@@ -53,6 +53,10 @@ in different files are valid. Check warnings against the relevant platform's lis
 especially for gated or generated tests. A clean check cannot prove every case in a
 covered file was collected.
 
+Link platform-specific files directly with `mod`, `#[path]` or `include!` at module scope.
+The checker skips macro bodies, so a file loaded only through a wrapper macro can appear
+unowned on platforms where that macro is inactive.
+
 On manual runs the macOS workflow adds `--inventory` to compare the JSON listing with
 `--list` and `--list --ignored`, then uploads the inventory. To compare locally, append
 `--inventory "$inventory/inventory.json"` to the checker command. The output file must

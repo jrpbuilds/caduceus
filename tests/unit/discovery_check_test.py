@@ -13,14 +13,14 @@ def source(root, path, text="#[test]\nfn works() {}"):
     return file
 
 
-def case(path, name="works", *, line=2, ignored=False):
+def case(path, name="works", *, line=2, column=4, ignored=False):
     return {
         "type": "test",
         "event": "discovered",
         "name": name,
         "source_path": str(path),
         "start_line": line,
-        "start_col": 4,
+        "start_col": column,
         "ignore": ignored,
     }
 
@@ -45,24 +45,31 @@ def case(path, name="works", *, line=2, ignored=False):
         "/* /* λ */ */ #[test] ",
     ],
 )
-def test_unregistered_nested_file_and_missing_compiled_target(tmp_path, before):
+def test_direct_test_after_other_items(tmp_path, before):
+    path = source(tmp_path, "lost_test.rs", before + "fn works() {}\n#[cfg(unix)] fn later() {}")
+    line = before.count("\n") + 1
+    column = len(before.rpartition("\n")[2]) + 4
+    assert list(discovery.direct_tests(path)) == [(line, column, "works")]
+
+
+def test_unregistered_nested_file_and_missing_compiled_target(tmp_path):
     link = '#[path = "../tests/net/lost_test.rs"] mod lost;'
     entry = f'//! lost_test.rs\n/* {link} */\nconst SAMPLE: &str = r#"{link}"#;'
     source(tmp_path, "src/lib.rs", entry + '\n#[path = "../tests/other/lost_test.rs"] mod other;')
     source(tmp_path, "tests/other/lost_test.rs")
-    direct = before + "fn works() {}\n#[cfg(unix)]\nfn later() {}"
+    direct = """#[cfg(unix)] fn helper() {}
+macro_rules! example { () => {} }
+/* outer /* inner */ */
+#[test]
+#[cfg_attr(any(unix, windows), ignore)]
+fn works() {}"""
     lost = source(tmp_path, "tests/net/lost_test.rs", direct)
     target = ("test/renamed", source(tmp_path, "tests/net/client_test.rs"))
     errors = discovery.check(tmp_path, [target], {})
     assert len(errors) == 2
     assert "tests/net/client_test.rs: missing test/renamed" in errors[0]
     assert "tests/net/lost_test.rs" in errors[1] and "[[test]]" in errors[1]
-    listed = case(lost, line=before.count("\n") + 1, ignored="ignore" in before)
-    listed["start_col"] += len(before.rpartition("\n")[2])
-    assert list(discovery.direct_tests(lost)) == [
-        (listed["start_line"], listed["start_col"], "works")
-    ]
-    assert discovery.check(tmp_path, [target], {target: [listed]}) == []
+    assert discovery.check(tmp_path, [target], {target: [case(lost, line=6, ignored=True)]}) == []
 
 
 @pytest.mark.parametrize(
@@ -89,33 +96,47 @@ def test_shared_fixture_across_aliases_including_ignored(tmp_path, prefix, extra
     assert "test/first fixtures::works" in error and "test/second alias::works" in error
 
 
+def aliases(path, line, column=4):
+    return [case(path, f"{name}::works", line=line, column=column) for name in ("red", "blue")]
+
+
+def test_equal_names_on_distinct_paths_and_mismatched_column(tmp_path, capsys):
+    a = ("test/a", source(tmp_path, "tests/a_test.rs"))
+    b = ("test/b", source(tmp_path, "tests/net/b_test.rs"))
+    listings = {a: [case(a[1])], b: [case(b[1])]}
+    assert discovery.check(tmp_path, [a, b], listings) == []
+    assert not capsys.readouterr().err
+    listings[a].extend(aliases(a[1], line=2, column=1))
+    assert discovery.check(tmp_path, [a, b], listings) == []
+    assert "ambiguous shared span" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "template, line, col",
     [
         ("\nmatrix!(one, two);", 2, 4),
         ("macro_rules! m { () => {\n#[test]\nfn works() {}\n}; }", 3, 4),
         ("variants!(red, blue, fn works() {});", 1, 1),
-        ("#[test]\nfn works() {}", 2, 1),
         ("/* outer /* inner */\n#[test]\nfn works() {}\n*/", 3, 4),
         ("variants! { ( [ { } ] )\n#[test]\nfn works() {}\n}", 3, 4),
         ("variants![ {\n#[test]\nfn works() {}\n} ];", 3, 4),
+        ("generate!({\n#[test]\nfn works() {}\n});", 3, 4),
         ("#[test]\n#[generate_cases]\nfn works() {}", 3, 4),
+        ("#[generate_cases]\n#[test]\nfn works() {}", 3, 4),
+        ("#[cfg_attr(unix, generate_cases)]\n#[test]\nfn works() {}", 3, 4),
+        ("#[generate_cases] mod matrix {\n#[test]\nfn works() {}\n}", 3, 4),
     ],
 )
-def test_equal_names_on_distinct_paths_and_generated_cases(tmp_path, capsys, template, line, col):
-    a = ("test/a", source(tmp_path, "tests/a_test.rs"))
-    b = ("test/b", source(tmp_path, "tests/net/b_test.rs"))
-    generated = source(tmp_path, "tests/fixtures/matrix.rs", template)
-    red, blue = [
-        dict(case(generated, f"{name}::works", line=line), start_col=col)
-        for name in ("red", "blue")
-    ]
-    listings = {
-        a: [case(a[1]), red, blue],
-        b: [case(b[1]), red],
-    }
-    assert discovery.check(tmp_path, [a, b], listings) == []
-    assert "ambiguous shared span at tests/fixtures/matrix.rs" in capsys.readouterr().err
+def test_generated_cases_are_advisory(tmp_path, capsys, template, line, col):
+    path = source(tmp_path, "tests/net/matrix_test.rs", template)
+    assert discovery.check(tmp_path, [], {}) == []
+    assert "no active owner" in capsys.readouterr().err
+    target = ("test/matrix", path)
+    other = ("test/other", source(tmp_path, "tests/other.rs"))
+    red, blue = aliases(path, line, col)
+    listings = {target: [red, blue], other: [red]}
+    assert discovery.check(tmp_path, [target, other], listings) == []
+    assert "ambiguous shared span at tests/net/matrix_test.rs" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("macos", [False, True])
@@ -196,18 +217,18 @@ def test_uncertain_sources_are_advisory(tmp_path, capsys):
         "#[cfg(unix)] pub(crate) mod inner { fn helper() {}\nTEST\n}",
         "mod outer { #![cfg(unix)] mod inner {\nTEST\n} }",
         "#[cfg_attr(any(unix, windows), allow(unused), cfg(debug_assertions))]\nTEST",
-        "#[generate_cases]\nTEST",
-        "macro_rules! m { () => {\nTEST\n} }",
-        "generate!({\nTEST\n});",
-        "/* outer /* inner */\nTEST\n*/",
     ],
 )
-def test_gated_or_generated_file_has_no_proven_omission(tmp_path, capsys, template):
+def test_gated_cases_are_advisory_only_when_unlisted(tmp_path, capsys, template):
     text = template.replace("TEST", "#[test]\nfn works() {}")
     path = source(tmp_path, "tests/net/uncertain_test.rs", text)
     assert not list(discovery.direct_tests(path))
     assert discovery.check(tmp_path, [], {}) == []
     assert "no active owner" in capsys.readouterr().err
+    target = ("test/suite", path)
+    listed = aliases(path, text.splitlines().index("fn works() {}") + 1)
+    (error,) = discovery.check(tmp_path, [target], {target: listed})
+    assert "registered 2 times" in error
 
 
 def test_cli_lists_only_local_harnesses_and_keeps_ignored(tmp_path, monkeypatch, capsys):

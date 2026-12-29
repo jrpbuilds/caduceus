@@ -135,20 +135,32 @@ def masked_code(text, *, keep_paths=False):
     return "".join(parts) + text[pos:]
 
 
-def possibly_gated(attr):
-    if not re.match(r"cfg_attr\b", attr):
-        return bool(re.match(r"cfg\b", attr))
-    # Commas inside the predicate or a lint list do not separate attributes.
-    body = attr.partition("(")[2].rpartition(")")[0]
-    while "(" in body:
-        start = body.index("(")
-        body = body[:start] + body[group_end(body, start) :]
-    return not re.fullmatch(r"[^,]+(?:,\s*(?:ignore(?:\s*=)?|allow)\s*)+,?", body.strip())
+def attribute_names(attrs):
+    # A cfg_attr predicate can contain commas. Any payload after it may apply on another host.
+    pending = list(attrs)
+    names = set()
+    boundary = re.compile(r"[,)(\[{]")
+    while pending:
+        attr = pending.pop()
+        wrapper = re.match(r"cfg_attr\s*\(", attr)
+        if not wrapper:
+            names.add(re.split(r"[(=]", attr, 1)[0].strip())
+            continue
+        pos = wrapper.end()
+        start = None
+        while mark := boundary.search(attr, pos):
+            if mark[0] in "([{":
+                pos = group_end(attr, mark.start())
+                continue
+            if start is not None and (payload := attr[start : mark.start()].strip()):
+                pending.append(payload)
+            start = pos = mark.end()
+    return names
 
 
 def module_items(code):
     # Outer attributes end with their item. Inner attributes apply until the module closes.
-    scopes = [False]
+    scopes = [frozenset()]
     attrs = []
     start = pos = 0
     boundary = re.compile(r"#\s*(!?)\s*\[|[;{}(\[]")
@@ -160,7 +172,7 @@ def module_items(code):
             if mark[1] is not None:
                 attr = code[mark.end() : pos - 1].strip()
                 if mark[1]:
-                    scopes[-1] |= possibly_gated(attr)
+                    scopes[-1] |= attribute_names([attr])
                 else:
                     attrs.append(attr)
                 start = pos
@@ -171,12 +183,12 @@ def module_items(code):
             scopes.pop()
         else:
             head = code[start:pos]
-            gated = scopes[-1] or any(map(possibly_gated, attrs))
-            yield start, head, attrs, gated
+            names = scopes[-1] | attribute_names(attrs)
+            yield start, head, attrs, names
             # Only descend into inline modules. Macro inputs and function bodies are opaque.
             if kind == "{":
                 if re.search(r"\bmod\s+\w+\s*\{$", head):
-                    scopes.append(gated)
+                    scopes.append(names)
                 else:
                     pos = group_end(code, pos - 1)
         attrs = []
@@ -185,16 +197,15 @@ def module_items(code):
 
 def direct_tests(path, *, allow_gates=False):
     code = masked_code(path.read_text())
-    for start, head, attrs, gated in module_items(code):
-        if gated and not allow_gates:
+    for start, head, attrs, names in module_items(code):
+        if "cfg" in names and not allow_gates:
             continue
-        names = {re.split(r"[\s(=]", attr, 1)[0] for attr in attrs}
-        if not names.intersection({"test", "tokio::test"}):
+        if not any(re.match(r"(?:tokio::)?test(?:\s*\(|$)", attr) for attr in attrs):
             continue
-        # An unfamiliar procedural attribute may expand one declaration into several cases.
+        # A listing proves a gate was open. It cannot rule out a generator copying a span.
         if names - {
             "test", "tokio::test", "ignore", "should_panic", "serial", "serial_test::serial",
-            "cfg", "cfg_attr", "allow", "deny", "warn", "expect", "forbid", "doc",
+            "cfg", "path", "allow", "deny", "warn", "expect", "forbid", "doc",
         }:
             continue
         match = re.match(r"\s*(?:async\s+)?fn\s+(\w+)\s*\(", head)
