@@ -47,8 +47,7 @@ on:
   # target caches warm so the next human push does not pay the
   # cold-cache build cost (5-10 minutes on ubuntu-24.04 with a
   # minimal rustup profile). The trigger runs the full gate under
-  # the default nextest profile; because the previous run cached
-  # its results, the warm run finishes quickly. cron: "0 6 * * 0"
+  # the CI nextest profile. cron: "0 6 * * 0"
   # is Sunday 06:00 UTC, which is off-peak for the public Actions
   # runner pool.
   schedule:
@@ -101,6 +100,7 @@ jobs:
         if: steps.scope.outputs.rust_needed == 'false'
         run: |
           echo "no Rust-surface changes in this PR; reporting success (not skipped) so the required check stays green"
+          echo "Rust suite skipped by path scope. No nextest report expected." >> "$GITHUB_STEP_SUMMARY"
       - name: install stable Rust
         if: steps.scope.outputs.rust_needed != 'false'
         run: |
@@ -130,9 +130,62 @@ jobs:
         if: steps.scope.outputs.rust_needed != 'false'
         run: cargo fmt --check
       - name: test
+        id: suite
         if: steps.scope.outputs.rust_needed != 'false'
         timeout-minutes: 15
-        run: cargo nextest run --locked --all-targets --retries 2
+        run: |
+          rm -f target/nextest/ci/junit.xml
+          cargo nextest run --locked --all-targets --retries 2 --profile ci
+      - name: summarize nextest attempts
+        id: attempts
+        if: always() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure')
+        shell: pwsh
+        run: |
+          # Even without captured streams, JUnit failure messages can contain test output.
+          $junit = "$PWD/target/nextest/ci/junit.xml"
+          $xml = [System.Xml.XmlDocument]::new()
+          try {
+            $reader = [System.Xml.XmlReader]::Create($junit)
+            try { $xml.Load($reader) } finally { $reader.Dispose() }
+            $cases = $xml.SelectNodes('/testsuites/testsuite/testcase[not(skipped)]')
+          } catch {
+            $cases = @()
+          } finally {
+            # Keep the raw report out of the target cache.
+            if (Test-Path -LiteralPath $junit -PathType Leaf) { Remove-Item -LiteralPath $junit }
+          }
+          $retries = $failed = 0
+          $details = @(foreach ($case in $cases) {
+            $count = $case.SelectNodes('flakyFailure|flakyError|rerunFailure|rerunError').Count
+            $final = if ($case.SelectSingleNode('failure|error')) {
+              $failed++
+              'FAIL'
+            } elseif ($count) { 'PASS' } else { continue }
+            $retries += $count
+            $id = $case.GetAttribute('classname') + ' ' + $case.GetAttribute('name')
+            $id = $id -replace '[^\w:./ -]', '_'
+            "    $id  $('FAIL -> ' * $count)$final"
+          })
+          $summary = if ($cases.Count) {
+            "Nextest · Tests $($cases.Count) · First-attempt failures $($details.Count) · " +
+              "Retries $retries · Final passes $($cases.Count - $failed) · Final failures $failed"
+          } else {
+            'Nextest ran but the JUnit report is missing, empty or invalid.'
+          }
+          $path = [System.IO.Directory]::CreateTempSubdirectory().FullName + '/nextest-results.txt'
+          @($summary, '') + $details | Set-Content -LiteralPath $path
+          "path=$path" >> $env:GITHUB_OUTPUT
+          Get-Content -LiteralPath $path -TotalCount 22 >> $env:GITHUB_STEP_SUMMARY
+          if ($details.Count -gt 20) { "Full list in the nextest artifact." >> $env:GITHUB_STEP_SUMMARY }
+          if (!$cases.Count) { throw $summary }
+      - name: upload nextest attempts
+        if: always() && steps.attempts.outputs.path != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: nextest-${{ runner.os }}
+          path: ${{ steps.attempts.outputs.path }}
+          retention-days: 14
+          if-no-files-found: error
 
   clippy:
     name: clippy
