@@ -254,13 +254,15 @@ struct Script {
     gate: Option<Arc<Notify>>,
 }
 
+type ToolKey = (String, String);
+
 #[derive(Default)]
 struct DelayedExecutor {
-    scripts: HashMap<(String, String), Script>,
-    executions: Mutex<HashMap<(String, String), usize>>,
+    scripts: HashMap<ToolKey, Script>,
+    executions: Mutex<HashMap<ToolKey, usize>>,
     completion_order: Mutex<Vec<String>>,
     batches: HashMap<String, Arc<Barrier>>,
-    windows: Mutex<Vec<(Instant, Instant)>>,
+    windows: Mutex<HashMap<ToolKey, (Instant, Instant)>>,
 }
 
 impl DelayedExecutor {
@@ -347,12 +349,12 @@ impl ToolExecutor for DelayedExecutor {
                 self.windows
                     .lock()
                     .expect("windows")
-                    .push((started, Instant::now()));
+                    .insert(key.clone(), (started, Instant::now()));
             }
             self.completion_order
                 .lock()
                 .expect("completion lock")
-                .push(key.1.clone());
+                .push(key.1);
             Ok(ToolResult {
                 text,
                 truncated: false,
@@ -792,8 +794,10 @@ async fn lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall() {
     fake.script("read_file", "d.txt", "delta", 80);
     fake.script("read_file", "e.txt", "echo", 120);
 
-    fake.require_overlap(&["a.txt", "b.txt", "c.txt"]);
-    fake.require_overlap(&["d.txt", "e.txt"]);
+    let rounds: [&[&str]; 2] = [&["a.txt", "b.txt", "c.txt"], &["d.txt", "e.txt"]];
+    for paths in rounds {
+        fake.require_overlap(paths);
+    }
     let fake = Arc::new(fake);
     let client = FakeClient::laned(
         vec![
@@ -824,10 +828,18 @@ async fn lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall() {
         3,
         Some(Arc::clone(&sink)),
     );
+    let lane_start = Instant::now();
     let outcome = tokio::time::timeout(Duration::from_secs(10), lane)
         .await
-        .expect("each batch must reach its barrier")
+        .unwrap_or_else(|_| {
+            panic!(
+                "batched lane timed out with {} started and {} completed",
+                fake.total_executions(),
+                fake.completions().len()
+            )
+        })
         .expect("batched lane");
+    let lane_end = Instant::now();
     client.assert_exhausted();
     assert_eq!(client.request_count(), 3, "two tool rounds and final reply");
     assert_eq!(client.scripted_served_count(), 3, "no fallback replies");
@@ -856,28 +868,47 @@ async fn lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall() {
         "one round of 3 and one round of 2"
     );
 
-    // Each round joins before the next starts. Compare tool time alone so unrelated
-    // pauses outside the executor cannot count against batching.
+    // The production timer encloses the fake's interval and is itself inside the lane.
+    // Script order identifies each call even when the tasks finish in a different order.
+    let lane_ms = (lane_end - lane_start).as_millis();
     let windows = fake.windows.lock().expect("windows");
     assert_eq!(windows.len(), 5);
-    let measured: u128 = windows
-        .iter()
-        .map(|(start, end)| (*end - *start).as_millis())
-        .sum();
-    let span = |group: &[(Instant, Instant)]| {
-        let first = group.iter().map(|w| w.0).min().expect("batch start");
-        let last = group.iter().map(|w| w.1).max().expect("batch end");
-        last - first
-    };
-    let batched = span(&windows[..3]) + span(&windows[3..]);
+    let mut calls = taps.iter();
+    let mut batched = Duration::ZERO;
+    for (round, paths) in (0u32..).zip(rounds) {
+        let mut first = lane_end;
+        let mut last = lane_start;
+        for &path in paths {
+            let tap = calls.next().expect("missing scripted tap");
+            assert_eq!(
+                (
+                    tap.lane.as_str(),
+                    tap.round,
+                    tap.tool.as_str(),
+                    tap.path_arg.as_deref()
+                ),
+                (LANES[0].id, round, "read_file", Some(path)),
+                "unexpected tap for {path}"
+            );
+            let key = ("read_file".to_string(), path.to_string());
+            let &(start, end) = windows
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing executor interval for {path}"));
+            let inner_ms = (end - start).as_millis();
+            assert!(
+                (inner_ms..=lane_ms).contains(&u128::from(tap.duration_ms)),
+                "{path} tap {} ms outside executor {inner_ms} ms to lane {lane_ms} ms",
+                tap.duration_ms
+            );
+            first = first.min(start);
+            last = last.max(end);
+        }
+        batched += last - first;
+    }
     let reconstructed = serial_wall_ms(&taps);
-    let serial = u128::from(reconstructed);
+    assert!(reconstructed >= 500 - 5, "serial sum below scripted delays");
     assert!(
-        serial >= 500 - 5 && serial >= measured && serial < measured + 500,
-        "serial sum must track executor time"
-    );
-    assert!(
-        batched.as_millis() < serial,
+        batched.as_millis() < u128::from(reconstructed),
         "overlapping tool rounds must beat serial execution"
     );
     assert_eq!(
