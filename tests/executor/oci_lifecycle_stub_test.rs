@@ -262,9 +262,9 @@ async fn container_id_is_persisted_before_start_failure() {
     );
 }
 
-/// Stub engine script. Behavior is env-tunable:
-/// - `STUB_WAIT_SLEEP`: seconds `wait` sleeps before printing `0`
-///   (lets the test cancel mid-wait);
+/// Blocking commands must exec the sleeper so killing the engine PID also ends the delay.
+/// - `STUB_WAIT_SLEEP`: hold the pipes open after writing the status. `Command::output`
+///   waits for exit, so cancellation can still win and a normal exit remains parseable.
 /// - `STUB_WAIT_EXIT`: exit code `wait` prints (default `0`);
 /// - `STUB_WAIT_FAIL`: when set, `wait` prints a marker to stderr
 ///   and exits 1 (engine CLI failure arm);
@@ -274,9 +274,8 @@ async fn container_id_is_persisted_before_start_failure() {
 ///   output (end-of-log marker for the >cap tail);
 /// - `STUB_LOG_BYTES`: byte count `logs` emits (over-feeds the
 ///   diagnostic capture when large);
-/// - `STUB_LOGS_HANG`: seconds `logs` sleeps (emitting nothing)
-///   before falling through (hangs the diagnostics capture so
-///   the lifecycle's capture bound can be pinned).
+/// - `STUB_LOGS_HANG`: hold both pipes open after optional log text instead of bulk output.
+/// - `STUB_LOGS_HANG_AFTER_EOF`: close both pipes but keep the child alive.
 const STUB_SCRIPT: &str = r#"#!/bin/sh
 DIR="$(dirname "$0")"
 case "$1" in
@@ -284,8 +283,8 @@ case "$1" in
   start) touch "$DIR/started"; if [ -n "$STUB_START_FAIL" ]; then exit 1; fi ;;
   wait)
     if [ -n "$STUB_WAIT_FAIL" ]; then echo "wait-boom-marker" >&2; exit 1; fi
-    if [ -n "$STUB_WAIT_SLEEP" ]; then sleep "$STUB_WAIT_SLEEP"; fi
-    echo "${STUB_WAIT_EXIT:-0}" ;;
+    echo "${STUB_WAIT_EXIT:-0}"
+    if [ -n "$STUB_WAIT_SLEEP" ]; then exec sleep "$STUB_WAIT_SLEEP"; fi ;;
   ps) if [ -n "$STUB_PS_OUTPUT" ]; then printf "%s\n" "$STUB_PS_OUTPUT"; fi ;;
   stop) touch "$DIR/stopped"; printf '%s\n' "$*" >> "$DIR/stop.log"; if [ -n "$STUB_STOP_FAIL" ]; then exit 1; fi ;;
   kill) touch "$DIR/killed"; if [ -n "$STUB_KILL_FAIL" ]; then exit 1; fi ;;
@@ -293,9 +292,9 @@ case "$1" in
   inspect)
     if [ -n "$STUB_INSPECT_PRESENT" ]; then echo "container still present"; else echo "container not found" >&2; exit 1; fi ;;
   logs)
-    if [ -n "$STUB_LOGS_HANG_AFTER_EOF" ]; then exec 1>&- 2>&-; sleep 60; fi
+    if [ -n "$STUB_LOGS_HANG_AFTER_EOF" ]; then exec sleep 60 1>&- 2>&-; fi
     if [ -n "$STUB_LOG_TEXT" ]; then echo "$STUB_LOG_TEXT" >&2; fi
-    if [ -n "$STUB_LOGS_HANG" ]; then sleep "$STUB_LOGS_HANG"; fi
+    if [ -n "$STUB_LOGS_HANG" ]; then exec sleep "$STUB_LOGS_HANG"; fi
     if [ -n "$STUB_LOG_BYTES" ]; then
       head -c "$STUB_LOG_BYTES" /dev/zero | tr '\0' 'x'
     elif [ -z "$STUB_LOG_TEXT" ]; then
@@ -468,10 +467,11 @@ async fn heartbeat_refreshes_during_oci_wait_and_stops_after_resolution() {
     );
 
     watchdog.cancel();
-    lifecycle
+    let outcome = lifecycle
         .await
         .expect("lifecycle task joins")
         .expect("cleanup completes");
+    assert!(outcome.disk_pressure, "unexpected outcome: {outcome:?}");
     assert!(
         !heartbeat.exists(),
         "heartbeat must stop and be removed after resolution"
@@ -503,10 +503,11 @@ async fn teardown_escalates_and_requires_confirmed_absence() {
     });
     wait_for_marker(&stub.started, Duration::from_secs(10), &mut result_rx).await;
     watchdog.cancel();
-    lifecycle
+    let outcome = lifecycle
         .await
         .expect("lifecycle task joins")
         .expect("cleanup completes");
+    assert!(outcome.disk_pressure, "unexpected outcome: {outcome:?}");
     assert!(stub.stopped.exists());
     assert!(stub.killed.exists());
     assert!(stub.removed.exists());
@@ -540,10 +541,11 @@ async fn teardown_escalates_and_requires_confirmed_absence() {
     });
     wait_for_marker(&stub.started, Duration::from_secs(10), &mut result_rx).await;
     watchdog.cancel();
-    lifecycle
+    let outcome = lifecycle
         .await
         .expect("lifecycle task joins")
         .expect("cleanup completes");
+    assert!(outcome.disk_pressure, "unexpected outcome: {outcome:?}");
     assert_eq!(
         state
             .get("stub-teardown-pending")
@@ -1463,10 +1465,11 @@ async fn live_lifecycle_holds_lock_until_teardown_completes() {
     );
 
     cancel.cancel();
-    lifecycle
+    let outcome = lifecycle
         .await
         .expect("lifecycle task joins")
         .expect("teardown completes");
+    assert!(outcome.cancelled, "unexpected outcome: {outcome:?}");
     assert!(
         oci_lifecycle::RunLifecycleLock::try_acquire(&cfg.state_dir, "stub-live-lock-run")
             .expect("post-teardown lock I/O")
