@@ -18,12 +18,16 @@ def list_cases(executable):
         text=True,
     )
     events = [json.loads(line) for line in output.splitlines()]
-    cases = [row for row in events if row["event"] == "discovered" and row["type"] == "test"]
+    cases = events[1:-1]
     if (
-        not events
-        or events[-1]["event"] != "completed"
-        or events[-1]["tests"] != len(cases)
-        or events[-1]["ignored"] != sum(row["ignore"] for row in cases)
+        len(events) < 2
+        or events[0].get("type") != "suite"
+        or events[0].get("event") != "discovery"
+        or events[-1].get("type") != "suite"
+        or events[-1].get("event") != "completed"
+        or any(row.get("type") != "test" or row.get("event") != "discovered" for row in cases)
+        or events[-1].get("tests") != len(cases)
+        or events[-1].get("ignored") != sum(row["ignore"] for row in cases)
     ):
         raise ValueError(f"{executable}: incomplete libtest discovery")
     return cases
@@ -34,20 +38,41 @@ def target_id(target):
     return f"{kind}/{target['name']}", Path(target["src_path"]).resolve()
 
 
-def uncertain_module(root, path):
-    # Inactive modules have no spans on this host. Possible references and gates only
-    # downgrade findings, never establish ownership or a duplicate.
-    text = path.read_text()
-    if not re.search(r"(?m)^\s*#\[(?:tokio::)?test\b", text):
-        return True
-    if re.search(r"\bcfg(?:_attr)?\s*\(|\bmacro_rules!", text):
-        return True
-    return any(
-        path.stem in other.read_text()
-        for directory in ("src", "tests")
-        for other in (root / directory).rglob("*.rs")
-        if other != path
+def direct_tests(path, *, allow_gates=False):
+    # Mask strings and line comments without moving compiler spans. Stop at syntax that
+    # can enclose arbitrary examples or templates rather than guessing where it ends.
+    code = re.sub(
+        r'''//[^\n]*|'(?:\\.|[^'\\])'|r(#*)".*?"\1|"(?:\\.|[^"\\])*"''',
+        lambda match: re.sub(r"[^\n]", " ", match[0]),
+        path.read_text(),
+        flags=re.DOTALL,
     )
+    code = re.split(r"/\*|\bmacro_rules\s*!|!\s*\{", code, maxsplit=1)[0]
+    if not allow_gates and re.search(r"#!?\s*\[\s*cfg(?:_attr)?\s*\(", code):
+        return
+    for match in re.finditer(
+        r"(?m)^[ \t]*#\[(?:tokio::)?test(?:\([^\]\n]*\))?\]\s*"
+        r"(?:#\[ignore[^\]\n]*\]\s*)?(?:async\s+)?fn\s+(\w+)\s*\(",
+        code,
+    ):
+        prefix = code[: match.start(1)]
+        if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):
+            yield prefix.count("\n") + 1, len(prefix.rpartition("\n")[2]) + 1, match[1]
+
+
+def module_links(root):
+    # Inactive modules have no spans on this host. A plausible link can only soften a finding.
+    for directory in ("src", "tests"):
+        for path in (root / directory).rglob("*.rs"):
+            code = re.sub(r"//.*", "", path.read_text())
+            for name in re.findall(r"\bmod\s+(\w+)\s*;", code):
+                yield path.parent / f"{name}.rs"
+                yield path.with_suffix("") / f"{name}.rs"
+            for link in re.findall(
+                r'(?:#\[\s*(?:cfg_attr\([^]\n]*,\s*)?path\s*=|\binclude!\s*\()\s*'
+                r'(?:r#*)?"([^"\n]+\.rs)"', code
+            ):
+                yield (path.parent / link).resolve()
 
 
 def check(root, targets, listings, optional=()):
@@ -75,17 +100,16 @@ def check(root, targets, listings, optional=()):
             print(f"warning: shared span outside crate for {name}", file=sys.stderr)
             continue
         label = f"{path.relative_to(root)}:{line}:{column} {name}"
-        lines = path.read_text().splitlines() if path.is_file() else []
-        if not 0 < line <= len(lines) or f"fn {name}(" not in lines[line - 1]:
+        if not path.is_file() or (line, column, name) not in direct_tests(path, allow_gates=True):
             print(f"warning: ambiguous shared span at {label}", file=sys.stderr)
             continue
         examples = ", ".join(f"{binary} {case}" for binary, case in sorted(registrations)[:3])
         errors.append(f"{label}: registered {len(registrations)} times, including {examples}")
 
-    for path in sorted((root / "tests").rglob("*_test.rs")):
-        if path.resolve() in covered:
-            continue
-        if uncertain_module(root, path):
+    missing = [p for p in (root / "tests").rglob("*_test.rs") if p.resolve() not in covered]
+    links = set(module_links(root)) if missing else set()
+    for path in sorted(missing):
+        if path.resolve() in links or not any(direct_tests(path)):
             print(f"warning: no active owner for {path.relative_to(root)}", file=sys.stderr)
         else:
             errors.append(
@@ -132,4 +156,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+        print(f"discovery input error: {error}", file=sys.stderr)
+        sys.exit(2)

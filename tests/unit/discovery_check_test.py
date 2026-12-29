@@ -26,7 +26,10 @@ def case(path, name="works", *, line=2, ignored=False):
 
 
 def test_unregistered_nested_file_and_missing_compiled_target(tmp_path):
-    source(tmp_path, "tests/net/lost_test.rs")
+    entry = '//! See lost_test.rs\n#[path = "../tests/other/lost_test.rs"] mod other;'
+    source(tmp_path, "src/lib.rs", entry)
+    source(tmp_path, "tests/other/lost_test.rs")
+    source(tmp_path, "tests/net/lost_test.rs", "fn cfg() {}\n#[tokio::test]\nasync fn works() {}")
     target = ("test/renamed", source(tmp_path, "tests/net/client_test.rs"))
     errors = discovery.check(tmp_path, [target], {})
     assert len(errors) == 2
@@ -47,13 +50,26 @@ def test_shared_fixture_across_aliases_including_ignored(tmp_path):
     assert "test/first fixtures::works" in error and "test/second alias::works" in error
 
 
-def test_equal_names_on_distinct_paths_and_generated_cases(tmp_path, capsys):
+@pytest.mark.parametrize(
+    "template, line, col",
+    [
+        ("\nmatrix!(one, two);", 2, 4),
+        ("macro_rules! m { () => {\n#[test]\nfn works() {}\n}; }", 3, 4),
+        ("variants!(red, blue, fn works() {});", 1, 1),
+        ("#[test]\nfn works() {}", 2, 1),
+    ],
+)
+def test_equal_names_on_distinct_paths_and_generated_cases(tmp_path, capsys, template, line, col):
     a = ("test/a", source(tmp_path, "tests/a_test.rs"))
     b = ("test/b", source(tmp_path, "tests/net/b_test.rs"))
-    generated = source(tmp_path, "tests/fixtures/matrix.rs", "\nmatrix!(one, two);")
+    generated = source(tmp_path, "tests/fixtures/matrix.rs", template)
+    red, blue = [
+        dict(case(generated, f"{name}::works", line=line), start_col=col)
+        for name in ("red", "blue")
+    ]
     listings = {
-        a: [case(a[1]), case(generated, "one"), case(generated, "two")],
-        b: [case(b[1]), case(generated, "one")],
+        a: [case(a[1]), red, blue],
+        b: [case(b[1]), red],
     }
     assert discovery.check(tmp_path, [a, b], listings) == []
     assert "ambiguous shared span at tests/fixtures/matrix.rs" in capsys.readouterr().err
@@ -77,14 +93,20 @@ def test_path_loaded_module_platform_gates_and_empty_helper(tmp_path, macos, cap
     assert ("apple_test.rs" in warnings) == (not macos)
 
 
-def test_inactive_parent_and_macro_only_file_are_advisory(tmp_path, capsys):
-    entry = '#[cfg(target_os = "macos")]\n#[path = "../tests/net/gated_test.rs"] mod gated;'
-    source(tmp_path, "src/lib.rs", entry)
+@pytest.mark.parametrize(
+    "entry",
+    ['#[path = "gated_test.rs"] mod gated;', 'include!("gated_test.rs");', "mod gated_test;"],
+)
+def test_inactive_modules_and_uncertain_sources_are_advisory(tmp_path, capsys, entry):
+    entry = '#[cfg(target_os = "macos")]\n' + entry
+    source(tmp_path, "tests/net/mod.rs", entry)
     source(tmp_path, "tests/net/gated_test.rs")
     source(tmp_path, "tests/net/generated_test.rs", "cases!(one, two);")
+    source(tmp_path, "tests/net/comment_test.rs", "/*\n#[test]\nfn example() {}\n*/")
+    source(tmp_path, "tests/net/raw_test.rs", 'const S: &str = r#"\n#[test]\nfn example() {}\n"#;')
     assert discovery.check(tmp_path, [], {}) == []
     warnings = capsys.readouterr().err
-    assert "gated_test.rs" in warnings and "generated_test.rs" in warnings
+    assert warnings.count("no active owner") == 4
 
 
 def test_cli_lists_only_local_harnesses_and_keeps_ignored(tmp_path, monkeypatch, capsys):
@@ -135,7 +157,24 @@ def test_cli_lists_only_local_harnesses_and_keeps_ignored(tmp_path, monkeypatch,
     assert discovery.main() == 1
 
 
-def test_truncated_listing_is_not_an_empty_helper(monkeypatch):
-    monkeypatch.setattr(discovery.subprocess, "check_output", lambda *a, **kw: "")
-    with pytest.raises(ValueError, match="incomplete libtest discovery"):
-        discovery.list_cases("helper")
+@pytest.mark.parametrize("cases", [[], [case("tests/client.rs", ignored=True)]])
+def test_discovery_requires_suite_bookends_and_counts(monkeypatch, cases):
+    start = {"type": "suite", "event": "discovery"}
+    end = {"type": "suite", "event": "completed", "tests": len(cases), "ignored": len(cases)}
+
+    def read(*rows):
+        output = "\n".join(map(json.dumps, rows))
+        monkeypatch.setattr(discovery.subprocess, "check_output", lambda *a, **kw: output)
+        return discovery.list_cases("helper")
+
+    assert read(start, *cases, end) == cases
+    for rows in (
+        [],
+        [*cases, end],
+        [start, *cases],
+        [dict(start, type="test"), *cases, end],
+        [start, *cases, dict(end, type="test")],
+        [start, *cases, dict(end, ignored=2)],
+    ):
+        with pytest.raises(ValueError, match="incomplete libtest discovery"):
+            read(*rows)
