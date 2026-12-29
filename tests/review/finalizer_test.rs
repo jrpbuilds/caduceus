@@ -49,6 +49,7 @@ const TEST_TOKEN: &str = "ghp_testtoken_value_xyz";
 const OWNER: &str = "octocat";
 const REPO: &str = "hello-world";
 const PR: u64 = 42;
+const CREATE_COMMENT: (&str, &str) = ("POST", "/repos/octocat/hello-world/issues/42/comments");
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 // ---------------------------------------------------------------------------
@@ -234,8 +235,7 @@ async fn happy_path_publishes_and_persists_terminal_state() {
     assert_eq!(state.last_reviewed_head_sha.as_deref(), Some(SHA));
     assert_eq!(state.last_verdict, Some(Verdict::Pass));
 
-    // Exactly one comment was created — no duplicate.
-    assert_eq!(gh.counts().post, 1, "one create");
+    gh.assert_non_get_requests(&[CREATE_COMMENT]).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -295,7 +295,7 @@ async fn merged_pr_is_quiet_skip_with_event() {
     assert_eq!(state.sticky_comment_id, None);
     assert_eq!(state.last_publish_error.as_deref(), Some("merged"));
     assert_eq!(state.last_verdict, Some(Verdict::Pass));
-    assert_eq!(gh.counts().mutations(), 0, "no comment mutation");
+    gh.assert_non_get_requests(&[]).await;
 }
 
 #[tokio::test]
@@ -466,7 +466,7 @@ async fn closed_unmerged_is_quiet_skip_with_event() {
     assert_eq!(state.publication_state, PublicationState::Published);
     assert_eq!(state.sticky_comment_id, None);
     assert_eq!(state.last_publish_error.as_deref(), Some("closed_unmerged"));
-    assert_eq!(gh.counts().mutations(), 0, "no comment created");
+    gh.assert_non_get_requests(&[]).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -502,7 +502,7 @@ async fn pr_not_found_is_quiet_skip() {
     assert_eq!(state.publication_state, PublicationState::Published);
     assert_eq!(state.sticky_comment_id, None);
     assert_eq!(state.last_publish_error.as_deref(), Some("pr_not_found"));
-    assert_eq!(gh.counts().mutations(), 0, "no comment created");
+    gh.assert_non_get_requests(&[]).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -595,7 +595,7 @@ async fn github_failure_lands_in_failed_retryable_with_backoff() {
     .await
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SkipRetryNotDue);
-    assert_eq!(gh2.counts().total(), 0, "no GitHub call while backoff runs");
+    gh2.assert_no_requests_since(0).await;
 
     // After the backoff elapses the publication is retried (still
     // from the same durable result — never a model re-run).
@@ -717,8 +717,7 @@ async fn stale_generation_is_suppressed_without_publishing() {
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SuppressedStaleGeneration);
 
-    // No GitHub call at all; no state transition (non-transition).
-    assert_eq!(gh.counts().total(), 0, "no HTTP for a suppressed run");
+    gh.assert_no_requests_since(0).await;
     let state = load_state(&store);
     assert_eq!(state.publication_state, PublicationState::Pending);
     assert_eq!(state.publication_attempt_count, 0);
@@ -768,7 +767,7 @@ async fn concurrent_admission_suppresses_stale_publication() {
     .await
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SuppressedStaleGeneration);
-    assert_eq!(gh.counts().total(), 0, "publish never called");
+    gh.assert_no_requests_since(0).await;
 
     // Claim-level check: a generation-regressing save is rejected by
     // the store CAS — `claim_for_publication` maps it to Ok(false).
@@ -847,7 +846,7 @@ async fn crashed_publishing_claim_resumes_and_publishes() {
     let state = load_state(&store);
     assert_eq!(state.publication_state, PublicationState::Published);
     assert_eq!(state.sticky_comment_id, Some(99));
-    assert_eq!(gh.counts().post, 0, "no duplicate create after crash");
+    gh.assert_non_get_requests(&[]).await;
 }
 
 #[tokio::test]
@@ -912,8 +911,8 @@ async fn crash_after_publish_before_mark_never_duplicates() {
         "adopted id patched in place"
     );
 
-    assert_eq!(gh.counts().post, 0, "never a second comment");
-    assert_eq!(gh.counts().patch, 1, "adopted id patched");
+    gh.assert_non_get_requests(&[("PATCH", "/repos/octocat/hello-world/issues/comments/55")])
+        .await;
     assert_eq!(load_state(&store).sticky_comment_id, Some(55));
 }
 
@@ -938,7 +937,7 @@ async fn already_final_skips_without_github_call() {
     .await
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::AlreadyFinal);
-    assert_eq!(gh.counts().total(), 0, "zero GitHub calls");
+    gh.assert_no_requests_since(0).await;
 }
 
 #[tokio::test]
@@ -959,7 +958,7 @@ async fn missing_state_row_is_quiet_no_state() {
     .await
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::NoState);
-    assert_eq!(gh.counts().total(), 0, "zero GitHub calls");
+    gh.assert_no_requests_since(0).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -990,7 +989,7 @@ async fn failed_execution_result_finalizes_without_publication() {
     .await
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::NoState, "quiet finalize");
-    assert_eq!(gh.counts().total(), 0, "nothing published, no HTTP");
+    gh.assert_no_requests_since(0).await;
     let state = load_state(&store);
     assert_eq!(state.publication_state, PublicationState::Published);
     assert_eq!(
@@ -1052,9 +1051,7 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
     .await
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
-    assert_eq!(gh.counts().post, 1, "one create");
-
-    let body = posted_comment_body(&gh);
+    let body = posted_comment_body(&gh).await;
     assert!(
         !body.contains("hunter2longvalue"),
         "credential canary redacted everywhere"
@@ -1206,7 +1203,7 @@ async fn assert_unknown_row_recorded_then_backs_off(label: &str, blob: String, e
             .contains(error_needle),
         "persisted error names the refusal cause"
     );
-    assert_eq!(gh.counts().total(), 0, "no HTTP for a refused row");
+    gh.assert_no_requests_since(0).await;
     blob_intact(&store);
 
     // P-L2: while not due the poll is a pure skip — no re-record,
@@ -1239,7 +1236,7 @@ async fn assert_unknown_row_recorded_then_backs_off(label: &str, blob: String, e
         after_skip.last_publish_error, recorded.last_publish_error,
         "skip must not rewrite the persisted error"
     );
-    assert_eq!(gh.counts().total(), 0, "skip makes no HTTP call");
+    gh.assert_no_requests_since(0).await;
 
     // P-L1: once due, the refusal re-records with attempt 2 and
     // grown backoff — catching a missing local claim mirror
@@ -1271,7 +1268,7 @@ async fn assert_unknown_row_recorded_then_backs_off(label: &str, blob: String, e
         Some(t1 + backoff_delay(2)),
         "grown backoff persisted"
     );
-    assert_eq!(gh.counts().total(), 0, "still no HTTP");
+    gh.assert_no_requests_since(0).await;
     blob_intact(&store);
 }
 
@@ -1359,7 +1356,7 @@ async fn relabelled_v3_row_records_retryable_and_genuine_v3_publishes() {
     .await
     .expect("genuine v3 finalizes");
     assert_eq!(outcome, FinalizeOutcome::Published, "genuine v3 publishes");
-    assert_eq!(gh.counts().post, 1, "one create for the genuine v3 row");
+    gh.assert_non_get_requests(&[CREATE_COMMENT]).await;
 
     assert_unknown_row_recorded_then_backs_off(
         "fin-v3-relabelled",
@@ -1407,7 +1404,7 @@ async fn corrupt_current_version_blob_refuses_with_malformed_error() {
         err.to_string().contains("malformed"),
         "refusal names the malformation: {err}"
     );
-    assert_eq!(gh.counts().total(), 0, "no HTTP for a refused row");
+    gh.assert_no_requests_since(0).await;
 
     let state = load_state(&store);
     assert_eq!(
@@ -1477,7 +1474,7 @@ async fn publishing_strand_heals_into_retryable_on_next_poll() {
         healed.publication_attempt_count, 2,
         "attempt advances past the strand"
     );
-    assert_eq!(gh.counts().total(), 0, "no HTTP for a refused row");
+    gh.assert_no_requests_since(0).await;
 }
 
 #[tokio::test]
@@ -1554,7 +1551,8 @@ async fn unknown_sibling_does_not_block_same_poll_publish() {
     assert_eq!(stats.failed_retryable, 1, "refusal recorded retryable");
     assert_eq!(stats.errors, 0, "refusal is not a poll error");
     assert_eq!(stats.published, 1, "sibling published in the same poll");
-    assert_eq!(gh.counts().post, 1, "exactly one POST in the poll");
+    let sibling_writes = [("POST", "/repos/octocat/hello-world/issues/43/comments")];
+    gh.assert_non_get_requests(&sibling_writes).await;
 
     let refused_state = store
         .review_state(&repository(), PR)
@@ -1589,7 +1587,7 @@ async fn unknown_sibling_does_not_block_same_poll_publish() {
     .expect("second poll succeeds");
     assert_eq!(stats.failed_retryable, 0, "no re-record while not due");
     assert_eq!(stats.errors, 0, "second poll has no errors");
-    assert_eq!(gh.counts().post, 1, "exactly one POST across two polls");
+    gh.assert_non_get_requests(&sibling_writes).await;
     let refused_state = store
         .review_state(&repository(), PR)
         .expect("state read")
@@ -1715,15 +1713,17 @@ async fn publish_failed_retryable_emits_on_github_failure() {
 
 // Update banner wiring — finalize passes the generation
 
-fn posted_comment_body(gh: &MockGitHub) -> String {
-    let posts: Vec<_> = gh
-        .received_requests()
+async fn posted_comment_body(gh: &MockGitHub) -> String {
+    let writes: Vec<_> = gh
+        .recorded_requests()
+        .await
         .into_iter()
-        .filter(|r| r.method.as_str() == "POST")
+        .filter(|r| r.method.as_str() != "GET")
         .collect();
-    assert_eq!(posts.len(), 1, "exactly one comment POST");
-    let payload: serde_json::Value =
-        serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
+    assert_eq!(writes.len(), 1, "exactly one comment POST");
+    let post = &writes[0];
+    assert_eq!((post.method.as_str(), post.url.path()), CREATE_COMMENT);
+    let payload: serde_json::Value = serde_json::from_slice(&post.body).expect("POST body is JSON");
     payload["body"].as_str().expect("body field").to_string()
 }
 
@@ -1749,7 +1749,7 @@ async fn generation_two_finalize_publishes_banner_body() {
     // `SHA` is forty `a`s (finalizer_test.rs:43), so the 12-char
     // prefix is "aaaaaaaaaaaa". Build the expected fragment from the
     // const so the assertion tracks it.
-    let body = posted_comment_body(&gh);
+    let body = posted_comment_body(&gh).await;
     let expected = format!(
         "> [!IMPORTANT]\n> Updated for commit `{}` (review generation 2)",
         &SHA[..12]
@@ -1779,7 +1779,7 @@ async fn generation_one_finalize_publishes_without_banner() {
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
-    let body = posted_comment_body(&gh);
+    let body = posted_comment_body(&gh).await;
     assert!(!body.contains("[!IMPORTANT]"), "no banner on gen 1: {body}");
     assert!(
         body.starts_with(&marker_for_generation(1)),
@@ -1874,10 +1874,7 @@ async fn new_comment_finalize_creates_second_comment_and_repoints_id() {
         Some(51),
         "sticky_comment_id re-points to the gen-2 comment"
     );
-    let counts = gh.counts();
-    assert_eq!(counts.patch, 0, "history never PATCHed in new_comment mode");
-
-    let body = posted_comment_body(&gh);
+    let body = posted_comment_body(&gh).await;
     assert!(
         body.starts_with(&marker_for_generation(2)),
         "created body carries the gen-2 marker: {body}"
@@ -1910,7 +1907,7 @@ async fn stale_generation_suppression_holds_in_new_comment_mode() {
     .await
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::SuppressedStaleGeneration);
-    assert_eq!(gh.counts().total(), 0, "zero GitHub requests mounted");
+    gh.assert_no_requests_since(0).await;
 }
 
 /// Schema v2 rows are unsupported: the finalizer records the
@@ -2011,15 +2008,7 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
     assert_eq!(outcome, FinalizeOutcome::Published);
     let state = load_state(&store);
     assert_eq!(state.last_verdict, Some(Verdict::Pass));
-    let posts: Vec<_> = gh
-        .received_requests()
-        .into_iter()
-        .filter(|r| r.method.as_str() == "POST")
-        .collect();
-    assert_eq!(posts.len(), 1, "exactly one comment POST");
-    let payload: serde_json::Value =
-        serde_json::from_slice(&posts[0].body).expect("POST body is JSON");
-    let body = payload["body"].as_str().expect("comment body text");
+    let body = posted_comment_body(&gh).await;
     assert!(
         !body.contains("provisional: no verifier yet"),
         "gate_ran v3 row is not provisional:\n{body}"
@@ -2181,7 +2170,7 @@ async fn oci_binary_run_publishes_suffixed_engine_provenance() {
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
-    let body = posted_comment_body(&gh);
+    let body = posted_comment_body(&gh).await;
     assert!(
         body.contains("Engine `caduceus-engine-3-oci`"),
         "OCI execution stamps the -oci provenance suffix:\n{body}"
@@ -2228,7 +2217,7 @@ async fn in_process_run_keeps_bare_engine_provenance() {
     .expect("finalize succeeds");
     assert_eq!(outcome, FinalizeOutcome::Published);
 
-    let body = posted_comment_body(&gh);
+    let body = posted_comment_body(&gh).await;
     assert!(
         body.contains("Engine `caduceus-engine-3`"),
         "in-process execution keeps the bare engine identifier:\n{body}"
@@ -2576,7 +2565,7 @@ async fn show_spend_flip_does_not_change_persisted_spend() {
             "finalize never rewrites the stored blob (show_spend={show_spend})"
         );
         history_subsets.push(spend_pin_history_subset(&row.result_json));
-        bodies.push(posted_comment_body(&gh));
+        bodies.push(posted_comment_body(&gh).await);
 
         // ...and the capture persisted from the same meta stamp
         // matches the per-review seam (`in_process` regime stamp).
@@ -2730,7 +2719,7 @@ async fn same_generation_racing_publication_claims_serialize_via_cas() {
         .await
         .expect("finalize succeeds");
         assert_eq!(outcome, FinalizeOutcome::Published);
-        assert_eq!(gh.counts().post, 1, "exactly one sticky POST");
+        gh.assert_non_get_requests(&[CREATE_COMMENT]).await;
 
         let published = load_state(&store);
         assert_eq!(published.publication_state, PublicationState::Published);
@@ -2738,6 +2727,7 @@ async fn same_generation_racing_publication_claims_serialize_via_cas() {
             !claim_for_publication(&store, &published).expect("published CAS"),
             "Published row must never be re-claimed"
         );
+        let before = gh.recorded_requests().await.len();
         let second = finalize_review(
             &client,
             &cfg,
@@ -2749,7 +2739,7 @@ async fn same_generation_racing_publication_claims_serialize_via_cas() {
         .await
         .expect("second finalize skips");
         assert_eq!(second, FinalizeOutcome::AlreadyFinal);
-        assert_eq!(gh.counts().post, 1, "zero duplicate POST");
+        gh.assert_no_requests_since(before).await;
     }
 }
 
@@ -2801,11 +2791,7 @@ async fn publish_lock_skips_poll_without_flipping_live_publishing_row() {
             caduceus::daemon::tick::review_finalize_step::PublicationStats::default(),
             "contended poll must skip without reconciling or finalizing"
         );
-        assert_eq!(
-            gh.counts().total(),
-            0,
-            "contended poll makes zero HTTP calls"
-        );
+        gh.assert_no_requests_since(0).await;
 
         let still_live = load_state(&store);
         assert_eq!(
@@ -2829,7 +2815,7 @@ async fn publish_lock_skips_poll_without_flipping_live_publishing_row() {
         assert_eq!(recovered.reconciled_interrupted, 1);
         assert_eq!(recovered.published, 1);
         assert_eq!(recovered.errors, 0);
-        assert_eq!(gh.counts().post, 1, "exactly one sticky POST after release");
+        gh.assert_non_get_requests(&[CREATE_COMMENT]).await;
 
         let final_state = load_state(&store);
         assert_eq!(final_state.publication_state, PublicationState::Published);

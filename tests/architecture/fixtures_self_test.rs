@@ -245,6 +245,32 @@ async fn ac03_counts_track_exact_mutation_total() {
     assert_eq!(counts.total(), 4, "total = get + mutations");
 }
 
+#[tokio::test]
+async fn recorded_requests_include_unmounted_routes() {
+    let gh = MockGitHub::start().await;
+    let path = "/repos/o/r/issues/1/comments";
+    gh.mount("GET", path, json!([])).await;
+    let client = reqwest::Client::new();
+    let url = gh.uri() + path;
+    let read = client.get(&url).send().await.expect("mounted GET");
+    assert_eq!(read.status(), 200);
+    let before = gh.recorded_requests().await.len();
+    assert_eq!(before, 1);
+
+    let write = client.post(&url).send().await.expect("unmounted POST");
+    assert_eq!(write.status(), 404);
+    assert_eq!(
+        gh.counts().total(),
+        1,
+        "only GET reached a counting responder"
+    );
+    let requests = gh.recorded_requests().await;
+    assert_eq!(requests.len(), before + 1);
+    assert_eq!(requests[before].method.as_str(), "POST");
+    assert_eq!(requests[before].url.path(), path);
+    gh.assert_non_get_requests(&[("POST", path)]).await;
+}
+
 /// `path_counts` keys by request path so a test that wants
 /// "POST exactly twice to `/comments` and zero times to
 /// `/labels`" can assert that directly without walking the
