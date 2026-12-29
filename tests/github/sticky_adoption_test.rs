@@ -43,7 +43,6 @@ const INSTALLATION: u64 = 194642052;
 const MOCK_TOKEN: &str = "ghs_mock_installation_token_value";
 const BOT_LOGIN: &str = "caduceus-review[bot]";
 const PAT_LOGIN: &str = "operator-user";
-const TEST_TOKEN: &str = "ghp_testtoken_value_xyz";
 
 fn app_block(pinned: Option<u64>) -> GitHubAppConfig {
     GitHubAppConfig {
@@ -75,10 +74,19 @@ fn app_client_in_dir(api_base: &str, state_dir: &std::path::Path) -> (Client, Co
     (client, cfg)
 }
 
-fn pat_client(api_base: &str, state_dir: &std::path::Path) -> (Client, Config) {
+fn pat_client(api_base: &str, fixture: &str) -> (Client, Config) {
+    pat_client_in_dir(api_base, &tempdir(fixture), fixture)
+}
+
+fn pat_client_in_dir(
+    api_base: &str,
+    state_dir: &std::path::Path,
+    fixture: &str,
+) -> (Client, Config) {
     let mut cfg = Config::test_defaults(state_dir);
     cfg.api_base = api_base.to_string();
-    cfg.github_token = Some(TEST_TOKEN.to_string());
+    // Wiremock can reuse a server address while the previous fixture’s login is still cached.
+    cfg.github_token = Some(format!("ghp_test_{fixture}"));
     let cache = HttpCache::open(state_dir).expect("cache opens");
     let client = Client::with_cache(&cfg, cache).expect("client builds");
     (client, cfg)
@@ -307,8 +315,7 @@ async fn static_identity_scopes_adoption_to_authenticated_login() {
         ],
     )
     .await;
-    let state_dir = tempdir("pat-scoped-adopt");
-    let (client, _cfg) = pat_client(&server.uri(), &state_dir);
+    let (client, _cfg) = pat_client(&server.uri(), "pat-scoped-adopt");
 
     let first_id = resolve_adoption_identity(&client)
         .await
@@ -387,8 +394,7 @@ async fn pat_publish_ignores_forged_comment_and_creates_own_sticky() {
         .mount(&server)
         .await;
 
-    let state_dir = tempdir("pat-forged-create");
-    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let (client, cfg) = pat_client(&server.uri(), "pat-forged-create");
     let state = ReviewState::new(sample_repo(), 42, 7);
     let review = review();
     let input = RenderInput {
@@ -461,8 +467,7 @@ async fn pat_publish_updates_own_comment_ignoring_forged_higher_gen() {
         .mount(&server)
         .await;
 
-    let state_dir = tempdir("pat-forged-update-own");
-    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let (client, cfg) = pat_client(&server.uri(), "pat-forged-update-own");
     let state = ReviewState::new(sample_repo(), 42, 7);
     let review = review();
     let input = RenderInput {
@@ -527,8 +532,7 @@ async fn pat_publish_ignores_forged_authoritative_comment_id() {
         .mount(&server)
         .await;
 
-    let state_dir = tempdir("pat-forged-auth-id");
-    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let (client, cfg) = pat_client(&server.uri(), "pat-forged-auth-id");
     let mut state = ReviewState::new(sample_repo(), 42, 7);
     state.sticky_comment_id = Some(50);
     let review = review();
@@ -597,8 +601,7 @@ async fn patch_403_falls_back_to_creating_new_comment() {
         .mount(&server)
         .await;
 
-    let state_dir = tempdir("patch-403-fallback");
-    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let (client, cfg) = pat_client(&server.uri(), "patch-403-fallback");
     let state = ReviewState::new(sample_repo(), 42, 7);
     let review = review();
     let input = RenderInput {
@@ -684,8 +687,7 @@ async fn pat_user_lookup_403_and_404_fail_closed_without_adopting_forged_comment
             .mount(&server)
             .await;
 
-        let state_dir = tempdir("pat-user-fail-closed");
-        let (client, cfg) = pat_client(&server.uri(), &state_dir);
+        let (client, cfg) = pat_client(&server.uri(), &format!("pat-user-{status}-{mode:?}"));
         let identity = resolve_adoption_identity(&client)
             .await
             .expect("resolve returns DenyAll");
@@ -744,8 +746,7 @@ async fn patch_rate_limit_403_propagates_without_creating_duplicate() {
         .mount(&server)
         .await;
 
-    let state_dir = tempdir("patch-403-ratelimit");
-    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let (client, cfg) = pat_client(&server.uri(), "patch-403-ratelimit");
     let mut state = ReviewState::new(sample_repo(), 42, 7);
     state.sticky_comment_id = Some(10);
     let review = review();
@@ -792,8 +793,7 @@ async fn pat_user_lookup_500_fails_publish_closed() {
         )
         .mount(&server)
         .await;
-    let state_dir = tempdir("pat-user-500");
-    let (client, cfg) = pat_client(&server.uri(), &state_dir);
+    let (client, cfg) = pat_client(&server.uri(), "pat-user-500");
     let state = ReviewState::new(sample_repo(), 42, 7);
     let review = review();
     let input = RenderInput {
@@ -851,7 +851,7 @@ async fn cold_cache_app_identity_not_masked_by_pat_cache() {
     let state_dir = tempdir("s34a-cold-cache");
 
     // PAT-era run populates the shared HTTP cache.
-    let (pat, _cfg) = pat_client(&server.uri(), &state_dir);
+    let (pat, _cfg) = pat_client_in_dir(&server.uri(), &state_dir, "cold-cache");
     let found =
         find_sticky_comment_by_marker(&pat, "octocat", "hello-world", 42, MarkerTarget::Latest)
             .await
