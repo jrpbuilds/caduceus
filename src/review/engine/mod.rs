@@ -260,18 +260,12 @@ pub async fn run_engine<C: ChatClient>(
     // permit the caller already holds. The review ceiling is
     // resolved once per run and consulted only at launch points.
     let review_token_ceiling = crate::infra::config::review_token_ceiling(inputs.voice_cfg);
-    // USD ceiling judged at the same launch points, at standard
-    // undiscounted rates. Lanes launch with ~0 spent, so the lane
-    // conversion uses the conservative max-rate fallback; later
-    // launch points convert at the accumulated mix.
     let usd_ceiling_micro = crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg);
     let review_usd_pricing_lookup = crate::infra::config::usd_pricing_lookup(inputs.voice_cfg);
     let usd_rates = crate::infra::config::review_usd_rates(inputs.voice_cfg);
     let finder_rates = usd_rates.and_then(|rates| rates.get(inputs.model.as_str()));
     let verifier_rates = usd_rates.and_then(|rates| rates.get(inputs.verifier_model.as_str()));
-    // Leg weights resolved once per run; ceiling, verifier carve,
-    // USD lane cap, and lane wall all convert at the same resolved
-    // factor, so units never mix. (Identity at reporting stage.)
+    // The token ceiling, verifier reserve and lane wall must use the same units.
     let leg_weights = usd::resolve_leg_weights(
         usd_rates,
         inputs.model.as_str(),
@@ -285,27 +279,9 @@ pub async fn run_engine<C: ChatClient>(
         r#loop::convert_leg_weighted(r#loop::VERIFIER_MINIMUM_TOKENS, leg_factor_eff);
     let lane_wall_weighted =
         r#loop::convert_leg_weighted(inputs.budgets.max_tokens, leg_factor_eff);
-    let lane_usd_cap: Option<u64> = match (usd_ceiling_micro, finder_rates) {
-        (Some(ceiling), Some(rates)) => Some(
-            r#loop::convert_leg_weighted(
-                usd::affordable_tokens(ceiling, rates, 0, 0),
-                leg_factor_eff,
-            )
-            .max(1),
-        ),
-        _ => None,
-    };
-    // Shared finder pool, sized once per run from the same ceiling
-    // and effective lane wall the lanes launch against. `None`
-    // when the cap is 0: the pool then never nudges. Floors size
-    // from the effective wall, never the raw bucket wall (a raw-wall
-    // floor could exceed a lane's own borrowable share).
+    // Floors and lanes share one token wall. USD is checked against actual usage each
+    // round because pricing all tokens as output would cut cached-input runs short.
     let effective_wall = clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
-    let effective_wall = match lane_usd_cap {
-        Some(cap) if effective_wall == 0 => cap,
-        Some(cap) => effective_wall.min(cap),
-        None => effective_wall,
-    };
     let pool_cap = r#loop::pool_cap_tokens(
         review_token_ceiling_weighted,
         effective_wall,
@@ -424,17 +400,7 @@ pub async fn run_engine<C: ChatClient>(
                     // budgets arrive false).
                     lane_budgets.coverage_token_nudge |= coverage_token_nudge;
                     lane_budgets.saturation_clean_exit_guard |= saturation_clean_exit_guard;
-                    lane_budgets.max_tokens =
-                        clamped_lane_wall(review_token_ceiling_weighted, lane_wall_weighted);
-                    // USD lane cap in parallel: full ceiling converted at the
-                    // finder model's standard rates (spent ~0 here).
-                    if let Some(cap) = lane_usd_cap {
-                        lane_budgets.max_tokens = if lane_budgets.max_tokens == 0 {
-                            cap
-                        } else {
-                            lane_budgets.max_tokens.min(cap)
-                        };
-                    }
+                    lane_budgets.max_tokens = effective_wall;
                     let result = if inputs.use_tools {
                         r#loop::run_finder_loop_with(
                             client,

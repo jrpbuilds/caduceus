@@ -62,6 +62,8 @@ pub struct WorkerBudgetsWire {
     pub max_tokens: u64,
     pub diet_retain_keys: u64,
     pub deadline_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_token_ceiling: Option<u64>,
     /// Host-resolved USD posture: absent = governor off (worker
     /// stamps zeros, as pre-existing envelopes did). A posture-
     /// bearing envelope requires the matching worker; the
@@ -311,11 +313,17 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
     let client = ReqwestChatClient::new(&llm_config, LLM_REQUEST_TIMEOUT)?;
     seed_client_from_envelope(&client, &envelope);
 
-    // Voice config: code defaults plus the carried forbidden-strings
-    // list. `test_defaults` resolves its own token ceiling and
-    // carries no credential (the mirror is local).
     let mut voice_cfg = Config::test_defaults(Path::new(&repo_path));
     voice_cfg.comment_forbidden_strings = envelope.voice.forbidden_strings.clone();
+    if let Some(ceiling) = envelope.budgets.review_token_ceiling {
+        if ceiling == 0 {
+            return Err(CaduceusError::Other(
+                "worker-run: budgets.review_token_ceiling must be positive; refusing envelope"
+                    .to_string(),
+            ));
+        }
+        voice_cfg.apply_token_ceiling(ceiling);
+    }
     // Transplant USD posture only when the host dispatched one, so
     // an absent posture leaves the worker config unchanged.
     if envelope.budgets.usd_ceiling_micro.is_some()

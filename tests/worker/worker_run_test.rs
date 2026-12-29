@@ -57,6 +57,7 @@ fn budgets_wire() -> WorkerBudgetsWire {
         max_tokens: 5_000_000,
         diet_retain_keys: 8,
         deadline_secs: Some(3600),
+        review_token_ceiling: None,
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
         usd_pricing_lookup: false,
@@ -1025,6 +1026,45 @@ async fn binary_worker_run_prep_schema_version_mismatch_refused() {
 }
 
 #[tokio::test]
+async fn binary_worker_run_applies_review_token_ceiling_and_refuses_zero() {
+    let root = tempdir("worker-run-token-ceiling");
+    let (bare, base, head) = init_v2_remote(&root);
+    let server = MockServer::start().await;
+    mount_empty_findings(&server).await;
+    let mut envelope = real_envelope(&base, &head);
+    envelope.verifier_model = envelope.model.clone();
+    for (ceiling, expected) in [(None, 6_000_000), (Some(10_000_000), 10_000_000)] {
+        envelope.budgets.review_token_ceiling = ceiling;
+        let result_path = root.join(format!("result-{expected}.json"));
+        let mut envs = base_env(&root, &bare, &envelope, &result_path);
+        set_env(&mut envs, ENV_BASE_URL, &format!("{}/v1", server.uri()));
+        let output = spawn_worker_run(envs).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: WorkerOutputEnvelope =
+            serde_json::from_slice(&std::fs::read(result_path).expect("worker result"))
+                .expect("typed output");
+        assert_eq!(out.capture["review_token_ceiling"], expected);
+    }
+
+    envelope.budgets.review_token_ceiling = Some(0);
+    let result_path = root.join("result-zero.json");
+    let mut envs = base_env(&root, &bare, &envelope, &result_path);
+    set_env(&mut envs, ENV_BASE_URL, &format!("{}/v1", server.uri()));
+    let output = spawn_worker_run(envs).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("budgets.review_token_ceiling must be positive"),
+        "{stderr}"
+    );
+    assert!(!result_path.exists());
+}
+
+#[tokio::test]
 async fn binary_worker_run_stamps_usd_meta_from_wire_posture() {
     // USD parity pin (Marta live finding): a worker-dispatched
     // envelope carrying the host USD posture must produce the
@@ -1416,6 +1456,24 @@ async fn worker_run_stamps_usd_from_fetched_posture_wire() {
         Some(calls_b * per_call_a),
         "override leg must not be priced at the fetched card"
     );
+}
+
+#[test]
+fn apply_token_ceiling_preserves_absent_key_defaults() {
+    use caduceus::infra::config::{BudgetPreset, GateMode};
+
+    let mut cfg = Config::test_defaults(Path::new("/nonexistent-worker-root"));
+    assert!(cfg.review().is_none());
+    cfg.apply_token_ceiling(10_000_000);
+    let review = cfg.review().expect("review block");
+    assert_eq!(review.token_ceiling, 10_000_000);
+    assert_eq!(review.budget_preset, BudgetPreset::Recommended);
+    assert_eq!(review.gate_mode, GateMode::SeverityVerdict);
+    assert_eq!(review.usd_ceiling_micro, None);
+    assert!(review.usd_rates.is_empty());
+    assert!(!review.usd_pricing_lookup);
+    assert!(review.checks_enabled);
+    assert!(review.require_ci_pass);
 }
 
 #[test]

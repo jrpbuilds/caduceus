@@ -481,29 +481,9 @@ pub fn weighted_countable_tokens(usage: &TokenUsage, read_milli: u32, write_mill
 /// headroom would starve the stage the ceiling protects.
 pub const VERIFIER_MINIMUM_TOKENS: u64 = 100_000;
 
-/// Shared finder token pool cap:
-/// `P = min(ceiling − V, wall × N)` with `V` the verifier
-/// minimum, `wall` one lane's EFFECTIVE token wall
-/// (ceiling- and USD-clamped, as lanes actually run), `N`
-/// the lane count. `0` disables the pool: either the ceiling is
-/// off (`ceiling == 0`, the unbounded configuration) or the
-/// carve leaves nothing (`ceiling <= V` — the verifier stage
-/// keeps the whole ceiling). An unlimited wall (`wall == 0`)
-/// leaves only the carve. At recommended geometry (6M
-/// ceiling, B1 wall 1.8M × 3 lanes = 5.4M) the wall term
-/// binds below the carve, so the cap equals the summed lane
-/// walls and the cap alone adds no constraint beyond them —
-/// but the drain-stop line sits at cap less the other
-/// lanes' held floors, so a fully-contended hot pool still
-/// stops on the pool (the 75% nudge fires earlier, at
-/// pooled ≥ 75% of cap); for B2/B3 the carve binds below
-/// the aggregate walls instead. The
-/// pooled pre-gate cap in `mod.rs` shares this
-/// formula's SHAPE at nonzero ceilings but sizes its wall
-/// term from the raw bucket wall (gate-off semantics,
-/// including its zero-ceiling deferral to `wall × lanes`),
-/// while this live pool sizes from the effective wall and
-/// disables at a zero ceiling (advisory accounting only).
+/// Returns the shared token cap after reserving the verifier minimum.
+/// `wall` is the ceiling-clamped lane wall, with zero meaning unlimited.
+/// A zero cap disables token enforcement while pooled USD checks remain independent.
 pub fn pool_cap_tokens(ceiling: u64, wall: u64, lanes: usize, verifier_minimum: u64) -> u64 {
     if ceiling == 0 {
         return 0;
@@ -602,6 +582,13 @@ impl FinderPool {
         self.usd_ceiling_micro.is_some_and(|ceiling| {
             let spent = self.spent_usd();
             spent > 0 && spent >= ceiling
+        })
+    }
+
+    pub fn usd_ceiling_near(&self) -> bool {
+        self.usd_ceiling_micro.is_some_and(|ceiling| {
+            let spent = self.spent_usd();
+            spent > 0 && spent as u128 * 4 >= ceiling as u128 * 3
         })
     }
 
@@ -1822,18 +1809,22 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 )));
             }
         }
-        // Shared-pool 75% nudge, once per
-        // lane, at the same launch-point cadence as the token
-        // nudges above. The floors-aware drain-stop above
-        // ends the lane at the pool line; this nudge is the
-        // earlier soft signal.
+        // Both shared limits draw on the same one-shot warning per lane.
         if !pool_nudged {
             if let Some(pool) = pool {
-                if pool.cap() > 0 && pool.spent() as u128 * 4 >= pool.cap() as u128 * 3 {
+                let token_near =
+                    pool.cap() > 0 && pool.spent() as u128 * 4 >= pool.cap() as u128 * 3;
+                if token_near || pool.usd_ceiling_near() {
                     pool_nudged = true;
-                    messages.push(ChatMessage::user(format!(
+                    let warning = if token_near {
                         "Review token pool nearly exhausted: at least 75% of the \
-                         shared review token pool is used. {} \
+                         shared review token pool is used."
+                    } else {
+                        "Review USD budget nearly exhausted: at least 75% of the \
+                         shared review USD budget is used."
+                    };
+                    messages.push(ChatMessage::user(format!(
+                        "{warning} {} \
                          Wrap up evidence gathering and emit your findings soon as \
                          exactly one JSON object matching the schema, citing only \
                          evidence already served to you. If you have no supported \

@@ -3060,6 +3060,12 @@ impl Config {
         ar.usd_pricing_lookup = usd_pricing_lookup;
     }
 
+    pub fn apply_token_ceiling(&mut self, token_ceiling: u64) {
+        self.review
+            .get_or_insert_with(absent_key_review_config)
+            .token_ceiling = token_ceiling;
+    }
+
     /// Transplant the host-resolved gate mode so the OCI worker
     /// engine gates under the same regime as the host (the parity
     /// seam for `review.gate_mode`). An absent block is created

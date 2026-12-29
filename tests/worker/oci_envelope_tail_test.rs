@@ -1172,6 +1172,7 @@ fn prep_envelope() -> WorkerInputEnvelope {
             max_tokens: 1000,
             diet_retain_keys: 5,
             deadline_secs: Some(60),
+            review_token_ceiling: None,
             usd_ceiling_micro: None,
             usd_rates: Default::default(),
             usd_pricing_lookup: false,
@@ -1187,6 +1188,23 @@ fn prep_envelope() -> WorkerInputEnvelope {
         run_id: HOST_RUN_ID.to_string(),
         llm_ladder_levels: Vec::new(),
     }
+}
+
+#[test]
+fn review_token_ceiling_round_trips_separately_from_lane_wall() {
+    let budgets = caduceus::review::engine::r#loop::LoopBudgets::default();
+    let mut wire = WorkerBudgetsWire::from_loop_budgets(&budgets);
+    let legacy = serde_json::to_value(&wire).expect("serialize default budgets");
+    assert!(legacy.get("review_token_ceiling").is_none());
+    let parsed: WorkerBudgetsWire = serde_json::from_value(legacy).expect("legacy budgets");
+    assert_eq!(parsed.review_token_ceiling, None);
+
+    wire.review_token_ceiling = Some(10_000_000);
+    let json = serde_json::to_value(&wire).expect("serialize custom ceiling");
+    assert_eq!(json["review_token_ceiling"], 10_000_000);
+    let parsed: WorkerBudgetsWire = serde_json::from_value(json).expect("custom budgets");
+    assert_eq!(parsed.review_token_ceiling, Some(10_000_000));
+    assert_eq!(parsed.max_tokens, budgets.max_tokens);
 }
 
 #[test]

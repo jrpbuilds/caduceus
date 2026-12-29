@@ -1902,6 +1902,10 @@ async fn run_review_claim_oci_binary(
         budgets: {
             let mut wire =
                 crate::executor::oci_tail::WorkerBudgetsWire::from_loop_budgets(&budgets);
+            let host_ceiling = crate::infra::config::review_token_ceiling(&cfg);
+            if host_ceiling != crate::infra::config::DEFAULT_TOKEN_CEILING {
+                wire.review_token_ceiling = Some(host_ceiling);
+            }
             // USD parity: stamp the host-resolved posture so the
             // worker engine enforces the same governor and stamps
             // the same meta as the trusted-host path (previously

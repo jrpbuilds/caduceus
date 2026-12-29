@@ -658,6 +658,7 @@ fn budgets_wire() -> WorkerBudgetsWire {
         max_tokens: 5_000_000,
         diet_retain_keys: 8,
         deadline_secs: Some(3600),
+        review_token_ceiling: None,
         usd_ceiling_micro: None,
         usd_rates: Default::default(),
         usd_pricing_lookup: false,

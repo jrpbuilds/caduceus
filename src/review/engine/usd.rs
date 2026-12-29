@@ -550,8 +550,7 @@ fn max_rate_nano(rates: &UsdRates) -> u64 {
 /// accumulates, the conservative max standard rate across all
 /// base legs and prompt-size tiers converts. `u64::MAX` =
 /// unbounded (declared-free model). Pure conversion: a `0`
-/// result is possible for tiny remainders against huge rates;
-/// callers clamp lane walls to ≥ 1.
+/// result is possible for tiny remainders against huge rates.
 pub fn affordable_tokens(
     remaining_micro: u64,
     rates: &UsdRates,
