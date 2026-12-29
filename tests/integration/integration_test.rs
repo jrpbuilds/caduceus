@@ -707,15 +707,23 @@ mod run {
 
         async fn repeat_after_cadence(&self, first: &StateMeta, outcome: TickOutcome) -> StateMeta {
             // A normal cadence skip must no longer be possible on restart.
-            let due = first.last_tick_finished.unwrap()
-                + chrono::Duration::seconds(self.config["poll_interval_seconds"].as_i64().unwrap());
+            let interval =
+                chrono::Duration::seconds(self.config["poll_interval_seconds"].as_i64().unwrap());
+            let previous = first.last_tick_finished.unwrap();
+            let due = previous + interval;
             if let Ok(delay) = (due - Utc::now()).to_std() {
                 assert!(delay <= DEADLINE);
                 sleep(delay).await;
             }
             self.once(0).await;
             let second = self.meta(outcome);
-            assert!(second.last_tick_started.unwrap() >= due);
+            let started = second.last_tick_started.unwrap();
+            let finished = second.last_tick_finished.unwrap();
+            assert!(started >= due);
+            assert!(finished >= started && finished > previous);
+            if outcome == TickOutcome::IdleEmpty {
+                assert_eq!(second.next_allowed_poll_at, Some(finished + interval));
+            }
             second
         }
 
@@ -828,7 +836,10 @@ mod run {
                     .respond_with(
                         ResponseTemplate::new(200)
                             .insert_header("Link", link)
-                            .set_body_json(json!([])),
+                            .insert_header("x-ratelimit-limit", "5000")
+                            .insert_header("x-ratelimit-remaining", "4999")
+                            .insert_header("x-ratelimit-reset", "0")
+                            .set_body_json(json!([{"full_name": "owner/r"}])),
                     )
                     .mount(cli.gh.server())
                     .await;
