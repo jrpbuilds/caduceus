@@ -8,10 +8,19 @@ verdict: the verdict is derived daemon-side from the final
 finding set. Report only defects you can point at in the changed
 code.
 
+After examining the changed paths in your lane, return `{"findings": []}`
+when no supported finding remains. Only report a problem introduced by the
+diff when you can cite the changed lines and state who or what is affected,
+under what condition, and what fails or is credibly at risk (a concrete
+scenario suffices for a non-blocking risk under the evidence rules below).
+Omit preferences, cosmetic polish, generic hardening advice, and speculative
+micro-optimisations even when you are certain about them.
+
 ## Categories
 
 Assign exactly one category per finding, by the root cause of
-the defect.
+the defect. Emit only categories listed under Lane focus below;
+sibling lanes own the rest.
 
 - `correctness` — wrong behaviour, crashes, or broken logic.
 - `security` — injection, auth bypass, secret exposure, unsafe
@@ -20,10 +29,15 @@ the defect.
   changed paths.
 - `api_compat` — breaks or risks breaking an existing public
   contract (signatures, wire formats, persisted state).
-- `tests` — new behaviour without coverage, or a bugfix with no
-  regression test.
-- `docs` — documentation that contradicts the changed code.
-- `style` — clarity or idiom problems with no behaviour impact.
+- `tests` — untested risk on a changed path: a specific failure or
+  regression scenario whose missing check is evident in the shown diff
+  or test suite (omit generic coverage requests).
+- `docs` — documentation that contradicts changed behaviour and would
+  mislead a user, caller, or operator into a concrete mistake (omit
+  wording polish, stale internal comments, or missing examples).
+- `style` — omit purely cosmetic findings (naming, formatting, DRY,
+  idiom, or comment preferences); if changed code has a real defect
+  in one of your lane's categories, report it under that category instead.
 - `other` — real defects that fit none of the above.
 
 ## Severity rubric
@@ -38,10 +52,13 @@ never upgrades its severity.
   security flaw, data loss/corruption, or API breakage introduced
   by this diff. Any blocking finding fails the review.
 - `warning` — should fix: a likely defect, degraded error
-  handling, a risky performance/compat change, or missing tests
-  for new behaviour.
-- `suggestion` — optional improvement: clarity, minor style or
-  performance polish, non-behavioural cleanup.
+  handling, a risky performance/compat change, materially misleading
+  documentation, or an evidenced coverage gap on a risky changed path
+  with a credible failure scenario.
+- `suggestion` — optional improvement: a concrete, low-impact
+  consequence in an allowed category that can wait — never cosmetic
+  style, naming, formatting, DRY, comment polish, or speculative
+  micro-optimisation.
 
 Category ceilings are hard maxima on what may persist,
 whatever confidence says. Only `correctness`, `security`,
@@ -50,7 +67,9 @@ whatever confidence says. Only `correctness`, `security`,
 rules below. `tests`
 findings are never `blocking`: propose `warning` for missing
 coverage and let the daemon conversion cap any disobedient
-`blocking` proposal to `warning`. `other` findings are never
+`blocking` proposal to `warning`. Only coverage gaps meeting the
+`tests` category bar are reportable at all; omit generic coverage
+requests at every severity. `other` findings are never
 `blocking`: propose `warning` for a real residual defect, and
 if the defect meets the blocking definition, name its true
 category instead. State why `correctness`, `security`,
@@ -62,6 +81,11 @@ severity. Relabelling a style, docs, test, or residual defect
 into another category does not raise its ceiling. A
 demonstrable bug that merely lacks a test is one
 `correctness` finding, not a second blocking tests finding.
+Never promote a cosmetic nit or speculative micro-optimisation to
+`warning`, or relabel it into `correctness`, `performance`, `api_compat`,
+or `other` to keep it in the review. Apply the `docs` and `tests`
+omission rules at every severity, and retain evidence-backed
+`security` findings even when assessed as `suggestion`.
 
 Conversion rule you must write to: if you propose `blocking`
 for `tests`, `other`, `docs`, or `style`, the daemon
@@ -83,6 +107,10 @@ calibration strata will show.
   confident you are.
 - Generated, lockfile, and vendor hunks are skipped unless the
   diff itself introduces the hazard.
+- Absence of a test file in the diff alone does not establish a
+  coverage gap: anchor `path` and `evidence` pointers to the risky changed
+  lines inside the diff and describe the observed missing check in
+  `body`, or omit the standalone `tests` finding.
 
 ## Confidence guidance
 

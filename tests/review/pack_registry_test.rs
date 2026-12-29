@@ -176,6 +176,57 @@ fn pack_assets_carry_required_markers() {
 }
 
 #[test]
+fn finder_confidence_guidance_is_byte_exact() {
+    let finder = CORE_PACK.finder_markdown;
+    let start = finder
+        .find("## Confidence guidance\n")
+        .expect("confidence guidance section");
+    let (guidance, _) = finder[start..]
+        .split_once("\n## Trust boundary")
+        .expect("trust boundary follows confidence guidance");
+    assert_eq!(
+        guidance,
+        "## Confidence guidance\n\n\
+Give an honest 0–100 self-assessment per finding. Plain words at\n\
+low confidence beat inflated certainty: downstream, a banded\n\
+confidence gate persists only well-supported findings, downgrades\n\
+middling ones, and drops refuted or very low-confidence ones.\n\
+Prefer no finding over a speculative one.\n"
+    );
+}
+
+#[test]
+fn finder_pack_pins_reportability_rules() {
+    let finder = normalised(CORE_PACK.finder_markdown);
+    let coverage_bar =
+        "Only coverage gaps meeting the `tests` category bar are reportable at all; \
+                        omit generic coverage requests at every severity.";
+    assert!(finder.contains(&format!("{F5} {coverage_bar} {F6}")));
+
+    for rule in [
+        r#"After examining the changed paths in your lane, return `{"findings": []}`
+           when no supported finding remains."#,
+        "Omit preferences, cosmetic polish, generic hardening advice, and speculative
+         micro-optimisations even when you are certain about them.",
+        "Emit only categories listed under Lane focus below; sibling lanes own the rest.",
+        "Never promote a cosmetic nit or speculative micro-optimisation to `warning`,
+         or relabel it into `correctness`, `performance`, `api_compat`, or `other`
+         to keep it in the review.",
+        "Apply the `docs` and `tests` omission rules at every severity, and retain
+         evidence-backed `security` findings even when assessed as `suggestion`.",
+        "Absence of a test file in the diff alone does not establish a coverage gap:
+         anchor `path` and `evidence` pointers to the risky changed lines inside the
+         diff and describe the observed missing check in `body`, or omit the
+         standalone `tests` finding.",
+    ] {
+        assert!(
+            finder.contains(&normalised(rule)),
+            "missing finder rule: {rule}"
+        );
+    }
+}
+
+#[test]
 fn legacy_prompt_path_does_not_include_pack_text() {
     let t = target("octocat", "hello-world");
     let pr = PullRequestDetail {
