@@ -361,7 +361,11 @@ pub fn is_test_or_fixture_path(path: &str) -> bool {
     }
     let lower = path.to_lowercase();
     let components: Vec<&str> = lower.split('/').collect();
-    if components.iter().any(|component| {
+    // Directory components only — the basename is matched separately
+    // below. A bare `foo.spec` basename (e.g. an RPM packaging spec)
+    // is not a test file.
+    let dirs = &components[..components.len().saturating_sub(1)];
+    if dirs.iter().any(|component| {
         matches!(
             *component,
             "fixtures"
@@ -385,7 +389,7 @@ pub fn is_test_or_fixture_path(path: &str) -> bool {
     // Laravel/ORM convention: database/factories and database/seeders
     // are fixture directories; bare factories/ or seeders/ elsewhere
     // (e.g. src/factories/) are production code.
-    if components
+    if dirs
         .windows(2)
         .any(|pair| matches!(pair, ["database", "factories"] | ["database", "seeders"]))
     {
@@ -399,7 +403,6 @@ pub fn is_test_or_fixture_path(path: &str) -> bool {
         || base.contains(".stub.")
         || base.contains(".example.")
         || base.ends_with(".example")
-        || base.ends_with(".spec")
         || base.starts_with("fixture_")
         || base.contains("_fixture.")
         || base

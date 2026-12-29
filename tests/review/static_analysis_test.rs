@@ -1141,12 +1141,12 @@ fn is_test_or_fixture_path_predicate_coverage() {
         "src/user_fixture.rs",
         "src/user_fixture.json",
         "user_spec.rb",
-        "src/auth.spec",
     ] {
         assert!(is_test_or_fixture_path(path), "expected allowlist: {path}");
     }
     // Production paths must NOT match — including bare factories/
-    // and seeders/ outside a database/ parent.
+    // and seeders/ outside a database/ parent, and bare .spec
+    // packaging files (RPM/PyInstaller specs are not test files).
     for path in [
         "src/main.rs",
         "src/auth/keys.rs",
@@ -1161,6 +1161,7 @@ fn is_test_or_fixture_path_predicate_coverage() {
         "src/factories/user.rs",
         "app/Services/factories/x.rb",
         "src/seeders/defaults.rs",
+        "packaging/rpm/caduceus.spec",
     ] {
         assert!(
             !is_test_or_fixture_path(path),
