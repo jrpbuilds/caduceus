@@ -3288,6 +3288,19 @@ fn finder_pool_spend_saturates_instead_of_wrapping() {
 }
 
 #[test]
+fn shared_usd_nudge_threshold_is_exact_without_a_token_cap() {
+    let pool = FinderPool::new(0, 0, 3).with_usd_ceiling(Some(u64::MAX));
+    pool.add_spent_usd(u64::MAX - u64::MAX / 4 - 1);
+    assert!(!pool.usd_ceiling_near());
+    pool.add_spent_usd(1);
+    assert!(pool.usd_ceiling_near());
+    assert!(!pool.usd_ceiling_exhausted());
+    assert!(!FinderPool::new(0, 0, 3)
+        .with_usd_ceiling(Some(0))
+        .usd_ceiling_near());
+}
+
+#[test]
 fn finder_pool_drain_line_at_zero_borrowable() {
     // A lane drains exactly when its
     // borrowable headroom hits zero — pooled spend drawn
@@ -3603,28 +3616,16 @@ async fn pool_nudge_silent_below_three_quarters_of_pool() {
     assert_eq!(capture.pooled_finder_tokens, 100_000);
 }
 
-// Configure a USD ceiling with a 4:1 output:input rate card (max rate
-// 1M nano/Mtok = 1 µUSD per 1k tokens, so lane_usd_cap = usd_ceiling_micro
-// × 1k tokens while prompt-only rounds stay under the pooled USD ceiling).
-fn set_usd_ceiling(h: &mut Harness, token_ceiling: u64, usd_ceiling_micro: u64) {
-    set_small_review_ceiling(h, token_ceiling);
-    let mut rates = std::collections::BTreeMap::new();
-    rates.insert(
-        "fake-model".to_string(),
-        caduceus::infra::config::UsdRates {
-            input_nano: 250_000,
-            cache_read_nano: 0,
-            cache_write_nano: None,
-            output_nano: 1_000_000,
-            reasoning_nano: None,
-            long_context: None,
-            context_tiers: Vec::new(),
-        },
+fn set_usd_ceiling(h: &mut Harness, usd_ceiling_micro: u64, rates: UsdRates) {
+    h.cfg.apply_usd_posture(
+        Some(usd_ceiling_micro),
+        [
+            ("fake-model".to_string(), rates.clone()),
+            ("fake-verifier".to_string(), rates),
+        ]
+        .into(),
+        false,
     );
-    if let Some(ar) = h.cfg.review.as_mut() {
-        ar.usd_ceiling_micro = Some(usd_ceiling_micro);
-        ar.usd_rates = rates;
-    }
 }
 
 #[tokio::test]
@@ -3764,21 +3765,65 @@ async fn pool_disabled_at_zero_ceiling_never_nudges() {
 }
 
 #[tokio::test]
-async fn usd_ceiling_clamps_pool_cap_so_nudge_stays_reachable() {
-    // The pool cap term sizes from the
-    // USD-clamped effective wall, like the floors. USD cap
-    // 200k under a 500k token wall and 6M token ceiling ⇒
-    // P = min(5.9M, 200k × 3) = 600k, threshold 450k. Three
-    // lanes at 150k pool exactly 450k, so the last lane to
-    // pass its round-start check nudges; sized from the raw
-    // wall the threshold would be 1.125M — unreachable.
+async fn cached_input_reaches_bucket_wall_without_a_max_rate_usd_clamp() {
+    let root = tempdir("loop-cached-usd");
+    let mut h = harness(&root).await;
+    set_usd_ceiling(
+        &mut h,
+        1_500_000,
+        usd824_card(300_000_000, 6_000_000, 1_200_000_000),
+    );
+    let prep = prep_for(&h).await;
+    let budgets = LoopBudgets::tiered(5, 250);
+    // The first round alone exceeds the 1.25M tokens that $1.50 would buy as output.
+    let mut first = tool_response("c1", "search", r#"{"pattern":"alpha"}"#);
+    first.usage = Some(full824_usage(100_000, 1_200_000, 0, 0, 0));
+    let mut second = tool_response("c2", "search", r#"{"pattern":"beta"}"#);
+    second.usage = Some(full824_usage(100_000, 790_000, 0, 0, 0));
+    let mut last = json_response(FINDING_JSON);
+    last.usage = Some(full824_usage(0, 9_000, 0, 1_000, 0));
+    let mut sibling = json_response(r#"{"findings":[]}"#);
+    sibling.usage = Some(full824_usage(100_000, 900_000, 0, 0, 0));
+    let mut verifier = verifier_confirmed();
+    verifier.usage = Some(full824_usage(1_000, 0, 0, 100, 0));
+    let client = SynthUsageClient {
+        inner: FakeClient::laned(
+            vec![first, second, last],
+            vec![sibling.clone()],
+            vec![sibling],
+            vec![verifier],
+        ),
+        synth_usage: full824_usage(1_000, 0, 0, 100, 0),
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("cached-input run");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    assert_eq!(capture.bucket_token_wall, 2_200_000);
+    assert_eq!(
+        capture.pooled_finder_tokens,
+        capture.bucket_token_wall + 2_000_000
+    );
+    assert_eq!(result.meta.degraded_reason, None);
+    assert_eq!(result.meta.finder_usd_micro, Some(143_994));
+    assert_eq!(capture.pooled_judged_micro_usd, 144_834);
+    assert!(capture.pooled_judged_micro_usd < capture.review_usd_ceiling_micro);
+    assert_eq!(capture.finder_lane_loop_stats[0].rounds_run, 3);
+    assert!(capture
+        .finder_lane_loop_stats
+        .iter()
+        .all(|row| row.break_reason == CaptureLoopBreakReason::Clean && !row.pool_nudge_fired));
+}
+
+#[tokio::test]
+async fn shared_usd_nudge_fires_at_three_quarters_with_token_headroom() {
     let root = tempdir("loop-pool-usd");
     let mut h = harness(&root).await;
-    set_usd_ceiling(&mut h, 6_000_000, 200);
+    set_usd_ceiling(&mut h, 200, usd824_card(1_000_000, 0, 1_000_000));
     let prep = prep_for(&h).await;
     let lane_script = || {
         vec![
-            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 150_000),
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 50_000),
             json_response(FINDING_JSON),
         ]
     };
@@ -3795,36 +3840,35 @@ async fn usd_ceiling_clamps_pool_cap_so_nudge_stays_reachable() {
     };
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
-        .expect("USD-clamped pool run completes");
+        .expect("shared USD nudge run completes");
     let review = result.review.expect("review");
     assert_eq!(review.findings.len(), 1);
-    assert_eq!(capture.pooled_finder_tokens, 450_000);
+    assert_eq!(capture.pooled_finder_tokens, 150_000);
+    assert_eq!(capture.pooled_judged_micro_usd, 150);
     assert!(
         capture
             .finder_lane_loop_stats
             .iter()
             .any(|row| row.pool_nudge_fired),
-        "the last lane to check observes the crossed USD-clamped pool"
+        "75% of the USD ceiling triggers a warning at only 10% of the token pool"
     );
+    assert!(client
+        .requests
+        .lock()
+        .expect("lock")
+        .iter()
+        .any(|request| request.messages.iter().any(|message| message
+            .content
+            .as_deref()
+            .is_some_and(|text| text.contains("shared review USD budget")))));
 }
 
 #[tokio::test]
 async fn shared_pool_usd_ceiling_stops_parallel_lanes_in_loop() {
-    // Under flat 1M nano/Mtok rates (1 µUSD per 1k tokens) and a 200 µUSD
-    // ceiling, each lane's 150k round stays under the per-lane ceiling (150
-    // < 200 µUSD) and token wall (150k < 200k), while pooled spend across
-    // lanes crosses 200 µUSD and stops subsequent rounds via the shared pool.
+    // Only pooled spend crosses the ceiling. Each lane spends 150 µUSD in its first round.
     let root = tempdir("loop-pool-usd-stop");
     let mut h = harness(&root).await;
-    set_usd_ceiling(&mut h, 6_000_000, 200);
-    if let Some(rates) = h
-        .cfg
-        .review
-        .as_mut()
-        .and_then(|ar| ar.usd_rates.get_mut("fake-model"))
-    {
-        rates.input_nano = 1_000_000;
-    }
+    set_usd_ceiling(&mut h, 200, usd824_card(1_000_000, 0, 1_000_000));
     let prep = prep_for(&h).await;
     let lane_script = || {
         vec![

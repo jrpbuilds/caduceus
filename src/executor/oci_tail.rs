@@ -192,6 +192,7 @@ impl WorkerBudgetsWire {
             max_tokens: budgets.max_tokens,
             diet_retain_keys: budgets.diet_retain_keys as u64,
             deadline_secs,
+            review_token_ceiling: None,
             // USD posture is host-config, not a loop budget: the
             // dispatch site stamps it onto the wire (see
             // `per_review` OCI dispatch).
