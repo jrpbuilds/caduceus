@@ -968,7 +968,10 @@ fn sha256_digest_shape(value: &str) -> bool {
 /// worker ran a different regime (e.g. a pre-mode worker applying
 /// the old banded gate while the host resolves severity_verdict).
 /// Reject the envelope rather than persisting a mislabeled capture.
-/// Absent stamps are tolerated for pre-Step-1 workers.
+/// Absent stamps are tolerated for pre-stamp workers. Errors are
+/// `CaduceusError::Worker` (like every envelope-validate failure)
+/// so the LLM circuit breaker stays untouched and retry consumes
+/// the worker budget.
 pub fn check_gate_signal_skew(
     capture: &CaptureRecord,
     meta: &crate::review::RunMeta,
@@ -976,16 +979,18 @@ pub fn check_gate_signal_skew(
 ) -> CaduceusResult<()> {
     if let Some(sig) = capture.gate_signal.as_deref() {
         if sig != host_gate_mode {
-            return Err(coherence_err(format!(
-                "capture.gate_signal {sig:?} != host gate_mode {host_gate_mode:?}"
-            )));
+            return Err(envelope_worker_error(
+                "validate",
+                format!("capture.gate_signal {sig:?} != host gate_mode {host_gate_mode:?}"),
+            ));
         }
     }
     if let Some(mode) = meta.gate_mode.as_deref() {
         if mode != host_gate_mode {
-            return Err(coherence_err(format!(
-                "meta.gate_mode {mode:?} != host gate_mode {host_gate_mode:?}"
-            )));
+            return Err(envelope_worker_error(
+                "validate",
+                format!("meta.gate_mode {mode:?} != host gate_mode {host_gate_mode:?}"),
+            ));
         }
     }
     Ok(())

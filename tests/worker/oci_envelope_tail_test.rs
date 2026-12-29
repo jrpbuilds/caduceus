@@ -17,6 +17,7 @@ use caduceus::executor::oci_tail::{
     MAX_ENVELOPE_FILE_BYTES, PREP_INPUT_FILE_NAME,
 };
 use caduceus::infra::error::CaduceusError;
+use caduceus::orchestration::{classify_error, FailureClass};
 use caduceus::review::engine::capture::{
     CaptureCluster, CaptureLaneLoopStats, CaptureLaneUsage, CapturePersist, CaptureRecord,
     CaptureRow, CaptureTruncated, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_VERSION,
@@ -1640,6 +1641,11 @@ fn pre_mode_worker_gate_signal_skew_fails_closed() {
         err.to_string().contains("severity_verdict"),
         "err names the host mode: {err}"
     );
+    assert_eq!(
+        classify_error(&err),
+        FailureClass::Worker,
+        "skew is a worker error, not infrastructure (LLM circuit stays untouched)"
+    );
 
     // Meta-only skew: worker meta stamped confidence_bands, host is severity_verdict.
     let base_cap = capture();
@@ -1651,8 +1657,13 @@ fn pre_mode_worker_gate_signal_skew_fails_closed() {
         err.to_string().contains("gate_mode"),
         "err names the field: {err}"
     );
+    assert_eq!(
+        classify_error(&err),
+        FailureClass::Worker,
+        "skew is a worker error, not infrastructure (LLM circuit stays untouched)"
+    );
 
-    // Absent stamps are tolerated (pre-Step-1 workers).
+    // Absent stamps are tolerated (pre-stamp workers).
     let absent_cap = capture();
     let absent_meta = result().meta;
     check_gate_signal_skew(&absent_cap, &absent_meta, "severity_verdict")
