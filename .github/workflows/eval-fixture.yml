@@ -3,6 +3,7 @@ name: eval-fixture
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'src/review/packs/**'
       - 'src/review/engine/**'
@@ -74,8 +75,15 @@ jobs:
               --findings tests/eval/fixture/candidate-synthetic.json \
               --markdown
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+
+  capture-adapter:
+    name: eval capture adapter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
       - name: install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
@@ -84,6 +92,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: adapt a synthetic Rust capture
         run: |
-          uv run --frozen cargo nextest run --locked --test capture_test \
+          cargo nextest run --locked --test capture_test \
             --run-ignored ignored-only --no-tests=fail --retries 0 \
             -E 'test(=current_capture_round_trips_through_eval_adapter)'
