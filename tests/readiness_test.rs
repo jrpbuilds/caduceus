@@ -744,6 +744,10 @@ fn tick_freshness_report_reads_sqlite_backend() {
     assert!(!report.stale, "60s-old tick must be fresh: {report:?}");
 }
 
+const DOCTOR_IMAGE: &str = concat!(
+    "placeholder/worker@sha256:",
+    "0000000000000000000000000000000000000000000000000000000000000000"
+);
 const WORKER_KEY: &str = "CADUCEUS_WORKER_LLM_API_KEY";
 const SENTINEL: &str = "doctor-worker-key-sentinel";
 
@@ -756,7 +760,6 @@ fn doctor_json(root: &Path, userns_remap: bool) -> (Option<i32>, ReadinessReport
             .create(root.join(name))
             .expect("private doctor directory");
     }
-    let image = format!("placeholder/worker@sha256:{}", "0".repeat(64));
     let config = root.join("config.yaml");
     std::fs::write(
         &config,
@@ -765,7 +768,7 @@ fn doctor_json(root: &Path, userns_remap: bool) -> (Option<i32>, ReadinessReport
 repo_storage_root: ~/repos
 sandbox:
   engine: docker
-  image: {image}
+  image: {DOCTOR_IMAGE}
   reserved_host_disk_mb: 0
   network: unrestricted
   pass_env: [{WORKER_KEY}]
@@ -802,7 +805,7 @@ esac
 "#,
     );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_caduceus"))
-        .args(["doctor", "--json", "--canary-image", &image])
+        .args(["doctor", "--json", "--canary-image", DOCTOR_IMAGE])
         .current_dir(root)
         .env_clear()
         .env("HOME", root)
@@ -855,47 +858,82 @@ fn doctor_json_reports_unsupported_namespace() {
 fn doctor_json_isolates_canary_on_ready_host() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
-    let (exit, report) = doctor_json(root, false);
-    assert_eq!(
-        (exit, report.verdict),
-        (Some(0), ReadinessVerdict::Ready),
-        "{report:?}"
-    );
-    for id in CheckId::ALL {
-        assert!(
-            report
-                .checks
+    // Both CLI readiness passes use the host cgroup mount. Decide independently of the report.
+    let has_controllers =
+        std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").is_ok_and(|controllers| {
+            ["cpu", "memory", "pids"]
                 .iter()
-                .any(|c| c.id == id && c.status == CheckStatus::Pass),
+                .all(|name| controllers.split_whitespace().any(|item| item == *name))
+        });
+    let expected = if has_controllers {
+        (Some(0), ReadinessVerdict::Ready)
+    } else {
+        (Some(1), ReadinessVerdict::Unavailable)
+    };
+    let (exit, report) = doctor_json(root, false);
+    assert_eq!((exit, report.verdict), expected, "{report:?}");
+    for id in CheckId::ALL {
+        let status = if id == CheckId::Resources && !has_controllers {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Pass
+        };
+        assert_eq!(
+            report.checks.iter().find(|c| c.id == id).map(|c| c.status),
+            Some(status),
             "{id}: {report:?}"
         );
     }
-    let canary = report.diagnostic_canary.expect("diagnostic canary");
-    assert_eq!(canary.status, DiagnosticStatus::Failure);
-    assert!(canary.detail.contains("stub refused create"), "{canary:?}");
     assert!(
         root.join("bridge.probed").exists(),
         "configured sandbox must probe bridge"
     );
+    let canary = report.diagnostic_canary.expect("diagnostic canary");
+    if has_controllers {
+        assert_eq!(canary.status, DiagnosticStatus::Failure);
+        assert!(canary.detail.contains("stub refused create"), "{canary:?}");
+        assert_isolated_canary_create(root);
+    } else {
+        assert_eq!(canary.status, DiagnosticStatus::Skip);
+        assert!(!root.join("create.args").exists());
+    }
+}
 
+#[cfg(target_os = "linux")]
+fn assert_isolated_canary_create(root: &Path) {
     let argv = std::fs::read_to_string(root.join("create.args")).expect("canary create argv");
     let args: Vec<_> = argv.split_terminator('\0').collect();
+    // Docker treats tokens following the image as the container command.
+    let (&image, options) = args.split_last().expect("canary image");
+    assert_eq!(image, DOCTOR_IMAGE, "expected pinned image last: {args:?}");
+    assert!(
+        !options.contains(&DOCTOR_IMAGE),
+        "duplicate image: {args:?}"
+    );
     assert_eq!(
-        args.iter()
+        options
+            .iter()
             .filter(|arg| matches!(arg.split('=').next(), Some("--network" | "--net")))
             .count(),
         1,
         "expected exactly one network option: {args:?}"
     );
     assert!(
-        args.windows(2).any(|pair| pair == ["--network", "none"]),
+        options.windows(2).any(|pair| pair == ["--network", "none"]),
         "expected --network none: {args:?}"
     );
     assert_eq!(
-        args.iter()
+        options
+            .iter()
             .filter(|arg| arg.starts_with("--env-file"))
             .count(),
         1
+    );
+    assert!(
+        options
+            .windows(2)
+            .any(|pair| pair[0] == "--env-file" && Path::new(pair[1]).is_absolute()),
+        "expected --env-file with an absolute path before the image: {args:?}"
     );
     let worker = std::fs::read_to_string(root.join("worker.env")).expect("canary env file");
     assert!(worker
