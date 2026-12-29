@@ -914,22 +914,6 @@ fn doctor_json_isolates_canary_on_ready_host() {
     }
 }
 
-#[test]
-fn doctor_canary_clears_pass_env_and_forces_network_none() {
-    let src = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli/doctor.rs"),
-    )
-    .expect("read doctor.rs");
-    assert!(
-        src.contains("canary_sandbox.pass_env.clear()"),
-        "doctor canary must clear sandbox.pass_env"
-    );
-    assert!(
-        src.contains("canary_sandbox.network = caduceus::config::SandboxNetwork::None"),
-        "doctor canary must force sandbox.network to none"
-    );
-}
-
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]

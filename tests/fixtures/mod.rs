@@ -28,8 +28,6 @@ mod canonical;
 #[cfg(test)]
 mod crash_point;
 #[cfg(test)]
-mod doctor_report;
-#[cfg(test)]
 mod fake_clock;
 #[cfg(test)]
 mod fake_llm;
@@ -57,9 +55,6 @@ pub use canonical::{canonical_bytes, canonical_cases_bytes, sha256_hex, CanonErr
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use crash_point::CrashPoint;
-#[cfg(test)]
-#[allow(unused_imports)]
-pub use doctor_report::{classify_doctor, DoctorVerdict};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use fake_clock::FakeClock;
