@@ -1833,9 +1833,7 @@ async fn run_with_config_long_lived_continues_after_tick_errors() {
     assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }
 
-fn reconcile_stub() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("stub tempdir");
-    let script = "#!/bin/sh\n\
+const RECONCILE_DOCKER: &str = "#!/bin/sh\n\
         DIR=\"$(dirname \"$0\")\"\n\
         case \"$1\" in\n\
           ps) if [ -f \"$DIR/ps-output\" ]; then cat \"$DIR/ps-output\"; fi ;;\n\
@@ -1845,34 +1843,39 @@ fn reconcile_stub() -> tempfile::TempDir {
           inspect) echo \"not found\" >&2; exit 1 ;;\n\
           *) exit 0 ;;\n\
         esac\n";
-    let path = dir.path().join("docker");
-    std::fs::write(&path, script).expect("write docker stub");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod docker stub");
-    }
-    dir
-}
 
 #[tokio::test]
 async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
-    const STUB_DIR: &str = "_CADUCEUS_TEST_RECONCILE_STUB_DIR";
+    use std::io::Write;
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+    const CHILD: &str = "caduceus-reconcile-test-child";
     const VERIFIED: &str = "verified straggler survival and startup teardown";
 
-    // Other ticks can launch docker concurrently. Only the exact child may see the stub.
-    let Some(stub_dir) = std::env::var_os(STUB_DIR) else {
-        let stub = reconcile_stub();
-        let path = std::env::var_os("PATH").expect("PATH");
-        let paths = std::iter::once(stub.path().to_owned()).chain(std::env::split_paths(&path));
+    // Only this exact re-exec gets the private working directory and docker on PATH.
+    let search_path = std::env::var_os("PATH").expect("PATH");
+    if std::env::args_os().next().as_deref() != Some(std::ffi::OsStr::new(CHILD)) {
+        let stub = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("stub tempdir");
+        let dir = stub.path().canonicalize().expect("absolute stub path");
+        let docker = dir.join("docker");
+        std::fs::File::create_new(&docker)
+            .expect("create docker stub")
+            .write_all(RECONCILE_DOCKER.as_bytes())
+            .expect("write docker stub");
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod docker stub");
+        let paths = std::iter::once(dir.clone()).chain(std::env::split_paths(&search_path));
         let output = Command::new(std::env::current_exe().expect("tick test executable"))
+            .arg0(CHILD)
+            .current_dir(&dir)
             .args([
                 "--exact",
                 "oci_reconcile_first_iteration_only_spares_cohort_straggler",
                 "--nocapture",
             ])
-            .env(STUB_DIR, stub.path())
             .env("PATH", std::env::join_paths(paths).expect("stub PATH"))
             .output()
             .expect("run reconciliation child");
@@ -1884,8 +1887,15 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
             String::from_utf8_lossy(&output.stdout)
         );
         return;
-    };
-    let stub_dir = Path::new(&stub_dir);
+    }
+    let stub_dir = std::env::current_dir().expect("child working directory");
+    assert_eq!(
+        std::env::split_paths(&search_path).next().as_ref(),
+        Some(&stub_dir)
+    );
+    let docker = stub_dir.join("docker");
+    assert_eq!(std::fs::read_to_string(&docker).unwrap(), RECONCILE_DOCKER);
+    nix::unistd::access(&docker, nix::unistd::AccessFlags::X_OK).expect("executable docker stub");
     let stopped = stub_dir.join("stopped");
 
     // Regression pin for the 137 supervision deaths (Owen/Marta):
@@ -1906,6 +1916,10 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     let mut cfg = tick_config(root.path(), vec!["owner/r".to_string()], None, None);
     cfg.sandbox = Config::test_defaults(root.path()).sandbox;
     assert!(cfg.sandbox.is_some(), "pin needs the sandbox gate open");
+    assert_eq!(
+        cfg.sandbox().engine,
+        caduceus::executor::SandboxEngine::Docker
+    );
     cfg.poll_interval_seconds = 0;
     // Match the backend the tick's step 2 uses to load the
     // installation UUID (JSON meta would mint a different identity
@@ -1994,9 +2008,9 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
         worker_command_sha256: "test-command-sha".to_string(),
     })
     .expect("insert straggler row");
-    std::fs::write(
-        stub_dir.join("ps-output"),
-        format!("live-container\t{daemon_id}\tstraggler-run\n"),
+    writeln!(
+        std::fs::File::create_new(stub_dir.join("ps-output")).expect("create private ps output"),
+        "live-container\t{daemon_id}\tstraggler-run"
     )
     .expect("publish straggler to docker stub");
 
