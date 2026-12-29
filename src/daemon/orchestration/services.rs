@@ -52,6 +52,8 @@ pub struct Services {
     /// dispatch refusal and links its token into in-flight runs.
     pub disk: Arc<DiskPressureGuard>,
     pub pool: Arc<Pool>,
+    #[cfg(feature = "test-seams")]
+    pub llm_retry_base_delay: Option<std::time::Duration>,
 }
 
 impl std::fmt::Debug for Services {
@@ -89,6 +91,8 @@ impl Services {
             executor,
             disk,
             pool,
+            #[cfg(feature = "test-seams")]
+            llm_retry_base_delay: None,
         }
     }
 
@@ -109,6 +113,7 @@ impl Services {
             executor,
             disk: Arc::new(DiskPressureGuard::disabled()),
             pool,
+            llm_retry_base_delay: None,
         }
     }
 }
