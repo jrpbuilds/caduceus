@@ -12,6 +12,9 @@ use caduceus::infra::error::CaduceusError;
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus, ProbeOptions};
 use tempfile::TempDir;
 
+#[path = "../fixtures/script.rs"]
+mod script;
+
 fn issue_key() -> IssueKey {
     IssueKey::parse("test-owner/test-repo#1").expect("valid key")
 }
@@ -70,13 +73,22 @@ fn unavailable_engine_options(cfg: &Config) -> ProbeOptions {
 async fn oci_executor_returns_typed_error() {
     for missing_sandbox in [false, true] {
         let (mut cfg, _tmp) = setup();
+        let mut options = unavailable_engine_options(&cfg);
         if missing_sandbox {
             cfg.sandbox = None;
+            options.engine_binary = Some(script::write_executable_script(
+                &cfg.state_dir,
+                "probe",
+                r#"#!/bin/sh
+echo "$1" >> "${0%/*}/probes"
+exit 125
+"#,
+            ));
         }
         let executor = OciExecutor::new_with_readiness_options(
             cfg.clone(),
             Arc::new(DiskPressureGuard::from_config(&cfg)),
-            unavailable_engine_options(&cfg),
+            options,
         );
         let err = executor
             .run(&test_spec(&cfg))
@@ -90,6 +102,10 @@ async fn oci_executor_returns_typed_error() {
             .find(|failure| failure.check == "engine")
             .unwrap_or_else(|| panic!("missing engine failure: {failed_checks:?}"));
         let expected = if missing_sandbox {
+            assert_eq!(
+                std::fs::read_to_string(cfg.state_dir.join("probes")).unwrap(),
+                "__caduceus_fixture_preflight__\n"
+            );
             "no sandbox configuration"
         } else {
             "engine command could not start"
