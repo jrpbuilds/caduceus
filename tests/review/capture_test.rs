@@ -618,11 +618,7 @@ fn c3_static_tier_recorded_per_rep_and_member() {
     );
 }
 
-/// N1 · Scrubbed body text retained on both persisted and dropped
-/// rows (secrets/credential shapes redacted); titles stay. G4 half:
-/// the refuted row lands in `dropped`, absent from `clusters`.
-#[test]
-fn n1_no_body_text_and_dropped_routing() {
+fn capture_with_persisted_and_refuted_rows() -> CaptureRecord {
     let mut kept = finding(
         "f_keep",
         Severity::Blocking,
@@ -634,6 +630,7 @@ fn n1_no_body_text_and_dropped_routing() {
         "core",
     );
     kept.body = "PLANTEDBODY-PERSISTED-1 sk-KEPTBODYSECRET1234567890".to_string();
+    kept.evidence.push(ev("src/a.rs", 10, "let a = 1;"));
     let mut dropped_rep = finding(
         "f_drop",
         Severity::Warning,
@@ -645,6 +642,7 @@ fn n1_no_body_text_and_dropped_routing() {
         "core",
     );
     dropped_rep.body = "PLANTEDBODY-DROPPED-2 sk-DROPBODYSECRET1234567890".to_string();
+    dropped_rep.evidence.push(ev("src/b.rs", 10, "let b = 2;"));
 
     let clusters = vec![
         Cluster {
@@ -659,8 +657,8 @@ fn n1_no_body_text_and_dropped_routing() {
         },
     ];
     let verified = vec![
-        outcome_verified(Verification::Confirmed, 95, "real defect", true),
-        outcome_verified(Verification::Refuted, 95, "not a defect", true),
+        outcome_verified(Verification::Confirmed, 83, "real defect", true),
+        outcome_verified(Verification::Refuted, 72, "not a defect", true),
     ];
     let decisions = vec![
         decision_for(
@@ -682,16 +680,33 @@ fn n1_no_body_text_and_dropped_routing() {
             Category::Security,
         ),
     ];
-    let meta = meta();
-    let finder = finder_outcome(Vec::new(), Vec::new());
-    let record = assemble_capture(assembly(
-        &meta,
-        &finder,
-        &clusters,
-        &verified,
-        &decisions,
-        &no_truncation(),
-    ));
+    let mut meta = meta();
+    meta.started_at = Some("2026-12-28T12:00:00Z".parse().unwrap());
+    meta.finished_at = Some("2026-12-28T12:00:37Z".parse().unwrap());
+    let finder = finder_outcome(
+        Vec::new(),
+        vec![CapturedDrop::minimal(
+            "invalid_evidence_pointer",
+            "bad pointer".into(),
+            1,
+        )],
+    );
+    let truncated = no_truncation();
+    let mut input = assembly(&meta, &finder, &clusters, &verified, &decisions, &truncated);
+    input.pull_request = 42;
+    input.repository = "example/synthetic".into();
+    input.head_sha = "b".repeat(40);
+    input.merge_base_sha = "c".repeat(40);
+    input.config_posture_sha256 = "d".repeat(64);
+    input.route_class = "local".into();
+    input.gate_signal = Some("confidence_bands".into());
+    input.pooled_judged_micro_usd = 1_234_567;
+    assemble_capture(input)
+}
+
+#[test]
+fn n1_no_body_text_and_dropped_routing() {
+    let record = capture_with_persisted_and_refuted_rows();
     assert_eq!(record.clusters.len(), 1, "persisted row in clusters");
     assert_eq!(record.dropped.len(), 1, "refuted row in dropped");
     assert_eq!(
@@ -717,6 +732,99 @@ fn n1_no_body_text_and_dropped_routing() {
         "credential shapes scrubbed from retained finding bodies"
     );
     assert!(bytes.contains("kept title"), "titles retained in capture");
+}
+
+#[test]
+#[ignore = "requires Python 3, exercised by the offline eval workflow"]
+fn current_capture_round_trips_through_eval_adapter() {
+    use serde_json::{json, Value};
+    use std::{fs, process::Command};
+
+    let root = tempdir("capture-eval");
+    let record = capture_with_persisted_and_refuted_rows();
+    if let CapturePersist::Skipped(reason) = persist_capture(&root, &record, "synthetic-claim") {
+        panic!("capture skipped: {reason}");
+    }
+    let truth = root.join("truth.json");
+    fs::write(
+        &truth,
+        json!({
+            "eval_set_version": "synthetic",
+            "repository": "example/synthetic",
+            "prs": [{"pr": 42, "head_sha": "b".repeat(40), "base_sha": "a".repeat(40)}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let findings = root.join("findings.json");
+    let result = Command::new("python3")
+        .arg("tests/eval/run_eval.py")
+        .arg("--from-captures")
+        .arg(root.join(CAPTURE_DIR_NAME))
+        .arg("--ground-truth")
+        .arg(truth)
+        .args(["--eval-set-version", "synthetic", "--output"])
+        .arg(&findings)
+        .output()
+        .expect("start offline adapter");
+    assert!(
+        result.status.success(),
+        "adapter failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let export: Value = serde_json::from_slice(&fs::read(findings).unwrap()).unwrap();
+    let run = &export["run"];
+    assert_eq!(run["eval_set_version"], "synthetic");
+    assert_eq!(run["repository"], "example/synthetic");
+    assert_eq!(run["engine_version"], "caduceus-engine-3");
+    assert_eq!(
+        run["caduceus_sha"],
+        record
+            .worker_binary_sha256
+            .as_deref()
+            .expect("binary digest")
+    );
+    assert_eq!(run["system_template_sha256"], record.system_template_sha256);
+    assert_eq!(run["config_hash"], "d".repeat(64));
+    assert_eq!(run["route_class"], "local");
+    assert_eq!(run["gate_signal"], "confidence_bands");
+    assert_eq!(run["provenance"], "unverified", "no operator metadata");
+
+    let [scan] = export["prs"].as_array().unwrap().as_slice() else {
+        panic!("expected one adapted scan");
+    };
+    assert_eq!(scan["pr"], 42);
+    assert_eq!(scan["run_id"], record.run_id);
+    assert_eq!(scan["head_sha"], "b".repeat(40));
+    assert_eq!(scan["merge_base_sha"], "c".repeat(40));
+    assert_eq!(scan["cost_usd"], 1.234_567);
+    assert_eq!(scan["latency_s"], 37.0);
+    assert_eq!(scan["finder_candidates"], 3);
+    assert_eq!(scan["verifier_killed"], 1);
+    let rows = scan["findings"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "finder drops count only as candidates");
+    for (original, id, action, confidence, severity) in [
+        (
+            &record.clusters[0].representative,
+            "f_keep",
+            "persist",
+            83,
+            "blocking",
+        ),
+        (&record.dropped[0], "f_drop", "drop", 72, "warning"),
+    ] {
+        let row = rows.iter().find(|row| row["id"] == id).expect("finding");
+        assert_eq!(row["gate_action"], action);
+        assert_eq!(row["confidence"], confidence);
+        assert_eq!(row["severity"], severity);
+        assert_eq!(row["path"].as_str(), original.path.as_deref());
+        assert_eq!(row["line"], 10);
+        assert_eq!(row["evidence"][0]["snippet"], original.evidence[0].snippet);
+        assert_eq!(row["title"], original.title);
+        assert_eq!(row["body"].as_str(), original.body.as_deref());
+        assert_eq!(row.get("label"), Some(&Value::Null));
+    }
 }
 
 /// N2 · Rationale re-scrubbed at capture write: a token

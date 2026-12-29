@@ -205,10 +205,29 @@ when primary recall drops, material precision drops more than 5 percentage
 points, or pooled FP/PR rises by **more than** 0.25. Exactly +0.25 passes
 the FP check. The decision uses the counts before display rounding.
 
-CI (`.github/workflows/eval-fixture.yml`) runs the unit tests, the scorer's
-`--example`, and a paired diff over the synthetic smoke pair on every PR
-touching packs, engine, gate, config, or `tests/eval/` — a zero-spend
-rendering smoke test, not an eval.
+### Offline checks
+
+```sh
+uv sync --frozen
+uv run python tests/eval/gen_seed_corpus.py --check
+uv run python tests/eval/score_eval.py --example
+f=tests/eval/fixture
+uv run python tests/eval/score_eval.py --ground-truth "$f/eval-ground-truth.json" \
+  --baseline "$f/baseline-synthetic.json" --findings "$f/candidate-synthetic.json" --markdown
+uv run --frozen cargo nextest run --locked --test capture_test --target-dir "$PWD/target" -j 6 \
+  --run-ignored ignored-only --no-tests=fail --retries 0 \
+  -E 'test(=current_capture_round_trips_through_eval_adapter)'
+```
+
+The [eval workflow](../../../.github/workflows/eval-fixture.yml) checks the generated seed
+corpus byte for byte, renders both synthetic examples and runs the adapter on a temporary
+capture from the Rust writer. Only the last check needs both Rust and Python. Ordinary Rust
+runs skip it. The [Python job](../../../.github/workflows/ci.yml) runs the unit suite.
+
+Keep v3 schema 1 captures in a separate directory. The
+[historical soak report](../../unit/soak_581_aggregates.py) rejects any directory containing
+schema 1 because version numbers restarted in v3. The
+[historical band rescore](../band_rescore.rs) uses its own cohorts.
 
 ## 5. Limitations
 
