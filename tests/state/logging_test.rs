@@ -548,6 +548,39 @@ fn size_rotating_writer_failed_retry_stays_latched_until_next_gate() {
 
 #[test]
 fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+    const CHILD: &str = "caduceus-partial-write-test-child";
+    const VERIFIED: &str = "verified partial record across rotation";
+
+    // RLIMIT_FSIZE and SIGXFSZ affect every writer in a parallel libtest process.
+    // Only the exact child may change them. An empty libtest selection also exits zero.
+    if std::env::args_os().next().as_deref() != Some(std::ffi::OsStr::new(CHILD)) {
+        let scratch = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("partial write scratch directory");
+        let exe = std::env::current_exe().expect("logging test binary");
+        let output = std::process::Command::new(exe)
+            .arg0(CHILD)
+            .env("TMPDIR", scratch.path())
+            .args([
+                "--exact",
+                "size_rotating_writer_partial_write_never_splits_record_across_rotation",
+                "--nocapture",
+            ])
+            .output()
+            .expect("run partial write child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.lines().any(|line| line == VERIFIED),
+            "partial write child failed or did not run ({}):\n{}\n{stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
     // Tracing-appender's worker drives records through
     // `write_all`, which loops `write` until the buffer is
     // consumed. A partial `write` mid-record must suppress BOTH
@@ -563,8 +596,7 @@ fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
     // write the record short (10 of 16 bytes), exactly the
     // partial-write shape `write_all` then retries. A drop
     // guard restores the limit and SIGXFSZ disposition on every
-    // exit path; the gate also runs each test in its own
-    // process (nextest), so the process-wide cap stays scoped.
+    // exit path.
     struct FileSizeCap {
         saved: libc::rlimit,
         prev_handler: usize,
@@ -656,6 +688,7 @@ fn size_rotating_writer_partial_write_never_splits_record_across_rotation() {
     writer.flush().expect("flush");
     drop(writer);
     assert_eq!(std::fs::read_to_string(&path).expect("live"), "{\"n\":3}\n");
+    eprintln!("{VERIFIED}");
 }
 
 #[test]
