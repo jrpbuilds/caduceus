@@ -7,29 +7,13 @@ use caduceus::repo::mirror::BareMirror;
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_commit.rs"]
+pub mod git_commit;
 
 use fixtures::tempdir;
+use git_commit::run_command;
 use std::path::Path;
 use std::process::Command;
-
-fn run_command(cmd: &mut Command) {
-    // T-m3: ambient gitconfig must not leak into fixture repos.
-    cmd.env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_SYSTEM")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_VALUE_0");
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
 
 fn git_stdout(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")

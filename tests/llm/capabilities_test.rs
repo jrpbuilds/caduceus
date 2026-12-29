@@ -7,9 +7,12 @@
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_remote.rs"]
+pub mod git_remote;
 #[path = "../fixtures/review_support.rs"]
 pub mod review_support;
 
+use git_remote::init_bare_remote_with_feature;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -536,60 +539,6 @@ fn a1_cold_start_fabrication_and_source_flip() {
 // ---------------------------------------------------------------------
 // Real tick entry fixture (minimal mirror of the dispatch harness)
 // ---------------------------------------------------------------------
-
-fn init_bare_remote_with_feature(path: &Path) -> (String, String, String) {
-    let run = |cmd: &mut Command| {
-        let output = cmd.output().expect("spawn command");
-        assert!(
-            output.status.success(),
-            "command failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    run(Command::new("git").arg("init").arg("--bare").arg(path));
-    run(Command::new("git")
-        .current_dir(path)
-        .args(["symbolic-ref", "HEAD", "refs/heads/main"]));
-    let tree = {
-        let output = Command::new("git")
-            .current_dir(path)
-            .args(["hash-object", "-w", "-t", "tree", "/dev/null"])
-            .output()
-            .expect("hash-object");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-    let commit = |message: &str, parent: Option<&str>| -> String {
-        let mut args = vec!["commit-tree".to_string(), tree.clone()];
-        if let Some(p) = parent {
-            args.push("-p".to_string());
-            args.push(p.to_string());
-        }
-        args.push("-m".to_string());
-        args.push(message.to_string());
-        let output = Command::new("git")
-            .current_dir(path)
-            .args(&args)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .output()
-            .expect("commit-tree");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-    let commit_a = commit("base", None);
-    run(Command::new("git")
-        .current_dir(path)
-        .args(["update-ref", "refs/heads/main", &commit_a]));
-    let commit_b = commit("feature", Some(&commit_a));
-    let commit_c = commit("feature tip", Some(&commit_b));
-    run(Command::new("git").current_dir(path).args([
-        "update-ref",
-        "refs/heads/feature",
-        &commit_c,
-    ]));
-    (commit_a, commit_b, commit_c)
-}
 
 fn pr_row_open(head_sha: &str) -> Value {
     json!({

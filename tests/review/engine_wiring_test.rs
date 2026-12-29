@@ -25,52 +25,15 @@ use caduceus::review::{
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_commit.rs"]
+pub mod git_commit;
 
 use fixtures::tempdir;
 use fixtures::{tool_response, FakeClient, FakeStep as Step};
+use git_commit::{commit_all, run_command};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-fn run_command(cmd: &mut Command) {
-    cmd.env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_SYSTEM")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_VALUE_0");
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-fn commit_all(dir: &Path, message: &str) -> String {
-    run_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
-    run_command(Command::new("git").current_dir(dir).args([
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-q",
-        "-m",
-        message,
-    ]));
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("rev-parse");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
 
 fn resp(body: &str, model: &str) -> ChatResponse {
     resp_usage(body, model, Some((10, 5, 15)))

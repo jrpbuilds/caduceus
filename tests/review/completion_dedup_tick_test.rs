@@ -36,6 +36,7 @@ use caduceus::state::review::ReviewPhase;
 mod fixtures;
 #[path = "lifecycle_harness.rs"]
 mod harness;
+use harness::git_remote::run_git;
 
 use fixtures::GitDaemon;
 use harness::{Backend, LifecycleHarness, STICKY_COMMENT_ID};
@@ -58,25 +59,6 @@ fn pr_wire_row(base_sha: &str, head_sha: &str) -> serde_json::Value {
         "base": { "ref": "main", "sha": base_sha, "repo": { "full_name": "owner/r" } },
         "head": { "ref": "feature-x", "sha": head_sha, "repo": { "full_name": "owner/r" } }
     })
-}
-
-fn run_git(bare: &std::path::Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .current_dir(bare)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .output()
-        .expect("git spawn");
-    assert!(
-        output.status.success(),
-        "git {args:?} in {} failed: {}",
-        bare.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 /// A `git://` origin serving `owner/r.git` with main = A (the base) and

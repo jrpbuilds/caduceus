@@ -15,8 +15,11 @@ use caduceus::issue::IssueKey;
 use caduceus::worktree::{create as create_worktree, GitRunner, RepositoryInfo, Worktree};
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_command.rs"]
+mod git_command;
 
 use fixtures::tempdir;
+use git_command::run_command;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -35,19 +38,6 @@ fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
         owner: owner.to_string(),
         repo: repo.to_string(),
         number,
-    }
-}
-
-fn run_command(cmd: &mut Command) {
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 }
 

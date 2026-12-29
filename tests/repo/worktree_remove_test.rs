@@ -32,8 +32,11 @@ use caduceus::worktree::{
 };
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_command.rs"]
+mod git_command;
 
 use fixtures::tempdir;
+use git_command::run_command;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -61,19 +64,6 @@ fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
 /// from the handle under test.
 fn worker_home(cfg: &Config, owner: &str, repo: &str) -> PathBuf {
     cfg.state_dir.join("worktrees").join(owner).join(repo)
-}
-
-fn run_command(cmd: &mut Command) {
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }
 
 /// Initialise a bare repository at *path* with a `main` branch
