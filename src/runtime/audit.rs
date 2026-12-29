@@ -1,31 +1,9 @@
-//! Audit hook that enforces the "never auto-merge" contract.
-//!
-//! Every code path that would trigger a GitHub merge must route
-//! through this module. The contract is absolute: the daemon
-//! never calls the merge API; human review is required.
-//!
-//! Also provides circuit breaker audit hooks that emit structured
-//! tracing events for circuit state transitions and NeedsAttention
-//! escalation.
+//! Circuit breaker audit events and the review event catalog.
 
 use tracing::{info, warn};
 
 use crate::daemon::orchestration::Clock;
-use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::scheduler::circuit::{CircuitState, ExhaustedEntry};
-
-/// Refuse any request to enable auto-merge on a pull request.
-///
-/// This is the runtime defence for the "Never auto-merge"
-/// contract. The grep-time evidence (`grep -RE '/pulls/.*/merge'
-/// src/`) must return zero production hits; this function is the
-/// one explicit refuse-list entry in the GitHub client.
-#[doc(hidden)]
-pub fn refuse_auto_merge() -> CaduceusResult<()> {
-    Err(CaduceusError::Other(
-        "auto-merge is refused: human review is required for all PR merges".to_string(),
-    ))
-}
 
 /// Record a circuit state transition.
 ///
