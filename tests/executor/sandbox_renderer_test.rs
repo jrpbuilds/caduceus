@@ -1,14 +1,6 @@
-//! Golden argv snapshot tests for the pure deterministic renderer.
-//!
-//! The goldens are literal expected `Vec<String>` values. Because
-//! `SandboxSpec` is closed (the only constructor is `resolve`), the
-//! fixtures resolve a fixed `Config` + `RuntimeFacts` first; `resolve`
-//! does no I/O, so the fixed host paths never need to exist and the
-//! goldens are byte-for-byte deterministic.
-//!
-//! Identity is now dynamic (worktree-owner facts from the shared
-//! fixture: `4242:4242`, rootful by default) and the `.git` shadow
-//! mount and dual tmpfs list are part of every golden.
+//! Exact OCI create arguments for resolved sandbox configurations.
+//! Production uses one private env file. Callers without files use the inline fallback.
+//! All paths are renderer inputs only and need not exist.
 
 use std::path::{Path, PathBuf};
 
@@ -103,6 +95,126 @@ fn fixture_with(
 /// The default fixture: rootful, pointer-file `.git` shadow.
 fn default_fixture() -> (SandboxSpec, PathBuf, PathBuf, PathBuf, String) {
     fixture_with("run-001", EngineMode::Rootful, GitShadowKind::File, |_| {})
+}
+
+const ISSUE_ENV: &[&str] = &[
+    "CADUCEUS_RUN_ID=run-001",
+    "CADUCEUS_ISSUE_ID=owner/repo#1",
+    "CADUCEUS_ISSUE_NUMBER=1",
+    "CADUCEUS_ISSUE_REPO=owner/repo",
+    "CADUCEUS_ISSUE_TITLE=Fix login bug",
+    "CADUCEUS_ISSUE_BODY=Steps to reproduce",
+    "CADUCEUS_ISSUE_LABELS_JSON=[\"bug\"]",
+    "CADUCEUS_CONTEXT_JSON={}",
+    "CADUCEUS_BRANCH_NAME=caduceus/owner/repo#1",
+    "CADUCEUS_WORKTREE_PATH=/workspace",
+    "CADUCEUS_RESULT_PATH=/output/worker-result.json",
+];
+
+const ENV_FILE: &str = "/state/oci-runs/run-001/caduceus_env_01J.env";
+
+#[test]
+fn create_argv_by_engine_mode_and_network() {
+    for engine in [SandboxEngine::Docker, SandboxEngine::Podman] {
+        for mode in [EngineMode::Rootful, EngineMode::Rootless] {
+            for network in [SandboxNetwork::None, SandboxNetwork::Unrestricted] {
+                assert_create_argv(engine, mode, network);
+            }
+        }
+    }
+}
+
+fn assert_create_argv(engine: SandboxEngine, mode: EngineMode, network: SandboxNetwork) {
+    let (spec, worktree, output, shadow, image) =
+        fixture_with("run-001", mode, GitShadowKind::File, |sb| {
+            sb.engine = engine;
+            sb.network = network;
+        });
+    let (network_mode, token) = match network {
+        SandboxNetwork::None => (NetworkMode::None, "none"),
+        SandboxNetwork::Unrestricted => (NetworkMode::Unrestricted, "bridge"),
+    };
+    assert_eq!(spec.network(), network_mode);
+    let binary = match engine {
+        SandboxEngine::Docker => "docker",
+        SandboxEngine::Podman => "podman",
+    };
+    let workspace = format!("{}:/workspace:rw,Z", worktree.display());
+    let output = format!("{}:/output:rw,Z", output.display());
+    let shadow = format!("{}:/workspace/.git:ro,Z", shadow.display());
+    let mut expected = vec![binary, "create"];
+    if mode == EngineMode::Rootful {
+        expected.extend(["--user", "4242:4242"]);
+    }
+    expected.extend([
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+    ]);
+    if (engine, mode) == (SandboxEngine::Podman, EngineMode::Rootless) {
+        expected.extend(["--userns", "keep-id"]);
+    }
+    expected.extend([
+        "--network",
+        token,
+        "--cpus",
+        "2",
+        "--memory",
+        "2048m",
+        "--memory-swap",
+        "2048m",
+        "--pids-limit",
+        "256",
+        "--log-opt",
+        "max-size=10m",
+        "--log-opt",
+        "max-file=3",
+        "--name",
+        "run-001",
+        "-v",
+        &workspace,
+        "-v",
+        &output,
+        "-v",
+        &shadow,
+        "--tmpfs",
+        "/tmp:size=256m",
+        "--tmpfs",
+        "/dev/shm:size=64m",
+    ]);
+    let env_start = expected.len();
+    expected.extend([
+        "--env-file",
+        ENV_FILE,
+        "-l",
+        "caduceus.daemon_id=test-daemon",
+        "-l",
+        "caduceus.run_id=run-001",
+        "-l",
+        "caduceus.issue_id=owner/repo#1",
+        &image,
+    ]);
+    assert!(
+        spec.environment()
+            .iter()
+            .any(|(key, value)| { key == "CADUCEUS_ISSUE_BODY" && value == "Steps to reproduce" }),
+        "the private body must be present in the input environment"
+    );
+    let argv = render_with_env_files(&spec, engine, &[PathBuf::from(ENV_FILE)]);
+    assert_eq!(argv, expected, "env file: {engine:?} {mode:?} {network:?}");
+
+    // Only the environment transport may differ when no file is supplied.
+    expected.splice(
+        env_start..env_start + 2,
+        ISSUE_ENV.iter().flat_map(|&entry| ["-e", entry]),
+    );
+    assert_eq!(
+        render(&spec, engine),
+        expected,
+        "fallback: {engine:?} {mode:?} {network:?}"
+    );
 }
 
 /// Every daemon bind must carry the private SELinux relabel option
@@ -645,19 +757,7 @@ fn renders_environment() {
 fn renders_canonical_environment_entries() {
     let (spec, _, _, _, _) = default_fixture();
     let argv = render(&spec, SandboxEngine::Docker);
-    let expected: &[&str] = &[
-        "CADUCEUS_RUN_ID=run-001",
-        "CADUCEUS_ISSUE_ID=owner/repo#1",
-        "CADUCEUS_ISSUE_NUMBER=1",
-        "CADUCEUS_ISSUE_REPO=owner/repo",
-        "CADUCEUS_ISSUE_TITLE=Fix login bug",
-        "CADUCEUS_ISSUE_BODY=Steps to reproduce",
-        "CADUCEUS_ISSUE_LABELS_JSON=[\"bug\"]",
-        "CADUCEUS_CONTEXT_JSON={}",
-        "CADUCEUS_BRANCH_NAME=caduceus/owner/repo#1",
-        "CADUCEUS_WORKTREE_PATH=/workspace",
-        "CADUCEUS_RESULT_PATH=/output/worker-result.json",
-    ];
+    let expected = ISSUE_ENV;
     let env_entries: Vec<&String> = argv.iter().filter(|a| a.starts_with("CADUCEUS_")).collect();
     assert_eq!(
         env_entries
