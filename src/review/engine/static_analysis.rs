@@ -1,21 +1,15 @@
-//! Deterministic static lane: a small
-//! catalogue of high-precision regex rules over the prep bundle's
-//! added lines. Pure and infallible — same bundle in, same
-//! findings out, sorted by (severity, path, line, id) so the
-//! dedupe merge is deterministic.
+//! Deterministic static lane: high-precision regex rules over
+//! the prep bundle's added lines. Pure and infallible — same
+//! bundle in, same findings out, sorted by (severity, path,
+//! line, id) so the dedupe merge is deterministic.
 //!
 //! Merge-conflict markers and private-key blocks are Tier A
-//! defects (blocking at high confidence); credential patterns
-//! and high-precision token prefixes are Tier B (warning).
-//! High-precision prefixes still fire on comment lines; the
-//! generic assignment rule keeps its comment-line noise guard.
-//!
-//! Security-category rules are allowlisted on test, fixture,
-//! mock, and example paths: hits there are suppressed from
-//! `findings` and recorded as `test_fixture_secret_allowlisted`
-//! drops in `suppressed_drops` instead. Dummy credentials in
-//! test fixtures are expected; real secrets on production paths
-//! still fire at full severity. Redaction
+//! (blocking); credential patterns and token prefixes are
+//! Tier B (warning). Security-category rules are allowlisted
+//! on test/fixture/mock/example paths: hits there are
+//! suppressed from `findings` and recorded as
+//! `test_fixture_secret_allowlisted` drops in
+//! `suppressed_drops`. Redaction
 //! (`redact_all_credential_patterns`) is unaffected — dummy
 //! credentials in test files are still redacted in snippets.
 
@@ -354,8 +348,11 @@ pub(crate) fn is_test_path(path: &str) -> bool {
 
 /// Test/fixture/example allowlist for security-rule suppression.
 /// Broader than [`is_test_path`]: also matches fixture, mock,
-/// stub, fake, factory, seeder, and example directory components,
-/// plus spec/test/fixture/mock/stub/example basename patterns.
+/// stub, fake, spec, and example directory components, plus
+/// spec/test/fixture/mock/stub/example basename patterns.
+/// `factories`/`seeders` match only as `database/factories`
+/// or `database/seeders` (Laravel/ORM convention) so production
+/// paths like `src/factories/user.rs` still fire at full severity.
 /// `is_test_path` itself is unchanged so `prime_path_class` and
 /// `is_guarded_marker_path` keep their exact existing semantics.
 pub fn is_test_or_fixture_path(path: &str) -> bool {
@@ -363,22 +360,35 @@ pub fn is_test_or_fixture_path(path: &str) -> bool {
         return true;
     }
     let lower = path.to_lowercase();
-    if lower.split('/').any(|component| {
+    let components: Vec<&str> = lower.split('/').collect();
+    if components.iter().any(|component| {
         matches!(
-            component,
+            *component,
             "fixtures"
                 | "__fixtures__"
+                | "fixture"
                 | "testdata"
                 | "test_data"
                 | "mocks"
                 | "__mocks__"
+                | "mock"
                 | "stubs"
                 | "fakes"
-                | "factories"
-                | "seeders"
+                | "spec"
+                | "specs"
+                | "example"
                 | "examples"
         )
     }) {
+        return true;
+    }
+    // Laravel/ORM convention: database/factories and database/seeders
+    // are fixture directories; bare factories/ or seeders/ elsewhere
+    // (e.g. src/factories/) are production code.
+    if components
+        .windows(2)
+        .any(|pair| matches!(pair, ["database", "factories"] | ["database", "seeders"]))
+    {
         return true;
     }
     let base = lower.rsplit('/').next().unwrap_or(&lower);
@@ -387,9 +397,14 @@ pub fn is_test_or_fixture_path(path: &str) -> bool {
         || base.contains(".fixture.")
         || base.contains(".mock.")
         || base.contains(".stub.")
+        || base.contains(".example.")
         || base.ends_with(".example")
+        || base.ends_with(".spec")
         || base.starts_with("fixture_")
         || base.contains("_fixture.")
+        || base
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| stem.ends_with("_spec"))
 }
 
 /// Path-class guard for merge-conflict markers:

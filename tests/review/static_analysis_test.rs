@@ -1082,10 +1082,6 @@ fn scan_window_exact_8192_edges() {
     assert_eq!(report.findings[0].evidence[0].line_start, 1);
 }
 
-// ---------------------------------------------------------------------------
-// Step 2: test/fixture allowlist for static secret rules
-// ---------------------------------------------------------------------------
-
 /// Predicate coverage: every allowlisted path shape returns
 /// true; production source paths return false.
 #[test]
@@ -1103,20 +1099,31 @@ fn is_test_or_fixture_path_predicate_coverage() {
     ] {
         assert!(is_test_or_fixture_path(path), "expected allowlist: {path}");
     }
-    // Fixture/mock/example directory components.
+    // Fixture/mock/spec/example directory components.
     for path in [
         "fixtures/users.yml",
+        "Fixtures/User.rs",
         "__fixtures__/data.json",
+        "fixture/data.json",
         "testdata/sample.txt",
         "test_data/input.csv",
         "mocks/github.rs",
+        "mock/github.rs",
         "__mocks__/fs.js",
         "stubs/server.rs",
         "fakes/clock.rs",
-        "factories/user_factory.rb",
-        "seeders/default_data.rb",
+        "spec/helper.rb",
+        "specs/integration.rb",
+        "example/quickstart.rs",
         "examples/quickstart.rs",
         "src/fixtures/keys.pem",
+    ] {
+        assert!(is_test_or_fixture_path(path), "expected allowlist: {path}");
+    }
+    // Laravel/ORM convention: database/factories and database/seeders.
+    for path in [
+        "database/factories/UserFactory.php",
+        "database/seeders/DemoSeeder.php",
     ] {
         assert!(is_test_or_fixture_path(path), "expected allowlist: {path}");
     }
@@ -1129,13 +1136,17 @@ fn is_test_or_fixture_path_predicate_coverage() {
         "src/auth.stub.ts",
         ".env.example",
         "config/settings.example",
+        "config.example.yml",
         "fixture_users.rs",
         "src/user_fixture.rs",
         "src/user_fixture.json",
+        "user_spec.rb",
+        "src/auth.spec",
     ] {
         assert!(is_test_or_fixture_path(path), "expected allowlist: {path}");
     }
-    // Production paths must NOT match.
+    // Production paths must NOT match — including bare factories/
+    // and seeders/ outside a database/ parent.
     for path in [
         "src/main.rs",
         "src/auth/keys.rs",
@@ -1147,6 +1158,9 @@ fn is_test_or_fixture_path_predicate_coverage() {
         ".env",
         "src/latest/data.rs",
         "src/contest/results.rs",
+        "src/factories/user.rs",
+        "app/Services/factories/x.rb",
+        "src/seeders/defaults.rs",
     ] {
         assert!(
             !is_test_or_fixture_path(path),
@@ -1258,12 +1272,12 @@ fn allowlisted_paths_emit_zero_findings_and_record_drops() {
             "static:core/credential-assignment",
         ),
         (
-            "factories/user.rb",
+            "database/factories/UserFactory.php",
             "api_key = \"sk-live-1234567890\"",
             "static:core/credential-assignment",
         ),
         (
-            "seeders/defaults.rb",
+            "database/seeders/DemoSeeder.php",
             "token: ghp_1234567890abcdef",
             "static:core/high-confidence-token",
         ),
@@ -1357,19 +1371,10 @@ fn oversized_test_file_does_not_starve_production_hits() {
         MAX_HITS_PER_RULE_PER_FILE, MAX_SUPPRESSED_DROPS,
     };
 
-    let mut bundle = bundle_with("src/prod.rs", vec![]);
-    // Production file with a real secret — must survive.
-    bundle.changed_files.push(ChangedFile {
-        path: "src/prod.rs".to_string(),
-        orig_path: None,
-        status: 'M',
-        diff: String::new(),
-        added_lines: vec![AddedLine {
-            line: 1,
-            text: "let password = \"realProductionSecret123\";".to_string(),
-        }],
-    });
-    // Adversarial test file: 500 lines of dummy credentials.
+    let mut bundle = bundle_with("tests/noisy_fixture.rs", vec![]);
+    // Adversarial test file FIRST: 500 lines of dummy credentials.
+    // Placed before the production file so the scan hits the noisy
+    // fixture first — proving isolation regardless of scan order.
     let noisy_lines: Vec<AddedLine> = (1..=500)
         .map(|n| AddedLine {
             line: n,
@@ -1382,6 +1387,17 @@ fn oversized_test_file_does_not_starve_production_hits() {
         status: 'M',
         diff: String::new(),
         added_lines: noisy_lines,
+    });
+    // Production file with a real secret — must survive.
+    bundle.changed_files.push(ChangedFile {
+        path: "src/prod.rs".to_string(),
+        orig_path: None,
+        status: 'M',
+        diff: String::new(),
+        added_lines: vec![AddedLine {
+            line: 1,
+            text: "let password = \"realProductionSecret123\";".to_string(),
+        }],
     });
 
     let report = run_static(&bundle);
