@@ -176,15 +176,21 @@ def test_cli_lists_only_local_harnesses_and_keeps_ignored(tmp_path, monkeypatch,
         {"reason": "build-finished", "success": True},
     ]
     Path("artifacts").write_text("\n".join(map(json.dumps, messages)))
-    monkeypatch.setattr("sys.argv", ["discovery", "metadata", "artifacts"])
+    argv = ["discovery", "metadata", "artifacts"]
+    monkeypatch.setattr("sys.argv", argv)
     calls = []
 
-    def listing(command, *, env, text):
+    def listing(command, *, text, env=None):
         calls.append(command)
+        if command[0] == "git":
+            return "tests/net/client_test.rs\0tests/net/ignored_test.rs\0"
+        if command in (["harness", "--list"], ["harness", "--list", "--ignored"]):
+            assert env is None
+            return "ignored_test::works: test\n\n1 test, 0 benchmarks\n"
         assert env["RUSTC_BOOTSTRAP"] == "1"
         rows = [
             {"type": "suite", "event": "discovery"},
-            case(ignored, "ignored_test::works", ignored=True),
+            dict(case(ignored, "ignored_test::works", ignored=True), ignore_message="private"),
             {"type": "suite", "event": "completed", "tests": 1, "ignored": 1},
         ]
         return "\n".join(map(json.dumps, rows))
@@ -193,8 +199,71 @@ def test_cli_lists_only_local_harnesses_and_keeps_ignored(tmp_path, monkeypatch,
     assert discovery.main() == 0
     assert not capsys.readouterr().err
     assert calls == [["harness", "--list", "-Z", "unstable-options", "--format", "json"]]
+
+    output = tmp_path / "inventory.json"
+    monkeypatch.setattr("sys.argv", [*argv, "--inventory", str(output)])
+    calls.clear()
+    assert discovery.main() == 0
+    assert [cmd[1:] for cmd in calls if cmd[0] == "harness"] == [
+        ["--list", "-Z", "unstable-options", "--format", "json"],
+        ["--list"],
+        ["--list", "--ignored"],
+    ]
+    assert json.loads(output.read_text()) == {
+        "test/client": [["ignored_test::works", True, "tests/net/ignored_test.rs", 2, 4]]
+    }
+    with pytest.raises(FileExistsError):
+        discovery.main()
+    output.unlink()
     Path("artifacts").write_text(json.dumps(messages[-1]))
     assert discovery.main() == 1
+    assert not output.exists()
+    monkeypatch.setattr("sys.argv", argv)
+    assert discovery.main() == 1
+
+
+@pytest.mark.parametrize(
+    "all_tests, ignored",
+    [
+        ("a: test\nb: test\n2 tests, 0 benchmarks", "a: test\n1 test, 0 benchmarks"),
+        ("a: test\na: test\n1 test, 0 benchmarks", "a: test\n1 test, 0 benchmarks"),
+        ("a: test\na: test\n2 tests, 0 benchmarks", "0 tests, 0 benchmarks"),
+        ("a: test\na: test\n2 tests, 0 benchmarks", "a: test"),
+    ],
+)
+def test_plain_inventory_checks_names_and_counts(monkeypatch, all_tests, ignored):
+    def listing(command, *, text):
+        return ignored if "--ignored" in command else all_tests
+
+    monkeypatch.setattr(discovery.subprocess, "check_output", listing)
+    with pytest.raises(ValueError, match="disagrees"):
+        discovery.verify_plain("helper", [case("x", "a"), case("x", "a", ignored=True)])
+
+
+def test_inventory_only_exports_tracked_rust_locations(tmp_path, monkeypatch):
+    root = tmp_path / "crate"
+    entry = source(root, "tests/main.rs")
+    outside = source(tmp_path, "outside.rs")
+    escape = root / "tests/link.rs"
+    escape.symlink_to(outside)
+    untracked = source(root, "tests/other.rs")
+    files = "tests/main.rs\0tests/link.rs\0"
+    monkeypatch.setattr(discovery.subprocess, "check_output", lambda *a, **kw: files)
+    row = case("tests/../tests/main.rs")
+    target = ("test/main", entry)
+    expected = ("works", False, "tests/main.rs", 2, 4)
+    assert discovery.inventory(root, {target: [row, row], ("bin/helper", entry): []}) == {
+        "test/main": [expected, expected],
+        "bin/helper": [],
+    }
+    for path in (escape, outside, "../outside.rs", untracked, "tests/missing.rs"):
+        with pytest.raises((ValueError, FileNotFoundError)):
+            discovery.inventory(root, {target: [case(path)]})
+    for invalid in (dict(row, name="a\nb"), dict(row, start_line=0), dict(row, start_col=-1)):
+        with pytest.raises(ValueError, match="case"):
+            discovery.inventory(root, {target: [invalid]})
+    with pytest.raises(ValueError, match="target"):
+        discovery.inventory(root, {("test/../bad", entry): []})
 
 
 @pytest.mark.parametrize("cases", [[], [case("tests/client.rs", ignored=True)]])

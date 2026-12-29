@@ -88,8 +88,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # pull_request loads ci.yml from the base, but checkout is the PR
-          # merge commit; run the base copy so a PR cannot rewrite the allowlist.
+          # The merge checkout can include edits to the scope script. Use the base policy.
           trusted_scope="$RUNNER_TEMP/ci-rust-scope.sh"
           if git show "$PR_BASE:scripts/ci-rust-scope.sh" > "$trusted_scope"; then
             bash "$trusted_scope"
@@ -163,7 +162,7 @@ jobs:
           inventory="$(mktemp -d "$RUNNER_TEMP/discovery.XXXXXXXX")"
           cargo metadata --locked --no-deps --format-version 1 > "$inventory/metadata.json"
           cargo test --locked --all-targets --no-run --message-format json > "$inventory/artifacts.jsonl"
-          python tests/unit/discovery_check.py "$inventory/metadata.json" "$inventory/artifacts.jsonl"
+          python -I tests/unit/discovery_check.py "$inventory/metadata.json" "$inventory/artifacts.jsonl"
 
   clippy:
     name: clippy
@@ -184,8 +183,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # pull_request loads ci.yml from the base, but checkout is the PR
-          # merge commit; run the base copy so a PR cannot rewrite the allowlist.
+          # The merge checkout can include edits to the scope script. Use the base policy.
           trusted_scope="$RUNNER_TEMP/ci-rust-scope.sh"
           if git show "$PR_BASE:scripts/ci-rust-scope.sh" > "$trusted_scope"; then
             bash "$trusted_scope"

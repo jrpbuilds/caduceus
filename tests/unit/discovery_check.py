@@ -56,6 +56,50 @@ def target_id(target):
     return f"{kind}/{target['name']}", Path(target["src_path"]).resolve()
 
 
+def verify_plain(executable, cases):
+    for flags in ([], ["--ignored"]):
+        command = [executable, "--list", *flags]
+        lines = subprocess.check_output(command, text=True).splitlines()
+        expected = [c["name"] + ": test" for c in cases if not flags or c["ignore"]]
+        if (
+            not lines
+            or not re.fullmatch(rf"{len(expected)} tests?, 0 benchmarks?", lines[-1])
+            or sorted(filter(None, lines[:-1])) != sorted(expected)
+        ):
+            raise ValueError(f"{' '.join(command)} disagrees with JSON discovery")
+
+
+def inventory(root, listings):
+    files = subprocess.check_output(["git", "ls-files", "-z", "--", "src", "tests"], text=True)
+    tracked = set(files.split("\0"))
+
+    def source(raw):
+        path = (root / raw).resolve(strict=True)
+        relative = path.relative_to(root).as_posix()
+        if (
+            relative not in tracked
+            or not path.is_file()
+            or not re.fullmatch(r"(?:src|tests)/(?:[\w.-]+/)*[\w.-]+\.rs", relative)
+        ):
+            raise ValueError("expected a tracked Rust source in the checkout")
+        return relative
+
+    result = {}
+    for (binary, entry), cases in listings.items():
+        if binary in result or not re.fullmatch(r"(?:lib|bin|test)/[\w-]+", binary):
+            raise ValueError("invalid or repeated inventory target")
+        source(entry)
+        rows = []
+        for case in cases:
+            name, line, column = case["name"], case["start_line"], case["start_col"]
+            if not re.fullmatch(r"\w+(?:::\w+)*", name) or min(line, column) < 1:
+                raise ValueError("invalid inventory case")
+            # Never export raw events, which can contain arbitrary text such as ignore reasons.
+            rows.append((name, case["ignore"], source(case["source_path"]), line, column))
+        result[binary] = sorted(rows)
+    return result
+
+
 def masked_code(text):
     # Preserve compiler offsets and simple path literals, never Rust examples inside strings.
     def mask(match):
@@ -186,6 +230,7 @@ def main():
     parser.add_argument(
         "artifacts", type=Path, help="cargo test --all-targets --no-run --message-format json"
     )
+    parser.add_argument("--inventory", type=Path, help="verify plain lists and write new JSON")
     args = parser.parse_args()
     root = Path.cwd()
     metadata = json.loads(args.metadata.read_text())
@@ -209,10 +254,20 @@ def main():
             and message["profile"]["test"]
             and message["executable"]
         ):
-            listings[target_id(message["target"])] = list_cases(message["executable"])
+            target = target_id(message["target"])
+            cases = list_cases(message["executable"])
+            if args.inventory:
+                if target in listings:
+                    raise ValueError("repeated inventory artifact")
+                verify_plain(message["executable"], cases)
+            listings[target] = cases
     errors = check(root, targets, listings, optional)
     for error in errors:
         print(f"error: {error}", file=sys.stderr)
+    if args.inventory and not errors:
+        data = inventory(root, listings)
+        with args.inventory.open("x") as output:
+            json.dump(data, output, sort_keys=True, separators=(",", ":"))
     return int(bool(errors))
 
 
