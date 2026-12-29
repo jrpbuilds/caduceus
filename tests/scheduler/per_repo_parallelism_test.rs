@@ -27,6 +27,10 @@ use caduceus::infra::error::CaduceusError;
 use caduceus::scheduler::{DrainConfig, LeaseStore, Pool, PoolState};
 use caduceus::state::store;
 
+#[path = "../fixtures/config_support.rs"]
+mod config_support;
+use config_support::load as load_config;
+
 fn drain_config() -> DrainConfig {
     // Short backpressure budget: admissions that must wait on the
     // global semaphore surface `PoolSaturated` quickly.
@@ -347,14 +351,6 @@ async fn lease_backed_default_cap_still_serializes_distinct_revisions() {
 }
 
 // --- Config surface -------------------------------------------------
-
-fn load_config(body: &str) -> Result<Config, CaduceusError> {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.yaml");
-    let body = body.replace("__TMP__", &dir.path().to_string_lossy());
-    std::fs::write(&path, body).expect("write config");
-    Config::load_from(&path)
-}
 
 fn sandbox_base() -> String {
     "state_dir: \"__TMP__/state\"\n\
