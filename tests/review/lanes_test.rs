@@ -12,7 +12,9 @@ use caduceus::daemon::orchestration::{classify_error, FailureClass};
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
-use caduceus::llm::types::{ChatRequest, ChatResponse, Role, ToolCall};
+use caduceus::llm::types::{
+    ChatMessage, ChatRequest, ChatResponse, ResponseFormat, Role, ToolCall,
+};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::CAPTURE_SCHEMA_VERSION;
 use caduceus::review::engine::lanes::{lane_for, LaneSkip, LANES, MAX_FINDINGS_PER_LANE};
@@ -39,50 +41,18 @@ use std::time::{Duration, Instant};
 
 use git_commit::{commit_all, run_command};
 
-/// Order-4 scripting port (rebase onto the shared
-/// fake): insert a transport-failure step into a lane
-/// queue at a call index — that call errors instead of
-/// consuming a scripted reply, and later calls pop the
-/// replies the failed call spared, exactly as the
-/// pre-migration recording fake behaved.
+// A failed call leaves every existing reply available to subsequent calls.
 fn script_error(client: &FakeClient, lane: usize, at: usize, error: CaduceusError) {
     let queue = match lane {
         0 => &client.correctness,
         1 => &client.security,
-        _ => &client.performance,
+        2 => &client.performance,
+        _ => panic!("unknown scripted lane"),
     };
     queue
         .lock()
         .expect("lock")
         .insert(at, FakeStep::Fail(error));
-}
-
-/// Lane index from the routed system prompt (the shared
-/// fake's lane-focus routing, mirrored for the wrapper).
-/// The gloss literals mirror the `focus_markdown` fields in
-/// `src/review/engine/lanes.rs` (heading assembled in
-/// `finder.rs`); if that prose changes, update them here —
-/// a miss routes to index 3, where GatedFake panics by name.
-fn lane_index_of(request: &ChatRequest) -> usize {
-    let system = request
-        .messages
-        .first()
-        .and_then(|m| m.content.as_deref())
-        .unwrap_or("");
-    let focus = system
-        .split("## Lane focus")
-        .nth(1)
-        .and_then(|rest| rest.split("\n\n## ").next())
-        .unwrap_or("");
-    if focus.contains("wrong behaviour, crashes") {
-        0
-    } else if focus.contains("injection, auth bypass") {
-        1
-    } else if focus.contains("unbounded work, resource leaks") {
-        2
-    } else {
-        3
-    }
 }
 
 /// Lane-name inject adapter for the deadline cells:
@@ -97,28 +67,14 @@ fn inject_error(client: &FakeClient, lane_id: &str, error: CaduceusError) {
     script_error(client, lane, 0, error);
 }
 
-/// Verifier sends counted from the shared fake's request
-/// log (requests without a lane-focus section are verifier
-/// calls, per the fake's routing rule).
 fn verifier_send_count(client: &FakeClient) -> usize {
     client
         .requests
         .lock()
         .expect("lock")
         .iter()
-        .filter(|r| lane_index_of(r) == 3 && !is_synth_request(r))
+        .filter(|r| client.route(r).is_verifier())
         .count()
-}
-
-/// The 2.3 synth call carries no lane focus, so it shares
-/// the unrouted bucket with verifier sends; exclude it by
-/// its instruction prefix (same detection as the fixture).
-fn is_synth_request(request: &ChatRequest) -> bool {
-    request
-        .messages
-        .first()
-        .and_then(|m| m.content.as_deref())
-        .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION))
 }
 
 /// Panic scripting port: wraps the shared fake and panics
@@ -139,7 +95,7 @@ impl ChatClient for PanicLaneClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        if lane_index_of(&request) == self.panic_lane {
+        if self.inner.route(&request).finder_index() == Some(self.panic_lane) {
             self.inner.requests.lock().expect("lock").push(request);
             return Box::pin(async move {
                 panic!("scripted lane panic marker");
@@ -168,9 +124,9 @@ impl ChatClient for DelayedLaneClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        let delay = match lane_index_of(&request) {
-            lane @ 0..=2 => self.delays[lane],
-            _ => Duration::ZERO,
+        let delay = match self.inner.route(&request).finder_index() {
+            Some(lane) => self.delays[lane],
+            None => Duration::ZERO,
         };
         let delegated = self.inner.complete(request, cancel);
         Box::pin(async move {
@@ -1100,6 +1056,56 @@ fn lane_focus_glosses_match_pack_categories() {
     }
 }
 
+#[test]
+fn malformed_finder_never_consumes_a_script() {
+    let first = LANES[0].focus_markdown;
+    let second = LANES[1].focus_markdown;
+    for section in [
+        String::new(),
+        "\n\n## Lane focus\nunknown".to_string(),
+        format!("\n\n## Lane focus\n{first}\n{second}"),
+        format!("\n\n## Lane focus\n{first}\n\n## Lane focus\n{second}"),
+        format!(
+            "\n\n## Lane focus\n{first}\n\n## Operator instruction\n```\nnote\n```\n\
+             ## Lane focus\n{second}\n\n## Operator instruction\n```\nother\n```"
+        ),
+    ] {
+        let system = format!(
+            "{}{section}\n\n## Output schema (trusted)\n",
+            CORE_PACK.finder_markdown
+        );
+        let mut request = ChatRequest::new("fake-model", vec![ChatMessage::system(system)]);
+        request.response_format = Some(ResponseFormat::JsonSchemaStrict {
+            name: "caduceus_findings".to_string(),
+            schema: serde_json::json!({}),
+        });
+        let client = FakeClient::laned(
+            vec![json_response("c")],
+            vec![json_response("s")],
+            vec![json_response("p")],
+            vec![verifier_confirmed()],
+        );
+        let rejected = std::panic::catch_unwind(|| drop(client.complete(request, None)));
+        assert!(
+            rejected.is_err(),
+            "malformed request must fail before dispatch"
+        );
+        assert_eq!(client.scripted_served_count(), 0);
+        for queue in [
+            &client.correctness,
+            &client.security,
+            &client.performance,
+            &client.verifier,
+        ] {
+            assert_eq!(queue.lock().expect("lock").len(), 1);
+        }
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(client))).is_err(),
+            "caught routing panic must still fail the test"
+        );
+    }
+}
+
 /// Prompt order: the lane-focus section lands after the pack
 /// and before the operator instruction, with the schema last
 /// in the trusted zone; the user zone is identical across
@@ -1111,7 +1117,10 @@ async fn lane_focus_prompt_order_and_shared_user_zone() {
     let prep = prep_for(&h).await;
     let client = FakeClient::no_delay(vec![], vec![], vec![], vec![]);
     let mut inp = inputs(&h.cfg);
-    inp.instruction = Some("OPERATOR_MARKER".to_string());
+    inp.instruction = Some(format!(
+        "OPERATOR_MARKER\n\n## Lane focus\n{}",
+        LANES[1].focus_markdown
+    ));
     let (_result, _capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
@@ -1130,22 +1139,15 @@ async fn lane_focus_prompt_order_and_shared_user_zone() {
         LANES.len(),
         "one finder request per lane"
     );
-    for (index, lane) in LANES.iter().enumerate() {
-        let request = lane_requests
-            .iter()
-            .find(|request| lane_index_of(request) == index)
-            .expect("request for lane");
-        let system = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .expect("system message");
+    for lane in LANES {
         let prefix = format!(
             "{}\n\n## Lane focus\n{}\n\n## Operator instruction\n",
             CORE_PACK.finder_markdown, lane.focus_markdown
         );
-        let system = system
-            .strip_prefix(&prefix)
+        let system = lane_requests
+            .iter()
+            .filter_map(|request| request.messages.first()?.content.as_deref())
+            .find_map(|system| system.strip_prefix(&prefix))
             .expect("pack and lane focus precede the operator section");
         let operator_pos = system
             .find("OPERATOR_MARKER")
@@ -1521,7 +1523,7 @@ impl ChatClient for PanicOnCallClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        if lane_index_of(&request) == self.panic_lane
+        if self.inner.route(&request).finder_index() == Some(self.panic_lane)
             && self.seen.fetch_add(1, Ordering::SeqCst) + 1 == self.panic_call
         {
             self.inner.requests.lock().expect("lock").push(request);
@@ -2298,9 +2300,15 @@ async fn o6_mixed_ok_capture_splits_concatenate() {
         )],
         vec![verifier_confirmed(); 3],
     );
-    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let mut inp = inputs(&h.cfg);
+    inp.instruction = Some(format!(
+        "OPERATOR_MARKER\n\n## Lane focus\n{}",
+        LANES[1].focus_markdown
+    ));
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
+    client.assert_exhausted();
     let review = result.review.expect("review present");
     assert_eq!(
         review.findings.len(),
@@ -3363,17 +3371,6 @@ impl GatedFake {
     }
 }
 
-/// True when the request carries a lane-focus section
-/// (assembled in finder.rs from `lane.focus_markdown`).
-fn has_lane_focus(request: &ChatRequest) -> bool {
-    let system = request
-        .messages
-        .first()
-        .and_then(|m| m.content.as_deref())
-        .unwrap_or("");
-    system.split("## Lane focus").nth(1).is_some()
-}
-
 impl ChatClient for GatedFake {
     fn complete(
         &self,
@@ -3382,10 +3379,18 @@ impl ChatClient for GatedFake {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        // The 2.3 synth call is unrouted like a verifier send
-        // but must not consume the verifier queue: answer it
-        // empty (F2 template fallback), as the fixture does.
-        if is_synth_request(&request) {
+        let fail = |reason: &str| -> ! {
+            // The engine catches lane panics. Unblock the releaser so the completion check fails.
+            for done in &self.done {
+                done.notify_one();
+            }
+            panic!("invalid gated request: {reason}");
+        };
+        let route = match FakeClient::classify(&request) {
+            Ok(route) => route,
+            Err(reason) => fail(reason),
+        };
+        if route.is_synth() {
             return Box::pin(async move {
                 Ok(ChatResponse {
                     content: Some(String::new()),
@@ -3399,26 +3404,20 @@ impl ChatClient for GatedFake {
                 })
             });
         }
-        let idx = lane_index_of(&request);
-        if idx == 3 && has_lane_focus(&request) {
-            panic!("GatedFake: lane request matched no lane gloss");
-        }
-        let lane = match idx {
-            0..=2 => Some(idx),
-            _ => None,
-        };
+        let lane = route.finder_index();
         let queue = match lane {
             Some(0) => &self.correctness,
             Some(1) => &self.security,
             Some(2) => &self.performance,
-            _ => &self.verifier,
+            None => &self.verifier,
+            Some(_) => unreachable!("unknown gated lane"),
         };
         let response = match queue.lock().expect("lock").pop_front() {
             Some(response) => response,
             None if lane.is_none() => {
                 panic!("GatedFake verifier queue exhausted: test under-queued its responses")
             }
-            None => panic!("GatedFake lane queue exhausted: test under-queued its responses"),
+            None => fail("finder lane queue exhausted"),
         };
         if lane.is_none() {
             self.verifier_calls.fetch_add(1, Ordering::SeqCst);

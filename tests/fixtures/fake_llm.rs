@@ -1,25 +1,6 @@
-//! Shared scripted `ChatClient` for the review-engine test
-//! homes (eval core, cell C1/F1/F2).
-//!
-//! One in-process fake absorbs the five previously local
-//! fakes (`engine_loop_test`, `engine_slice_test`,
-//! `engine_wiring_test`, `lanes_test`, `verifier_test`):
-//! lane-routed queues keyed by the `## Lane focus` section
-//! of the system message, an optional per-finder-call delay
-//! with in-flight/peak tracking, scripted failure and sleep
-//! steps, and a simple single-queue mode for verifier-only
-//! suites. Every test builds its own instance; there is no
-//! process-global or static state, so completion order
-//! across lanes cannot misroute a scripted reply and no
-//! reply can bleed from one test into the next.
-//!
-//! The fake serves a queue and records requests verbatim —
-//! it implements no repair, decode, or retry logic of its
-//! own (the engine owns those; per-candidate decode
-//! isolation is scripted by queueing consecutive
-//! responses, one per `complete()` call). It has no
-//! transport: no socket, HTTP client, model endpoint, or
-//! provider-key read exists in this file.
+//! In-process review scripts. Lane queues follow the trusted focus section so concurrent
+//! completion order cannot select a reply. Single-queue scripts accept arbitrary messages.
+//! Repair, retry and decoding remain the engine's responsibility.
 
 // Module-level allow retained: shared fixture compiled into
 // multiple test binaries; items unused in a given binary are
@@ -28,10 +9,12 @@
 
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
-use caduceus::llm::types::{ChatRequest, ChatResponse, ToolCall};
+use caduceus::llm::types::{ChatRequest, ChatResponse, ResponseFormat, Role, ToolCall};
+use caduceus::review::engine::{lanes::LANES, synth::SYNTH_INSTRUCTION};
+use caduceus::review::packs::CORE_PACK;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// One scripted step in a lane queue.
@@ -59,13 +42,34 @@ fn empty_finder(model: &str) -> ChatResponse {
     }
 }
 
-/// Lane-keyed scripted fake. Finder requests are routed by
-/// the lane-focus section of the system message to per-lane
-/// queues; requests without a lane-focus section are
-/// verifier calls. An exhausted finder-lane queue yields
-/// the instance's empty-finder template (the lane found
-/// nothing); an exhausted verifier queue panics, as every
-/// migrated home required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Correctness,
+    Security,
+    Performance,
+    Verifier,
+    Synth,
+}
+
+impl Route {
+    pub fn finder_index(self) -> Option<usize> {
+        match self {
+            Self::Correctness => Some(0),
+            Self::Security => Some(1),
+            Self::Performance => Some(2),
+            Self::Verifier | Self::Synth => None,
+        }
+    }
+
+    pub fn is_synth(self) -> bool {
+        self == Self::Synth
+    }
+
+    pub fn is_verifier(self) -> bool {
+        self == Self::Verifier
+    }
+}
+
 #[derive(Debug)]
 pub struct FakeClient {
     pub correctness: Mutex<VecDeque<FakeStep>>,
@@ -79,6 +83,7 @@ pub struct FakeClient {
     simple: bool,
     empty: ChatResponse,
     scripted_served: AtomicUsize,
+    routing_error: OnceLock<&'static str>,
 }
 
 impl FakeClient {
@@ -103,6 +108,7 @@ impl FakeClient {
             simple,
             empty,
             scripted_served: AtomicUsize::new(0),
+            routing_error: OnceLock::new(),
         }
     }
 
@@ -196,9 +202,8 @@ impl FakeClient {
         Self::laned_with_delay(correctness, security, performance, verifier, Duration::ZERO)
     }
 
-    /// Simple single-queue mode (the verifier home's
-    /// shape): every request pops the one queue in order,
-    /// whatever its prompt shape. Exhaustion panics.
+    /// Accept arbitrary requests in order. Synthesis still uses the empty fallback.
+    /// Exhausting the single queue panics.
     pub fn new(responses: Vec<CaduceusResult<ChatResponse>>) -> Self {
         let steps = responses
             .into_iter()
@@ -257,30 +262,89 @@ impl FakeClient {
         assert_eq!(remaining, 0, "FakeClient scripted steps remain unserved");
     }
 
-    fn lane_queue(&self, request: &ChatRequest) -> (&Mutex<VecDeque<FakeStep>>, bool) {
-        if self.simple {
-            return (&self.verifier, false);
-        }
-        let first = request
+    pub fn classify(request: &ChatRequest) -> Result<Route, &'static str> {
+        let system = request
             .messages
             .first()
+            .filter(|m| m.role == Role::System)
             .and_then(|m| m.content.as_deref())
-            .unwrap_or("");
-        let focus = first
-            .split("## Lane focus")
-            .nth(1)
-            .unwrap_or("")
-            .split("\n\n## ")
-            .next()
-            .unwrap_or("");
-        if focus.contains("wrong behaviour, crashes") {
-            (&self.correctness, true)
-        } else if focus.contains("injection, auth bypass") {
-            (&self.security, true)
-        } else if focus.contains("unbounded work, resource leaks") {
-            (&self.performance, true)
-        } else {
-            (&self.verifier, false)
+            .ok_or("missing system message")?;
+        if request
+            .messages
+            .iter()
+            .skip(1)
+            .any(|m| m.role == Role::System)
+        {
+            return Err("multiple system messages");
+        }
+        if system == SYNTH_INSTRUCTION && request.response_format.is_none() {
+            return Ok(Route::Synth);
+        }
+        // Single-shot and forced-final finders also carry a strict response format.
+        if matches!(
+            &request.response_format,
+            Some(ResponseFormat::JsonSchemaStrict { name, .. }) if name == "caduceus_verifier_reply"
+        ) {
+            return if system.starts_with(CORE_PACK.verifier_markdown)
+                && !system.contains("\n## Lane focus\n")
+            {
+                Ok(Route::Verifier)
+            } else {
+                Err("conflicting verifier prompt")
+            };
+        }
+        // The pack lists every category. An operator instruction may itself quote a focus heading.
+        let body = system
+            .strip_prefix(CORE_PACK.finder_markdown)
+            .and_then(|rest| rest.strip_prefix("\n\n## Lane focus\n"))
+            .ok_or("missing finder lane focus")?;
+        let (focus, next) = body
+            .split_once("\n\n## ")
+            .ok_or("unterminated finder lane focus")?;
+        let schema = match next.strip_prefix("Operator instruction\n```\n") {
+            // Embedded backtick runs are escaped. A later fence cannot repair a bad separator.
+            Some(operator) => operator
+                .split_once("```")
+                .filter(|(body, _)| body.ends_with('\n'))
+                .and_then(|(_, rest)| rest.strip_prefix("\n\n## "))
+                .ok_or("invalid operator instruction boundary")?,
+            None => next,
+        };
+        if !schema.starts_with("Output schema (trusted)\n") || schema.contains("\n## Lane focus\n")
+        {
+            return Err("unexpected or duplicate finder section");
+        }
+        let mut matches = LANES.iter().filter(|lane| lane.focus_markdown == focus);
+        let lane = matches.next().ok_or("unknown finder lane focus")?;
+        if matches.next().is_some() {
+            return Err("ambiguous finder lane focus");
+        }
+        match lane.id {
+            "core/correctness" => Ok(Route::Correctness),
+            "core/security" => Ok(Route::Security),
+            "core/performance" => Ok(Route::Performance),
+            _ => Err("unscripted finder lane id"),
+        }
+    }
+
+    pub fn route(&self, request: &ChatRequest) -> Route {
+        match Self::classify(request) {
+            Ok(Route::Synth) => Route::Synth,
+            _ if self.simple => Route::Verifier,
+            Ok(route) => route,
+            Err(reason) => {
+                self.routing_error.get_or_init(|| reason);
+                panic!("invalid scripted request: {reason}");
+            }
+        }
+    }
+}
+
+impl Drop for FakeClient {
+    fn drop(&mut self) {
+        // run_engine catches finder panics and may still publish a partial review.
+        if let (false, Some(reason)) = (std::thread::panicking(), self.routing_error.get()) {
+            panic!("invalid scripted request: {reason}");
         }
     }
 }
@@ -293,31 +357,29 @@ impl ChatClient for FakeClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        // 2.3 synth call (detected deployment): answer with an
-        // empty reply (F2 template fallback) without consuming
-        // a lane/verifier queue slot; recorded like every call.
-        let is_synth = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION));
-        if is_synth {
-            self.requests.lock().expect("lock").push(request);
-            return Box::pin(async move {
-                Ok(ChatResponse {
-                    content: Some(String::new()),
-                    tool_calls: Vec::new(),
-                    raw_message: None,
-                    usage: None,
-                    model: String::new(),
-                    finish_reason: Some("stop".to_string()),
-                    http_attempts: 0,
-                    retry_sleep_ms: 0,
-                })
-            });
-        }
-        let (queue, is_finder_lane) = self.lane_queue(&request);
+        let route = self.route(&request);
         self.requests.lock().expect("lock").push(request);
+        let queue = match route {
+            Route::Correctness => &self.correctness,
+            Route::Security => &self.security,
+            Route::Performance => &self.performance,
+            Route::Verifier => &self.verifier,
+            Route::Synth => {
+                return Box::pin(async move {
+                    Ok(ChatResponse {
+                        content: Some(String::new()),
+                        tool_calls: Vec::new(),
+                        raw_message: None,
+                        usage: None,
+                        model: String::new(),
+                        finish_reason: Some("stop".to_string()),
+                        http_attempts: 0,
+                        retry_sleep_ms: 0,
+                    })
+                });
+            }
+        };
+        let is_finder_lane = route.finder_index().is_some();
         let step = match queue.lock().expect("lock").pop_front() {
             Some(step) => {
                 self.scripted_served.fetch_add(1, Ordering::SeqCst);

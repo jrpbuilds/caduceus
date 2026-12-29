@@ -45,9 +45,9 @@ passes `None`.
 The harness is self-contained: a slim git fixture (bare mirror + production
 prep/tool schemas) behind a scripted `FakeClient`, a `DelayedExecutor` on
 the `ToolExecutor` delay seam, and a completion-order log the fixtures
-assert against. The shared loop harness `tests/review/engine_loop_test.rs`
-drives the identical loop body with a `None` tap sink; the lab harness
-threads the tap sink through the final `lab_taps` argument.
+assert against. The [shared loop harness](../../tests/review/engine_loop_test.rs)
+uses [`run_loop_with`](../../tests/review/engine_loop/batch_test.rs) to call the same loop
+with `None` for the final `lab_taps` argument. The lab harness passes its tap sink there.
 
 | Pin | What it proves |
 |---|---|
@@ -111,9 +111,8 @@ fmt/clippy/nextest/pytest gate commands — live in
 [AGENTS.md](../../AGENTS.md) and are not repeated here. Lab-specific
 practice:
 
-- Run the focused lab binaries before the full suite, so a tap-seam
-  regression fails fast: `cargo nextest run --locked --all-targets -E
-  'binary(lab_taps_test)'` (same shape for `engine_loop_test`).
+- Run both focused binaries before the full suite to catch tap regressions early.
+  `cargo nextest run --locked --all-targets -E 'binary(lab_taps_test) | binary(engine_loop_test)'`
 - Treat a filterset that matches no binary as an error. Check the binary name,
   [test registration](../../AGENTS.md#tests) and
   [Rust test discovery](../testing.md#rust-test-discovery).

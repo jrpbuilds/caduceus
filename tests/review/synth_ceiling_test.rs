@@ -30,7 +30,7 @@ pub mod git_commit;
 #[path = "../fixtures/review_support.rs"]
 pub mod review_support;
 
-use fixtures::tempdir;
+use fixtures::{tempdir, FakeClient};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Command;
@@ -78,10 +78,6 @@ fn usage_response(body: &str, model: &str, total: u64) -> ChatResponse {
     response
 }
 
-fn empty_finder() -> ChatResponse {
-    text_response(r#"{"findings":[]}"#, "fake-model")
-}
-
 fn verifier_confirmed() -> ChatResponse {
     text_response(
         r#"{"verdict":"confirmed","confidence":95,"rationale":"Confirmed by reread.","category_agrees":true}"#,
@@ -89,15 +85,8 @@ fn verifier_confirmed() -> ChatResponse {
     )
 }
 
-/// Stage-scripted fake: finder lanes by lane-focus text,
-/// verifier by `response_format` presence, synth by the
-/// `SYNTH_INSTRUCTION` first message. Synth requests are
-/// captured separately for wire-shape assertions.
-#[derive(Default)]
 struct StageClient {
-    finder: Mutex<VecDeque<ChatResponse>>,
-    security_finder: Mutex<VecDeque<ChatResponse>>,
-    performance_finder: Mutex<VecDeque<ChatResponse>>,
+    finders: FakeClient,
     verifier: Mutex<VecDeque<ChatResponse>>,
     synth: Mutex<VecDeque<SynthStep>>,
     synth_requests: Mutex<Vec<ChatRequest>>,
@@ -109,11 +98,7 @@ struct StageClient {
 
 impl StageClient {
     fn new(finder: Vec<ChatResponse>, synth: Vec<SynthStep>) -> Self {
-        Self {
-            finder: Mutex::new(finder.into()),
-            synth: Mutex::new(synth.into()),
-            ..Self::default()
-        }
+        Self::with_all_lanes(finder, vec![], vec![], synth)
     }
 
     fn with_verifier(
@@ -122,10 +107,8 @@ impl StageClient {
         synth: Vec<SynthStep>,
     ) -> Self {
         Self {
-            finder: Mutex::new(finder.into()),
             verifier: Mutex::new(verifier.into()),
-            synth: Mutex::new(synth.into()),
-            ..Self::default()
+            ..Self::new(finder, synth)
         }
     }
 
@@ -136,11 +119,12 @@ impl StageClient {
         synth: Vec<SynthStep>,
     ) -> Self {
         Self {
-            finder: Mutex::new(finder.into()),
-            security_finder: Mutex::new(security.into()),
-            performance_finder: Mutex::new(performance.into()),
+            finders: FakeClient::laned(finder, security, performance, vec![]),
+            verifier: Mutex::default(),
             synth: Mutex::new(synth.into()),
-            ..Self::default()
+            synth_requests: Mutex::default(),
+            verifier_calls: Mutex::default(),
+            finder_delay: Duration::ZERO,
         }
     }
 
@@ -158,13 +142,8 @@ impl ChatClient for StageClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        let first = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .unwrap_or("")
-            .to_string();
-        if first.starts_with(SYNTH_INSTRUCTION) {
+        let route = self.finders.route(&request);
+        if route.is_synth() {
             self.synth_requests.lock().expect("lock").push(request);
             let step = self
                 .synth
@@ -183,40 +162,7 @@ impl ChatClient for StageClient {
                 }
             });
         }
-        let focus = first.split("## Lane focus").nth(1).unwrap_or("");
-        if first.contains("## Lane focus") {
-            // Route by lane-focus text (concurrent lanes make
-            // pop order nondeterministic; focus text is not).
-            let response = if focus.contains("wrong behaviour, crashes") {
-                self.finder
-                    .lock()
-                    .expect("lock")
-                    .pop_front()
-                    .unwrap_or_else(empty_finder)
-            } else if focus.contains("injection, auth bypass") {
-                self.security_finder
-                    .lock()
-                    .expect("lock")
-                    .pop_front()
-                    .unwrap_or_else(empty_finder)
-            } else if focus.contains("unbounded work") {
-                self.performance_finder
-                    .lock()
-                    .expect("lock")
-                    .pop_front()
-                    .unwrap_or_else(empty_finder)
-            } else {
-                empty_finder()
-            };
-            let delay = self.finder_delay;
-            return Box::pin(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                Ok(response)
-            });
-        }
-        if request.response_format.is_some() {
+        if route.is_verifier() {
             *self.verifier_calls.lock().expect("lock") += 1;
             let response = self
                 .verifier
@@ -226,7 +172,14 @@ impl ChatClient for StageClient {
                 .unwrap_or_else(verifier_confirmed);
             return Box::pin(async move { Ok(response) });
         }
-        Box::pin(async move { Ok(empty_finder()) })
+        let response = self.finders.complete(request, None);
+        let delay = self.finder_delay;
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            response.await
+        })
     }
 }
 

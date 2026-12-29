@@ -75,6 +75,9 @@ each new or moved case, its ignore flag and its source location.
 | Live OCI image acquisition | `tests/oci_image_live_test.rs` | Real Docker/Podman engine, ignored by default (opt-in) |
 | Reference image contract smoke | `tests/oci_reference_image_smoke_test.rs` | Real Docker daemon, ignored by default |
 
+The [tool-loop harness](../tests/review/engine_loop_test.rs) loads
+`tests/review/engine_loop/*_test.rs` as modules of the `engine_loop_test` binary.
+
 ### Transport-less LLM fake (`tests/fixtures/fake_llm.rs`)
 
 `FakeClient` implements `ChatClient` purely in-process over per-lane `VecDeque` queues keyed by
