@@ -23,6 +23,8 @@ use caduceus::review::engine::dedupe::{Cluster, TruncatedClusters};
 use caduceus::review::engine::finder::{
     CandidateCapture, CapturedDrop, FinderLoopStats, FinderOutcome, DROP_OFF_LANE, DROP_UNRESOLVED,
 };
+use caduceus::review::engine::prep::{AddedLine, ChangedFile, PrepBundle};
+use caduceus::review::engine::static_analysis::{run_static, DROP_TEST_FIXTURE_SECRET};
 use caduceus::review::engine::verifier::{SpanReadOutcome, VerifiedCluster};
 use caduceus::review::gate::{
     gate, GateDecision, GateEvidence, GateInput, PreGate, VerifierHalf, PRODUCTION_BANDS,
@@ -31,6 +33,7 @@ use caduceus::review::{
     Category, Evidence, ExecutionStatus, Finding, GateStratum, Review, ReviewResult, RunMeta,
     Severity, TokenUsage, Verdict, Verification, VerifierOutcome, MAX_FINDING_BODY_BYTES,
 };
+use caduceus::review::{RepositoryId, ReviewTarget};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -1097,4 +1100,164 @@ fn cli_review_captures_filters_renders_and_is_read_only() {
     );
     assert_eq!(api_res.total_matched, 1);
     assert_eq!(api_res.candidates[0].run_id, CAPTURE_RUN_ID_B);
+}
+
+/// End-to-end: a static-lane security hit on a test/fixture path
+/// flows from `run_static`'s `suppressed_drops` through the
+/// engine's drop merge into `CaptureRecord.finder_drops`, then is
+/// queryable via `query_captures` with
+/// `DispositionFilter::FinderDrop` + reason filter.
+#[test]
+fn test_fixture_secret_suppression_flows_to_capture_query() {
+    let dir = tempdir("test-fixture-secret-capture-query");
+
+    // Build a prep bundle with a dummy credential on a test path.
+    let bundle = PrepBundle {
+        schema_version: 1,
+        target: ReviewTarget {
+            repository: RepositoryId {
+                owner: "acme".to_string(),
+                repo: "widget".to_string(),
+            },
+            pull_request: 42,
+            head_sha: HEAD_SHA_A.to_string(),
+            base_sha: "b".repeat(40),
+            base_ref: "main".to_string(),
+            merge_base: "c".repeat(40),
+        },
+        pr_title: String::new(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: vec![ChangedFile {
+            path: "tests/creds_test.rs".to_string(),
+            orig_path: None,
+            status: 'M',
+            diff: String::new(),
+            added_lines: vec![AddedLine {
+                line: 7,
+                text: "let password = \"hunter2hunter2\";".to_string(),
+            }],
+        }],
+        skipped_files: vec![],
+        prior_findings: vec![],
+    };
+
+    // Run the static lane: the test-path secret is suppressed.
+    let static_report = run_static(&bundle);
+    assert!(
+        static_report.findings.is_empty(),
+        "test-path secret must not produce findings"
+    );
+    assert_eq!(static_report.suppressed_drops.len(), 1);
+    let suppressed = &static_report.suppressed_drops[0];
+    assert_eq!(suppressed.reason, DROP_TEST_FIXTURE_SECRET);
+
+    // Simulate the engine wiring: merge suppressed_drops into the
+    // finder outcome's drops (this is what mod.rs does).
+    let finder = FinderOutcome {
+        captures: Vec::new(),
+        drops: static_report.suppressed_drops.clone(),
+        usage_responses: Vec::new(),
+        model_used: "finder-model".to_string(),
+        tool_calls: 0,
+        degraded: None,
+        suspect_decode_failures: 0,
+        loop_stats: None,
+    };
+
+    // Assemble a minimal capture record around the finder outcome.
+    let meta = sample_meta();
+    let clusters: Vec<Cluster> = Vec::new();
+    let verified: Vec<VerifiedCluster> = Vec::new();
+    let decisions: Vec<GateDecision> = Vec::new();
+    let truncated = TruncatedClusters {
+        count: 0,
+        reason: "dedupe_cap_100",
+    };
+    let posture_hash = compute_config_posture_sha256(&sample_posture());
+
+    let record = assemble_capture(CaptureAssembly {
+        run_id: CAPTURE_RUN_ID_A.to_string(),
+        meta_stamp: &meta,
+        degraded: false,
+        degraded_reason: None,
+        finder_outcome: &finder,
+        clusters: &clusters,
+        verified: &verified,
+        decisions: &decisions,
+        truncated: &truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        lane_usage: &[],
+        lane_failures: &[],
+        lane_skips: &[],
+        lane_loop_stats: &[],
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        synth_outcome: None,
+        synth_attempts: 0,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        usd_unavailable_n: 0,
+        prep_facts: CapturePrepFacts::default(),
+        leg_weight_stage: "reporting".to_string(),
+        leg_weight_stamp: LegWeightStamp::default(),
+        synth_usage_responses: Vec::new(),
+        budget_preset: "recommended".to_string(),
+        pull_request: 42,
+        head_sha: HEAD_SHA_A.to_string(),
+        merge_base_sha: "c".repeat(40),
+        prep_timings: None,
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: "https_public".to_string(),
+        repository: "acme/widget".to_string(),
+        config_posture_sha256: posture_hash,
+        gate_signal: Some(GATE_SIGNAL_CONFIDENCE_BANDS.to_string()),
+    });
+
+    // The suppressed drop must be in finder_drops.
+    assert_eq!(record.finder_drops.len(), 1);
+    let drop = &record.finder_drops[0];
+    assert_eq!(drop.reason, DROP_TEST_FIXTURE_SECRET);
+    assert_eq!(
+        drop.source_finder.as_deref(),
+        Some("static:core/credential-assignment")
+    );
+    assert_eq!(drop.path.as_deref(), Some("tests/creds_test.rs"));
+    assert_eq!(drop.line, Some(7));
+
+    // Persist and query back through the read path.
+    assert!(matches!(
+        persist_capture(&dir, &record, "01JREVIEWCLAIM00000000000A"),
+        CapturePersist::Written(_)
+    ));
+
+    let result = query_captures(
+        &dir,
+        &CaptureQueryFilter {
+            disposition: DispositionFilter::FinderDrop,
+            reason: Some(DROP_TEST_FIXTURE_SECRET.to_string()),
+            ..CaptureQueryFilter::default()
+        },
+    );
+    assert_eq!(result.runs_scanned, 1);
+    assert_eq!(result.runs_matched, 1);
+    assert_eq!(result.total_matched, 1);
+    assert_eq!(result.counts.finder_drop, 1);
+    assert_eq!(result.candidates.len(), 1);
+
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.disposition, "finder_drop");
+    assert_eq!(candidate.reason, DROP_TEST_FIXTURE_SECRET);
+    assert_eq!(
+        candidate.source_finder.as_deref(),
+        Some("static:core/credential-assignment")
+    );
+    assert_eq!(candidate.path.as_deref(), Some("tests/creds_test.rs"));
+    assert_eq!(candidate.line, Some(7));
+    assert_eq!(candidate.category.as_deref(), Some("security"));
+    assert_eq!(candidate.severity, Some(Severity::Warning));
+    assert_eq!(candidate.confidence, Some(85));
 }
