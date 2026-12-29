@@ -311,6 +311,7 @@ def test_cli_lists_only_local_harnesses_and_keeps_ignored(tmp_path, monkeypatch,
         ("a: test\na: test\n1 test, 0 benchmarks", "a: test\n1 test, 0 benchmarks"),
         ("a: test\na: test\n2 tests, 0 benchmarks", "0 tests, 0 benchmarks"),
         ("a: test\na: test\n2 tests, 0 benchmarks", "a: test"),
+        ("a: test\n2 tests, 0 benchmarks", "a: test\n1 test, 0 benchmarks"),
     ],
 )
 def test_plain_inventory_checks_names_and_counts(monkeypatch, all_tests, ignored):
@@ -367,6 +368,7 @@ def test_discovery_requires_suite_bookends_and_counts(monkeypatch, cases):
         [dict(start, type="test"), *cases, end],
         [start, *cases, dict(end, type="test")],
         [start, *cases, dict(end, ignored=2)],
+        [start, *cases, dict(end, tests=len(cases) + 1)],
         [start, *cases, dict(end, total=len(cases) + 1)],
         [start, *cases, dict(end, benchmarks=1)],
         [start, None, end],
