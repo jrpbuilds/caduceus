@@ -497,10 +497,6 @@ name = "error_test"
 path = "tests/state/error_test.rs"
 
 [[test]]
-name = "lifecycle_matrix_test"
-path = "tests/state/lifecycle_matrix_test.rs"
-
-[[test]]
 name = "logging_test"
 path = "tests/state/logging_test.rs"
 

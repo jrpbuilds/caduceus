@@ -582,16 +582,7 @@ jobs:
     # Podman legs are nightly (oci-live-nightly.yml) and release
     # certification runs all modes (release.yml).
     #
-    # The job self-skips to SUCCESS (never `skipped`) when no
-    # cert-relevant path changed, via the native git-diff scope step
-    # below (same pattern as rust-stable/clippy), so an out-of-scope
-    # PR cannot block merge on a skipped required check. The old
-    # blanket `.github/workflows/**` filter entry is deliberately
-    # gone: workflow-only PRs paid ~4m certifying unchanged OCI
-    # behaviour (PR #844). ci.yml itself is not cert-relevant — see
-    # the scope step. Cert-relevant workflow files are the three
-    # certification callers/implementation (oci-certify,
-    # oci-live-nightly, release).
+    # An unrelated change reports success so this required check still completes.
     name: oci-live-certification
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -612,39 +603,22 @@ jobs:
           PUSH_AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
-          # Native git-diff scope detection (no third-party filter
-          # action). Certification runs when ANY changed file matches
-          # the cert-relevant list — named from the live suite's actual
-          # dependencies (executor engine pipeline, config env
-          # rendering, OCI run state, per-review dispatch, worker
-          # bridge + production/reference images, the suite sources +
-          # mapping doc, and the certification workflows themselves).
-          # Schedule and workflow_dispatch always certify. A path is
-          # off this list only when its change cannot alter
-          # in-container facts; everything else still compiles/tests
-          # under rust-stable/clippy regardless.
-          cert_needed=false
-          diff_range=""
+          cert_needed=true
           case "$EVENT_NAME" in
-            pull_request)
-              merge_base="$(git merge-base "$PR_BASE" "$PR_HEAD")"
-              diff_range="$merge_base $PR_HEAD"
-              ;;
-            push)
-              diff_range="$PUSH_BEFORE $PUSH_AFTER"
-              ;;
-            *)
-              cert_needed=true
-              ;;
+            pull_request) revisions=(--merge-base "$PR_BASE" "$PR_HEAD") ;;
+            push) revisions=("$PUSH_BEFORE" "$PUSH_AFTER") ;;
+            *) revisions=() ;;
           esac
-          if [ -n "$diff_range" ]; then
-            while IFS= read -r -d '' file; do
-              case "$file" in
-                src/executor/*|src/infra/config/*|src/state/oci_run*|src/daemon/tick/per_review.rs|oci-images/worker-image/*|oci-images/worker-reference-image/*|tests/executor/*|tests/integration/oci_*_test.rs|docs/certification/*|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/release.yml)
-                  cert_needed=true
-                  ;;
-              esac
-            done < <(git diff --name-only -z $diff_range)
+          # Only a successful, unchanged diff can skip certification. Keep both
+          # sides of renames visible even when the destination is out of scope.
+          if (( ${#revisions[@]} )) && git diff --quiet --no-renames "${revisions[@]}" -- \
+              'src/executor/*' 'src/infra/config/*' 'src/state/oci_run*' \
+              src/daemon/tick/per_review.rs \
+              'oci-images/worker-image/*' 'oci-images/worker-reference-image/*' \
+              'tests/executor/*' 'tests/integration/oci_*_test.rs' 'docs/certification/*' \
+              .github/workflows/ci.yml .github/workflows/oci-certify.yml \
+              .github/workflows/oci-live-nightly.yml .github/workflows/release.yml; then
+            cert_needed=false
           fi
           echo "cert_needed=$cert_needed" >> "$GITHUB_OUTPUT"
           echo "cert_needed=$cert_needed"

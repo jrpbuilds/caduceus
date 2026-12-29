@@ -1,22 +1,8 @@
 #!/usr/bin/env bash
-# Shared Rust-suite scope detection for the rust-stable and clippy jobs.
-# Invoked only on pull_request events; push and schedule skip this step.
+# On pull requests rust-stable and clippy run the base branch's copy after full checkout.
+# PR_BASE=<sha> PR_HEAD=<sha> GITHUB_OUTPUT=<file> bash scripts/ci-rust-scope.sh
 #
-# Usage (from the repository root, after a full-history checkout):
-#   PR_BASE=<sha> PR_HEAD=<sha> GITHUB_OUTPUT=<file> bash scripts/ci-rust-scope.sh
-#
-# Writes rust_needed=true|false to $GITHUB_OUTPUT and prints the same
-# decision. Workflows execute the base-branch copy of this script, not
-# the PR checkout. Native git-diff scope detection (no third-party filter
-# action). The Rust jobs are needed unless EVERY changed file is
-# provably Python / packaging / non-ci workflow surface. Docs and
-# markdown are Rust-relevant: tests pin operator docs and README
-# contracts. Anything else — including paths this list does not know
-# about — runs the full suite. When in doubt, run it. Workflow files
-# other than ci.yml itself are provably non-Rust (they cannot affect
-# cargo outcomes), so they join the allowlist explicitly; ci.yml stays
-# relevant so edits to these job definitions are exercised pre-merge,
-# and any future workflow file defaults to relevant.
+# Rust contracts read docs and some workflows directly. Only exempt known unrelated paths.
 set -euo pipefail
 
 base_sha="${PR_BASE:-}"
@@ -30,19 +16,28 @@ if [ -z "${GITHUB_OUTPUT:-}" ]; then
   exit 2
 fi
 
-merge_base="$(git merge-base "$base_sha" "$head_sha")"
-rust_needed=false
-while IFS= read -r -d '' file; do
-  case "$file" in
-    packaging/config.yaml)
-      rust_needed=true
-      ;;
-    packaging/*|scripts/packaging-ci*|pyproject.toml|uv.lock|tests/*.py|.github/workflows/codeql.yml|.github/workflows/macos.yml|.github/workflows/commit-policy.yml|.github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml|.github/workflows/packaging.yml|.github/workflows/release.yml|.github/workflows/release-worker-image.yml|.github/workflows/repro-attribution.yml)
-      ;;
-    *)
-      rust_needed=true
-      ;;
-  esac
-done < <(git diff --name-only -z "$merge_base" "$head_sha")
+only_exempt_paths() {
+  local file
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      packaging/config.yaml) return 1 ;;
+      packaging/*|scripts/packaging-ci*) ;;
+      pyproject.toml|uv.lock|tests/*.py) ;;
+      .github/workflows/codeql.yml|.github/workflows/commit-policy.yml) ;;
+      .github/workflows/macos.yml|.github/workflows/packaging.yml) ;;
+      .github/workflows/oci-certify.yml|.github/workflows/oci-live-nightly.yml) ;;
+      .github/workflows/release.yml) ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# A rename must also expose the deleted path. With pipefail, even a partial diff
+# cannot authorize a skip if Git fails.
+rust_needed=true
+if git diff --merge-base --no-renames --name-only -z "$base_sha" "$head_sha" -- |
+    only_exempt_paths; then
+  rust_needed=false
+fi
 echo "rust_needed=$rust_needed" >> "$GITHUB_OUTPUT"
-echo "rust_needed=$rust_needed (merge-base $merge_base)"
+echo "rust_needed=$rust_needed"

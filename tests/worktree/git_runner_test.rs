@@ -21,6 +21,7 @@ use caduceus::worktree::GitRunner;
 mod fixtures;
 
 use fixtures::tempdir;
+use std::path::Path;
 use std::process::Command;
 
 const HELPER_KEY: &str = "credential.https://github.com.helper";
@@ -752,28 +753,57 @@ const STRIPPED_GIT_ENV: &[&str] = &[
     "GIT_WORK_TREE",
 ];
 
-async fn git_child_var(runner: &GitRunner, name: &str) -> Option<String> {
-    let output = runner
-        .run_args_raw(
-            "env-probe",
-            [
-                "-c",
-                "alias.caduceus-printenv=!printenv",
-                "caduceus-printenv",
-                name,
-            ],
-        )
-        .await
-        .expect("git env probe completes");
-    if output.status != Some(0) {
-        return None;
+// Linked worktrees make Git export GIT_DIR to shell aliases. Use a standalone repo
+// even when TMPDIR is inside a checkout. Runner cwd would itself set both Git overrides.
+fn env_probe_repo() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
+    let repo = builder.tempdir().expect("create env probe directory");
+    let init = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("PATH for git"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "--quiet", "--template="])
+        .arg(repo.path())
+        .output()
+        .expect("spawn git init");
+    assert!(init.status.success(), "initialize env probe repository");
+    repo
+}
+
+async fn check_git_child_env(runner: &GitRunner, repo: &Path, names: &[&str]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for name in names {
+        // Shell parameter expansion detects even empty values without printing them.
+        let alias = format!(
+            r#"alias.caduceus-env=!case "${{{name}+x}}" in x) echo present;; "") echo absent;; esac"#
+        );
+        let result = runner
+            .run_args_raw(
+                "env-probe",
+                [
+                    "-C".as_ref(),
+                    repo.as_os_str(),
+                    "-c".as_ref(),
+                    alias.as_ref(),
+                    "caduceus-env".as_ref(),
+                ],
+            )
+            .await;
+        match result {
+            Ok(out) if out.status == Some(0) && out.stdout == b"absent\n" => {}
+            Ok(out) if out.status == Some(0) && out.stdout == b"present\n" => {
+                failures.push(format!("{name} leaked"));
+            }
+            Ok(out) => failures.push(format!("{name} probe failed (status {:?})", out.status)),
+            Err(_) => failures.push(format!("{name} probe could not run")),
+        }
     }
+    failures
 }
 
 /// Ambient daemon secrets and git override variables must not
@@ -782,6 +812,9 @@ async fn git_child_var(runner: &GitRunner, name: &str) -> Option<String> {
 #[tokio::test]
 #[serial_test::serial]
 async fn git_children_do_not_inherit_non_allowlisted_env() {
+    let repo = env_probe_repo();
+    let mut cfg = Config::test_defaults(repo.path());
+    cfg.git_timeout_seconds = 30;
     let saved = snapshot_env(STRIPPED_GIT_ENV);
     std::env::set_var("CADUCEUS_LLM_API_KEY", "llm-secret-canary");
     std::env::set_var("CADUCEUS_WORKER_LLM_API_KEY", "worker-secret-canary");
@@ -794,45 +827,30 @@ async fn git_children_do_not_inherit_non_allowlisted_env() {
     std::env::set_var("GIT_DIR", "/tmp/hostile-git-dir");
     std::env::set_var("GIT_WORK_TREE", "/tmp/hostile-work-tree");
 
-    let root = tempdir("runner-env-clear");
-    let mut cfg = Config::test_defaults(&root);
-    cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-
-    let mut leaked = Vec::new();
-    for name in [
-        "CADUCEUS_LLM_API_KEY",
-        "CADUCEUS_WORKER_LLM_API_KEY",
-        "GIT_CONFIG_COUNT",
-        "GIT_SSH_COMMAND",
-        "GIT_PROXY_COMMAND",
-        "GITHUB_TOKEN",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-    ] {
-        if let Some(value) = git_child_var(&runner, name).await {
-            leaked.push(format!("{name}={value}"));
-        }
-    }
-
+    let failures = check_git_child_env(&runner, repo.path(), STRIPPED_GIT_ENV).await;
+    // Require a known result so an unsuccessful lookup cannot pass as an absent canary.
     let listed = runner
-        .run_args_raw("config-canary", ["config", "--get", "caduceus.canary"])
-        .await
-        .expect("git config --get completes");
+        .run_args_raw(
+            "config-canary",
+            [
+                "-C".as_ref(),
+                repo.path().as_os_str(),
+                "-c".as_ref(),
+                "caduceus.canary=control".as_ref(),
+                "config".as_ref(),
+                "--get-all".as_ref(),
+                "caduceus.canary".as_ref(),
+            ],
+        )
+        .await;
     restore_env(&saved);
+    assert!(failures.is_empty(), "{failures:?}");
+    let listed = listed.expect("git config --get-all completes");
     assert!(
-        leaked.is_empty(),
-        "non-allowlisted env leaked into git child: {leaked:?}"
-    );
-    assert_ne!(
-        listed.status,
-        Some(0),
-        "ambient GIT_CONFIG_COUNT must not inject caduceus.canary"
-    );
-    let stdout = String::from_utf8_lossy(&listed.stdout);
-    assert!(
-        !stdout.contains("leaked-config"),
-        "GIT_CONFIG_COUNT value leaked: {stdout}"
+        listed.status == Some(0) && listed.stdout == b"control\n",
+        "expected only the control value for caduceus.canary (status {:?})",
+        listed.status
     );
 }
 
@@ -841,17 +859,14 @@ async fn git_children_do_not_inherit_non_allowlisted_env() {
 #[tokio::test]
 #[serial_test::serial]
 async fn extras_cannot_reintroduce_denied_inherited_vars() {
+    let repo = env_probe_repo();
+    let mut cfg = Config::test_defaults(repo.path());
+    cfg.git_timeout_seconds = 30;
     let saved = snapshot_env(&["GITHUB_TOKEN"]);
     std::env::set_var("GITHUB_TOKEN", "ghp_extras_canary");
 
-    let root = tempdir("runner-extras-deny");
-    let mut cfg = Config::test_defaults(&root);
-    cfg.git_timeout_seconds = 30;
     let runner = GitRunner::with_allowlist(&cfg, vec!["GITHUB_TOKEN".to_string()]);
-    let seen = git_child_var(&runner, "GITHUB_TOKEN").await;
+    let failures = check_git_child_env(&runner, repo.path(), &["GITHUB_TOKEN"]).await;
     restore_env(&saved);
-    assert!(
-        seen.is_none(),
-        "extras reintroduced GITHUB_TOKEN into git child: {seen:?}"
-    );
+    assert!(failures.is_empty(), "{failures:?}");
 }

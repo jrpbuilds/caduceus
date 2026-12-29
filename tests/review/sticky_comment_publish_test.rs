@@ -708,8 +708,8 @@ async fn update_by_id_patches_when_body_differs() {
         StickyOutcome::Published { comment_id: 42 },
         "update by id"
     );
-    let counts = gh.counts();
-    assert_eq!(counts.patch, 1, "exactly one PATCH");
+    gh.assert_non_get_requests(&[("PATCH", "/repos/octocat/hello-world/issues/comments/42")])
+        .await;
 }
 
 #[tokio::test]
@@ -744,9 +744,7 @@ async fn identical_body_is_unchanged_without_patch() {
         StickyOutcome::Unchanged { comment_id: 42 },
         "idempotent re-finalization"
     );
-    let counts = gh.counts();
-    assert_eq!(counts.patch, 0, "no PATCH when byte-identical");
-    assert_eq!(counts.post, 0, "no create when byte-identical");
+    gh.assert_non_get_requests(&[]).await;
 }
 
 // -----------------------------------------------------------------------
@@ -802,9 +800,8 @@ async fn stale_id_404_recreates_via_marker() {
         StickyOutcome::CommentGoneRecreated { new_comment_id: 99 },
         "adopted the marker comment"
     );
-    let counts = gh.counts();
-    assert_eq!(counts.post, 0, "no duplicate create when adoption works");
-    assert_eq!(counts.patch, 1, "one PATCH onto the adopted id");
+    gh.assert_non_get_requests(&[("PATCH", "/repos/octocat/hello-world/issues/comments/99")])
+        .await;
 }
 
 #[tokio::test]
@@ -903,9 +900,8 @@ async fn crash_heal_adopts_orphaned_marker_comment() {
         StickyOutcome::Published { comment_id: 99 },
         "adopted the orphaned marker comment"
     );
-    let counts = gh.counts();
-    assert_eq!(counts.post, 0, "no duplicate create");
-    assert_eq!(counts.patch, 1, "adoption PATCH");
+    gh.assert_non_get_requests(&[("PATCH", "/repos/octocat/hello-world/issues/comments/99")])
+        .await;
 }
 
 #[tokio::test]
@@ -946,8 +942,7 @@ async fn crash_heal_identical_body_is_unchanged() {
     .await
     .expect("publish succeeds");
     assert_eq!(outcome, StickyOutcome::Unchanged { comment_id: 99 });
-    let counts = gh.counts();
-    assert_eq!(counts.mutations(), 0, "no mutation for identical body");
+    gh.assert_non_get_requests(&[]).await;
 }
 
 // -----------------------------------------------------------------------
@@ -972,8 +967,7 @@ async fn pr_not_found_is_quiet_skip_with_no_http() {
     .await
     .expect("quiet skip is not an error");
     assert_eq!(outcome, StickyOutcome::PrNotFound);
-    assert_eq!(gh.counts().mutations(), 0, "never recreate");
-    assert_eq!(gh.counts().total(), 0, "no HTTP at all");
+    gh.assert_no_requests_since(0).await;
 }
 
 #[tokio::test]
@@ -994,8 +988,7 @@ async fn pr_closed_unmerged_is_quiet_skip_with_no_http() {
     .await
     .expect("quiet skip is not an error");
     assert_eq!(outcome, StickyOutcome::PrClosedUnmerged);
-    assert_eq!(gh.counts().mutations(), 0, "no mutation");
-    assert_eq!(gh.counts().total(), 0, "no HTTP at all");
+    gh.assert_no_requests_since(0).await;
 }
 
 #[tokio::test]
@@ -1022,7 +1015,7 @@ async fn pr_merged_is_quiet_skip_with_no_http() {
         StickyOutcome::PrMerged,
         "merged PRs quiet-skip under default cancel_on_merge"
     );
-    assert_eq!(gh.counts().total(), 0, "no HTTP on merged quiet skip");
+    gh.assert_no_requests_since(0).await;
 }
 
 #[tokio::test]
@@ -1124,9 +1117,7 @@ async fn voice_gate_blocks_publish_before_http() {
     .await
     .expect_err("voice gate blocks");
     assert!(err.to_string().contains("forbidden"), "voice error: {err}");
-    // The gate fires before the marker search hits the network: even
-    // though nothing is mounted, no request was made.
-    assert_eq!(gh.counts().total(), 0, "no HTTP before the gate");
+    gh.assert_no_requests_since(0).await;
 }
 
 // New-comment publication mode — fresh comment per
@@ -1167,12 +1158,8 @@ async fn new_comment_gen2_creates_second_comment_without_patching_history() {
     .await
     .expect("publish succeeds");
     assert_eq!(outcome, StickyOutcome::Published { comment_id: 51 });
-    let counts = gh.counts();
-    assert_eq!(
-        counts.patch, 0,
-        "history is never PATCHed in new_comment mode"
-    );
-    assert_eq!(counts.post, 1, "exactly one new comment");
+    gh.assert_non_get_requests(&[("POST", "/repos/octocat/hello-world/issues/42/comments")])
+        .await;
 }
 
 #[tokio::test]
@@ -1212,9 +1199,7 @@ async fn new_comment_byte_identical_republish_is_unchanged() {
     .await
     .expect("publish succeeds");
     assert_eq!(outcome, StickyOutcome::Unchanged { comment_id: 51 });
-    let counts = gh.counts();
-    assert_eq!(counts.patch, 0);
-    assert_eq!(counts.post, 0, "no third comment");
+    gh.assert_non_get_requests(&[]).await;
 }
 
 #[tokio::test]
@@ -1257,9 +1242,7 @@ async fn new_comment_crash_heal_adopts_gen_comment_via_marker() {
     .await
     .expect("publish succeeds");
     assert_eq!(outcome, StickyOutcome::Unchanged { comment_id: 51 });
-    let counts = gh.counts();
-    assert_eq!(counts.patch, 0);
-    assert_eq!(counts.post, 0, "crash-heal never duplicates");
+    gh.assert_non_get_requests(&[]).await;
 }
 
 #[tokio::test]
@@ -1306,8 +1289,8 @@ async fn new_comment_deleted_latest_gen_recreates_historical_left_alone() {
         ),
         "gen-2 recreated: {outcome:?}"
     );
-    let counts = gh.counts();
-    assert_eq!(counts.patch, 0, "historical gen-1 comment untouched");
+    gh.assert_non_get_requests(&[("POST", "/repos/octocat/hello-world/issues/42/comments")])
+        .await;
 }
 
 #[tokio::test]
@@ -1358,7 +1341,6 @@ async fn update_flip_adopts_latest_gen_when_id_lost() {
     .await
     .expect("publish succeeds");
     assert_eq!(outcome, StickyOutcome::Published { comment_id: 52 });
-    let counts = gh.counts();
-    assert_eq!(counts.patch, 1, "exactly the gen-3 comment PATCHed");
-    assert_eq!(counts.post, 0, "update mode never creates a second comment");
+    gh.assert_non_get_requests(&[("PATCH", "/repos/octocat/hello-world/issues/comments/52")])
+        .await;
 }

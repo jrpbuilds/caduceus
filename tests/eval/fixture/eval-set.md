@@ -143,11 +143,29 @@ inputs recorded before gate actions were captured. Metrics: material and
 claim-truth precision (overall, by band, per stress group), recall over
 planted/historical defects (primary, grade-C-inclusive, high-band-only),
 FP and FP+nit per PR, verifier kill rate, cost per scan / true finding /
-recalled defect, latency. Proportions carry Wilson 95% CIs.
+recalled defect, latency. Text reports show Wilson 95% intervals for proportions.
 
-`--fail-on-regression` (off by default) exits non-zero when primary recall
-drops, material precision drops more than 5 points, or FP/PR rises by more
-than 0.25 — coarse tripwires, not certification thresholds.
+FP/PR counts posted false positives per scanned PR. FP+nit/PR also counts
+`style_or_nit` findings. Both rates can exceed one. Each denominator includes
+scans with no findings, including recorded failures.
+
+### Paired output
+
+`score_eval.py --baseline` and `run_eval.py --diff-baseline` support text,
+`--markdown` and `--json`. In paired JSON, `fp_per_pr` and `fp_plus_nit_per_pr`
+use `delta_per_pr` in place of `delta_pp` at the top level and under
+`by_stress.standard` and `by_stress.stress`. Proportions retain `delta_pp`.
+
+| Count field | Meaning |
+|---|---|
+| `baseline`, `candidate` | `[posted count, scanned PRs]` in the relevant group |
+| `baseline_rate`, `candidate_rate` | Count divided by scanned PRs, or `null` for zero PRs |
+| `delta_per_pr` | Candidate rate minus baseline rate, or `null` if either is undefined |
+
+With `score_eval.py --baseline`, opt into `--fail-on-regression` for exit 3
+when primary recall drops, material precision drops more than 5 percentage
+points, or pooled FP/PR rises by **more than** 0.25. Exactly +0.25 passes
+the FP check. The decision uses the counts before display rounding.
 
 CI (`.github/workflows/eval-fixture.yml`) runs the unit tests, the scorer's
 `--example`, and a paired diff over the synthetic smoke pair on every PR

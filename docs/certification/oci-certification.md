@@ -115,7 +115,7 @@ skip-not-fail when the host engine does not match their mode.
   `src/daemon/tick/per_review.rs`, `oci-images/worker-image/**`,
   `oci-images/worker-reference-image/**`, `tests/executor/**`,
   `tests/integration/oci_*_test.rs`, `docs/certification/*`, and the
-  certification workflows (`oci-certify.yml`, `oci-live-nightly.yml`,
+  certification workflows (`ci.yml`, `oci-certify.yml`, `oci-live-nightly.yml`,
   `release.yml`).
   Out-of-scope PRs self-skip to **success** (never `skipped`), so
   docs-only changes cannot block merge on a skipped required check.

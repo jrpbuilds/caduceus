@@ -1,34 +1,6 @@
-//! Reusable Wiremock-backed GitHub API fixture.
-//!
-//! Each `MockGitHub` owns a
-//! running `MockServer` and exposes the small surface most tests
-//! need without hand-rolling `Mock::given(...).respond_with(...)`
-//! boilerplate.
-//!
-//! The fixture is hermetic: it binds to a localhost ephemeral port,
-//! requires no production credentials, and never touches
-//! `api.github.com`. Tests that need to assert what the daemon sent
-//! can call `received_requests()` to walk the in-memory request log
-//! or `counts()` to read a per-method tally.
-//!
-//! Three top-level entry points cover the common cases:
-//!
-//! * [`MockGitHub::mount`] — single-response matcher
-//! * [`MockGitHub::mount_paged`] — multi-page list response
-//! * [`MockGitHub::mount_etag`] — 200 + ETag header (so the
-//!   second poll can exercise the cache 304 path)
-//!
-//! Anything more elaborate drops down to [`MockGitHub::mount_with`]
-//! which forwards a caller-supplied `wiremock::Mock` so the
-//! full matcher/response language stays available without losing
-//! the `received_requests` and `counts` ergonomics.
-//!
-//! Each helper test binary builds in isolation, so individual
-//! methods (e.g. `mount_paged`) only appear "used" in the
-//! binary that imports them. The fixture is shared, not
-//! binary-local, so the file-level `dead_code` allow is the
-//! accurate semantic: every public item on `MockGitHub` and
-//! `Counts` has a real downstream user.
+//! Loopback GitHub API fixture. Use [`MockGitHub::recorded_requests`] for absence and
+//! exact traffic assertions. The synchronous log and counts only cover requests matched
+//! by the fixture's counting responders.
 
 #![allow(dead_code)]
 
@@ -39,10 +11,7 @@ use serde::Serialize;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-/// Per-method tally of requests the mock has served since
-/// `start()`. The tally is updated by a single shared responder
-/// so it survives multiple `mount` calls and stays consistent
-/// with `received_requests()`.
+/// Only requests served by the fixture's counting responders contribute to this tally.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Counts {
     pub get: usize,
@@ -59,10 +28,7 @@ impl Counts {
         self.get + self.post + self.patch + self.put + self.delete + self.other
     }
 
-    /// Mutation count: every method that mutates server state
-    /// (POST, PATCH, PUT, DELETE) plus any non-GET that the
-    /// caller has not explicitly bucketed. Used by Task 1.2
-    /// AC-03 ("record exact GitHub mutation counts").
+    /// Excludes unrecognized methods and unmatched requests.
     pub fn mutations(&self) -> usize {
         self.post + self.patch + self.put + self.delete
     }
@@ -277,20 +243,7 @@ impl MockGitHub {
             .await;
     }
 
-    /// Escape hatch: build a fully custom `Mock` and mount it
-    /// directly. Useful when a test needs request-body matchers,
-    /// conditional state, or a non-standard response shape that
-    /// the convenience methods don't cover.
-    ///
-    /// Caveat: mocks registered through `mount_with` do **not**
-    /// contribute to [`Self::counts`] or
-    /// [`Self::received_requests`] — wiremock owns the response
-    /// lifecycle once the `Mock` is mounted. Use [`Self::server`]
-    /// to call `received_requests()` on the underlying mock
-    /// server if you need request inspection, and assume any
-    /// count assertion will be off-by-N where N is the number
-    /// of requests this method's mock served. The convenience
-    /// methods above are the right choice whenever they fit.
+    /// Custom responders bypass the synchronous counters and log.
     pub async fn mount_with<F>(&self, build: F)
     where
         F: FnOnce(&MockServer) -> Mock,
@@ -299,22 +252,48 @@ impl MockGitHub {
         mock.mount(&self.inner).await;
     }
 
-    /// Snapshot of the per-method request tally.
+    /// Includes unmatched requests and custom responders in arrival order.
+    pub async fn recorded_requests(&self) -> Vec<Request> {
+        self.inner
+            .received_requests()
+            .await
+            .expect("Wiremock request recording must be enabled")
+    }
+
+    /// Pass the recorded log length from before the operation, or zero for a fresh server.
+    pub async fn assert_no_requests_since(&self, start: usize) {
+        let requests = self.recorded_requests().await;
+        if let Some(first) = requests[start..].first() {
+            panic!(
+                "unexpected GitHub HTTP after {start} recorded requests: {} {}",
+                first.method,
+                first.url.path()
+            );
+        }
+    }
+
+    /// Only GET is exempt so unexpected methods cannot evade the publication policy.
+    pub async fn assert_non_get_requests(&self, expected: &[(&str, &str)]) {
+        let requests = self.recorded_requests().await;
+        let actual: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .map(|r| (r.method.as_str(), r.url.path()))
+            .collect();
+        assert_eq!(actual, expected, "GitHub non-GET requests in arrival order");
+    }
+
+    /// Excludes unmatched requests and custom responders.
     pub fn counts(&self) -> Counts {
         self.counts.lock().expect("counts lock").clone()
     }
 
-    /// Full request log (cloned). Order is the order the
-    /// server received the requests. Used by tests that need to
-    /// inspect headers, bodies, or query strings.
+    /// Matched requests only. Use [`Self::recorded_requests`] for complete traffic.
     pub fn received_requests(&self) -> Vec<Request> {
         self.log.lock().expect("log lock").clone()
     }
 
-    /// Per-path tally of requests. Convenience for tests that
-    /// assert "the daemon POSTed exactly once to
-    /// `/repos/o/r/issues/1/comments`". Returned map is keyed
-    /// by the request's path; values are the request count.
+    /// Excludes unmatched requests and custom responders.
     pub fn path_counts(&self) -> HashMap<String, usize> {
         let log = self.log.lock().expect("log lock");
         let mut out: HashMap<String, usize> = HashMap::new();

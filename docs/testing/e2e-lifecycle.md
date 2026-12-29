@@ -1,62 +1,54 @@
 # PR lifecycle test harness
 
-`tests/review/lifecycle_test.rs` is the in-process PR review lifecycle
-test harness: ONE full lifecycle running on BOTH state backends, with
-wiremock faking GitHub HTTP and an in-process `FakeExecutor` faking
-worker transport (see "Harness design").
+```bash
+cargo test --locked --test lifecycle_test
+```
+
+The [lifecycle tests](../../tests/review/lifecycle_test.rs) run the same PR review
+on JSON and SQLite. Wiremock records every GitHub request, including unmatched routes.
 
 ## What the test proves
-
-The full pipeline, driven through the real production code paths:
 
 1. **Discovery** admits an eligible PR (`owner/r#7`, head `B`) and
    assigns generation 1.
 2. **Claim + dispatch** runs the in-process `FakeExecutor`, which
-   reads the REAL prompt the daemon rendered, asserts the prompt
+   reads the prompt the daemon rendered, asserts the prompt
    section order, and writes the scripted result file
    (`<worktree>/worker-result.json`). The verdict is scripted FAIL.
-3. **Finalizer** publishes the FAIL verdict as the sticky comment
-   (exactly one `POST`).
-4. **Head moves** (wire row force-push `B → C`): discovery observes a
-   stale SHA and admits generation 2.
-5. **Re-review** runs the harness again (scripted PASS) and the
-   finalizer **updates the SAME comment** (one `PATCH`, no second
-   `POST`).
+3. **Finalizer** publishes the FAIL verdict as a sticky comment.
+4. **Head moves** from `B` to `C` after a force-push. Discovery observes a stale SHA
+   and admits generation 2.
+5. **Re-review** produces a scripted PASS. The finalizer updates the same comment.
+   The store retains two history rows with distinct run IDs and one `sticky_comment_id`.
 
-Asserted:
+The complete sequence of non-GET requests across both revisions must match this table.
+Any extra method or path fails the test, including a merge attempt at
+`PUT /repos/owner/r/pulls/7/merge`.
 
-- Lifecycle green end-to-end over the fake transports on JSON **and**
-  SQLite.
-- Exactly one sticky comment across both revisions (`sticky_comment_id`
-  unchanged); `review_history` holds two rows with distinct run ids.
-- Same-SHA re-poll produces zero new admissions
-  (`review_skipped_already_complete`); publish-failure resume publishes
-  the same durable result WITHOUT re-running the worker.
+| Phase | Method | Path |
+|---|---|---|
+| FAIL publication | POST | `/repos/owner/r/issues/7/comments` |
+| PASS publication | PATCH | `/repos/owner/r/issues/comments/4242` |
 
-Also covered:
+The PATCH targets the ID returned by the POST. A same-SHA poll admits no new work and
+leaves the sequence unchanged. When generation 2 completes first, generation 1 stays in
+history and its stale finalization emits `review_publication_suppressed_stale_generation`
+without making any HTTP request.
 
-- **Out-of-order completion**: generation 2 completes before
-  generation 1. The sticky comment shows the newer result; the older
-  result persists in history only, and a stale `DueFinalization` is
-  suppressed with `review_publication_suppressed_stale_generation`.
-- **Publish-failure resume**: a GitHub 500 during
-  publication leaves the row at `FailedRetryable` with persisted
-  backoff; the resume publishes without a model re-run.
+In the separate retry case a 500 on create leaves the row at `FailedRetryable` with
+persisted backoff. The only writes are the failed POST and one successful POST on
+resume. Both use the same durable worker result.
 
 ## Harness design
 
-Two external boundaries are faked in-process: GitHub HTTP (wiremock
-`MockGitHub`) and worker execution (`FakeExecutor`). Everything else
-runs the real daemon code:
-
 | Component | Implementation |
 |---|---|
-| GitHub API | wiremock (`tests/fixtures/github.rs`) |
+| GitHub API | [Wiremock fixture](../../tests/fixtures/github.rs) |
 | Git origin | real local bare remote (`file://`), real commits, real merge-base |
-| Daemon dispatch | `run_review_claim_for_tests` (`per_review.rs`), real mirror/worktree/diff/prompt/digest code |
-| Executor | in-process `FakeExecutor` (`tests/review/lifecycle_harness.rs`) replicating the worker result contract |
+| Daemon dispatch | `run_review_claim_for_tests` with mirror, worktree, diff, prompt and digest |
+| Executor | in-process [`FakeExecutor`](../../tests/review/lifecycle_harness.rs) |
 | Worker | the fake's scripted result writer (no subprocess) |
-| Finalizer | `poll_publication_step_for_tests` / `finalize_review` (`review_finalize_step.rs`, `finalize.rs`) |
+| Finalizer | `poll_publication_step_for_tests` / `finalize_review` |
 | Store | `ReviewStore::open` (JSON) / `ReviewStore::open_sqlite` (SQLite) |
 
 ### Why the executor deviates from `Services::production`
@@ -96,22 +88,3 @@ publish-failure recovery mount uses the same priority mechanism.
 | `lifecycle_out_of_order` | both | B-before-A suppression |
 | `lifecycle_same_sha_repoll` | both | zero new admissions on same-SHA re-poll |
 | `lifecycle_publish_failure_resume` | both | resume publishes without a model re-run |
-
-## Running the test
-
-```bash
-cargo test --test lifecycle_test
-```
-
-All lifecycle tests are `#[serial_test::serial]` (wiremock + the local
-git remote do not parallelize cleanly). In CI the full gate
-(`cargo nextest run --locked --all-targets`) runs this suite as part
-of `--all-targets`.
-
-## Files
-
-- `tests/review/lifecycle_test.rs` — the test binary (deliverable).
-- `tests/review/lifecycle_harness.rs` — the shared harness module.
-- `tests/fixtures/github.rs` — `mount_status_priority` helper (the
-  only shared-fixture change).
-- `Cargo.toml` — the `lifecycle_test` `[[test]]` entry.

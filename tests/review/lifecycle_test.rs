@@ -27,6 +27,14 @@ mod harness;
 
 use harness::{Backend, LifecycleHarness, STICKY_COMMENT_ID};
 
+const CREATE_COMMENT: (&str, &str) = ("POST", "/repos/owner/r/issues/7/comments");
+
+async fn assert_sticky_publication(h: &LifecycleHarness) {
+    let path = format!("/repos/owner/r/issues/comments/{STICKY_COMMENT_ID}");
+    h.gh.assert_non_get_requests(&[CREATE_COMMENT, ("PATCH", &path)])
+        .await;
+}
+
 // ---------------------------------------------------------------------------
 // Shared assertion helpers
 // ---------------------------------------------------------------------------
@@ -111,7 +119,7 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
     );
     assert_entry_phase(&h, &h.mid_sha, ReviewPhase::Done, 0);
 
-    // Then the finalizer publishes the FAIL sticky comment.
+    h.gh.assert_non_get_requests(&[]).await;
     let fstats = h.drive_finalize().await;
     assert_eq!(fstats.published, 1, "FAIL publication succeeds");
     let s = state(&h);
@@ -122,8 +130,7 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
         s.last_reviewed_head_sha.as_deref(),
         Some(h.mid_sha.as_str())
     );
-    assert_eq!(h.gh.counts().post, 1, "one comment created for FAIL");
-    assert_eq!(h.gh.counts().patch, 0, "no update yet");
+    h.gh.assert_non_get_requests(&[CREATE_COMMENT]).await;
 
     // Then the head moves → re-discovery admits gen 2 (head = tip).
     h.mount_pulls_revision(&h.tip_sha).await;
@@ -149,7 +156,7 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
     );
     assert_eq!(state(&h).review_generation, 2);
 
-    // Then the finalizer updates the SAME sticky comment with PASS.
+    h.gh.assert_non_get_requests(&[CREATE_COMMENT]).await;
     let fstats = h.drive_finalize().await;
     assert_eq!(fstats.published, 1, "PASS publication succeeds");
     let s = state(&h);
@@ -167,8 +174,7 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
         Some(STICKY_COMMENT_ID),
         "PASS updates the same comment — id unchanged"
     );
-    assert_eq!(h.gh.counts().post, 1, "exactly one comment created");
-    assert_eq!(h.gh.counts().patch, 1, "PASS replaced via one PATCH");
+    assert_sticky_publication(&h).await;
     assert_eq!(history_len(&h), 2, "two history rows");
 
     h
@@ -187,8 +193,6 @@ async fn lifecycle_json() {
         Some(h.tip_sha.as_str())
     );
     assert_eq!(history_len(&h), 2);
-    assert_eq!(h.gh.counts().post, 1);
-    assert_eq!(h.gh.counts().patch, 1);
     assert!(
         h.store.due_finalizations().expect("due scan").is_empty(),
         "no pending finalizations after PASS publication"
@@ -208,8 +212,6 @@ async fn lifecycle_sqlite() {
         Some(h.tip_sha.as_str())
     );
     assert_eq!(history_len(&h), 2);
-    assert_eq!(h.gh.counts().post, 1);
-    assert_eq!(h.gh.counts().patch, 1);
     assert!(
         h.store.due_finalizations().expect("due scan").is_empty(),
         "no pending finalizations after PASS publication"
@@ -291,8 +293,7 @@ async fn lifecycle_out_of_order() {
             Some(h.tip_sha.as_str()),
             "current pointer shows B, not A"
         );
-        assert_eq!(h.gh.counts().post, 1, "exactly one comment — for B");
-        assert_eq!(h.gh.counts().patch, 0);
+        h.gh.assert_non_get_requests(&[CREATE_COMMENT]).await;
 
         // Direct guard test: a stale DueFinalization (gen 1 while the
         // state is gen 2) is suppressed and emits the event.
@@ -304,6 +305,7 @@ async fn lifecycle_out_of_order() {
             .expect("open capture file");
         let (writer, appender_guard) = tracing_appender::non_blocking(file);
         let subscriber = build_test_subscriber(writer);
+        let before = h.gh.recorded_requests().await.len();
         let out_a = {
             let _guard = tracing::subscriber::set_default(subscriber);
             finalize_review(
@@ -335,7 +337,7 @@ async fn lifecycle_out_of_order() {
         );
 
         // A never touched the presentation; both rows are in history.
-        assert_eq!(h.gh.counts().post, 1, "no second comment for A");
+        h.gh.assert_no_requests_since(before).await;
         assert_eq!(history_len(&h), 2, "A and B both in history");
         harness::assert_history(
             &h.store,
@@ -373,8 +375,7 @@ async fn lifecycle_same_sha_repoll() {
         assert_eq!(stats.skipped_already_complete, 1);
         assert_eq!(queue_len(&h), queue_before, "queue unchanged");
         assert_eq!(history_len(&h), history_before, "no new history row");
-        assert_eq!(h.gh.counts().post, 1, "no extra comment on the re-poll");
-        assert_eq!(h.gh.counts().patch, 1);
+        assert_sticky_publication(&h).await;
     }
 }
 
@@ -415,11 +416,7 @@ async fn lifecycle_publish_failure_resume() {
         assert_eq!(s.publication_attempt_count, 1);
         assert!(s.next_publish_at.is_some(), "backoff persisted");
         assert!(s.last_publish_error.is_some());
-        assert_eq!(
-            h.gh.counts().post,
-            1,
-            "the failed create was attempted once"
-        );
+        h.gh.assert_non_get_requests(&[CREATE_COMMENT]).await;
 
         // Resume: the endpoint recovers, the backoff elapsed, and the
         // finalizer publishes the SAME durable result — the worker is
@@ -446,7 +443,8 @@ async fn lifecycle_publish_failure_resume() {
         assert_eq!(s.sticky_comment_id, Some(STICKY_COMMENT_ID));
         assert_eq!(s.publication_attempt_count, 2);
         assert_eq!(s.last_verdict, Some(Verdict::Fail));
-        assert_eq!(h.gh.counts().post, 2, "failed create + successful create");
+        h.gh.assert_non_get_requests(&[CREATE_COMMENT, CREATE_COMMENT])
+            .await;
 
         // AC3 part 2 — the worker was NOT re-run: still exactly one
         // history row, the queue entry is Done with zero attempts.
