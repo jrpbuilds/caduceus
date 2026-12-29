@@ -100,12 +100,30 @@ period, and keeps the complete subject at 80 characters or fewer. For example:
 `feat(lang): add Polish language example`. Use the type and scope appropriate
 to the actual change; the example is not a prescribed value.
 
-Put tests in `tests/` as `<subject>_test.rs` or `<subject>_test.py`; do not add
-inline test modules under `src/`. `Cargo.toml` uses explicit `[[test]]`
-targets, and Cargo auto-discovery never finds nested `tests/**/*_test.rs` —
-register each new file there or it silently never compiles or runs.
+## Tests
 
-Run before pushing:
+Start with the nearest existing test. Extend its matrix when only the input changes.
+Describe the observable defect and point to the assertion that would fail. For a
+regression test, reproduce the failure in isolation and verify the fix with the same case.
+
+Before moving or removing a test, trace its callers, helpers, fixtures, snapshots, scripts
+and CI inputs, including filters by binary or case name. Identify where each behaviour
+remains covered or explain why it no longer applies.
+
+- Put tests in `tests/` as `<subject>_test.rs` or `<subject>_test.py`. Keep inline tests
+  out of `src/`.
+- Register nested standalone Rust tests as `[[test]]` targets in `Cargo.toml`. Cargo discovers
+  top-level `tests/*.rs` files. A module loaded with `#[path]` already belongs to its parent
+  harness and needs no separate target.
+- Keep tests out of shared fixtures. Each importing harness registers them again.
+  Put fixture checks in [fixtures_self_test](tests/architecture/fixtures_self_test.rs).
+- Verify [Rust test discovery](docs/testing.md#rust-test-discovery) after changing test
+  registration, module paths or shared fixtures.
+
+## Pre-push checks
+
+Run `uv sync --frozen` once after cloning to install the Python 3.12 dependencies from
+`uv.lock`. Apply the [local build rules](#local-builds) on sandboxed hosts.
 
 ```bash
 cargo fmt --check
@@ -113,9 +131,6 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo nextest run --locked --all-targets
 uv run pytest -q tests/unit/
 ```
-
-Run `uv sync` once after cloning to install the locked Python dependencies
-(Python 3.12, managed by the committed `uv.lock`).
 
 ## Local builds
 
