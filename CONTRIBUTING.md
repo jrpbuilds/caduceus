@@ -20,8 +20,8 @@ and focused pull requests are all welcome.
 - Rust 1.97 or newer (`rust-version` in `Cargo.toml`), with `rustfmt` and
   `clippy`.
 - [`cargo-nextest`](https://nexte.st/).
-- Python 3.12 and [`uv`](https://docs.astral.sh/uv/). After cloning, run
-  `uv sync` once to install the locked Python dependencies.
+- Python 3.12 and [`uv`](https://docs.astral.sh/uv/). After cloning,
+  [install the locked Python dependencies](AGENTS.md#pre-push-checks).
 
 ## Pull requests
 
@@ -30,18 +30,11 @@ tests you ran. Changes to the CLI, flat YAML configuration, OCI `worker-run`
 contract, or state format may affect the public contract; consult
 [RELEASING.md](RELEASING.md) before opening the pull request.
 
-Title the pull request as a Conventional Commit (see Commits). Run the
-required checks before requesting review:
+Title the pull request as a Conventional Commit (see Commits). Run all
+[pre-push checks](AGENTS.md#pre-push-checks) before requesting review.
 
-```bash
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo nextest run --locked --all-targets
-uv run pytest -q tests/unit/
-```
-
-Register any new `tests/**/*_test.rs` file under `[[test]]` in `Cargo.toml`;
-Cargo auto-discovery does not find nested test files.
+Follow the [test placement and registration rules](AGENTS.md#tests). For Rust test changes,
+verify [Rust test discovery](docs/testing.md#rust-test-discovery).
 
 ## Commits
 

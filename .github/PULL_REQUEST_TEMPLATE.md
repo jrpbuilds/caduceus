@@ -23,7 +23,7 @@
 - [ ] For test moves or removals, traced callers, helpers, fixtures, snapshots and CI inputs
       including test filters. Identified replacement coverage or explained why the behaviour
       no longer applies.
-- [ ] Ran the [pre-push checks](../AGENTS.md#pre-push-checks).
-- [ ] For Rust test changes, checked [discovery](../docs/testing.md#rust-test-discovery)
+- [ ] Ran all checks under `Pre-push checks` in `AGENTS.md`.
+- [ ] For Rust test changes, followed `Rust test discovery` in `docs/testing.md`
       and confirmed the intended harness lists each new or moved case.
 - [ ] Docs updated in the same change when operator-facing behaviour moved
