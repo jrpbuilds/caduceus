@@ -155,6 +155,58 @@ fn migrate_populated_state_creates_sqlite_store() {
 }
 
 #[test]
+fn migrate_rolls_back_partial_import() -> Result<(), Box<dyn std::error::Error>> {
+    use caduceus::config::Config;
+    use caduceus::meta::MetaStore;
+
+    let dir = tempdir("migration-rollback");
+    let json = r#"{"last_http_status":201}"#;
+    write_state_json(&dir, json);
+    let config = dir.join("config.yaml");
+    let original = serde_yaml::to_string(&serde_json::json!({
+        "state_dir": dir, "state_backend": "json", "review": {}
+    }))?;
+    fs::write(&config, &original)?;
+    let migrate = || migrate_to_sqlite(&dir, false, LockPolicy::Acquire, Some(&config));
+
+    let uuid = MetaStore::open_sqlite(&dir)?.get_or_create_installation_uuid()?;
+    // ABORT cancels only the second insert. The migrator must roll back the first.
+    store::open_in(&dir)?.execute_batch(
+        "CREATE TRIGGER fail_import BEFORE INSERT ON state_meta
+         WHEN EXISTS (SELECT 1 FROM state_meta WHERE key != 'installation_uuid')
+         BEGIN SELECT RAISE(ABORT, 'second insert blocked'); END;",
+    )?;
+
+    let err = migrate().expect_err("second metadata insert must fail");
+    let caduceus::CaduceusError::StateCorrupt { path, message } = err else {
+        panic!("unexpected migration failure: {err:?}");
+    };
+    assert_eq!(path, dir.join(store::DB_FILENAME));
+    assert!(message.contains("second insert blocked"), "{message}");
+
+    let conn = store::open_in(&dir)?;
+    let rows = conn
+        .prepare("SELECT key, value FROM state_meta")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    assert_eq!(
+        rows,
+        [("installation_uuid".to_string(), uuid)],
+        "partial import survived rollback"
+    );
+    assert_eq!(fs::read_to_string(dir.join("state_meta.json"))?, json);
+    assert_eq!(fs::read_to_string(&config)?, original);
+
+    conn.execute_batch("DROP TRIGGER fail_import")?;
+    drop(conn);
+    migrate().expect("retry after rollback");
+    let imported = MetaStore::open_sqlite(&dir)?.snapshot();
+    assert_eq!(imported.last_http_status, Some(201));
+    assert_eq!(Config::load_from(&config)?.state_backend, "sqlite");
+    Ok(())
+}
+
+#[test]
 fn migrate_preserves_json_state_files() {
     let dir = state_dir();
     // A legacy queue `state.json` is an ignored fossil;
