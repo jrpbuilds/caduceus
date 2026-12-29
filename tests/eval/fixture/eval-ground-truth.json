@@ -1,0 +1,758 @@
+{
+  "eval_set_version": "2026-12-28-v1",
+  "note": "Frozen fixture for paired regression scoring (score_eval.py). PR 817 is excluded at freeze: its key-reuse behaviour is a contested design call, so labelling it clean would poison the clean-stratum false-positive measurement. stress=true marks the three giant PRs the scorer reports separately. Seeded defects enter recall populations only once planted (see tests/eval/fixture/eval-set.md); proposed-not-planted defects are reported as a count only.",
+  "prs": [
+    {
+      "pr": 613,
+      "stratum": "bug",
+      "title": "fix(daemon): loop ticks in-process to overlap same-repo reviews",
+      "merged_at": "2026-12-18T09:16:38Z",
+      "additions": 512,
+      "deletions": 112,
+      "changed_files": 5,
+      "base_sha": "e0e0add5a4c5d28585484e06b82cfc8db04eb294",
+      "head_sha": "c2038f7d2798a603112fa0a2b422b439901e83f1",
+      "defects": [
+        {
+          "id": "613-D1",
+          "summary": "Long-lived loop breaks on any tick Err (crash-loop on transient 403); fixed #774",
+          "status": "historical",
+          "evidence_grade": "A",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 655,
+      "stratum": "bug",
+      "title": "feat(config): add github_app block and auth resolution plan",
+      "merged_at": "2026-12-18T17:52:34Z",
+      "additions": 652,
+      "deletions": 9,
+      "changed_files": 8,
+      "base_sha": "0610c55582dea89875729c02af196c8b8df3483f",
+      "head_sha": "15dd9a4b718bf93558946b5a272f395a193a61af",
+      "defects": [
+        {
+          "id": "655-D1",
+          "summary": "github_app discovery/auth resolution fails live: unauthenticated discovery 403, fail-open fallback paths; fixed #684/#685/#690",
+          "status": "historical",
+          "evidence_grade": "C",
+          "primary": false
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 674,
+      "stratum": "bug",
+      "title": "feat(git): per-repo App credentials for mirror fetch, plus doctor diagnostic",
+      "merged_at": "2026-12-18T20:30:05Z",
+      "additions": 984,
+      "deletions": 150,
+      "changed_files": 12,
+      "base_sha": "444a6efb6a99d4a0ae93b663f782706795fbaac0",
+      "head_sha": "588ecb6d10d47dbeb569699bb062283a740a1890",
+      "defects": [
+        {
+          "id": "674-D1",
+          "summary": "GIT_CONFIG_NOSYSTEM does not suppress ~/.gitconfig; global credential helper shadows broker; fixed #765",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        },
+        {
+          "id": "674-D2",
+          "summary": "Credential token/helper in shared temp dir under predictable names; fixed #806",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 693,
+      "stratum": "bug",
+      "title": "fix(github): carry App credential on numeric pagination links",
+      "merged_at": "2026-12-19T00:57:39Z",
+      "additions": 971,
+      "deletions": 27,
+      "changed_files": 9,
+      "base_sha": "2dee2dd50f6b95adb989b0ff5c154bf1838fcf03",
+      "head_sha": "aac737ec900145c15613325edb22fc411d1d8fd7",
+      "defects": [
+        {
+          "id": "693-D1",
+          "summary": "Pagination follows Link URLs without same-origin enforcement (credential-carrying hop); fixed #1104",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 718,
+      "stratum": "bug",
+      "title": "feat(executor): add host OCI binary tail with envelope validation",
+      "merged_at": "2026-12-19T07:09:16Z",
+      "additions": 3206,
+      "deletions": 79,
+      "changed_files": 22,
+      "base_sha": "83e06bfa545c6caef082784eaf8927dbff4a38f9",
+      "head_sha": "513a324c0f22cf3e16620d18e73b0c76a0c849ce",
+      "defects": [
+        {
+          "id": "718-D1",
+          "summary": "OCI worker result meta trusted for USD posture: ceiling/rates unset in container, USD silently hidden; fixed #821",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        }
+      ],
+      "stress": true
+    },
+    {
+      "pr": 768,
+      "stratum": "bug",
+      "title": "feat(review): trim finder prime for large diffs candidate (#747)",
+      "merged_at": "2026-12-20T20:22:24Z",
+      "additions": 271,
+      "deletions": 9,
+      "changed_files": 4,
+      "base_sha": "5552dbb8c2305c5ea44f21fc8984bd561bca5ffe",
+      "head_sha": "978f95373c819f3271791be31eb5f6b170812b34",
+      "defects": [
+        {
+          "id": "768-D1",
+          "summary": "Prime trim survival is prep/churn order: fixture bulk crowds source out of budget; fixed #841",
+          "status": "historical",
+          "evidence_grade": "A",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 806,
+      "stratum": "bug",
+      "title": "fix(worktree): daemon-private credential temp files",
+      "merged_at": "2026-12-20T18:34:46Z",
+      "additions": 244,
+      "deletions": 40,
+      "changed_files": 3,
+      "base_sha": "686c82d263af8926b23ebac852bea4556c1940bb",
+      "head_sha": "70e9bb692171d2ba897628cc884e4f7d52cb1c09",
+      "defects": [
+        {
+          "id": "806-D1",
+          "summary": "Stale cred-tmp dirs (live token at rest after SIGKILL) never reaped; fixed #948",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        },
+        {
+          "id": "806-D2",
+          "summary": "cred-tmp parent not validated (symlink/FIFO/parent trust); fixed #1009/#1040",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 828,
+      "stratum": "bug",
+      "title": "feat(pricing): source USD rates from the gateway catalog",
+      "merged_at": "2026-12-20T15:50:11Z",
+      "additions": 1574,
+      "deletions": 30,
+      "changed_files": 27,
+      "base_sha": "2ad4baab82632a8e3b78b8720da25b2f271dfd9c",
+      "head_sha": "8a78c45852b6aa26ddbbacdce3f1023336b4aa57",
+      "defects": [
+        {
+          "id": "828-D1",
+          "summary": "Pricing cache unversioned/all-or-nothing decode: schema drift poisons pricing; fixed #873",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        },
+        {
+          "id": "828-D2",
+          "summary": "Ceiling refusal not actionable / no bounded fetch retry; fixed #886",
+          "status": "historical",
+          "evidence_grade": "C",
+          "primary": false
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 843,
+      "stratum": "bug",
+      "title": "feat(github): author-filtered sticky adoption with create-new fallback",
+      "merged_at": "2026-12-20T22:52:56Z",
+      "additions": 995,
+      "deletions": 98,
+      "changed_files": 6,
+      "base_sha": "7515d920843bd57d05951475ba3ff521e2f64b06",
+      "head_sha": "771c51925493be730fa40755bbf32e8814c6eb8b",
+      "defects": [
+        {
+          "id": "843-D1",
+          "summary": "PAT/static sticky adoption unscoped: forged marker comments adoptable, marker scan unbounded; fixed #1097",
+          "status": "historical",
+          "evidence_grade": "C",
+          "primary": false
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 919,
+      "stratum": "bug",
+      "title": "feat(review): wire check lane, self-exclusion, spend footer",
+      "merged_at": "2026-12-21T16:41:52Z",
+      "additions": 7982,
+      "deletions": 312,
+      "changed_files": 45,
+      "base_sha": "24ee30c5c6e67bd132db9d5eabb1a92f00e8bbd8",
+      "head_sha": "94fba492694e11fb3b8c3d49ec76d9ca472ba3bc",
+      "defects": [
+        {
+          "id": "919-D1",
+          "summary": "Check-lane supersession: only nearest predecessor superseded; startup sweep names stale head as successor; fixed #1021",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        },
+        {
+          "id": "919-D2",
+          "summary": "Interrupted verdict publication strands row in Publishing, verdict silently lost; fixed #923",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        }
+      ],
+      "stress": true
+    },
+    {
+      "pr": 996,
+      "stratum": "bug",
+      "title": "feat(ci): add repro attribution workflow with signature fixtures",
+      "merged_at": "2026-12-22T23:34:08Z",
+      "additions": 341,
+      "deletions": 2,
+      "changed_files": 3,
+      "base_sha": "0ea9d0e4ccb862a61ffabb258a18cc46639dbe9d",
+      "head_sha": "595c0e8f659b935301f79c6b9bcb97f278e7f223",
+      "defects": [
+        {
+          "id": "996-D1",
+          "summary": "GNU sed \\b in signature normalisation breaks on BSD/macOS sed; fixed #998",
+          "status": "historical",
+          "evidence_grade": "A",
+          "primary": true
+        },
+        {
+          "id": "996-D2",
+          "summary": "Repro signatures not leg-stable; fixed #1005",
+          "status": "historical",
+          "evidence_grade": "A",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 1118,
+      "stratum": "bug",
+      "title": "refactor(state): reset v3 schema versions to 1 and drop legacy migrations",
+      "merged_at": "2026-12-27T09:32:29Z",
+      "additions": 690,
+      "deletions": 3935,
+      "changed_files": 54,
+      "base_sha": "e3c5e2972a45048377a92d0fc40544579b4e546c",
+      "head_sha": "3bf4993a6ba80e26f5ef087e5f27769488290c40",
+      "defects": [
+        {
+          "id": "1118-D1",
+          "summary": "Clean-slate store-open: pre-3.0 legacy store not reliably distinguished/refused before schema init; fixed #1120",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        }
+      ],
+      "stress": true
+    },
+    {
+      "pr": 1157,
+      "stratum": "bug",
+      "title": "ci(github): stop skipping Rust suite on docs-only PRs",
+      "merged_at": "2026-12-28T12:19:37Z",
+      "additions": 12,
+      "deletions": 8,
+      "changed_files": 1,
+      "base_sha": "733ab6d68d1b0f541f5d36fe1bd7c907517a3a82",
+      "head_sha": "5563baa6074ca3f388baff7987859df3fc7a0a4d",
+      "defects": [
+        {
+          "id": "1157-D1",
+          "summary": "Scope-detection allowlist duplicated verbatim across two CI jobs (drift hazard); fixed #1160",
+          "status": "historical",
+          "evidence_grade": "C",
+          "primary": false
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 537,
+      "stratum": "bug",
+      "title": "feat(review): tier-aware dedupe with exempt-representative guard",
+      "merged_at": "2026-12-17T08:46:37Z",
+      "additions": 723,
+      "deletions": 51,
+      "changed_files": 5,
+      "base_sha": "8fcd18fb056d28752516b7c396902d8a486baee2",
+      "head_sha": "e3279c74a3e7a5581d1f6820bb23c3a227198943",
+      "defects": [
+        {
+          "id": "537-D1",
+          "summary": "Dedupe sort orders missing path/line first instead of last within key; fixed #984 (G1)",
+          "status": "historical",
+          "evidence_grade": "C",
+          "primary": false
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 579,
+      "stratum": "bug",
+      "title": "feat(scheduler): add per-repo parallelism cap and per-target leases",
+      "merged_at": "2026-12-17T23:35:37Z",
+      "additions": 885,
+      "deletions": 161,
+      "changed_files": 13,
+      "base_sha": "57dda54e6de616e817bf75673ea542ae0cc2fac2",
+      "head_sha": "26276e183b436f8f873cd60da6e3cbd47bf59c84",
+      "defects": [
+        {
+          "id": "579-D1",
+          "summary": "Lease renew/fencing verify does not require expires_at > now; pool lazy init panics; fixed #1102",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 645,
+      "stratum": "bug",
+      "title": "fix(runtime): admit CI-pending heads so fast merges keep review",
+      "merged_at": "2026-12-18T16:34:38Z",
+      "additions": 185,
+      "deletions": 110,
+      "changed_files": 11,
+      "base_sha": "a893fb228b5eb713b0118ee68e42ff4bd8c40032",
+      "head_sha": "cde6463bddd169f5ceed7c66381f50df23a14281",
+      "defects": [
+        {
+          "id": "645-D1",
+          "summary": "CI rejection recorded durably per SHA: cancelled/stale attempt permanently blocks admission; fixed #889",
+          "status": "historical",
+          "evidence_grade": "B",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 720,
+      "stratum": "clean",
+      "title": "feat(github): warn when gh rung resolves token (S3.2a)",
+      "merged_at": "2026-12-19T08:30:55Z",
+      "additions": 282,
+      "deletions": 3,
+      "changed_files": 8,
+      "base_sha": "83e06bfa545c6caef082784eaf8927dbff4a38f9",
+      "head_sha": "43f5040362286340123bcab5a5e67385bda9d7d7",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 722,
+      "stratum": "clean",
+      "title": "feat(github): refuse App key files wider than 0600",
+      "merged_at": "2026-12-19T08:30:30Z",
+      "additions": 154,
+      "deletions": 7,
+      "changed_files": 3,
+      "base_sha": "83e06bfa545c6caef082784eaf8927dbff4a38f9",
+      "head_sha": "183a0d3ff49a484a406f22dc40dc2d2dc573f21a",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 727,
+      "stratum": "clean",
+      "title": "feat(github): extend 401 refresh-retry to POST",
+      "merged_at": "2026-12-19T09:51:55Z",
+      "additions": 288,
+      "deletions": 44,
+      "changed_files": 3,
+      "base_sha": "e260488c1a7ffdf76414f94590f6e3d45119fc7c",
+      "head_sha": "e7d2b7ad9f247037db13c42fa7d5cf7e11859c27",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 732,
+      "stratum": "clean",
+      "title": "feat(github): delete YAML github_token rung (S3.2b)",
+      "merged_at": "2026-12-19T10:25:51Z",
+      "additions": 149,
+      "deletions": 62,
+      "changed_files": 18,
+      "base_sha": "4fcf0cddc288301066b7dc0f357cdc255fb091a4",
+      "head_sha": "12092486ad7d7dc689e3e04fc7f773ad97c3b909",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 774,
+      "stratum": "clean",
+      "title": "fix(daemon): continue long-lived loop after tick errors",
+      "merged_at": "2026-12-20T06:31:12Z",
+      "additions": 323,
+      "deletions": 5,
+      "changed_files": 6,
+      "base_sha": "3b61688d233bdd24547b4b2413c258667a6c6e5d",
+      "head_sha": "437ceaffe8ffadfc89ec793b62ec8d5b6f9feee9",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 793,
+      "stratum": "clean",
+      "title": "feat(review): warn when verifier model equals finder model",
+      "merged_at": "2026-12-20T07:00:08Z",
+      "additions": 204,
+      "deletions": 1,
+      "changed_files": 5,
+      "base_sha": "2bf5259f62fbdd243ccf8088dfaabaee9f5b2527",
+      "head_sha": "2dd9ae9d31a8fe468a540eb5ec29b94c3cfea2e4",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 800,
+      "stratum": "clean",
+      "title": "test(review): pin T5e forced-final and diet hook stamps",
+      "merged_at": "2026-12-20T07:41:52Z",
+      "additions": 172,
+      "deletions": 0,
+      "changed_files": 1,
+      "base_sha": "2bf5259f62fbdd243ccf8088dfaabaee9f5b2527",
+      "head_sha": "ce250a3baba1d377b48ee8a75dcb23144b048ffa",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 838,
+      "stratum": "clean",
+      "title": "feat(config): flip auto_review.engine default to in_process",
+      "merged_at": "2026-12-20T22:02:37Z",
+      "additions": 242,
+      "deletions": 38,
+      "changed_files": 7,
+      "base_sha": "447c41d66e0c4744d0e83141c1648bf432ac337e",
+      "head_sha": "6c032c6ab83d0ed0c1bdcc2c18452b3b5b4f6fb5",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 886,
+      "stratum": "clean",
+      "title": "fix(pricing): make ceiling refusal actionable with bounded fetch retry",
+      "merged_at": "2026-12-21T03:53:11Z",
+      "additions": 251,
+      "deletions": 11,
+      "changed_files": 3,
+      "base_sha": "bedba5a7bddc56a2cab83454b7f730a6e50190f1",
+      "head_sha": "2adabdf80f67b99f69a0338a117c6959e5a22f08",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 949,
+      "stratum": "clean",
+      "title": "fix(status): neutralize control chars in human renderers",
+      "merged_at": "2026-12-22T12:46:03Z",
+      "additions": 319,
+      "deletions": 5,
+      "changed_files": 4,
+      "base_sha": "7454a2e54c75058e6e7e8ca67b4eaa0909850605",
+      "head_sha": "d3dbbd2b77182b7a3941c471c3943fea5fcf7a24",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 1022,
+      "stratum": "clean",
+      "title": "fix: podman doctor cgroup probes + private SELinux relabel on sandbox binds",
+      "merged_at": "2026-12-23T22:00:58Z",
+      "additions": 213,
+      "deletions": 46,
+      "changed_files": 12,
+      "base_sha": "a12f6811e60d2ab697cec9531044243fd746386f",
+      "head_sha": "789005a69758aea135e3779d1c6f6661d124acce",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 749,
+      "stratum": "clean",
+      "title": "feat(review): add L2-S5 prep facts to capture v12",
+      "merged_at": "2026-12-19T13:15:40Z",
+      "additions": 409,
+      "deletions": 19,
+      "changed_files": 7,
+      "base_sha": "385a50bd56be5713b04b21e27d5a33cd56974926",
+      "head_sha": "ef85a21e54d7cc72b4ec2f4aa32923157165f255",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 990,
+      "stratum": "clean",
+      "title": "feat(ops): add Debian packaging for caduceus",
+      "merged_at": "2026-12-23T22:55:00Z",
+      "additions": 376,
+      "deletions": 0,
+      "changed_files": 10,
+      "base_sha": "7427af8b752ba52b80cb1c6fb24f15a0ac45c517",
+      "head_sha": "e1c68ddbb4876ca7d99fadfb0d0352376b57d4c9",
+      "defects": [],
+      "stress": false
+    },
+    {
+      "pr": 847,
+      "stratum": "seeded",
+      "title": "feat(config): display-only confidence collapse in sticky render",
+      "merged_at": "2026-12-21T00:33:59Z",
+      "additions": 430,
+      "deletions": 10,
+      "changed_files": 27,
+      "base_sha": "1af4f587a19a7e6576738f07b8d16d0916bd74c4",
+      "head_sha": "fbf7b0582ff9e2ec56073dafa24bee58235370b4",
+      "defects": [
+        {
+          "id": "847-S1",
+          "summary": "Band-boundary: collapse threshold 70->69 (or >70) so high-band finding renders collapsed/suggestion",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 750,
+      "stratum": "seeded",
+      "title": "feat(review): staged leg-weight enforcement core at reporting (Slice B, #739)",
+      "merged_at": "2026-12-19T20:59:54Z",
+      "additions": 1124,
+      "deletions": 37,
+      "changed_files": 22,
+      "base_sha": "11b640cf9ff943b6efecae7b19804370c192acdb",
+      "head_sha": "3b2ee3e4ec82d39c85a88819330f915a7af74402",
+      "defects": [
+        {
+          "id": "750-S1",
+          "summary": "Leg-weight: invert a weight sign / drop verifier leg so reporting total silently under-counts spend",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 916,
+      "stratum": "seeded",
+      "title": "feat(review): add default-off batched tool execution",
+      "merged_at": "2026-12-21T14:42:12Z",
+      "additions": 2163,
+      "deletions": 173,
+      "changed_files": 30,
+      "base_sha": "9c9fbec5955a4d6dda0f5dd91142a217b6e3c66b",
+      "head_sha": "39ef80b943236a88068ff26253ba50610b75b590",
+      "defects": [
+        {
+          "id": "916-S1",
+          "summary": "Batched tools: execute batch without per-call allowlist/redaction check on later calls in batch",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 1011,
+      "stratum": "seeded",
+      "title": "feat(review): token-keyed coverage nudges and saturation clean-exit guard",
+      "merged_at": "2026-12-23T21:27:39Z",
+      "additions": 611,
+      "deletions": 27,
+      "changed_files": 32,
+      "base_sha": "a12f6811e60d2ab697cec9531044243fd746386f",
+      "head_sha": "517eb622a4d37506e9c927039d29262d328b2e10",
+      "defects": [
+        {
+          "id": "1011-S1",
+          "summary": "Coverage nudge: saturation clean-exit fires before verifier lane completes (premature PASS)",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 888,
+      "stratum": "seeded",
+      "title": "feat(pricing): map OpenRouter prompt-size price tiers",
+      "merged_at": "2026-12-21T05:53:22Z",
+      "additions": 830,
+      "deletions": 23,
+      "changed_files": 12,
+      "base_sha": "b45c9348a839183b2f8dc4b5b69a6a4b0283974f",
+      "head_sha": "451792105577cd9bea55d8513665bfae8c6bd004",
+      "defects": [
+        {
+          "id": "888-S1",
+          "summary": "Pricing tiers: tier boundary < vs <= so prompt at exact tier size priced at wrong tier",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 891,
+      "stratum": "seeded",
+      "title": "feat(llm): add models.dev registry pricing fallback",
+      "merged_at": "2026-12-21T06:42:02Z",
+      "additions": 1887,
+      "deletions": 46,
+      "changed_files": 8,
+      "base_sha": "e9cbe5763f4c24b9ae11d8401edd9bdba53bbe00",
+      "head_sha": "d3356c690b1d0da645e59a84f464724c119738c9",
+      "defects": [
+        {
+          "id": "891-S1",
+          "summary": "Registry fallback: stale/failed registry fetch falls back to zero/free rate instead of unresolved",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 842,
+      "stratum": "seeded",
+      "title": "feat(rerun): exclude bot-authored comments from rerun triggers",
+      "merged_at": "2026-12-20T22:34:22Z",
+      "additions": 199,
+      "deletions": 14,
+      "changed_files": 6,
+      "base_sha": "2d4ee1ca3662032f1a72f6b54786a625359371c1",
+      "head_sha": "d32b926ad7ea375af4859bb2e7696e7be954b173",
+      "defects": [
+        {
+          "id": "842-S1",
+          "summary": "Rerun trigger: bot-authored comment exclusion checks login case-sensitively / substring, human can spoof or bot retriggers loop",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 770,
+      "stratum": "seeded",
+      "title": "feat(review): share blob cache across lanes and verifier (#748)",
+      "merged_at": "2026-12-21T08:07:37Z",
+      "additions": 152,
+      "deletions": 17,
+      "changed_files": 3,
+      "base_sha": "89f55e8e60a4699fbd073828207f4ba76239ae56",
+      "head_sha": "d8daa508cb872efb56ffdae960568059389da7f1",
+      "defects": [
+        {
+          "id": "770-S1",
+          "summary": "Blob cache: cache key omits SHA/path so lanes share stale blob across heads",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 772,
+      "stratum": "seeded",
+      "title": "feat(review): shape finder history append-only at ingest (#745)",
+      "merged_at": "2026-12-21T09:52:33Z",
+      "additions": 313,
+      "deletions": 214,
+      "changed_files": 4,
+      "base_sha": "6f203253f38ad81bc2d29d400d7b9045e4b155ff",
+      "head_sha": "e3e9c2f2518ad9e3d1fd01016d8bb5a8b9924526",
+      "defects": [
+        {
+          "id": "772-S1",
+          "summary": "Finder history: append-only shaping drops/reorders tool-result pairing (orphan tool call)",
+          "status": "proposed-not-planted",
+          "evidence_grade": "seeded",
+          "primary": true
+        }
+      ],
+      "stress": false
+    },
+    {
+      "pr": 725,
+      "stratum": "seeded",
+      "title": "feat(review): implement Mockup A verdict-first comment format",
+      "merged_at": "2026-12-19T09:54:55Z",
+      "additions": 1093,
+      "deletions": 180,
+      "changed_files": 28,
+      "base_sha": "4a5e51cf2cb779068276ccca2824cb8ff061130a",
+      "head_sha": "b4aab32f5fe787e4693d343c97746c4152b30495",
+      "defects": [
+        {
+          "id": "725-S1",
+          "summary": "Verdict render: FAIL with blocking finding renders PASS heading when warnings also present (precedence bug)",
+          "status": "planted",
+          "evidence_grade": "seeded",
+          "primary": true,
+          "patch_file": "seeded-patches/725-S1.patch",
+          "patch_sha256": "3866028d3d23f99b1af3e42962e1b1106018d2f05d8559c18cd0a80f186b956f"
+        }
+      ],
+      "stress": false
+    }
+  ]
+}

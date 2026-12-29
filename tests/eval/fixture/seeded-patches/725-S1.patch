@@ -1,0 +1,13 @@
+--- a/src/review/mod.rs
++++ b/src/review/mod.rs
+@@ -804,7 +804,9 @@
+ /// over v3 findings. The v2 function stays frozen for the v2
+ /// validator and migration path.
+ pub fn derive_verdict_v3(findings: &[FindingV3]) -> Verdict {
+-    if findings.iter().any(|f| f.severity == Severity::Blocking) {
++    if findings.iter().all(|f| f.severity == Severity::Blocking)
++        && !findings.is_empty()
++    {
+         Verdict::Fail
+     } else {
+         Verdict::Pass
