@@ -28,8 +28,6 @@ mod canonical;
 #[cfg(test)]
 mod crash_point;
 #[cfg(test)]
-mod doctor_report;
-#[cfg(test)]
 mod fake_clock;
 #[cfg(test)]
 mod fake_llm;
@@ -39,8 +37,6 @@ mod git_daemon;
 mod git_origin;
 #[cfg(test)]
 mod github;
-#[cfg(test)]
-mod release_binary;
 #[cfg(test)]
 mod script;
 #[cfg(test)]
@@ -59,9 +55,6 @@ pub use canonical::{canonical_bytes, canonical_cases_bytes, sha256_hex, CanonErr
 pub use crash_point::CrashPoint;
 #[cfg(test)]
 #[allow(unused_imports)]
-pub use doctor_report::{classify_doctor, DoctorVerdict};
-#[cfg(test)]
-#[allow(unused_imports)]
 pub use fake_clock::FakeClock;
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -78,9 +71,6 @@ pub use git_origin::LocalOrigin;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use github::{Counts, MockGitHub};
-#[cfg(test)]
-#[allow(unused_imports)]
-pub use release_binary::ReleaseBinary;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use script::write_executable_script;

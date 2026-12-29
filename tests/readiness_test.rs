@@ -4,7 +4,8 @@ use caduceus::executor::oci_platform::host_platform;
 use caduceus::readiness::{
     assemble_report, probe_github_app, render_human, run_live_with_options, tick_freshness_at,
     tick_freshness_report, CheckId, CheckResult, CheckStatus, DiagnosticCanary, DiagnosticStatus,
-    GithubAppDiagnostic, ProbeOptions, ReadinessVerdict, TICK_FRESHNESS_STALE_SECONDS,
+    GithubAppDiagnostic, ProbeOptions, ReadinessReport, ReadinessVerdict,
+    TICK_FRESHNESS_STALE_SECONDS,
 };
 use caduceus::state::meta::MetaStore;
 use chrono::{DateTime, Utc};
@@ -743,20 +744,212 @@ fn tick_freshness_report_reads_sqlite_backend() {
     assert!(!report.stale, "60s-old tick must be fresh: {report:?}");
 }
 
-#[test]
-fn doctor_canary_clears_pass_env_and_forces_network_none() {
-    let src = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli/doctor.rs"),
+const DOCTOR_IMAGE: &str = concat!(
+    "placeholder/worker@sha256:",
+    "0000000000000000000000000000000000000000000000000000000000000000"
+);
+const WORKER_KEY: &str = "CADUCEUS_WORKER_LLM_API_KEY";
+const SENTINEL: &str = "doctor-worker-key-sentinel";
+
+fn doctor_json(root: &Path, userns_remap: bool) -> (Option<i32>, ReadinessReport) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for name in ["state", "repos", "projects"] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join(name))
+            .expect("private doctor directory");
+    }
+    let config = root.join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "state_dir: ~/state
+repo_storage_root: ~/repos
+sandbox:
+  engine: docker
+  image: {DOCTOR_IMAGE}
+  reserved_host_disk_mb: 0
+  network: unrestricted
+  pass_env: [{WORKER_KEY}]
+"
+        ),
     )
-    .expect("read doctor.rs");
+    .expect("write doctor config");
+
+    fake_engine_with_cgroup(root, true, userns_remap, false);
+    // The executor unlinks the worker env file immediately after create returns.
+    write_executable_script(
+        root,
+        "docker",
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+  network)
+    [ "$*" = "network inspect bridge" ] && : > bridge.probed
+    exec ./fake-engine "$@" ;;
+  info|image|pull) exec ./fake-engine "$@" ;;
+  create)
+    printf '%s\0' "$@" >> create.args
+    /usr/bin/env > engine.env
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = --env-file ]; then
+        /bin/cat "$2" >> worker.env
+      fi
+      shift
+    done
+    echo 'stub refused create' >&2
+    exit 1 ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .args(["doctor", "--json", "--canary-image", DOCTOR_IMAGE])
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("PATH", root)
+        .env("CADUCEUS_CONFIG", config)
+        .env(WORKER_KEY, SENTINEL)
+        .output()
+        .expect("run doctor");
+    let report: ReadinessReport = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid doctor JSON: {err}, status {}, stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_eq!(report.checks.len(), CheckId::ALL.len(), "{report:?}");
+    (output.status.code(), report)
+}
+
+#[test]
+fn doctor_json_reports_unsupported_namespace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (exit, report) = doctor_json(dir.path(), true);
+    assert_eq!(
+        (exit, report.verdict),
+        (Some(1), ReadinessVerdict::Unavailable),
+        "{report:?}"
+    );
+    for (id, status) in [
+        (CheckId::Engine, CheckStatus::Pass),
+        (CheckId::Mode, CheckStatus::Pass),
+        (CheckId::Namespace, CheckStatus::Fail),
+    ] {
+        assert_eq!(
+            report.checks.iter().find(|c| c.id == id).map(|c| c.status),
+            Some(status),
+            "{id}: {report:?}"
+        );
+    }
+    assert_eq!(
+        report.diagnostic_canary.unwrap().status,
+        DiagnosticStatus::Skip
+    );
+    assert!(!dir.path().join("create.args").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_json_isolates_canary_on_ready_host() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    // Both CLI readiness passes use the host cgroup mount. Decide independently of the report.
+    let has_controllers =
+        std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").is_ok_and(|controllers| {
+            ["cpu", "memory", "pids"]
+                .iter()
+                .all(|name| controllers.split_whitespace().any(|item| item == *name))
+        });
+    let expected = if has_controllers {
+        (Some(0), ReadinessVerdict::Ready)
+    } else {
+        (Some(1), ReadinessVerdict::Unavailable)
+    };
+    let (exit, report) = doctor_json(root, false);
+    assert_eq!((exit, report.verdict), expected, "{report:?}");
+    for id in CheckId::ALL {
+        let status = if id == CheckId::Resources && !has_controllers {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Pass
+        };
+        assert_eq!(
+            report.checks.iter().find(|c| c.id == id).map(|c| c.status),
+            Some(status),
+            "{id}: {report:?}"
+        );
+    }
     assert!(
-        src.contains("canary_sandbox.pass_env.clear()"),
-        "doctor canary must clear sandbox.pass_env"
+        root.join("bridge.probed").exists(),
+        "configured sandbox must probe bridge"
+    );
+    let canary = report.diagnostic_canary.expect("diagnostic canary");
+    if has_controllers {
+        assert_eq!(canary.status, DiagnosticStatus::Failure);
+        assert!(canary.detail.contains("stub refused create"), "{canary:?}");
+        assert_isolated_canary_create(root);
+    } else {
+        assert_eq!(canary.status, DiagnosticStatus::Skip);
+        assert!(!root.join("create.args").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_isolated_canary_create(root: &Path) {
+    let argv = std::fs::read_to_string(root.join("create.args")).expect("canary create argv");
+    let args: Vec<_> = argv.split_terminator('\0').collect();
+    // Docker treats tokens following the image as the container command.
+    let (&image, options) = args.split_last().expect("canary image");
+    assert_eq!(image, DOCTOR_IMAGE, "expected pinned image last: {args:?}");
+    assert!(
+        !options.contains(&DOCTOR_IMAGE),
+        "duplicate image: {args:?}"
+    );
+    assert_eq!(
+        options
+            .iter()
+            .filter(|arg| matches!(arg.split('=').next(), Some("--network" | "--net")))
+            .count(),
+        1,
+        "expected exactly one network option: {args:?}"
     );
     assert!(
-        src.contains("canary_sandbox.network = caduceus::config::SandboxNetwork::None"),
-        "doctor canary must force sandbox.network to none"
+        options.windows(2).any(|pair| pair == ["--network", "none"]),
+        "expected --network none: {args:?}"
     );
+    assert_eq!(
+        options
+            .iter()
+            .filter(|arg| arg.starts_with("--env-file"))
+            .count(),
+        1
+    );
+    assert!(
+        options
+            .windows(2)
+            .any(|pair| pair[0] == "--env-file" && Path::new(pair[1]).is_absolute()),
+        "expected --env-file with an absolute path before the image: {args:?}"
+    );
+    let worker = std::fs::read_to_string(root.join("worker.env")).expect("canary env file");
+    assert!(worker
+        .lines()
+        .any(|line| line == "CADUCEUS_ISSUE_ID=caduceus/doctor#1"));
+    let engine = std::fs::read_to_string(root.join("engine.env")).expect("engine process env");
+    for (surface, observed) in [
+        ("argv", argv),
+        ("worker env", worker),
+        ("engine env", engine),
+    ] {
+        assert!(
+            !observed.contains(WORKER_KEY) && !observed.contains(SENTINEL),
+            "worker key leaked into {surface}"
+        );
+    }
 }
 
 #[cfg(unix)]

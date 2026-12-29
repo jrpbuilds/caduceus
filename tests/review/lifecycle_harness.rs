@@ -1,20 +1,6 @@
-//! Shared harness for the E2E PR lifecycle test (
-//! "End-to-end" row).
-//!
-//! No-stub harness: a wiremock fake GitHub API, a real local
-//! bare git remote, the real daemon dispatch/finalizer/store
-//! code, and an in-process fake executor that replicates the
-//! former `review_harness.py` contract: it asserts the rendered
-//! `worker-prompt.md` section order and schema version, then
-//! writes the scripted result document for the selected kind
-//! (`pass`, `fail`, `inconsistent`, `malformed`, `oversized`).
-//!
-//! The harness previously drove the real
-//! `caduceus __worker-supervisor` subprocess through
-//! `ReleaseBinary::locate()`; the supervisor and the
-//! host worker command setting were deleted, so
-//! the transport is now this fake — dispatch, finalizer, store,
-//! and publication still run the real production code.
+//! PR lifecycle harness with a loopback GitHub server and a local bare remote.
+//! The executor checks the worker prompt and supplies scripted results. Dispatch,
+//! finalization, persistence and publication use the production code.
 
 #![allow(dead_code)]
 
