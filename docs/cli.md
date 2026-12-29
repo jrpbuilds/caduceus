@@ -285,6 +285,9 @@ or queue claim `review_run_id`), `--disposition <all|persisted|dropped|finder_dr
 envelope carrying run/disposition counts and reconstructed candidates with
 absorbed members).
 
+`--limit <N>` caps returned rows only: counts and `total_matched` cover every match and
+`truncated` is set. `--sha` and `--reason` match case-insensitively.
+
 ## migrate-state --to-sqlite [--dry-run]
 
 Migrate the JSON review state files (`review_queue.json`,

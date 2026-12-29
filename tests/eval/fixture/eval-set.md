@@ -3,8 +3,7 @@
 This directory is a **paired regression fixture**: a frozen set of merged PRs
 with ground-truth defects, used to compare two Caduceus configurations against
 each other. It is **not** a certification gate: no number produced here states
-or certifies an absolute precision or recall, and this fixture is not a
-repeat of the retired G0–G6 apparatus. Every use is a paired comparison
+or certifies an absolute precision or recall. Every use is a paired comparison
 against a previously frozen run under the same fixture version.
 
 Contents:
@@ -21,7 +20,7 @@ Contents:
 ## 1. What is frozen
 
 Version `2026-12-28-v1` (bump on any change to PRs, defects, or seeded
-patches). 39 PRs, all SHAs 40-hex and present in this repository's history.
+patches). 39 PRs, all SHAs 40-hex; seven resolve only via PR refs (below).
 
 Seven PRs were squash-merged (#770, #772, #891, #916, #919, #1118, #1157),
 so their `head_sha` commits live only under GitHub's per-PR refs
@@ -130,9 +129,8 @@ on a non-`true_defect` finding.
 
 The capture adapter maps `caduceus_sha` from `worker_binary_sha256`
 (falling back to `engine_version` on pre-stamp captures) and `config_hash`
-from `config_posture_sha256`, which pre-Step-1 captures do not stamp yet —
-the field stays empty there and fills in once the config-posture stamp
-lands. A capture with no `pooled_judged_micro_usd` adapts to
+from `config_posture_sha256` (empty on older captures that predate the stamp). A capture
+with no `pooled_judged_micro_usd` adapts to
 `cost_usd: null` (unknown spend), never 0. Corrupt records, unstamped
 captures, and missing ground-truth PRs are refused with a non-zero exit
 unless `--allow-partial` is passed; problems are always listed on stderr.
