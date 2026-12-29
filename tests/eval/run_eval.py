@@ -44,7 +44,7 @@ except ImportError:  # direct script execution
 # (GateReason::as_str() values from src/review/gate.rs).
 KILL_GATE_REASONS = {"refuted", "below_drop_band"}
 
-PR_REF = re.compile(r"(?<![\w./-])refs/pull/\d+/(?:head|merge)(?![\w/-]|\.\w)")
+PR_REF = re.compile(r"(?:(?<![\w./-])|(?<=\.\.))refs/pull/\d+/(?:head|merge)(?![\w/-]|\.\w)")
 
 # A repository-qualified path can also be a source path. Require a Markdown destination
 # for that form and preserve its opening delimiter in the replacement.
