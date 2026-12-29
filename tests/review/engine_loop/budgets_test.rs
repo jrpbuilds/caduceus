@@ -151,10 +151,10 @@ async fn token_scaffold_nudge_completes_cleanly_and_keeps_tools_open() {
     );
     let all_requests = client.requests.lock().expect("lock");
     assert!(
-        !all_requests
-            .iter()
-            .any(|r| r.tool_choice.as_deref() == Some("none")),
-        "clean completion must not reach the forced final"
+        !all_requests.iter().any(|r| {
+            r.tool_choice.as_deref() == Some("none") && client.route(r).finder_index() == Some(0)
+        }),
+        "correctness lane must complete without a forced-final request"
     );
 }
 

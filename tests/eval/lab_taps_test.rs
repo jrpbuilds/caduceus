@@ -828,14 +828,33 @@ async fn lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall() {
         "one round of 3 and one round of 2"
     );
 
-    // The production timer encloses the fake's interval and is itself inside the lane.
-    // Script order identifies each call even when the tasks finish in a different order.
-    let lane_ms = (lane_end - lane_start).as_millis();
     let windows = fake.windows.lock().expect("windows");
     assert_eq!(windows.len(), 5);
+    let executor_interval = |path: &str| {
+        let key = ("read_file".to_string(), path.to_string());
+        *windows
+            .get(&key)
+            .unwrap_or_else(|| panic!("missing executor interval for {path}"))
+    };
+    let first_round_end = rounds[0]
+        .iter()
+        .map(|path| executor_interval(path).1)
+        .max()
+        .expect("first-round executor completion");
+    let second_round_start = rounds[1]
+        .iter()
+        .map(|path| executor_interval(path).0)
+        .min()
+        .expect("second-round executor start");
+    // The outer timer includes executor overhead and cannot extend into the other batch.
+    let round_bounds = [
+        (lane_start, second_round_start),
+        (first_round_end, lane_end),
+    ];
     let mut calls = taps.iter();
     let mut batched = Duration::ZERO;
-    for (round, paths) in (0u32..).zip(rounds) {
+    for ((round, paths), (lower, upper)) in (0u32..).zip(rounds).zip(round_bounds) {
+        let round_limit_ms = (upper - lower).as_millis();
         let mut first = lane_end;
         let mut last = lane_start;
         for &path in paths {
@@ -850,14 +869,11 @@ async fn lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall() {
                 (LANES[0].id, round, "read_file", Some(path)),
                 "unexpected tap for {path}"
             );
-            let key = ("read_file".to_string(), path.to_string());
-            let &(start, end) = windows
-                .get(&key)
-                .unwrap_or_else(|| panic!("missing executor interval for {path}"));
+            let (start, end) = executor_interval(path);
             let inner_ms = (end - start).as_millis();
             assert!(
-                (inner_ms..=lane_ms).contains(&u128::from(tap.duration_ms)),
-                "{path} tap {} ms outside executor {inner_ms} ms to lane {lane_ms} ms",
+                (inner_ms..=round_limit_ms).contains(&u128::from(tap.duration_ms)),
+                "round {round} {path} tap {} ms outside executor {inner_ms} ms to round bound {round_limit_ms} ms",
                 tap.duration_ms
             );
             first = first.min(start);
