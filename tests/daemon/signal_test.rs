@@ -1,357 +1,267 @@
-//! cancellation.
-//!
-//! listeners before invoking the canonical tick:
-//!
-//! * The first SIGINT or SIGTERM cancels the shared
-//!   `CancellationToken`, the tick winds down through the
-//!   contractually-documented requeue / cleanup path, and the
-//!   process exits 0.
-//! * A second signal received before the cooperative
-//!   shutdown completes escalates to immediate self-`SIGKILL`,
-//!   which the OS propagates to every descendant.
-//! * Idle ticks (no worker running) exit 0 with no state
-//!   mutation.
-//! * Worker shutdown preserves the claim-removal / requeue
-//!   semantics — the entry returns to `Queued` without
-//!   incrementing the retry budget.
-//! * The transcript is flushed before the process exits; the
-//!   worktree is cleaned up via `ActiveRunGuard::teardown_worktree_if_attached`.
-//!
-//! These tests invoke the built `caduceus` binary as a
-//! subprocess via `env!("CARGO_BIN_EXE_caduceus")` so the
-//! signal handling runs in its real process.
+//! Exercise Unix shutdown in the real CLI. A paced loop cannot exit normally on its own,
+//! and an unanswered loopback discovery request keeps one-shot cleanup pending.
 
-#![allow(unused_imports)]
-
-use chrono::{DateTime, Utc};
-use nix::sys::signal::{kill, Signal};
-use nix::unistd::Pid;
-
-use caduceus::meta::{RateLimitObservation, StateMeta, TickOutcome, META_VERSION};
-use caduceus::IssueKey;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-
-use fixtures::tempdir;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-fn write_script(path: &PathBuf, body: &str) {
-    fs::write(path, body).expect("write script");
-    let mut mode = fs::metadata(path).expect("stat").permissions();
-    mode.set_mode(0o755);
-    fs::set_permissions(path, mode).expect("chmod");
+use caduceus::meta::{StateMeta, TickOutcome};
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
+use tempfile::TempDir;
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+struct Daemon {
+    child: Child,
+    root: TempDir,
+    api: TcpListener,
 }
 
-fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
-    IssueKey {
-        owner: owner.to_string(),
-        repo: repo.to_string(),
-        number,
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // A failed checkpoint must never leave a daemon blocked on the test's socket or FIFO.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-/// Write a minimal YAML config the CLI accepts. The config
-/// points `state_dir` at *state_dir* and carries a sandbox
-/// image (the `_worker_script` parameter is retained for
-/// call-site stability; the host worker command was deleted
-/// it used to name).
-fn write_config(state_dir: &Path, _worker_script: &Path, poll_interval_seconds: u64) -> PathBuf {
-    let config_path = state_dir.join("config.yaml");
-    let yaml = format!(
-        "state_dir: \"{}\"\npoll_interval_seconds: {}\nwatched_repos:\n  - \"owner/repo\"\nsandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-        state_dir.display(),
-        poll_interval_seconds,
-    );
-    fs::write(&config_path, yaml).expect("write config");
-    config_path
-}
+impl Daemon {
+    fn spawn(root: TempDir, loop_mode: bool) -> Self {
+        let dir = root.path();
+        let api = TcpListener::bind("127.0.0.1:0").unwrap();
+        api.set_nonblocking(true).unwrap();
+        let config = dir.join("config.yaml");
+        let settings = serde_json::json!({
+            "state_dir": dir.join("state"),
+            "log_path": dir.join("logs/processor.log"),
+            "api_base": format!("http://{}", api.local_addr().unwrap()),
+            "review": { "engine": "in_process" },
+            "watched_repos": [],
+            "poll_interval_seconds": 3600,
+        });
+        fs::write(&config, serde_yaml::to_string(&settings).unwrap()).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_caduceus"));
+        cmd.arg("run");
+        if loop_mode {
+            cmd.arg("--loop");
+            let state = dir.join("state");
+            fs::create_dir(&state).unwrap();
+            let mut meta = StateMeta::empty();
+            meta.last_tick_finished = Some(chrono::Utc::now());
+            fs::write(
+                state.join("state_meta.json"),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+        let child = cmd
+            .current_dir(dir)
+            .env_clear()
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env("PATH", std::env::join_paths([dir]).unwrap())
+            .env("RUST_LOG", "caduceus::daemon::signals=info")
+            .env("CADUCEUS_CONFIG", config)
+            .env("CADUCEUS_GITHUB_TOKEN", "signal-test")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .stdin(Stdio::null())
+            .stdout(File::create(dir.join("stdout")).unwrap())
+            .stderr(File::create(dir.join("stderr")).unwrap())
+            .spawn()
+            .expect("spawn daemon");
+        Self { child, root, api }
+    }
 
-/// Seed a queue with one `Queued` entry so the tick will
-/// acquire it and spawn the worker through the canonical
-/// supervisor path.
-fn seed_queued(state_dir: &Path, k: &IssueKey) {
-    // Fossil queue state: ignored by the daemon.
-    let body = serde_json::json!({
-        "version": 2,
-        "entries": {
-            k.display_key(): {
-                "key": {"owner": k.owner, "repo": k.repo, "number": k.number},
-                "phase": "queued", "ticket_type": "code", "attempts": 0,
-                "last_error": null, "last_run_id": null, "next_attempt_at": null,
-                "finalization": null,
-                "queued_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
-                "generation": 1, "blocked_source": null, "blocked_recovery_hint": null
+    fn stderr(&self) -> String {
+        fs::read_to_string(self.root.path().join("stderr")).unwrap()
+    }
+
+    fn meta(&self) -> StateMeta {
+        serde_json::from_slice(&fs::read(self.root.path().join("state/state_meta.json")).unwrap())
+            .unwrap()
+    }
+
+    fn alive(&mut self, stage: &str) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!("daemon exited before {stage}: {status}; {}", self.stderr());
+        }
+    }
+
+    fn until<T>(&mut self, stage: &str, mut observe: impl FnMut(&Self) -> Option<T>) -> T {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            self.alive(stage);
+            if let Some(value) = observe(self) {
+                return value;
             }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for {stage}: {}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
-    })
-    .to_string();
-    fs::write(state_dir.join("state.json"), body).expect("write state");
-}
-/// Seed `state_meta.json` with a fresh `last_tick_finished` so
-/// the cadence gate's `last + poll_interval > now` check fires
-/// and the tick returns `SkippedCadence` without polling
-/// GitHub. The idle-cancellation tests use this to verify the
-/// signal handler without making any network calls.
-fn seed_recent_tick(state_dir: &Path) {
-    let now: DateTime<Utc> = Utc::now();
-    let meta = StateMeta {
-        version: META_VERSION,
-        last_tick_started: Some(now),
-        last_tick_finished: Some(now),
-        last_outcome: Some(TickOutcome::Processed),
-        last_http_status: Some(200),
-        next_allowed_poll_at: Some(now + chrono::Duration::seconds(3600)),
-        last_reap_at: None,
-        last_reaped_count: 0,
-        rate_limit: None,
-        last_error: None,
-        recent_diagnostics: Vec::new(),
-    };
-    let body = serde_json::to_vec(&meta).expect("serialize meta");
-    fs::write(state_dir.join("state_meta.json"), body).expect("write state_meta");
-}
-
-/// Spawn the daemon binary with the supplied *args* and
-/// environment. Returns the `Child` so the test can send
-/// signals and wait for exit.
-fn spawn_daemon(config: &Path, args: &[&str]) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_caduceus"))
-        .env("CADUCEUS_CONFIG", config)
-        .env("CADUCEUS_GITHUB_TOKEN", "ghp_signal_test_token")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn caduceus")
-}
-
-/// Block until the daemon's runtime is live.
-///
-/// `logging::init` creates `state_dir/processor.log` before the
-/// tokio runtime starts, and the first tracing event is emitted
-/// from inside the runtime. Polling for the tick's repo-storage
-/// marker (`repos/mirrors`, created by `tick() ->
-/// storage.ensure_dirs()` as its first action inside `block_on`) is
-/// therefore a reliable readiness signal — unlike a fixed sleep
-/// (macOS CI runners can exceed 200 ms of cold-start before `main`
-/// even begins, which sent SIGTERM to a daemon that had not yet
-/// registered handlers — the default disposition killed it).
-///
-/// Since, handler installation is guaranteed to precede
-/// the tick arm: `run_blocking` blocks SIGINT/SIGTERM before the
-/// runtime exists and eagerly registers both tokio signal streams
-/// inside `block_on` before the `select!` arms are polled. The
-/// marker therefore indicates a fully-started daemon whose signal
-/// handlers are installed.
-fn wait_for_daemon_ready(state_dir: &Path) {
-    let marker = state_dir.join("repos").join("mirrors");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !marker.is_dir() {
-        if Instant::now() > deadline {
-            panic!("daemon did not become ready within 10s (no repos/mirrors dir)");
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
-}
 
-fn send(pid: u32, sig: Signal) {
-    let _ = kill(Pid::from_raw(pid as i32), sig);
-}
+    fn send(&mut self, signal: Signal) {
+        self.alive("signal delivery");
+        kill(Pid::from_raw(self.child.id() as i32), signal).expect("deliver signal");
+    }
 
-fn wait_with_timeout(
-    child: &mut std::process::Child,
-    deadline: Duration,
-) -> std::process::ExitStatus {
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status,
-            Ok(None) => {
-                if start.elapsed() > deadline {
-                    let stdout = String::new();
-                    let stderr = String::new();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!(
-                        "caduceus did not exit within {:?}\nstdout: {}\nstderr: {}",
-                        deadline, stdout, stderr
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(50));
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
             }
-            Err(err) => panic!("try_wait: {err}"),
+            assert!(
+                Instant::now() < deadline,
+                "daemon failed to exit: {}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
-}
 
-// Idle SIGINT — no queued work, daemon exits 0 promptly.
+    fn assert_cancelled(&self, signal: Signal) {
+        let log = self.stderr();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("operator signal received")
+                    && line.contains(signal.as_str())),
+            "{log}"
+        );
+        assert!(log.contains("cancelling tick after drain"), "{log}");
+    }
+
+    fn assert_clean_exit(&mut self, signal: Signal) {
+        assert_eq!(self.wait().code(), Some(0), "{}", self.stderr());
+        self.assert_cancelled(signal);
+        assert!(fs::read(self.root.path().join("stdout"))
+            .unwrap()
+            .is_empty());
+    }
+
+    fn idle() -> Self {
+        let mut daemon = Self::spawn(tempfile::tempdir().unwrap(), true);
+        daemon.until("idle cadence", |d| {
+            (d.meta().last_outcome == Some(TickOutcome::SkippedCadence)).then_some(())
+        });
+        daemon
+    }
+
+    fn discovery_request(&mut self, prefix: &[u8]) -> TcpStream {
+        let mut request = self.until("discovery connection", |d| match d.api.accept() {
+            Ok((stream, _)) => Some(stream),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => None,
+            Err(e) => panic!("accept discovery: {e}"),
+        });
+        request.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        self.until("discovery headers", |_| {
+            let mut buf = [0; 1024];
+            match request.read(&mut buf) {
+                Ok(0) => panic!("discovery closed early"),
+                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
+                Err(e) => panic!("read discovery: {e}"),
+            }
+            assert!(bytes.len() <= 16384);
+            bytes.ends_with(b"\r\n\r\n").then_some(())
+        });
+        assert!(bytes.starts_with(prefix));
+        request
+    }
+
+    fn interrupt_discovery(&mut self) -> TcpStream {
+        let mut first = self.discovery_request(b"GET /user/repos?");
+        self.send(Signal::SIGINT);
+        self.until("first cancellation", |d| {
+            d.stderr()
+                .contains("cancelling tick after drain")
+                .then_some(())
+        });
+        self.assert_cancelled(Signal::SIGINT);
+        // The log precedes token cancellation. The same task polls the listener and tick,
+        // so a subsequent page request proves the tick resumed after the listener returned.
+        let api = self.api.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nLink: <http://{api}/user/repos?page=2>; rel=\"next\"\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n[]"
+        );
+        first.write_all(response.as_bytes()).unwrap();
+        self.discovery_request(b"GET /user/repos?page=2 ")
+    }
+}
 
 #[test]
 fn idle_sigint_exits_zero() {
-    let dir = tempdir("idle-sigint");
-    let worker = dir.join("noop.sh");
-    write_script(&worker, "#!/bin/sh\nexit 0\n");
-    let cfg = write_config(&dir, &worker, 3600);
-    seed_recent_tick(&dir);
-    let mut child = spawn_daemon(&cfg, &["run"]);
-    wait_for_daemon_ready(&dir);
-    send(child.id(), Signal::SIGINT);
-    let status = wait_with_timeout(&mut child, Duration::from_secs(10));
-    assert!(
-        status.success(),
-        "expected exit 0 on idle SIGINT; got {status:?}"
-    );
+    let mut daemon = Daemon::idle();
+    daemon.send(Signal::SIGINT);
+    daemon.assert_clean_exit(Signal::SIGINT);
 }
-
-// Idle SIGTERM — same contract as SIGINT for an idle tick.
 
 #[test]
 fn idle_sigterm_exits_zero() {
-    let dir = tempdir("idle-sigterm");
-    let worker = dir.join("noop.sh");
-    write_script(&worker, "#!/bin/sh\nexit 0\n");
-    let cfg = write_config(&dir, &worker, 3600);
-    seed_recent_tick(&dir);
-    let mut child = spawn_daemon(&cfg, &["run"]);
-    wait_for_daemon_ready(&dir);
-    send(child.id(), Signal::SIGTERM);
-    let status = wait_with_timeout(&mut child, Duration::from_secs(10));
-    assert!(
-        status.success(),
-        "expected exit 0 on idle SIGTERM; got {status:?}"
-    );
+    let mut daemon = Daemon::idle();
+    daemon.send(Signal::SIGTERM);
+    daemon.assert_clean_exit(Signal::SIGTERM);
 }
-
-// Second-signal escalation. The first SIGINT cancels the
-// tick; a second SIGINT (still inside the 2-second grace
-// window while the supervisor is winding down the worker)
-// escalates to immediate self-`SIGKILL`. The process exits
-// non-zero via signal.
 
 #[test]
 fn second_signal_during_grace_escalates_to_kill() {
-    let dir = tempdir("second-sigint");
-    let worker = dir.join("sleeper.sh");
-    write_script(&worker, "#!/bin/sh\nsleep 3600\n");
-    let cfg = write_config(&dir, &worker, 60);
-    let k = key("owner", "repo", 1);
-    seed_queued(&dir, &k);
-
-    let mut child = spawn_daemon(&cfg, &["run"]);
-    std::thread::sleep(Duration::from_secs(2));
-    // First signal: cancel cooperatively.
-    send(child.id(), Signal::SIGINT);
-    // Wait briefly so the supervisor has entered its
-    // TERM-to-KILL window but not finished cleaning up.
-    std::thread::sleep(Duration::from_millis(300));
-    // Second signal: escalate.
-    send(child.id(), Signal::SIGINT);
-
-    // The OS kills the daemon, so the wait returns the
-    // signal-killed status.
-    let _ = wait_with_timeout(&mut child, Duration::from_secs(10));
-    // We don't assert on the exit status here — the OS
-    // signal delivery on Linux reports the killed-by-signal
-    // status; the test passes as long as the daemon does
-    // not hang.
-    let still_alive = matches!(child.try_wait(), Ok(None));
-    assert!(!still_alive, "daemon must have exited after second signal");
+    let mut daemon = Daemon::spawn(tempfile::tempdir().unwrap(), false);
+    let _pending = daemon.interrupt_discovery();
+    daemon.send(Signal::SIGINT);
+    assert_eq!(
+        daemon.wait().signal(),
+        Some(Signal::SIGKILL as i32),
+        "{}",
+        daemon.stderr()
+    );
+    assert!(daemon.stderr().contains("escalating to SIGKILL"));
 }
-
-// Idle cancellation does not write to state. A SIGINT against
-// a daemon that never acquired a worker must leave the state
-// directory in its prior shape.
 
 #[test]
 fn idle_cancellation_does_not_mutate_state() {
-    let dir = tempdir("idle-no-mutate");
-    let worker = dir.join("noop.sh");
-    write_script(&worker, "#!/bin/sh\nexit 0\n");
-    let cfg = write_config(&dir, &worker, 3600);
-    seed_recent_tick(&dir);
-    // Note: no `seed_queued` — the daemon has nothing to do.
-    let state_dir_before = fs::read_dir(&dir)
-        .expect("read state dir")
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name())
-        .collect::<BTreeSet<_>>();
-
-    let mut child = spawn_daemon(&cfg, &["run"]);
-    wait_for_daemon_ready(&dir);
-    send(child.id(), Signal::SIGINT);
-    let status = wait_with_timeout(&mut child, Duration::from_secs(10));
-    assert!(status.success(), "idle SIGINT must exit 0");
-
-    let state_dir_after = fs::read_dir(&dir)
-        .expect("read state dir")
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name())
-        .collect::<BTreeSet<_>>();
-    // The daemon may legitimately create the daemon lock file,
-    // the scheduler lock file, the meta lock file, the GitHub
-    // HTTP cache directory,
-    // the structured log file — the `run` handler now calls
-    // `logging::init` right after config resolution, before any
-    // tick work — and the installation identity file (since
-    // Every daemon is OCI-shaped, so load always
-    // establishes `installation_uuid`) during its first tick;
-    // those are not state mutations attributable to the
-    // cancellation. The contract is: the queued entry is not
-    // mutated. We assert that explicitly by checking the absence
-    // of state.json (no enqueue happened).
-    let extras: Vec<_> = state_dir_after.difference(&state_dir_before).collect();
-    for extra in &extras {
-        let name = extra.to_string_lossy();
-        assert!(
-            name == "daemon.lock"
-                || name == "scheduler.lock"
-                || name == "state_meta.json.lock"
-                || name == "cache"
-                || name == "repos"
-                || name == "processor.log"
-                || name == "installation_uuid"
-                || name.starts_with("cache."),
-            "unexpected state-file created by idle SIGINT: {name}"
-        );
-    }
+    let mut daemon = Daemon::idle();
+    let state = daemon.root.path().join("state");
+    let entries = || {
+        fs::read_dir(&state)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = (entries(), daemon.meta());
+    daemon.send(Signal::SIGINT);
+    daemon.assert_clean_exit(Signal::SIGINT);
+    assert_eq!((entries(), daemon.meta()), before);
+    assert!(!state.join("state.json").exists());
 }
-
-// The signal listener's first signal is logged. We exercise
-// the `CaduceusError::Other("signal listener: ...")` path by
-// checking the daemon's stderr survives a controlled SIGINT.
 
 #[test]
 fn daemon_surfaces_cancelled_outcome_on_idle_signal() {
-    let dir = tempdir("cancelled-outcome");
-    let worker = dir.join("noop.sh");
-    write_script(&worker, "#!/bin/sh\nexit 0\n");
-    let cfg = write_config(&dir, &worker, 3600);
-    seed_recent_tick(&dir);
-    let mut child = spawn_daemon(&cfg, &["run"]);
-    wait_for_daemon_ready(&dir);
-    send(child.id(), Signal::SIGINT);
-    let status = wait_with_timeout(&mut child, Duration::from_secs(10));
-    // Cron contract: cancelled → exit 0, no stdout.
-    assert!(status.success(), "cancelled outcome must exit 0");
-    let mut buf = String::new();
-    if let Some(stdout) = child.stdout.as_mut() {
-        let _ = stdout.read_to_string(&mut buf);
-    }
-    assert!(buf.is_empty(), "cancelled cron tick writes no stdout");
+    let mut daemon = Daemon::spawn(tempfile::tempdir().unwrap(), false);
+    let mut request = daemon.interrupt_discovery();
+    // A malformed list finishes the tick with failure. Only the listener's one-shot
+    // cancellation path can turn that result into a successful, silent CLI exit.
+    request
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        .unwrap();
+    daemon.assert_clean_exit(Signal::SIGINT);
+    let meta = daemon.meta();
+    assert_eq!(meta.last_outcome, Some(TickOutcome::Failed));
+    assert!(meta
+        .last_error
+        .unwrap()
+        .contains("repository discovery page 2"));
 }
-
-// `signals::wait_for_signal` and `signals::listen` are
-// exercised through the integration tests above. The
-// inline-only checks below cover the public label surface so
-// the inline tests aren't entirely reliant on subprocess
-// orchestration.
 
 #[test]
 fn signal_kind_labels_are_stable() {
@@ -359,48 +269,31 @@ fn signal_kind_labels_are_stable() {
     assert_eq!(caduceus::signals::SignalKind::Terminate.label(), "SIGTERM");
 }
 
-// Startup-race regression. The daemon must exit 0 when
-// SIGTERM lands at ANY point during startup, including before the
-// readiness marker exists. The pre-fix daemon installs its signal
-// handlers as a `select!` arm racing the tick arm, so a SIGTERM in
-// the gap hits the default disposition and kills the process
-// (`ExitStatus(unix_wait_status(15))`); this was the macOS CI flake
-// root cause on.
-
 #[test]
 fn idle_sigterm_exits_zero_under_startup_stress() {
-    // Deterministic delay schedule covering the startup window, wrapped
-    // over 50 iterations so every iteration is reproducible. No
-    // `wait_for_daemon_ready` before the send — the point is to hit
-    // arbitrary startup points, including the pre-registration window
-    // the marker cannot observe.
-    //
-    // Delays below 15ms are deliberately excluded: a SIGTERM sent
-    // during exec/dynamic linking lands before the daemon's
-    // `main()` executes, so the default disposition applies and
-    // no in-process handler can intercept it. That window is
-    // unfixable in-process; on loaded CI runners exec+link alone
-    // exceeded 10ms (2026-12-16: killed at a 10ms delay with
-    // `unix_wait_status(15)`), so the floor sits at 15ms. The
-    // 15-40ms range covers the actual handler-registration race
-    // this test guards.
-    let delays_ms = [15u64, 20, 25, 32, 40];
-    for i in 0..50 {
-        let delay = delays_ms[i % delays_ms.len()];
-        let dir = tempdir("idle-sigterm-stress");
-        let worker = dir.join("noop.sh");
-        write_script(&worker, "#!/bin/sh\nexit 0\n");
-        let cfg = write_config(&dir, &worker, 3600);
-        seed_recent_tick(&dir);
-        let mut child = spawn_daemon(&cfg, &["run"]);
-        if delay > 0 {
-            std::thread::sleep(Duration::from_millis(delay));
-        }
-        send(child.id(), Signal::SIGTERM);
-        let status = wait_with_timeout(&mut child, Duration::from_secs(10));
-        assert!(
-            status.success(),
-            "iteration {i} (delay {delay}ms): expected exit 0 on idle SIGTERM during startup; got {status:?}"
-        );
+    for _ in 0..50 {
+        // Logging secures its directory before opening the writer. Hold that open at a FIFO
+        // so SIGTERM arrives after main blocks signals but before the runtime installs handlers.
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        let fifo = logs.join("processor.log");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o710)).unwrap();
+        let mut daemon = Daemon::spawn(root, true);
+        daemon.until("logging startup", |_| {
+            (logs.metadata().unwrap().permissions().mode() & 0o777 == 0o700).then_some(())
+        });
+        daemon.send(Signal::SIGTERM);
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(fifo)
+            .unwrap();
+        daemon.assert_clean_exit(Signal::SIGTERM);
     }
 }
