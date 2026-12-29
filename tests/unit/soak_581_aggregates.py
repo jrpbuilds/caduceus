@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Soak aggregates (read-only).
+"""Historical soak aggregates (read-only).
 
 Reads retained capture JSONs (`run-*.json`) from the dogfood
 capture dir and prints the calibration report tables as
 markdown. Stdlib only; opens files read-only; prints aggregates
 only (no prompts, args, or finding text).
 
-Ported from the store skeleton so soak aggregation is
-reproducible in-repo; cohort and table definitions are unchanged.
+Schema numbers restarted at 1 in v3. A directory containing
+schema 1 cannot be attributed to the historical series by version.
 
 Cohorts (never silently pooled):
   PRIMARY   schema >= 8 with finder_lane_loop_stats rows
-            (current-detector era; v9 is additive over v8)
-  CONTRAST  schema 4..7, census lines only
+  CONTRAST  schema 4..7, excluded from PRIMARY
   Literal AC cohort = schema >= 4 with stats rows.
 
 Tier span: bucket_token_wall echoes budgets.max_tokens
@@ -166,11 +165,16 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
     env = os.environ if env is None else env
     capture_dir = resolve_capture_dir(argv, env)
     files, rows, unparseable = load(capture_dir)
-    print("# #581 soak aggregates")
+    by_schema = collections.Counter(schema_of(r) for r in rows)
+    if 1 in by_schema:
+        raise SystemExit(
+            "Refusing schema 1 in a historical soak report. "
+            "Use a separate directory for v3 captures and tests/eval/run_eval.py to adapt them."
+        )
+    print("# Historical soak aggregates")
     print(f"capture_dir: {capture_dir}")
     print(f"files: {len(files)}  unparseable: {unparseable}")
 
-    by_schema = collections.Counter(schema_of(r) for r in rows)
     print("\n## Census by capture_schema_version")
     print("| schema | captures | with lane stats | started_at range |")
     print("|---|---|---|---|")
@@ -184,7 +188,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
     primary, literal = select_cohorts(rows)
     print("\n## Trigger check (#581 AC1: >=30 substantive, Small+Medium span)")
     print(f"- literal AC cohort (schema>=4 with stats): {len(literal)}")
-    print(f"- PRIMARY current-era cohort (schema>=8 with stats): {len(primary)}")
+    print(f"- PRIMARY historical cohort (schema>=8 with stats): {len(primary)}")
     wall_counts = collections.Counter(r.get("bucket_token_wall") for r in primary)
     print("- PRIMARY bucket (wall) span:")
     for wall, n in sorted(wall_counts.items(), key=lambda kv: str(kv[0])):
