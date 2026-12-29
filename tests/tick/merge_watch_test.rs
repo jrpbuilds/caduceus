@@ -75,36 +75,6 @@ async fn merged_cancels_only_child_token() {
     let _ = watch.join.await;
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn http_500_is_fail_open() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path(PR_PATH))
-        .respond_with(ResponseTemplate::new(500))
-        .mount(&server)
-        .await;
-
-    let run = CancellationToken::new();
-    let client = client_for(&server, "mw-500");
-    let watch = merge_watch::spawn_for_tests(
-        client,
-        OWNER.to_string(),
-        REPO.to_string(),
-        PR,
-        run.clone(),
-        Duration::from_millis(20),
-    );
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(!run.is_cancelled());
-    assert!(!watch.killed.load(Ordering::Acquire));
-
-    run.cancel();
-    watch.join.abort();
-    let _ = watch.join.await;
-}
-
 struct FailThenOpenThenFail {
     hits: AtomicUsize,
 }

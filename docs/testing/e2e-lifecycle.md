@@ -84,5 +84,4 @@ default-priority mount. The publication retry uses the same priority mechanism.
 |---|---|---|
 | `lifecycle_json` / `lifecycle_sqlite` | one each | FAIL→PASS and same-head poll |
 | `lifecycle_out_of_order` | both | B-before-A suppression |
-| `lifecycle_same_sha_repoll` | both | zero new admissions on same-SHA re-poll |
 | `lifecycle_publish_failure_resume` | both | resume publishes without a model re-run |

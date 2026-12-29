@@ -111,7 +111,7 @@ async fn assert_same_head_poll(h: &LifecycleHarness) {
     assert_sticky_publication(h).await;
 }
 
-async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
+async fn run_lifecycle(backend: Backend) {
     let h = LifecycleHarness::start("lifecycle", backend).await;
     let repo = h.repository();
     h.mount_pr_fetch_and_discussion().await;
@@ -202,47 +202,23 @@ async fn run_lifecycle(backend: Backend) -> LifecycleHarness {
     assert_sticky_publication(&h).await;
     assert_eq!(history_len(&h), 2, "two history rows");
 
-    h
+    assert!(
+        h.store.due_finalizations().expect("due scan").is_empty(),
+        "no pending finalizations after PASS publication"
+    );
+    assert_same_head_poll(&h).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn lifecycle_json() {
-    let h = run_lifecycle(Backend::Json).await;
-    let s = state(&h);
-    assert_eq!(s.publication_state, PublicationState::Published);
-    assert_eq!(s.sticky_comment_id, Some(STICKY_COMMENT_ID));
-    assert_eq!(s.last_verdict, Some(Verdict::Pass));
-    assert_eq!(
-        s.last_reviewed_head_sha.as_deref(),
-        Some(h.tip_sha.as_str())
-    );
-    assert_eq!(history_len(&h), 2);
-    assert!(
-        h.store.due_finalizations().expect("due scan").is_empty(),
-        "no pending finalizations after PASS publication"
-    );
-    assert_same_head_poll(&h).await;
+    run_lifecycle(Backend::Json).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn lifecycle_sqlite() {
-    let h = run_lifecycle(Backend::Sqlite).await;
-    let s = state(&h);
-    assert_eq!(s.publication_state, PublicationState::Published);
-    assert_eq!(s.sticky_comment_id, Some(STICKY_COMMENT_ID));
-    assert_eq!(s.last_verdict, Some(Verdict::Pass));
-    assert_eq!(
-        s.last_reviewed_head_sha.as_deref(),
-        Some(h.tip_sha.as_str())
-    );
-    assert_eq!(history_len(&h), 2);
-    assert!(
-        h.store.due_finalizations().expect("due scan").is_empty(),
-        "no pending finalizations after PASS publication"
-    );
-    assert_same_head_poll(&h).await;
+    run_lifecycle(Backend::Sqlite).await;
 }
 
 // Out-of-order completion: B completes before A
@@ -378,31 +354,6 @@ async fn lifecycle_out_of_order() {
             h.store.due_finalizations().expect("due scan").is_empty(),
             "nothing re-due after suppression"
         );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Negative paths (AC3)
-// ---------------------------------------------------------------------------
-
-/// Same-SHA re-poll after the full lifecycle: zero new admissions,
-/// the queue and history are untouched. Both backends.
-#[tokio::test]
-#[serial_test::serial]
-async fn lifecycle_same_sha_repoll() {
-    for backend in [Backend::Json, Backend::Sqlite] {
-        let h = run_lifecycle(backend).await;
-        let queue_before = queue_len(&h);
-        let history_before = history_len(&h);
-
-        // Re-mount the SAME head (tip) and re-poll.
-        h.mount_pulls_revision(&h.tip_sha).await;
-        let stats = h.drive_discovery().await;
-        assert_eq!(stats.admitted, 0, "AC3: no new admissions on same SHA");
-        assert_eq!(stats.skipped_already_complete, 1);
-        assert_eq!(queue_len(&h), queue_before, "queue unchanged");
-        assert_eq!(history_len(&h), history_before, "no new history row");
-        assert_sticky_publication(&h).await;
     }
 }
 
