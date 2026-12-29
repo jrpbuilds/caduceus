@@ -200,7 +200,7 @@ def direct_tests(path, *, allow_gates=False):
     signature = re.compile(
         r"\s*(?:pub\b\s*(?:\(\s*(?:crate|self|super|in\s+(?:crate|self|super)"
         r"(?:\s*::\s*(?:r#)?\w+)*)\s*\)\s*)?)?"
-        r"(?:(?:async|extern)\s+)?fn\s+(\w+)\s*\("
+        r"(?:(?:async|const|extern)\s+)?fn\s+(\w+)\s*\("
     )
     code = masked_code(path.read_text())
     for start, head, attrs, names in module_items(code):
