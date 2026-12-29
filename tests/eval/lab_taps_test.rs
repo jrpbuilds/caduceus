@@ -831,14 +831,14 @@ async fn lab_taps_batch_distribution_labelled_and_reconstructs_serial_wall() {
     let lane_start = Instant::now();
     let outcome = tokio::time::timeout(Duration::from_secs(10), lane)
         .await
+        .map(|result| result.expect("batched lane"))
         .unwrap_or_else(|_| {
             panic!(
                 "batched lane timed out with {} started and {} completed",
                 fake.total_executions(),
                 fake.completions().len()
             )
-        })
-        .expect("batched lane");
+        });
     let lane_end = Instant::now();
     client.assert_exhausted();
     assert_eq!(client.request_count(), 3, "two tool rounds and final reply");
