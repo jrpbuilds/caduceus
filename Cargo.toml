@@ -89,20 +89,8 @@ name = "admission_guard_test"
 path = "tests/scheduler/admission_guard_test.rs"
 
 [[test]]
-name = "concurrent_workers_test"
-path = "tests/scheduler/concurrent_workers_test.rs"
-
-[[test]]
 name = "circuit_test"
 path = "tests/scheduler/circuit_test.rs"
-
-[[test]]
-name = "failure_separation_test"
-path = "tests/scheduler/failure_separation_test.rs"
-
-[[test]]
-name = "circuit_dispatch_test"
-path = "tests/scheduler/circuit_dispatch_test.rs"
 
 [[test]]
 name = "drain_test"

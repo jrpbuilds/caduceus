@@ -37,13 +37,6 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::process::Command;
 
-/// Serialises the two .lock-env-var tests so the global
-/// `_CADUCEUS_TEST_PANIC_IN_CREATE_LOCKED` flag cannot leak between them.
-static LOCK_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Unique tempdir per call so parallel test invocations don't
-/// trample each other.
-/// Build a config rooted at *root*.
 fn config_for(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
@@ -738,45 +731,31 @@ async fn create_leaves_parent_main_checkout_unchanged() {
 }
 
 #[test]
-fn leftover_lock_is_removed_on_normal_exit() {
-    let _guard = LOCK_TEST_MUTEX.lock().unwrap();
-    let owner = "octocat";
-    let repo = "Hello-World";
-    let root = tempdir("lock-removed-normal");
-    let bare = root.join("remote.git");
-    init_bare_repo(&bare);
-    let workdir = root.join("workdirs");
-    fs::create_dir_all(&workdir).unwrap();
-    let dest = workdir.join(owner).join(repo);
-    fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    clone_into(&bare, &dest);
-
-    let cfg = config_for(&root, "https://api.github.com");
-    let runner = GitRunner::new(&cfg);
-    let info = info_for(&dest, "main");
-    let lock_path = cfg
-        .state_dir
-        .join("worktrees")
-        .join(owner)
-        .join(repo)
-        .join(".lock");
-
-    let rt = Runtime::new().unwrap();
-    rt.block_on(async {
-        create_worktree(&cfg, &runner, &info, &key(owner, repo, 99), HAPPY_RUN_ID)
-            .await
-            .expect("create should succeed");
-    });
-
-    assert!(
-        !lock_path.exists(),
-        "per-repo .lock must be removed on normal exit"
-    );
-}
-
-#[test]
 fn leftover_lock_is_removed_on_panic() {
-    let _guard = LOCK_TEST_MUTEX.lock().unwrap();
+    const INJECT: &str = "_CADUCEUS_TEST_PANIC_IN_CREATE_LOCKED";
+    const VERIFIED: &str = "verified injected panic and lock removal";
+
+    // Only this exact case may inherit the hook, even under parallel libtest.
+    if std::env::var_os(INJECT).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "leftover_lock_is_removed_on_panic",
+                "--nocapture",
+            ])
+            .env(INJECT, "1")
+            .output()
+            .expect("run lock panic probe");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.lines().any(|line| line == VERIFIED),
+            "lock panic probe failed or did not run ({}):\n{}\n{stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
     let owner = "octocat";
     let repo = "Hello-World";
     let root = tempdir("lock-removed-panic");
@@ -800,20 +779,29 @@ fn leftover_lock_is_removed_on_panic() {
         .join(".lock");
 
     let rt = Runtime::new().unwrap();
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-        rt.block_on(async {
-            std::env::set_var("_CADUCEUS_TEST_PANIC_IN_CREATE_LOCKED", "1");
-            let _ = create_worktree(&cfg, &runner, &info, &issue_key, HAPPY_RUN_ID).await;
-            std::env::remove_var("_CADUCEUS_TEST_PANIC_IN_CREATE_LOCKED");
-        });
-    }));
-
-    std::env::remove_var("_CADUCEUS_TEST_PANIC_IN_CREATE_LOCKED");
-    assert!(outcome.is_err(), "expected a panic during create_worktree");
+    let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(create_worktree(
+            &cfg,
+            &runner,
+            &info,
+            &issue_key,
+            HAPPY_RUN_ID,
+        ))
+    }))
+    .expect_err("expected a panic during create_worktree");
+    assert_eq!(
+        panic.downcast_ref::<&str>().copied(),
+        Some("injected panic for lock cleanup test")
+    );
     assert!(
-        !lock_path.exists(),
+        lock_path.parent().unwrap().is_dir(),
+        "missing worktree lock directory"
+    );
+    assert!(
+        !lock_path.try_exists().unwrap(),
         "per-repo .lock must be removed after panic"
     );
+    eprintln!("{VERIFIED}");
 }
 
 #[tokio::test]

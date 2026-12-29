@@ -66,6 +66,38 @@ fn threshold_three_failures_opens_circuit() {
 }
 
 #[test]
+fn failures_are_isolated_by_scope_and_identity() {
+    let (store, clock) = circuit_store();
+    let repo = "owner/repo";
+    assert_eq!(
+        store.try_admit("provider", "github", &clock).unwrap(),
+        AdmissionResult::NoCircuit
+    );
+    assert!(store.get_record("provider", "github").unwrap().is_none());
+    for expected in [
+        CircuitState::Closed,
+        CircuitState::Closed,
+        CircuitState::Open,
+    ] {
+        let row = store.record_failure("provider", "github", &clock).unwrap();
+        assert_eq!(row.state, expected);
+    }
+    assert!(store.get_record("repository", repo).unwrap().is_none());
+    assert!(store.get_record("repository", "github").unwrap().is_none());
+
+    for _ in 0..3 {
+        store.record_failure("repository", repo, &clock).unwrap();
+    }
+    assert!(store
+        .get_record("repository", "owner/other")
+        .unwrap()
+        .is_none());
+    let provider = store.get_record("provider", "github").unwrap().unwrap();
+    assert_eq!(provider.state, CircuitState::Open);
+    assert_eq!(provider.consecutive_failures, 3);
+}
+
+#[test]
 fn half_open_after_thirty_minutes() {
     let (store, clock) = circuit_store();
 
@@ -114,6 +146,10 @@ fn recovery_on_successful_probe() {
         .unwrap();
     assert_eq!(record.state, CircuitState::Closed);
     assert_eq!(record.consecutive_failures, 0);
+    assert_eq!(
+        store.try_admit("repository", "owner/repo", &clock).unwrap(),
+        AdmissionResult::Admitted
+    );
 }
 
 #[test]

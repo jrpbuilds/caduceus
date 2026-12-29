@@ -1,23 +1,16 @@
-//! AC1 — claim uniqueness under concurrent admission.
-//!
-//! N workers racing `acquire_next_review` for the same `ReviewTarget`
-//! produce exactly one claim; losers return `None` and leave no partial
-//! claim file. The guarantee is `create_new(true)` (O_CREAT|O_EXCL —
-//! the OS-level uniqueness) plus one exclusive transaction
-//! (`src/state/review/state.rs::acquire_next_review`).
-//!
-//!  "reviews and fixes share the pool without starvation" is
-//! NOT asserted here: the admission seam (`max_reviews_per_tick` +
-//! `pool.admit`) is only reachable through the full tick (step 6.5a),
-//! not through an in-process unit seam. Per the plan (Task 1.1
-//! note), that coexistence is exercised by the end-to-end test,
-//! not this binary. What IS proven here is the store-level claim
-//! uniqueness the AC names.
+//! Concurrent claim ownership must agree across the queue, token and on-disk claim.
 
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{mpsc, Arc, Barrier};
+use std::thread;
+use std::time::Duration;
 
+use caduceus::error::CaduceusResult;
 use caduceus::review::{RepositoryId, ReviewTarget};
-use caduceus::state::review::{ReviewPhase, ReviewStore};
+use caduceus::state::review::{
+    review_claim_digest, review_queue_key, ReviewClaimFileBody, ReviewPhase, ReviewStore,
+    REVIEW_CLAIMS_DIRNAME, REVIEW_CLAIM_FILE_VERSION,
+};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -41,76 +34,101 @@ fn target(sha: &str) -> ReviewTarget {
     }
 }
 
-/// Seed one `Queued` review entry through the real admission path.
 fn seed_entry(store: &ReviewStore, sha: &str) {
     store
         .enqueue_review(&target(sha))
         .expect("seed entry through admission");
 }
 
-fn claim_file_count(dir: &std::path::Path) -> usize {
-    std::fs::read_dir(dir.join("review-claims"))
+fn claim_file_count(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join(REVIEW_CLAIMS_DIRNAME))
         .expect("read review-claims dir")
-        .filter_map(Result::ok)
-        .count()
+        .try_fold(0, |count, entry| entry.map(|_| count + 1))
+        .expect("read claim entry")
 }
 
-#[tokio::test]
-async fn two_workers_racing_same_target_produces_exactly_one_claim() {
-    let dir = tempdir("claim-race");
-    let store = Arc::new(ReviewStore::open(&dir).expect("open store"));
-    seed_entry(&store, &"a".repeat(40));
+fn race_for_one_target(label: &str, open: fn(&Path) -> CaduceusResult<ReviewStore>) {
+    let dir = tempdir(label);
+    let target = target(&"a".repeat(40));
+    open(&dir).unwrap().enqueue_review(&target).unwrap();
 
-    // Race 4 acquire calls on the same store + same target. The
-    // `review.lock` flock serialises the exclusive sections, so the
-    // first caller wins; every later caller sees the claim file via
-    // `create_new` AlreadyExists and returns None (try-next-FIFO).
-    let mut handles = Vec::new();
-    for i in 0..4u32 {
-        let s = store.clone();
-        handles.push(tokio::spawn(async move {
-            s.acquire_next_review(&format!("run-{i}"), 1000 + i, chrono::Utc::now())
-        }));
+    let stores = [0, 1, 2, 3].map(|id| (id, open(&dir).expect("open independent handle")));
+    let barrier = Arc::new(Barrier::new(stores.len()));
+    let callers = stores.map(|(id, store)| {
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            let run_id = format!("run-{id}");
+            let pid = 1000 + id;
+            barrier.wait();
+            let now = chrono::Utc::now();
+            let result = store.acquire_next_review(&run_id, pid, now);
+            (run_id, pid, now, result)
+        })
+    });
+
+    // Bound even a stuck store lock. Join all callers before inspecting any panic or error.
+    let (tx, rx) = mpsc::channel();
+    let supervisor = thread::spawn(move || {
+        let results = callers.map(|caller| caller.join());
+        let _ = tx.send(results);
+    });
+    let results = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("claim race timed out");
+    supervisor.join().unwrap();
+
+    let mut winners = Vec::new();
+    let mut empty = 0;
+    for result in results {
+        let (run_id, pid, now, outcome) = result.expect("caller panicked");
+        match outcome.expect("claim acquisition failed") {
+            Some(winner) => winners.push((run_id, pid, now, winner)),
+            None => empty += 1,
+        }
     }
-    let results: Vec<_> = futures_util::future::join_all(handles)
-        .await
-        .into_iter()
-        .map(|r| r.expect("task join").expect("acquire call"))
-        .collect();
+    assert_eq!(winners.len(), 1, "exactly one caller owns the target");
+    assert_eq!(empty, 3, "all other callers returned clean None");
+    let (run_id, pid, now, winner) = winners.pop().unwrap();
+    let key = review_queue_key(&target);
+    let digest = review_claim_digest(&key);
+    assert_eq!(winner.claim.run_id(), run_id);
+    assert_eq!(winner.claim.digest(), digest);
 
-    let winners = results.iter().filter(|r| r.is_some()).count();
-    assert_eq!(winners, 1, "exactly one claim — got {winners}");
+    assert_eq!(claim_file_count(&dir), 1);
+    let path = dir
+        .join(REVIEW_CLAIMS_DIRNAME)
+        .join(format!("{digest}.claim"));
+    let body: ReviewClaimFileBody =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).expect("complete claim body");
+    assert_eq!(body.version, REVIEW_CLAIM_FILE_VERSION);
+    assert_eq!(body.target, target);
+    assert_eq!(body.run_id, run_id);
+    assert_eq!(body.pid, pid);
+    assert_eq!(body.started_at, now);
+    assert!(!body.process_start_identity.is_empty());
+    assert_eq!(body.worktree_path, None);
 
-    // The winner's run_id is the entry's last_run_id.
-    let queue = store.review_queue_snapshot().expect("load queue");
-    let entry = queue
-        .entries
-        .values()
-        .next()
-        .expect("entry exists after seed");
+    let queue = open(&dir).unwrap().review_queue_snapshot().unwrap();
+    assert_eq!(queue.entries.len(), 1);
+    let entry = &queue.entries[&key];
+    assert_eq!(entry, &winner.entry);
+    assert_eq!(entry.target, target);
     assert_eq!(entry.phase, ReviewPhase::InProgress);
-    let winner = results
-        .iter()
-        .find(|r| r.is_some())
-        .unwrap()
-        .as_ref()
-        .unwrap();
-    assert_eq!(
-        entry.last_run_id.as_deref(),
-        Some(winner.claim.run_id()),
-        "entry last_run_id matches the winner's claim"
-    );
-
-    // Exactly one claim file on disk; losers created none (create_new
-    // failure happens before any write).
-    assert_eq!(claim_file_count(&dir), 1, "exactly one claim file on disk");
+    assert_eq!(entry.last_run_id.as_deref(), Some(run_id.as_str()));
 }
 
-#[tokio::test]
-async fn loser_requeues_cleanly_no_partial_claim_file() {
-    // Same setup, one target; the loser of the race leaves NO
-    // <digest>.claim file behind (create_new failed before write), and
-    // the loser's call is a clean None — not an error.
+#[test]
+fn json_claim_race_has_one_owner() {
+    race_for_one_target("json-claim-race", ReviewStore::open);
+}
+
+#[test]
+fn sqlite_claim_race_has_one_owner() {
+    race_for_one_target("sqlite-claim-race", ReviewStore::open_sqlite);
+}
+
+#[test]
+fn loser_requeues_cleanly_no_partial_claim_file() {
     let dir = tempdir("claim-clean-loser");
     let store = ReviewStore::open(&dir).expect("open store");
     seed_entry(&store, &"c".repeat(40));
@@ -131,29 +149,28 @@ async fn loser_requeues_cleanly_no_partial_claim_file() {
     );
 }
 
-#[tokio::test]
-async fn many_targets_processed_within_parallelism_budget() {
-    // The admission budget bounds per-tick claims but never
-    // starves distinct targets. Seed K targets; each is claimable
-    // exactly once by `acquire_next_review`.
+#[test]
+fn distinct_revisions_of_one_pr_are_each_claimed_once() {
     let dir = tempdir("claim-many");
     let store = ReviewStore::open(&dir).expect("open store");
-    for k in 0..8u32 {
-        seed_entry(&store, &format!("a{k:040}"));
+    let mut remaining: std::collections::BTreeSet<_> =
+        (1..=8).map(|k| format!("{k:040x}")).collect();
+    for sha in &remaining {
+        seed_entry(&store, sha);
     }
-    let mut claimed = 0;
     for i in 0..8u32 {
-        if store
+        let claimed = store
             .acquire_next_review(&format!("run-{i}"), i, chrono::Utc::now())
             .unwrap()
-            .is_some()
-        {
-            claimed += 1;
-        }
+            .expect("each revision is independently claimable");
+        assert!(remaining.remove(&claimed.entry.target.head_sha));
     }
-    assert_eq!(claimed, 8, "all K distinct targets claimable");
+    assert!(remaining.is_empty());
+    assert!(store
+        .acquire_next_review("extra", 9, chrono::Utc::now())
+        .unwrap()
+        .is_none());
 
-    // Each target claimed exactly once: all 8 are InProgress.
     let queue = store.review_queue_snapshot().unwrap();
     let in_progress = queue
         .entries

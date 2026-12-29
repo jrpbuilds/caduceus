@@ -1,14 +1,4 @@
-//! Step-6.5a review drain tests: the tick's
-//! review-claim loop bounded by `max_reviews_per_tick`, gated by
-//! presence of a `review:` block, and inert in dry-run mode.
-//!
-//! Entries are seeded DIRECTLY into the review store (the claim path
-//! is exercised; the admission path is review_discovery_test's job).
-//! Discovery sees an empty `/pulls` list, so no mirror work happens;
-//! each claimed entry hits `GET /pulls/{n}` → 404 and quiet-skips
-//! (`ReviewGone` → `finish_skip`), which is enough to observe the
-//! drain loop's claim/budget behaviour end-to-end through the real
-//! tick.
+//! Drive the real tick from seeded queue entries to isolate dispatch from discovery.
 
 use std::sync::Arc;
 
@@ -19,8 +9,9 @@ use caduceus::github::{Client, HttpCache};
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::SystemClock;
 use caduceus::review::{RepositoryId, ReviewTarget};
-use caduceus::scheduler::{DrainConfig, Pool};
+use caduceus::scheduler::{Pool, PoolState};
 use caduceus::state::review::{ReviewPhase, ReviewStore};
+use caduceus::tick::build_worker_pool as make_pool;
 use caduceus::worktree::GitRunner;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -101,19 +92,6 @@ async fn run_tick(
         Arc::new(caduceus::infra::disk::DiskPressureGuard::disabled()),
     );
     caduceus::tick::tick(cfg, services, pool, CancellationToken::new()).await
-}
-
-fn make_pool(cfg: &Config) -> Arc<Pool> {
-    Arc::new(
-        Pool::new(
-            cfg.worker_parallelism,
-            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
-        )
-        .with_lease_store_dir(
-            cfg.state_dir.clone(),
-            std::time::Duration::from_secs(cfg.worker_lease_ttl_seconds),
-        ),
-    )
 }
 
 fn review_phases(state_dir: &std::path::Path) -> Vec<ReviewPhase> {
@@ -257,23 +235,32 @@ fn ar_config() -> ReviewConfig {
 
 #[tokio::test]
 async fn pool_saturation_requeues_review_with_backoff() {
-    // Hold the only worker-pool permit BEFORE the tick: the review
-    // drain's `pool.admit` must fail with PoolSaturated and requeue
-    // the claimed entry through `finish_infrastructure` (backoff,
-    // attempts untouched — SCHED-001 mirror of the issue arm).
+    // A different repository keeps the per-repo gate clear. Only the global permit is busy.
+    assert_saturated_requeue("owner/other", 1, PoolState::Saturated).await;
+}
+
+#[tokio::test]
+async fn repo_saturation_requeues_review_with_global_capacity_left() {
+    assert_saturated_requeue("owner/r", 2, PoolState::Active(1)).await;
+}
+
+async fn assert_saturated_requeue(held_repo: &str, global: u32, expected: PoolState) {
     let base = tempdir("review-drain-saturated");
     let server = MockServer::start().await;
     let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
-    cfg.worker_parallelism = 1;
-    cfg.max_reviews_per_tick = 0;
+    cfg.worker_parallelism = global;
+    cfg.per_repo_parallelism = 1;
+    cfg.backpressure_budget_ms = 25;
+    cfg.max_reviews_per_tick = 1;
     cfg.git_timeout_seconds = 30;
     seed_review_entries(&cfg.state_dir, 1);
 
     let pool = make_pool(&cfg);
-    let _held_permit = pool
-        .admit("repo:owner/r", "owner/r")
+    let held = pool
+        .admit(&format!("repo:{held_repo}#2@held"), held_repo)
         .await
-        .expect("test holds the only permit");
+        .expect("hold an unrelated target");
+    assert_eq!(pool.state(), expected);
 
     Mock::given(method("GET"))
         .and(path("/repos/owner/r/pulls"))
@@ -281,31 +268,42 @@ async fn pool_saturation_requeues_review_with_backoff() {
         .mount(&server)
         .await;
 
-    let _ = run_tick(cfg.clone(), &server, pool)
-        .await
-        .expect("tick runs");
+    let start = chrono::Utc::now();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        run_tick(cfg.clone(), &server, pool.clone()),
+    )
+    .await
+    .expect("tick stalled while a permit was held")
+    .expect("tick runs");
+    assert_eq!(pool.state(), expected);
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.url.path() != "/repos/owner/r/pulls/1"),
+        "saturated work reached the worker's PR fetch"
+    );
 
-    let (queued, skipped, other) = counts(review_phases(&cfg.state_dir));
-    assert_eq!(queued, 1, "saturated claim must requeue, not skip or run");
-    assert_eq!(skipped, 0);
-    assert_eq!(other, 0);
-
-    // The requeue is infrastructure-classed: attempts unchanged,
-    // backoff scheduled.
-    let entry = ReviewStore::open(&cfg.state_dir)
+    let queue = ReviewStore::open(&cfg.state_dir)
         .expect("review store opens")
         .review_queue_snapshot()
-        .expect("snapshot")
-        .entries
-        .values()
-        .find(|e| e.target.pull_request == 1)
-        .expect("review entry")
-        .clone();
+        .expect("snapshot");
+    assert_eq!(queue.entries.len(), 1);
+    let entry = queue.entries.values().next().unwrap();
+    assert_eq!(entry.target.pull_request, 1);
+    assert_eq!(entry.phase, ReviewPhase::Queued);
     assert_eq!(
         entry.attempts, 0,
         "pool saturation is not worker-attributable"
     );
-    assert!(entry.next_attempt_at.is_some(), "backoff must be scheduled");
+    assert_eq!(entry.last_run_id, None);
+    assert!(
+        entry.next_attempt_at.expect("backoff scheduled")
+            >= start + chrono::Duration::seconds(cfg.retry_backoff_seconds as i64)
+    );
     assert!(
         entry
             .last_error
@@ -314,6 +312,22 @@ async fn pool_saturation_requeues_review_with_backoff() {
             .contains("pool saturated"),
         "requeue reason must record the pool-saturation error"
     );
+    assert_eq!(leftover_review_claims(&cfg.state_dir), 0);
+    let conn = caduceus::state::store::open_in(&cfg.state_dir).unwrap();
+    let key = caduceus::state::review::review_queue_key(&entry.target);
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM leases WHERE issue_key = ?1",
+            [format!("repo:{key}")],
+            |row| row.get(0),
+        )
+        .expect("attempted admission created a lease");
+    assert_eq!(state, "released");
+    drop(held);
+    assert_eq!(pool.state(), PoolState::Idle);
+    pool.admit(&format!("repo:{key}"), "owner/r")
+        .await
+        .expect("capacity restored");
 }
 
 /// Dispatch pin: a seeded-open LLM-provider circuit blocks the
@@ -501,6 +515,20 @@ async fn repo_circuit_block_does_not_burn_llm_forced_probe() {
         .await
         .expect("tick completes");
 
+    let queue = ReviewStore::open(&cfg.state_dir)
+        .unwrap()
+        .review_queue_snapshot()
+        .unwrap();
+    let entry = queue.entries.values().next().unwrap();
+    assert_eq!(entry.phase, ReviewPhase::Queued);
+    assert_eq!(entry.attempts, 0);
+    assert!(entry.next_attempt_at.is_some());
+    assert!(entry
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("circuit open for repository:owner/r"));
+    assert_eq!(leftover_review_claims(&cfg.state_dir), 0);
     assert_eq!(
         llm_last_probe_at(&cfg.state_dir, &origin),
         None,
@@ -564,17 +592,9 @@ fn seed_llm_half_open(state_dir: &std::path::Path, origin: &str) {
 }
 
 fn leftover_review_claims(state_dir: &std::path::Path) -> usize {
-    let dir = state_dir.join("review-claims");
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| {
-                    entry.path().extension().and_then(|ext| ext.to_str()) == Some("claim")
-                })
-                .count()
-        })
-        .unwrap_or(0)
+    std::fs::read_dir(state_dir.join("review-claims"))
+        .expect("read review claims")
+        .count()
 }
 
 /// Pool saturation after a deferred half-open admit must leave the

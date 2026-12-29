@@ -1,29 +1,11 @@
-//! Claim-side review dispatch tests:
-//! `run_review_claim` driven through the public `*_for_tests` seam
-//! against a real local git remote, a wiremock GitHub, and a
-//! closure-driven mock executor (the `Services::for_tests` precedent).
-//!
-//! Coverage per the plan's required-tests matrix:
-//!
-//! - happy pass → Done + history row + `review_passed`;
-//! - happy fail-verdict → Done + history row + `review_failed_verdict`;
-//! - TrustedHost result path (`<worktree>/worker-result.json`);
-//! - OCI result path (`<state_dir>/oci-runs/<run_id>/output/...`),
-//!   proving the daemon reads `ExecutorOutcome.result_path`
-//!   exclusively;
-//! - missing result → retry (Queued + attempts+1);
-//! - invalid result → retry;
-//! - control-file mutation → Terminal NeedsAttention with the
-//!   worktree KEPT;
-//! - `HeadShaUnavailable` → quiet skip;
-//! - oversized diff → direct skip (deterministically unreviewable,
-//!   never the retry path).
+//! Review dispatch through the real tick and the individual claim seam.
+//! All remotes and provider responses are local to each test.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,11 +22,11 @@ use caduceus::github::{Client, HttpCache};
 use caduceus::infra::logging::build_test_subscriber;
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::{ReviewRunGuard, Services, SystemClock};
-use caduceus::repo::ForkQuarantine;
+use caduceus::repo::{BareMirror, ForkQuarantine};
 use caduceus::review::engine::prep::{parse_added_lines, ChangedFile, PrepBundle};
 use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
-use caduceus::scheduler::{DrainConfig, Pool};
+use caduceus::scheduler::{DrainConfig, Pool, PoolState};
 use caduceus::state::review::{
     ClaimedReview, EnqueueReason, ReviewEnqueueOutcome, ReviewHistoryRow, ReviewPhase,
     ReviewQueueEntry, ReviewStore,
@@ -52,6 +34,7 @@ use caduceus::state::review::{
 use caduceus::worker::prompt::PROMPT_FILENAME;
 use caduceus::worktree::GitRunner;
 use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -410,27 +393,8 @@ impl ClaimFixture {
     }
 }
 
-async fn claim_fixture(
-    label: &str,
-    remote_dir: PathBuf,
-    base_sha: String,
-    head_sha: String,
-    pr_row: serde_json::Value,
-) -> ClaimFixture {
-    let root = tempdir(label);
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/r/pulls/7"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(pr_row))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/r/issues/7/comments"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
-        .mount(&server)
-        .await;
-
-    let mut cfg = Config::test_defaults(&root);
+fn claim_config(root: &Path, server: &MockServer) -> Config {
+    let mut cfg = Config::test_defaults(root);
     cfg.api_base = server.uri();
     cfg.watched_repos = vec!["owner/r".to_string()];
     cfg.review = Some(ReviewConfig {
@@ -460,6 +424,30 @@ async fn claim_fixture(
         usd_rate_sources: Default::default(),
     });
     cfg.git_timeout_seconds = 30;
+    cfg
+}
+
+async fn claim_fixture(
+    label: &str,
+    remote_dir: PathBuf,
+    base_sha: String,
+    head_sha: String,
+    pr_row: serde_json::Value,
+) -> ClaimFixture {
+    let root = tempdir(label);
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr_row))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/issues/7/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+
+    let cfg = claim_config(&root, &server);
 
     let cache = HttpCache::open(&cfg.state_dir).expect("http cache opens");
     let client = Arc::new(Client::with_cache(&cfg, cache).expect("client builds"));
@@ -661,6 +649,184 @@ fn fresh_remote(label: &str) -> (PathBuf, String, String, String) {
     let remote_dir = root.join("remote.git");
     let (a, b, c) = init_bare_remote_with_feature(&remote_dir);
     (remote_dir, a, b, c)
+}
+
+struct BlockingExecutor {
+    starts: mpsc::UnboundedSender<(u64, oneshot::Sender<()>)>,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Executor for BlockingExecutor {
+    fn run<'a>(
+        &'a self,
+        spec: &'a ExecutorSpec,
+    ) -> Pin<Box<dyn Future<Output = CaduceusResult<ExecutorOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            let caduceus::executor::WorkTarget::PullRequest(target) = &spec.target else {
+                panic!("unexpected issue worker");
+            };
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            let (release, wait) = oneshot::channel();
+            self.starts.send((target.pull_request, release)).unwrap();
+            wait.await.expect("worker released by test");
+            let path = spec.worktree.join("worker-result.json");
+            std::fs::write(&path, result_json_pass().to_string())?;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ok_outcome(path))
+        })
+    }
+}
+
+async fn seed_tick_reviews(cfg: &Config, server: &MockServer, runner: &GitRunner) -> ReviewStore {
+    let (remote, base, _, head) = fresh_remote("tick-overlap-git");
+    let local = format!("file://{}", remote.display());
+    // Only this mirror rewrites the tick's derived HTTPS URL. Warm it before concurrent fetches.
+    let mirror = BareMirror::ensure(runner, cfg, "owner", "r", &local, "main")
+        .await
+        .unwrap();
+    mirror.fetch_sha(runner, &head).await.unwrap();
+    let https = caduceus::worktree::git_https_remote(&cfg.api_base, "owner", "r").unwrap();
+    fixtures::git_in(
+        &mirror.path,
+        &[
+            "config",
+            "--local",
+            &format!("url.{local}.insteadOf"),
+            &https,
+        ],
+    );
+
+    for route in ["issues", "pulls"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/r/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(server)
+            .await;
+    }
+    let store = ReviewStore::open(&cfg.state_dir).unwrap();
+    for pr in 1..=3 {
+        store
+            .enqueue_review(&ReviewTarget {
+                repository: repo_id(),
+                pull_request: pr,
+                head_sha: head.clone(),
+                base_sha: base.clone(),
+                base_ref: "main".to_string(),
+                merge_base: base.clone(),
+            })
+            .unwrap();
+        let mut row = pr_row_open(&head);
+        row["number"] = json!(pr);
+        row["base"]["sha"] = json!(base);
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/r/pulls/{pr}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(row))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/r/issues/{pr}/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(server)
+            .await;
+    }
+    store
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_overlaps_two_reviews_and_waits_for_a_join_before_the_third() {
+    let server = MockServer::start().await;
+    let mut cfg = claim_config(&tempdir("tick-overlap"), &server);
+    cfg.worker_parallelism = 2;
+    cfg.per_repo_parallelism = 2;
+    cfg.max_reviews_per_tick = 3;
+    cfg.review_mut().unwrap().cancel_if_merged = false;
+    let runner = GitRunner::new(&cfg);
+    let store = seed_tick_reviews(&cfg, &server, &runner).await;
+    let pool = caduceus::tick::build_worker_pool(&cfg);
+    let (starts, mut started) = mpsc::unbounded_channel();
+    let executor = Arc::new(BlockingExecutor {
+        starts,
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    });
+    let cache = HttpCache::open(&cfg.state_dir).unwrap();
+    let services = Services::for_tests(
+        Arc::new(SystemClock),
+        Arc::new(Client::with_cache(&cfg, cache).unwrap()),
+        runner,
+        executor.clone(),
+        pool.clone(),
+    );
+    let leases = caduceus::state::store::open_in(&cfg.state_dir).unwrap();
+    let check_workers = |running: &[u64], done: &[u64]| {
+        let queue = store.review_queue_snapshot().unwrap();
+        assert_eq!(queue.entries.len(), 3);
+        for (key, entry) in queue.entries {
+            let pr = entry.target.pull_request;
+            let lease = leases.query_row(
+                "SELECT state FROM leases WHERE issue_key = ?1",
+                [format!("repo:{key}")],
+                |row| row.get::<_, String>(0),
+            );
+            if running.contains(&pr) {
+                assert_eq!(entry.phase, ReviewPhase::InProgress);
+                assert_eq!(lease.unwrap(), "held");
+            } else if done.contains(&pr) {
+                assert_eq!(entry.phase, ReviewPhase::Done);
+                assert_eq!(lease.unwrap(), "released");
+                assert_eq!(
+                    store
+                        .history_for_pull_request(&repo_id(), pr)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            } else {
+                assert_eq!(entry.phase, ReviewPhase::Queued);
+                assert_eq!(entry.next_attempt_at, None, "cap must wait without requeue");
+                assert!(matches!(lease, Err(rusqlite::Error::QueryReturnedNoRows)));
+            }
+            assert_eq!(entry.attempts, 0);
+        }
+        assert_eq!(executor.active.load(Ordering::SeqCst), running.len());
+    };
+
+    let tick = caduceus::tick::tick(
+        cfg.clone(),
+        services,
+        pool.clone(),
+        CancellationToken::new(),
+    );
+    let drive = async {
+        let (first, release_first) = started.recv().await.unwrap();
+        let (second, release_second) = started.recv().await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(pool.state(), PoolState::Saturated);
+        check_workers(&[first, second], &[]);
+        release_first.send(()).unwrap();
+        let (third, release_third) = started.recv().await.unwrap();
+        assert!(![first, second].contains(&third));
+        check_workers(&[second, third], &[first]);
+        release_second.send(()).unwrap();
+        release_third.send(()).unwrap();
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(tick, drive) })
+            .await
+            .unwrap_or_else(|_| panic!("tick stalled: {:?}", store.review_queue_snapshot()));
+    assert_eq!(outcome.unwrap(), TickOutcome::Processed);
+    assert_eq!(executor.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(pool.state(), PoolState::Idle);
+    check_workers(&[], &[1, 2, 3]);
+    assert_eq!(
+        std::fs::read_dir(cfg.state_dir.join("review-claims"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2063,10 +2229,6 @@ async fn in_process_missing_model_is_terminal() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// LLM circuit recording at the in-process engine arms
-// ---------------------------------------------------------------------------
-
 fn in_process_llm(fixture: &mut ClaimFixture) {
     fixture.cfg.review.as_mut().expect("review present").engine =
         caduceus::config::ReviewEngine::InProcess;
@@ -2131,11 +2293,20 @@ async fn run_claim_with_llm_binding(
     let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
         f: move |_spec: &ExecutorSpec| panic!("executor must not run on the in-process path"),
     });
+    run_bound_claim(fixture, guard, binding, mock).await
+}
+
+async fn run_bound_claim(
+    fixture: &ClaimFixture,
+    guard: &mut ReviewRunGuard,
+    binding: caduceus::daemon::tick::llm_circuit::LlmProbeBinding,
+    executor: Arc<dyn Executor>,
+) -> CaduceusResult<TickOutcome> {
     let services = Services::for_tests(
         Arc::new(SystemClock),
         Arc::clone(&fixture.client),
         fixture.runner.clone(),
-        mock,
+        executor,
         Arc::clone(&fixture.pool),
     );
     let admit = fixture
@@ -2220,10 +2391,149 @@ async fn llm_circuit_success_resets_failure_streak() {
     assert_eq!(row.opened_at, None);
 }
 
-/// Failure pin: provider 503 exhaustion classifies
-/// Infrastructure at the engine arm and records — the third
-/// consecutive failure opens the circuit (run still requeues,
-/// attempts untouched).
+fn assert_worker_retry(
+    fixture: &ClaimFixture,
+    outcome: TickOutcome,
+    cause: &str,
+    store: &Arc<std::sync::Mutex<CircuitStore>>,
+    before: &caduceus::scheduler::circuit::CircuitRecord,
+) {
+    assert_eq!(outcome, TickOutcome::Processed);
+    let entry = queue_entry(&fixture.store);
+    assert_eq!(entry.phase, ReviewPhase::Queued);
+    assert_eq!(entry.attempts, 1, "worker failure must spend one attempt");
+    assert!(entry.next_attempt_at.is_some());
+    assert_eq!(entry.last_run_id, None);
+    assert!(
+        entry
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains(cause)),
+        "expected {cause:?}, got {:?}",
+        entry.last_error
+    );
+    let after = llm_row(store, &before.scope_id);
+    assert_eq!(before.state, CircuitState::Closed);
+    assert_eq!(before.consecutive_failures, 2);
+    assert_eq!(
+        after.consecutive_failures, 2,
+        "worker failure changed the provider streak"
+    );
+    assert_eq!(after.state, CircuitState::Closed);
+    assert_eq!(after.opened_at, None);
+    assert_eq!(after.last_failure_at, before.last_failure_at);
+    assert_eq!(after.last_probe_at, before.last_probe_at);
+}
+
+fn partial_result(store: &ReviewStore) -> caduceus::review::ReviewResult {
+    let rows = history_rows(store);
+    assert_eq!(rows.len(), 1);
+    let result: caduceus::review::ReviewResult =
+        serde_json::from_str(&rows[0].result_json).unwrap();
+    let review = result.review.as_ref().expect("partial review");
+    assert!(review.findings.is_empty());
+    assert!(review.summary.starts_with("**Incomplete review:**"));
+    result
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_worker_envelope_decode_spends_only_a_worker_attempt() {
+    use caduceus::executor::oci_tail::{oci_run_output_dir, PREP_INPUT_FILE_NAME};
+    use caduceus::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV;
+
+    let (remote, base, _, head) = fresh_remote("claim-decode-git");
+    let mut fixture = claim_fixture(
+        "claim-decode",
+        remote,
+        base,
+        head.clone(),
+        pr_row_open(&head),
+    )
+    .await;
+    fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
+    fixture.cfg.llm.model = Some("fake-model".into());
+    let sandbox = fixture.cfg.sandbox.as_mut().unwrap();
+    sandbox.model = fixture.cfg.llm.model.clone();
+    sandbox.pass_env = vec![WORKER_LLM_API_KEY_ENV.into()];
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+    let before = llm_row(&store, &origin);
+
+    // An executor error bypasses circuit recording. Successful execution with malformed
+    // output reaches the host's binary-worker decoder and the shared classification guard.
+    let state_dir = fixture.cfg.state_dir.clone();
+    let executor = Arc::new(MockExecutor {
+        f: move |spec: &ExecutorSpec| {
+            let output = oci_run_output_dir(&state_dir, &spec.run_id);
+            assert!(output.join(PREP_INPUT_FILE_NAME).is_file());
+            let path = output.join("worker-result.json");
+            std::fs::write(&path, b"{").unwrap();
+            ok_outcome(path)
+        },
+    });
+    let outcome = run_bound_claim(
+        &fixture,
+        &mut fixture.new_guard(),
+        llm_binding(&store, &origin, None),
+        executor,
+    )
+    .await
+    .expect("claim routes a rejected envelope");
+    assert_worker_retry(
+        &fixture,
+        outcome,
+        "malformed envelope JSON",
+        &store,
+        &before,
+    );
+    assert!(history_rows(&fixture.store).is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn llm_circuit_in_process_deadline_spends_only_a_worker_attempt() {
+    let (remote, base, _, head) = fresh_remote("claim-deadline-git");
+    let mut fixture = claim_fixture(
+        "claim-deadline",
+        remote,
+        base,
+        head.clone(),
+        pr_row_open(&head),
+    )
+    .await;
+    in_process_llm(&mut fixture);
+    // With an expired launch deadline every lane skips. The engine routes this as Worker.
+    fixture.cfg.run_timeout_seconds = 0;
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+    let before = llm_row(&store, &origin);
+    let outcome = run_claim_with_llm_binding(
+        &fixture,
+        &mut fixture.new_guard(),
+        llm_binding(&store, &origin, None),
+    )
+    .await
+    .expect("claim routes a zero-lane partial");
+    assert_worker_retry(&fixture, outcome, "skipped_deadline", &store, &before);
+    let result = partial_result(&fixture.store);
+    assert!(result.meta.lane_failures.is_empty());
+    let reason = result.meta.degraded_reason.expect("partial review reason");
+    for lane in caduceus::review::engine::lanes::LANES {
+        assert!(
+            reason.contains(&format!("lane {} skipped (skipped_deadline)", lane.id)),
+            "{reason}"
+        );
+    }
+    assert!(fixture
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|request| request.url.path() != "/v1/chat/completions"));
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
@@ -2240,6 +2550,9 @@ async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
     mount_llm_status(&fixture.server, 503).await;
     let (store, origin) = llm_circuit_parts(&fixture);
     seed_llm_failures(&store, &origin, 2);
+    let before = llm_row(&store, &origin);
+    assert_eq!(before.state, CircuitState::Closed);
+    assert_eq!(before.consecutive_failures, 2);
 
     let mut guard = fixture.new_guard();
     let outcome =
@@ -2254,6 +2567,29 @@ async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
     let entry = queue_entry(&fixture.store);
     assert_eq!(entry.phase, ReviewPhase::Queued, "infra failure requeues");
     assert_eq!(entry.attempts, 0, "run survival: attempts untouched");
+    assert!(entry.next_attempt_at.is_some());
+    assert_eq!(entry.last_run_id, None);
+
+    let lanes = caduceus::review::engine::lanes::LANES;
+    let result = partial_result(&fixture.store);
+    assert_eq!(result.meta.lane_failures.len(), lanes.len());
+    for (failure, lane) in result.meta.lane_failures.iter().zip(lanes) {
+        assert_eq!(failure.lane, lane.id);
+        assert_eq!(failure.class, "infrastructure");
+        assert!(failure.message.contains("LLM API status 503"));
+        assert!(failure.message.contains("retry budget exhausted"));
+    }
+    // Group identical retries without coupling the test to the wording of lane prompts.
+    let mut sends = std::collections::HashMap::new();
+    for request in fixture.server.received_requests().await.unwrap() {
+        if request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions" {
+            *sends.entry(request.body).or_insert(0usize) += 1;
+        }
+    }
+    assert_eq!(sends.len(), lanes.len());
+    for count in sends.values() {
+        assert_eq!(*count, 1 + caduceus::llm::client::DEFAULT_MAX_RETRIES);
+    }
 
     let row = llm_row(&store, &origin);
     assert_eq!(row.state, CircuitState::Open, "third failure opens");

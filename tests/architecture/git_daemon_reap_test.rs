@@ -1,20 +1,8 @@
-//! Regression tests for the `GitDaemon` fixture's stale-daemon reaper.
+//! Git daemon startup, cleanup and stale-owner recovery.
 //!
-//! A hard parent death — SIGKILL, `panic=abort`, or a crash — skips
-//! every destructor, so a `git daemon` spawned by the fixture is
-//! reparented and keeps listening forever and its
-//! `/tmp/caduceus-origin-*` root persists. `GitDaemon::start` now
-//! writes `<root>/git-daemon.pid`, holds an exclusive `flock` on
-//! `<root>/git-daemon.lock` for the daemon's lifetime, and first
-//! reaps provably-ownerless leftovers (`reap_stale_git_daemons`).
-//! These tests prove that reap decision tree end to end: the
-//! interrupted-run shape is reaped, unrelated processes are never
-//! signalled, live owners are untouched, and the pidfile lifecycle
-//! holds.
-//!
-//! All tests are serial: they stage fake stale roots in the shared
-//! temp dir, and while the flock guard (I4/I5) makes concurrent
-//! reapers safe, the tests must not race each other.
+//! The reaper tests stage roots under the shared temporary directory. Only an
+//! unlocked root with a matching daemon identity may cause a signal. The missing
+//! executable probe runs with a private temporary directory and PATH in a child.
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -22,7 +10,7 @@ mod fixtures;
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::signal::kill;
@@ -31,17 +19,71 @@ use tempfile::TempDir;
 
 use fixtures::{free_port_127, reap_stale_git_daemons, wait_for_port_127, GitDaemon};
 
+#[test]
+fn missing_git_daemon_reports_early_exit_and_bounded_log() {
+    const ORIGINAL_PATH: &str = "_CADUCEUS_DAEMON_PROBE_PATH";
+    if std::env::var_os(ORIGINAL_PATH).is_some() {
+        GitDaemon::start("missing", "owner", "repo");
+        return;
+    }
+
+    let sandbox = TempDir::new().unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    fixtures::write_executable_script(
+        sandbox.path(),
+        "git",
+        r#"#!/bin/sh
+[ -n "$_CADUCEUS_DAEMON_PROBE_PATH" ] || exit 0
+if [ "$1" = daemon ]; then
+    printf 'git: daemon is unavailable%8192sTRUNCATE_ME\n' '' >&2
+    exit 127
+fi
+PATH=$_CADUCEUS_DAEMON_PROBE_PATH exec git "$@"
+"#,
+    );
+    let started = Instant::now();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "missing_git_daemon_reports_early_exit_and_bounded_log",
+            "--nocapture",
+        ])
+        .env(ORIGINAL_PATH, path)
+        .env("PATH", sandbox.path())
+        .env("TMPDIR", sandbox.path())
+        .env("RUST_BACKTRACE", "0")
+        .output()
+        .expect("run missing git daemon probe");
+    let elapsed = started.elapsed();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success()
+            && stderr.contains("git daemon exited before becoming ready")
+            && stderr.contains("exit status: 127")
+            && stderr.contains("git: daemon is unavailable")
+            && !stderr.contains("TRUNCATE_ME"),
+        "expected a bounded early-exit diagnostic, got {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "waited for the full readiness timeout: {elapsed:?}"
+    );
+    assert!(
+        fs::read_dir(sandbox.path())
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "git"),
+        "failed startup leaked the daemon root"
+    );
+}
+
 /// AC1 — the interrupted-run regression: a stale orphan (leaked root +
 /// pidfile + unheld owner lock + live `git daemon`) is reaped; the
 /// daemon is dead and the root is gone.
 #[test]
 #[serial_test::serial]
 fn reaps_orphaned_daemon_from_dead_run() {
-    // Leak the root on purpose: nobody owns it — the faithful
-    // interrupted-run shape.
-    let root = TempDir::with_prefix("caduceus-origin-reap-")
-        .expect("stale root")
-        .keep();
+    let sandbox = TempDir::with_prefix("caduceus-origin-reap-").expect("stale root");
+    let root = sandbox.path();
     let gitroot = root.join("gitroot");
     fs::create_dir_all(&gitroot).expect("mkdir gitroot");
 
@@ -84,7 +126,12 @@ fn reaps_orphaned_daemon_from_dead_run() {
                 .expect("spawn git daemon"),
         ))
     };
-    wait_for_port_127(port, Duration::from_secs(5));
+    wait_for_port_127(
+        port,
+        child.0.as_mut().unwrap(),
+        &log_path,
+        Duration::from_secs(5),
+    );
 
     let pid = child.0.as_ref().expect("child present").id();
     fs::write(root.join("git-daemon.pid"), format!("{pid}\n")).expect("write pidfile");
@@ -232,7 +279,7 @@ fn pidfile_with_unrelated_live_pid_never_kills() {
 #[test]
 #[serial_test::serial]
 fn live_owned_root_is_never_reaped() {
-    let daemon = GitDaemon::start("reap-live", "owner", "repo");
+    let mut daemon = GitDaemon::start("reap-live", "owner", "repo");
 
     let summary = reap_stale_git_daemons();
     assert_eq!(
@@ -243,16 +290,7 @@ fn live_owned_root_is_never_reaped() {
     let root = daemon.root().to_path_buf();
     assert!(root.exists(), "a live root must survive the reap");
 
-    // The daemon's port still accepts connections (flock guard I5).
-    let port: u16 = daemon
-        .uri()
-        .split(':')
-        .nth(2)
-        .and_then(|s| s.split('/').next())
-        .expect("uri port")
-        .parse()
-        .expect("uri port parses");
-    wait_for_port_127(port, Duration::from_secs(5));
+    daemon.wait_until_ready();
 
     drop(daemon);
     assert!(!root.exists(), "normal Drop must still remove the root");
