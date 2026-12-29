@@ -25,18 +25,30 @@ def case(path, name="works", *, line=2, ignored=False):
     }
 
 
-def test_unregistered_nested_file_and_missing_compiled_target(tmp_path):
+@pytest.mark.parametrize(
+    "before",
+    [
+        "fn cfg() { #[cfg(unix)] {} }\n#[tokio::test]\nasync ",
+        "#[cfg_attr(not(unix), allow(unused_imports))]\nuse std::fs;\n#[test]\n",
+        '#[test]\n#[cfg_attr(not(env = "LIVE"), ignore)]\n',
+        '#[test]\n#[cfg_attr(\n    not(env = "LIVE"),\n    ignore = "live only"\n)]\n',
+    ],
+)
+def test_unregistered_nested_file_and_missing_compiled_target(tmp_path, before):
     link = '#[path = "../tests/net/lost_test.rs"] mod lost;'
     entry = f'//! lost_test.rs\n/* {link} */\nconst SAMPLE: &str = r#"{link}"#;'
     source(tmp_path, "src/lib.rs", entry + '\n#[path = "../tests/other/lost_test.rs"] mod other;')
     source(tmp_path, "tests/other/lost_test.rs")
-    direct = "fn cfg() {}\n#[tokio::test]\nasync fn works() {}"
-    source(tmp_path, "tests/net/lost_test.rs", direct + "\n#[cfg(unix)]\nfn helper() {}")
+    direct = before + "fn works() {}\n#[cfg(unix)]\nfn helper() {}"
+    lost = source(tmp_path, "tests/net/lost_test.rs", direct)
     target = ("test/renamed", source(tmp_path, "tests/net/client_test.rs"))
     errors = discovery.check(tmp_path, [target], {})
     assert len(errors) == 2
     assert "tests/net/client_test.rs: missing test/renamed" in errors[0]
     assert "tests/net/lost_test.rs" in errors[1] and "[[test]]" in errors[1]
+    listed = case(lost, line=before.count("\n") + 1, ignored="ignore" in before)
+    listed["start_col"] += len(before.rpartition("\n")[2])
+    assert discovery.check(tmp_path, [target], {target: [listed]}) == []
 
 
 @pytest.mark.parametrize("extra", ["", "#[serial_test::serial]", "#[serial]", "#[should_panic]"])
@@ -81,20 +93,31 @@ def test_equal_names_on_distinct_paths_and_generated_cases(tmp_path, capsys, tem
 
 
 @pytest.mark.parametrize("macos", [False, True])
-def test_path_loaded_module_platform_gates_and_empty_helper(tmp_path, macos, capsys):
+@pytest.mark.parametrize("space", [" ", "\n    "])
+def test_path_loaded_module_platform_gates_and_empty_helper(tmp_path, macos, space, capsys):
     entry = '#[path = "../tests/net/unit_test.rs"] mod net;'
-    lib = ("lib/app", source(tmp_path, "src/lib.rs", entry))
+    for os in ("linux", "macos"):
+        path = f"tests/{os}/platform_test.rs"
+        source(tmp_path, path)
+        entry += f'\n#[cfg_attr({space}target_os = "{os}",{space}path = "../{path}")]'
+    lib = ("lib/app", source(tmp_path, "src/lib.rs", entry + "\nmod platform;"))
     helper = ("bin/app", source(tmp_path, "src/main.rs", "fn main() {}"))
     module = source(tmp_path, "tests/net/unit_test.rs")
     gated = source(
         tmp_path, "tests/net/apple_test.rs", '#[cfg(target_os = "macos")]\n#[test]\nfn works() {}'
     )
-    cases = [case(module, "net::works")]
+    active, inactive = ("macos", "linux") if macos else ("linux", "macos")
+    cases = [
+        case(module, "net::works"),
+        case(f"tests/{active}/platform_test.rs", "platform::works"),
+    ]
     if macos:
         cases.append(case(gated, "apple::works", line=3))
     assert discovery.check(tmp_path, [lib, helper], {lib: cases, helper: []}) == []
     warnings = capsys.readouterr().err
     assert "unit_test.rs" not in warnings
+    assert f"tests/{inactive}/platform_test.rs" in warnings
+    assert f"tests/{active}/platform_test.rs" not in warnings
     assert ("apple_test.rs" in warnings) == (not macos)
 
 

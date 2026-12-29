@@ -74,12 +74,23 @@ def masked_code(text):
     )
 
 
+def possibly_gated(prefix):
+    for gate in re.finditer(r"#!?\s*\[\s*(cfg(?:_attr)?)\s*\(", prefix):
+        tail = prefix[gate.end() :]
+        # An ignore reason is already masked. Neither ignore nor a lint removes a test.
+        if gate[1] == "cfg_attr" and re.match(
+            r"[^],]+,\s*(?:ignore\s*=?|allow\(\w+\))\s*\)\s*\]", tail
+        ):
+            continue
+        # More closing braces means the scope containing the attribute has ended.
+        if tail.count("}") <= tail.count("{"):
+            return True
+    return False
+
+
 def direct_tests(path, *, allow_gates=False):
     code = masked_code(path.read_text())
     code = re.split(r"/\*|\bmacro_rules\s*!|!\s*\{", code, maxsplit=1)[0]
-    # Only compiled spans prove that a gate is active. Earlier declarations are unaffected.
-    if not allow_gates:
-        code = re.split(r"#!?\s*\[\s*cfg(?:_attr)?\s*\(", code, maxsplit=1)[0]
     for match in re.finditer(
         r"(?m)^[ \t]*#\[(?:tokio::)?test(?:\([^\]\n]*\))?\]\s*"
         r"(?:#\[(?:ignore|should_panic|(?:serial_test::)?serial|cfg|cfg_attr\([^]]*,\s*ignore)"
@@ -87,6 +98,8 @@ def direct_tests(path, *, allow_gates=False):
         code,
     ):
         prefix = code[: match.start(1)]
+        if not allow_gates and possibly_gated(prefix):
+            continue
         if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):
             yield prefix.count("\n") + 1, len(prefix.rpartition("\n")[2]) + 1, match[1]
 
@@ -105,7 +118,7 @@ def module_links(root):
             for name in re.findall(r"\bmod\s+(\w+)\s*;", code):
                 yield from candidates[f"{name}.rs"]  # Inline modules can change the directory.
             for link in re.findall(
-                r'(?:#\[\s*(?:cfg_attr\([^]\n]*,\s*)?path\s*=|'
+                r'(?:#\[\s*(?:cfg_attr\s*\([^]]*,\s*)?path\s*=|'
                 r'\binclude!\s*\(\s*(?:concat!\s*\([^;]*?,\s*)?)\s*'
                 r'(?:r#*)?"([\w ./-]+\.rs)"', code
             ):
