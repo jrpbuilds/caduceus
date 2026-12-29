@@ -40,7 +40,9 @@ pub const CORRECTNESS_LANE: LaneDef = LaneDef {
     categories: &[Category::Correctness, Category::Tests, Category::Other],
     focus_markdown: "\
 - `correctness` — wrong behaviour, crashes, or broken logic.
-- `tests` — new behaviour without coverage, or a bugfix with no regression test.
+- `tests` — untested risk on a changed path: a specific failure or
+  regression scenario whose missing check is evident in the shown diff
+  or test suite (omit generic coverage requests).
 - `other` — real defects that fit none of the above.",
 };
 
@@ -62,8 +64,12 @@ pub const PERFORMANCE_LANE: LaneDef = LaneDef {
     focus_markdown: "\
 - `performance` — regressions, unbounded work, resource leaks on changed paths.
 - `api_compat` — breaks or risks breaking an existing public contract (signatures, wire formats, persisted state).
-- `style` — clarity or idiom problems with no behaviour impact.
-- `docs` — documentation that contradicts the changed code.",
+- `style` — omit purely cosmetic findings (naming, formatting, DRY,
+  idiom, or comment preferences); if changed code has a real defect
+  in one of your lane's categories, report it under that category instead.
+- `docs` — documentation that contradicts changed behaviour and would
+  mislead a user, caller, or operator into a concrete mistake (omit
+  wording polish, stale internal comments, or missing examples).",
 };
 
 /// All lanes, in fan-out and merge order (lane-definition

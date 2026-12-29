@@ -15,11 +15,12 @@ use caduceus::llm::client::ChatClient;
 use caduceus::llm::types::{ChatRequest, ChatResponse, Role, ToolCall};
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::capture::CAPTURE_SCHEMA_VERSION;
-use caduceus::review::engine::lanes::{lane_for, LaneSkip, MAX_FINDINGS_PER_LANE};
+use caduceus::review::engine::lanes::{lane_for, LaneSkip, LANES, MAX_FINDINGS_PER_LANE};
 use caduceus::review::engine::prep::{build_prep, PrepInputs};
 use caduceus::review::engine::synth::lane_failure_records;
 use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
+use caduceus::review::packs::CORE_PACK;
 use caduceus::review::{
     validate_review_result, Category, GateStratum, RepositoryId, ReviewTarget, Severity, TokenUsage,
 };
@@ -1085,6 +1086,56 @@ async fn expired_deadline_at_entry_publishes_honest_partial() {
     );
 }
 
+fn category_bullets(markdown: &str) -> Vec<(&str, String)> {
+    markdown
+        .split("\n- `")
+        .skip(1)
+        .map(|bullet| {
+            let (name, gloss) = bullet.split_once("` — ").expect("category and gloss");
+            (name, gloss.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+        .collect()
+}
+
+#[test]
+fn lane_focus_glosses_match_pack_categories() {
+    let (_, rest) = CORE_PACK
+        .finder_markdown
+        .split_once("\n## Categories\n")
+        .expect("categories section");
+    let (section, _) = rest.split_once("\n## ").expect("next section");
+    let pack_bullets = category_bullets(section);
+
+    for lane in LANES {
+        let focus = format!("\n{}", lane.focus_markdown);
+        let bullets = category_bullets(&focus);
+        let mut actual: Vec<_> = bullets.iter().map(|(name, _)| *name).collect();
+        let mut expected: Vec<_> = lane
+            .categories
+            .iter()
+            .map(|category| {
+                serde_json::to_value(category)
+                    .expect("serialised category")
+                    .as_str()
+                    .expect("category wire name")
+                    .to_owned()
+            })
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "lane focus covers its owned categories exactly"
+        );
+        for bullet in &bullets {
+            assert!(
+                pack_bullets.contains(bullet),
+                "lane category gloss matches pack"
+            );
+        }
+    }
+}
+
 /// Prompt order: the lane-focus section lands after the pack
 /// and before the operator instruction, with the schema last
 /// in the trusted zone; the user zone is identical across
@@ -1110,14 +1161,28 @@ async fn lane_focus_prompt_order_and_shared_user_zone() {
                 .is_some_and(|c| c.contains("## Lane focus"))
         })
         .collect();
-    assert_eq!(lane_requests.len(), 3, "one finder request per lane");
-    for request in &lane_requests {
+    assert_eq!(
+        lane_requests.len(),
+        LANES.len(),
+        "one finder request per lane"
+    );
+    for (index, lane) in LANES.iter().enumerate() {
+        let request = lane_requests
+            .iter()
+            .find(|request| lane_index_of(request) == index)
+            .expect("request for lane");
         let system = request
             .messages
             .first()
             .and_then(|m| m.content.as_deref())
             .expect("system message");
-        let focus_pos = system.find("## Lane focus").expect("lane focus section");
+        let prefix = format!(
+            "{}\n\n## Lane focus\n{}\n\n## Operator instruction\n",
+            CORE_PACK.finder_markdown, lane.focus_markdown
+        );
+        let system = system
+            .strip_prefix(&prefix)
+            .expect("pack and lane focus precede the operator section");
         let operator_pos = system
             .find("OPERATOR_MARKER")
             .expect("operator instruction");
@@ -1125,8 +1190,8 @@ async fn lane_focus_prompt_order_and_shared_user_zone() {
             .find("## Output schema (trusted)")
             .expect("schema section");
         assert!(
-            focus_pos < operator_pos && operator_pos < schema_pos,
-            "trusted order is pack, lane focus, operator, schema"
+            operator_pos < schema_pos,
+            "operator instruction precedes the trusted schema"
         );
     }
     let user_zones: Vec<String> = lane_requests
