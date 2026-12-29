@@ -30,10 +30,11 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
@@ -49,7 +50,7 @@ pub struct GitDaemon {
     _root: TempDir,
     bare: PathBuf,
     port: u16,
-    child: std::process::Child,
+    child: Child,
     owner: String,
     repo: String,
     pidfile: PathBuf,
@@ -95,59 +96,25 @@ impl GitDaemon {
         let port = free_port_127();
         let log_path = root.path().join("git-daemon.log");
         let log = fs::File::create(&log_path).expect("create daemon log");
-        // Guard the child so a readiness panic kills it instead of
-        // orphaning a `git daemon` that holds no TempDir owner yet.
-        let mut child = {
-            struct KillOnDrop(Option<std::process::Child>);
-            impl Drop for KillOnDrop {
-                fn drop(&mut self) {
-                    if let Some(mut c) = self.0.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                }
-            }
-            KillOnDrop(Some(
-                Command::new("git")
-                    .args([
-                        "daemon",
-                        "--reuseaddr",
-                        "--listen=127.0.0.1",
-                        &format!("--port={port}"),
-                        &format!("--base-path={}", gitroot.display()),
-                        "--export-all",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(log.try_clone().expect("clone log")))
-                    .stderr(Stdio::from(log))
-                    .spawn()
-                    .unwrap_or_else(|e| panic!("spawn git daemon: {e}")),
-            ))
-        };
-
-        // Record the child pid BEFORE the readiness wait so a hard
-        // death inside the readiness window still leaves a pidfile for
-        // the next run's reaper. A half-ready daemon in the pidfile is
-        // harmless: the reap only acts on roots whose lock is free.
         let pidfile = root.path().join("git-daemon.pid");
-        let pid = child.0.as_ref().expect("child present after spawn").id();
-        fs::write(&pidfile, format!("{pid}\n")).expect("write daemon pidfile");
+        let child = Command::new("git")
+            .args([
+                "daemon",
+                "--reuseaddr",
+                "--listen=127.0.0.1",
+                &format!("--port={port}"),
+                &format!("--base-path={}", gitroot.display()),
+                "--export-all",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().expect("clone log")))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn git daemon: {e}"));
 
-        // Wait for the daemon to accept a connection so the clone below
-        // does not race the bind. Also confirm the child has not already
-        // exited (a bind error would make it die before readiness).
-        wait_for_port_127(port, Duration::from_secs(5));
-        match child.0.as_mut().unwrap().try_wait() {
-            Ok(None) => {}
-            Ok(Some(status)) => {
-                let log = fs::read_to_string(&log_path).unwrap_or_default();
-                panic!("git daemon exited before becoming ready (status {status}); log:\n{log}");
-            }
-            Err(e) => panic!("git daemon readiness try_wait: {e}"),
-        }
-
-        let child = child.0.take().expect("child present after readiness");
-        Self {
+        // Drop must cover both pidfile failures and readiness panics. Record the pid
+        // before polling so a hard parent death during startup is recoverable too.
+        let mut daemon = Self {
             _root: root,
             bare,
             port,
@@ -156,7 +123,21 @@ impl GitDaemon {
             repo: repo.to_string(),
             pidfile,
             _lock: lock,
-        }
+        };
+        fs::write(&daemon.pidfile, format!("{}\n", daemon.child.id()))
+            .expect("write daemon pidfile");
+        daemon.wait_until_ready();
+        daemon
+    }
+
+    pub fn wait_until_ready(&mut self) {
+        let log_path = self.root().join("git-daemon.log");
+        wait_for_port_127(
+            self.port,
+            &mut self.child,
+            &log_path,
+            Duration::from_secs(5),
+        );
     }
 
     /// `git://127.0.0.1:<port>/<owner>/<repo>` — the URL the daemon's
@@ -434,19 +415,37 @@ pub fn free_port_127() -> u16 {
     port
 }
 
-/// Poll until a TCP connection to `127.0.0.1:port` succeeds (the daemon
-/// is accepting). Panics after `timeout`.
-pub fn wait_for_port_127(port: u16, timeout: Duration) {
-    let deadline = SystemTime::now() + timeout;
-    while SystemTime::now() < deadline {
-        if let Ok(addr) = format!("127.0.0.1:{port}").parse() {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-                return;
-            }
+fn daemon_log(path: &Path) -> String {
+    let mut buf = Vec::new();
+    match fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut buf)) {
+        Ok(_) => String::from_utf8_lossy(&buf).into_owned(),
+        Err(err) => format!("cannot read daemon log: {err}"),
+    }
+}
+
+pub fn wait_for_port_127(port: u16, child: &mut Child, log_path: &Path, timeout: Duration) {
+    let addr = ([127, 0, 0, 1], port).into();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let connected = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
+        // Another process could have claimed the port after the probe listener closed.
+        match child.try_wait() {
+            Ok(Some(status)) => panic!(
+                "git daemon exited before becoming ready ({status}). Check that git-daemon is installed.\n{}",
+                daemon_log(log_path)
+            ),
+            Err(err) => panic!("git daemon readiness try_wait: {err}\n{}", daemon_log(log_path)),
+            Ok(None) if connected => return,
+            Ok(None) => {}
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "git daemon did not accept on {addr} within {timeout:?}\n{}",
+                daemon_log(log_path)
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("git daemon did not accept on 127.0.0.1:{port} within {timeout:?}");
 }
 
 /// Clone the bare origin into `workdir_base/<owner>/<repo>` so the
@@ -486,7 +485,6 @@ pub fn run_with_timeout(
     timeout: Duration,
     label: &str,
 ) -> (i32, String, String) {
-    use std::io::Read;
     let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {label}: {e}"));
     let deadline = SystemTime::now() + timeout;
     let status = loop {

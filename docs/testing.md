@@ -12,6 +12,9 @@ uv run pytest -q tests/unit/
 See [AGENTS.md](../AGENTS.md) for sandbox `TMPDIR`, `--target-dir`, and `-j` build rules, and for
 `Cargo.toml` `[[test]]` registration requirements.
 
+The default Rust suite needs `git daemon` for loopback Git origins. On Fedora, install the
+separate `git-daemon` package. Check availability with `git daemon -h` and look for the usage text.
+
 ## Suite scope and fakes
 
 | Surface | Test home | Transport / boundary |
