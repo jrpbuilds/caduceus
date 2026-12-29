@@ -292,6 +292,19 @@ fn scrub_helper_redacts_quoted_token() {
 }
 
 #[test]
+fn scrub_redacts_escaped_pgp_inside_an_open_block_with_utf8() {
+    let kind = "PGP PRIVATE KEY BLOCK";
+    let begin = format!("-----BEGIN {kind}-----");
+    let end = format!("-----END {kind}-----");
+    let text = format!("{begin}\né{begin}\\nBODY\\n{end}🦀\nafter");
+
+    assert_eq!(
+        scrub(&text),
+        format!("<redacted>\n<redacted>{end}<redacted>\nafter")
+    );
+}
+
+#[test]
 fn scrub_helper_preserves_unrelated_strings() {
     assert_eq!(scrub("hello world"), "hello world");
     assert_eq!(scrub(""), "");

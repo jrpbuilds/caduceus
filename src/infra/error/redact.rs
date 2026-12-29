@@ -73,37 +73,28 @@ pub fn scrub(value: &str) -> String {
     redact_token_shapes(&scrubbed)
 }
 
+fn find_marker_span(line: &str, prefix: &str) -> Option<(usize, usize)> {
+    let start = line.find(prefix)?;
+    let remainder = &line[start..];
+    let (suffix_start, suffix_len) = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"]
+        .into_iter()
+        .filter_map(|suffix| remainder.find(suffix).map(|offset| (offset, suffix.len())))
+        .min()?;
+    Some((start, start + suffix_start + suffix_len))
+}
+
 /// Redact PEM / OpenPGP private-key body lines and same-line remainders
 /// with `marker`. Shared with the publication redactor.
 pub(crate) fn redact_pem_bodies_with_marker(text: &str, marker: &str) -> String {
     if !text.contains("PRIVATE KEY") {
         return text.to_string();
     }
-    let is_begin = |line: &str| {
-        line.contains("-----BEGIN")
-            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
-    };
-    let is_end = |line: &str| {
-        line.contains("-----END")
-            && (line.contains("PRIVATE KEY-----") || line.contains("PRIVATE KEY BLOCK-----"))
-    };
-    let marker_end = |line: &str| -> usize {
-        if let Some(i) = line.find("PRIVATE KEY BLOCK-----") {
-            i + "PRIVATE KEY BLOCK-----".len()
-        } else {
-            line.find("PRIVATE KEY-----")
-                .map(|i| i + "PRIVATE KEY-----".len())
-                .unwrap_or(line.len())
-        }
-    };
     let mut in_body = false;
     let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
         if in_body {
-            if is_end(line) {
+            if let Some((start, end)) = find_marker_span(line, "-----END") {
                 in_body = false;
-                let start = line.find("-----END").unwrap_or(0);
-                let end = marker_end(line);
                 let mut rendered = String::new();
                 if !line[..start].trim().is_empty() {
                     rendered.push_str(marker);
@@ -116,15 +107,13 @@ pub(crate) fn redact_pem_bodies_with_marker(text: &str, marker: &str) -> String 
             } else {
                 out.push(marker.to_string());
             }
-        } else if is_begin(line) {
-            let end = marker_end(line);
-            if line[end..].trim().is_empty() {
+        } else if let Some((_, end)) = find_marker_span(line, "-----BEGIN") {
+            let remainder = &line[end..];
+            if remainder.trim().is_empty() {
                 in_body = true;
                 out.push(line.to_string());
-            } else if is_end(&line[end..]) {
-                out.push(format!("{}{marker}", &line[..end]));
             } else {
-                in_body = true;
+                in_body = find_marker_span(remainder, "-----END").is_none();
                 out.push(format!("{}{marker}", &line[..end]));
             }
         } else {
