@@ -149,6 +149,9 @@ jobs:
           runuser -u ci -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
           cat <<'EOF' > /usr/local/libexec/repro-attribution/repro-nextest.toml
+          [store]
+          dir = "/home/ci/target/nextest"
+
           [profile.default]
           slow-timeout = "120s"
 
@@ -461,6 +464,9 @@ jobs:
           runuser -u ci -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
           cat <<'EOF' > /usr/local/libexec/repro-attribution/repro-nextest.toml
+          [store]
+          dir = "/home/ci/target/nextest"
+
           [profile.default]
           slow-timeout = "120s"
 

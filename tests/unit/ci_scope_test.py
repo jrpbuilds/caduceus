@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tomllib
 
 import pytest
 import yaml
@@ -186,6 +187,21 @@ def test_push_with_missing_history_certifies(repo):
 
 def normalized_guard(config):
     return " ".join(config["if"].split())
+
+
+def test_attribution_reports_outside_read_only_checkout():
+    jobs = yaml.load((ROOT / REPRO).read_text(), Loader=yaml.BaseLoader)["jobs"]
+    for job in ("test-head", "test-base"):
+        scripts = [step.get("run", "") for step in jobs[job]["steps"]]
+        (runner,) = (script for script in scripts if "cargo nextest run" in script)
+        path = runner.split("--config-file", 1)[1].split()[0]
+        marker = f"> {path}\n"
+        (setup,) = (script for script in scripts if marker in script)
+        config = tomllib.loads(setup.split(marker, 1)[1].split("\nEOF", 1)[0])
+        store = Path(config["store"]["dir"])
+        assert store == Path("/home/ci/target/nextest")
+        assert config["profile"]["ci"]["junit"]["path"] == "junit.xml"
+        assert str(store / "ci" / "junit.xml") in runner
 
 
 def test_scheduled_and_ready_for_review_runs(repo):
