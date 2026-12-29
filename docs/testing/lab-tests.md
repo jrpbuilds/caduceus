@@ -114,9 +114,9 @@ practice:
 - Run the focused lab binaries before the full suite, so a tap-seam
   regression fails fast: `cargo nextest run --locked --all-targets -E
   'binary(lab_taps_test)'` (same shape for `engine_loop_test`).
-- A filterset that matches no binary is an error to investigate (every
-  test binary is registered explicitly under `[[test]]` in `Cargo.toml`,
-  so an unregistered file never builds) — never evidence of green.
+- Treat a filterset that matches no binary as an error. Check the binary name,
+  [test registration](../../AGENTS.md#tests) and
+  [Rust test discovery](../testing.md#rust-test-discovery).
 - **`GIT_CONFIG_GLOBAL` leak.** Sandboxes may export
   `GIT_CONFIG_GLOBAL` into inherited git-subprocess environments,
   overriding host identity discovery; failures it explains pass under

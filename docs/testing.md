@@ -1,16 +1,10 @@
 # Testing
 
-## Quick commands
+## Local checks
 
-```bash
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo nextest run --locked --all-targets
-uv run pytest -q tests/unit/
-```
-
-See [AGENTS.md](../AGENTS.md) for sandbox `TMPDIR`, `--target-dir`, and `-j` build rules, and for
-`Cargo.toml` `[[test]]` registration requirements.
+Run the [pre-push checks](../AGENTS.md#pre-push-checks) from the repository root.
+See [test placement and registration](../AGENTS.md#tests) and
+[sandbox build rules](../AGENTS.md#local-builds).
 
 The default Rust suite needs `git daemon` for loopback Git origins. On Fedora, install the
 separate `git-daemon` package. Check availability with `git daemon -h` and look for the usage text.
@@ -29,6 +23,45 @@ Check the job summary for first-attempt failures, retries and final outcomes. Th
 `nextest-<OS>` artifact lists every affected case, including those that passed on retry.
 A missing report fails the job if the suite ran. Linux CI records deliberate scope skips
 separately.
+
+## Rust test discovery
+
+Run from the repository root with fresh output from this checkout. The
+[checker](../tests/unit/discovery_check.py) executes the binaries named in Cargo's build
+output with `--list`.
+
+```bash
+(
+  set -eu
+  unset GITHUB_TOKEN GH_TOKEN
+  export TMPDIR="$HOME/.cache/build-tmp"
+  mkdir -p "$TMPDIR"
+  inventory="$(mktemp -d "$TMPDIR/discovery.XXXXXXXX")"
+  printf 'Discovery files in %s\n' "$inventory"
+  cargo metadata --locked --no-deps --format-version 1 > "$inventory/metadata.json"
+  cargo test --locked --all-targets --target-dir "$PWD/target" -j 6 \
+    --no-run --message-format json > "$inventory/artifacts.jsonl"
+  uv run --frozen python -I tests/unit/discovery_check.py \
+    "$inventory/metadata.json" "$inventory/artifacts.jsonl"
+)
+```
+
+Linux and macOS CI compare Cargo targets with compiled listings, including ignored tests.
+For a missing target or unowned file, check its registration and module path. For a repeated
+declaration, follow the reported file and line back to each importing harness. Equal names
+in different files are valid. Check warnings against the relevant platform's listing,
+especially for gated or generated tests. A clean check cannot prove every case in a
+covered file was collected.
+
+Link platform-specific files directly with `mod`, `#[path]` or `include!` at module scope.
+The checker skips macro bodies, so a file loaded only through a wrapper macro can appear
+unowned on platforms where that macro is inactive.
+
+On manual runs the macOS workflow adds `--inventory` to compare the JSON listing with
+`--list` and `--list --ignored`, then uploads the inventory. To compare locally, append
+`--inventory "$inventory/inventory.json"` to the checker command. The output file must
+be new and Git must track the listed sources. Look under the intended binary's key for
+each new or moved case, its ignore flag and its source location.
 
 ## Suite scope and fakes
 

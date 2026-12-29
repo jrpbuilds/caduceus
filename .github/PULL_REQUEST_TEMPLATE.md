@@ -15,13 +15,15 @@
 
 ## Checklist
 
-- [ ] PR title is a Conventional Commit: `<type>(<scope>): <description>`
+- [ ] PR title uses the Conventional Commit format `<type>(<scope>): <description>`
       (lowercase type and scope, imperative description, no trailing period,
       80 characters or fewer)
-- [ ] `cargo fmt --check`
-- [ ] `cargo clippy --locked --all-targets -- -D warnings`
-- [ ] `cargo nextest run --locked --all-targets`
-- [ ] `uv run pytest -q tests/unit/`
-- [ ] New `tests/**/*_test.rs` files are registered under `[[test]]` in
-      `Cargo.toml`
+- [ ] For behaviour changes, named the nearest test, the observable defect and the assertion
+      that fails. Extended the existing matrix when only the input changed.
+- [ ] For test moves or removals, traced callers, helpers, fixtures, snapshots and CI inputs
+      including test filters. Identified replacement coverage or explained why the behaviour
+      no longer applies.
+- [ ] Ran all checks under `Pre-push checks` in `AGENTS.md`.
+- [ ] For Rust test changes, followed `Rust test discovery` in `docs/testing.md`
+      and confirmed the intended harness lists each new or moved case.
 - [ ] Docs updated in the same change when operator-facing behaviour moved

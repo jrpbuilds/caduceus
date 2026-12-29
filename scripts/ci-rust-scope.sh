@@ -20,7 +20,7 @@ only_exempt_paths() {
   local file
   while IFS= read -r -d '' file; do
     case "$file" in
-      packaging/config.yaml) return 1 ;;
+      packaging/config.yaml|tests/unit/discovery_check.py) return 1 ;;
       packaging/*|scripts/packaging-ci*) ;;
       pyproject.toml|uv.lock|tests/*.py) ;;
       .github/workflows/codeql.yml|.github/workflows/commit-policy.yml) ;;

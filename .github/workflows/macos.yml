@@ -66,6 +66,8 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: install stable Rust 1.97
         run: |
           set -euo pipefail
@@ -106,6 +108,34 @@ jobs:
           name: nextest-${{ runner.os }}
           path: ${{ steps.attempts.outputs.path }}
           retention-days: 14
+          if-no-files-found: error
+      - name: set up Python for Rust test discovery
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: check Rust test discovery
+        id: discovery
+        run: |
+          set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN
+          inventory="$(mktemp -d "$RUNNER_TEMP/discovery.XXXXXXXX")"
+          cargo metadata --locked --no-deps --format-version 1 > "$inventory/metadata.json"
+          cargo test --locked --all-targets --no-run --message-format json > "$inventory/artifacts.jsonl"
+          inputs=("$inventory/metadata.json" "$inventory/artifacts.jsonl")
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python -I tests/unit/discovery_check.py "${inputs[@]}" --inventory "$inventory/inventory.json"
+            test -s "$inventory/inventory.json"
+            echo "path=$inventory/inventory.json" >> "$GITHUB_OUTPUT"
+          else
+            python -I tests/unit/discovery_check.py "${inputs[@]}"
+          fi
+      - name: upload Rust test inventory
+        if: success() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-inventory-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.discovery.outputs.path }}
+          retention-days: 3
           if-no-files-found: error
 
 
