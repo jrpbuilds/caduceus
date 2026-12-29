@@ -52,7 +52,8 @@ use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::infra::install::atomic_write_0600;
 use crate::review::engine::capture::{
-    CapturePersist, CaptureRecord, CaptureRow, CAPTURE_DIR_NAME, CAPTURE_SCHEMA_VERSION,
+    CaptureMember, CapturePersist, CaptureRecord, CaptureRow, CAPTURE_DIR_NAME,
+    CAPTURE_SCHEMA_VERSION,
 };
 use crate::review::engine::prep::PrepTimings;
 use crate::review::engine::r#loop::{countable_tokens, LoopBudgets};
@@ -579,6 +580,13 @@ fn scrub_capture_host_side(capture: &mut CaptureRecord, secret: Option<&str>) {
     }
     for drop in capture.finder_drops.iter_mut() {
         drop.label = scrub_blob_field_capped(&drop.label, secret, 80);
+        if let Some(path) = &drop.path {
+            let scrubbed =
+                scrub_blob_field_capped(path, secret, crate::review::MAX_FINDING_PATH_BYTES);
+            drop.path = crate::review::path_rejection_reason(&scrubbed)
+                .is_none()
+                .then_some(scrubbed);
+        }
     }
     for failure in capture.lane_failures.iter_mut() {
         failure.message = scrub_blob_field_capped(&failure.message, secret, 80);
@@ -632,6 +640,13 @@ fn scrub_result_host_side(result: &mut ReviewResult, secret: Option<&str>) {
 
 fn scrub_row_host_side(row: &mut CaptureRow, secret: Option<&str>) {
     row.title = scrub_blob_field_capped(&row.title, secret, crate::review::MAX_FINDING_TITLE_BYTES);
+    if let Some(body) = &row.body {
+        row.body = Some(scrub_blob_field_capped(
+            body,
+            secret,
+            crate::review::MAX_FINDING_BODY_BYTES,
+        ));
+    }
     for evidence in row.evidence.iter_mut() {
         evidence.snippet = scrub_blob_field_capped(
             &evidence.snippet,
@@ -665,6 +680,8 @@ pub fn persist_envelope_capture(
     image_digest: Option<&str>,
     image_repo_digest: Option<&str>,
     image_pin_digest: Option<&str>,
+    config_posture_sha256: Option<&str>,
+    gate_signal: Option<&str>,
 ) -> CapturePersist {
     // Host-known echoes: `route_class` derives from the
     // host config (the container value, built from forwarded env,
@@ -681,6 +698,12 @@ pub fn persist_envelope_capture(
     let mut host_stamped = capture.clone();
     if !route_class.is_empty() {
         host_stamped.route_class = route_class.to_string();
+    }
+    if let Some(posture) = config_posture_sha256.filter(|value| !value.is_empty()) {
+        host_stamped.config_posture_sha256 = posture.to_string();
+    }
+    if let Some(signal) = gate_signal.filter(|value| !value.is_empty()) {
+        host_stamped.gate_signal = Some(signal.to_string());
     }
     if let Some(digest) = image_digest.filter(|value| !value.is_empty()) {
         host_stamped.image_digest = Some(digest.to_string());
@@ -772,6 +795,13 @@ fn row_bounds(row: &CaptureRow, scope: &str) -> CaduceusResult<()> {
         &row.title,
         crate::review::MAX_FINDING_TITLE_BYTES,
     )?;
+    if let Some(body) = &row.body {
+        bound_len(
+            &format!("{scope}.body"),
+            body,
+            crate::review::MAX_FINDING_BODY_BYTES,
+        )?;
+    }
     if let Some(path) = &row.path {
         path_bound(&format!("{scope}.path"), path)?;
     }
@@ -866,6 +896,31 @@ fn row_bounds(row: &CaptureRow, scope: &str) -> CaduceusResult<()> {
             crate::review::MAX_RATIONALE_BYTES,
         )?;
     }
+    if row.absorbed_members.len() > MAX_ENVELOPE_CLUSTERS {
+        return Err(coherence_err(format!(
+            "{scope}.absorbed_members exceed the cardinality cap"
+        )));
+    }
+    for (member_index, member) in row.absorbed_members.iter().enumerate() {
+        member_bounds(member, &format!("{scope}.absorbed_members[{member_index}]"))?;
+    }
+    Ok(())
+}
+
+fn member_bounds(member: &CaptureMember, scope: &str) -> CaduceusResult<()> {
+    required_bound_len(
+        &format!("{scope}.finding_id"),
+        &member.finding_id,
+        crate::review::MAX_FINDING_ID_BYTES,
+    )?;
+    required_bound_len(
+        &format!("{scope}.source_finder"),
+        &member.source_finder,
+        crate::review::MAX_SOURCE_FINDER_BYTES,
+    )?;
+    required_bound_len(&format!("{scope}.category"), &member.category, 64)?;
+    confidence_bound(&format!("{scope}.confidence"), member.confidence)?;
+    tier_bound(&format!("{scope}.static_tier"), &member.static_tier)?;
     Ok(())
 }
 
@@ -1095,6 +1150,22 @@ pub fn validate_capture_coherence(
             )));
         }
     }
+    bound_len("repository", &capture.repository, 512)?;
+    if !capture.config_posture_sha256.is_empty()
+        && !(capture.config_posture_sha256.len() == 64
+            && capture
+                .config_posture_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(coherence_err(format!(
+            "config_posture_sha256 {:?} must be empty or 64 ASCII hex chars",
+            capture.config_posture_sha256
+        )));
+    }
+    if let Some(signal) = &capture.gate_signal {
+        required_bound_len("gate_signal", signal, 64)?;
+    }
 
     // Per-row bounds + finding accounting: the union of
     // representatives, members, and dropped rows must be
@@ -1113,6 +1184,11 @@ pub fn validate_capture_coherence(
     for (index, cluster) in capture.clusters.iter().enumerate() {
         let scope = format!("clusters[{index}]");
         row_bounds(&cluster.representative, &format!("{scope}.representative"))?;
+        if !cluster.representative.absorbed_members.is_empty() {
+            return Err(coherence_err(format!(
+                "{scope}.representative.absorbed_members must be empty on persisted clusters"
+            )));
+        }
         account(&cluster.representative.finding_id, &scope)?;
         tier_bound(&format!("{scope}.static_tier"), &cluster.static_tier)?;
         if cluster.evidence_union_n > crate::review::MAX_EVIDENCE_ITEMS {
@@ -1128,27 +1204,23 @@ pub fn validate_capture_coherence(
         }
         for (member_index, member) in cluster.members.iter().enumerate() {
             let scope = format!("{scope}.members[{member_index}]");
-            required_bound_len(
-                &format!("{scope}.finding_id"),
-                &member.finding_id,
-                crate::review::MAX_FINDING_ID_BYTES,
-            )?;
-            required_bound_len(
-                &format!("{scope}.source_finder"),
-                &member.source_finder,
-                crate::review::MAX_SOURCE_FINDER_BYTES,
-            )?;
-            required_bound_len(&format!("{scope}.category"), &member.category, 64)?;
-            confidence_bound(&format!("{scope}.confidence"), member.confidence)?;
-            tier_bound(&format!("{scope}.static_tier"), &member.static_tier)?;
+            member_bounds(member, &scope)?;
             account(&member.finding_id, &scope)?;
         }
     }
     let mut dropped_ids: HashSet<String> = HashSet::new();
     for (index, row) in capture.dropped.iter().enumerate() {
-        row_bounds(row, &format!("dropped[{index}]"))?;
-        account(&row.finding_id, &format!("dropped[{index}]"))?;
+        let scope = format!("dropped[{index}]");
+        row_bounds(row, &scope)?;
+        account(&row.finding_id, &scope)?;
         dropped_ids.insert(row.finding_id.clone());
+        for (member_index, member) in row.absorbed_members.iter().enumerate() {
+            account(
+                &member.finding_id,
+                &format!("{scope}.absorbed_members[{member_index}]"),
+            )?;
+            dropped_ids.insert(member.finding_id.clone());
+        }
     }
     let result_finding_ids: Vec<&str> = result
         .review
@@ -1175,8 +1247,37 @@ pub fn validate_capture_coherence(
     }
 
     for (index, drop) in capture.finder_drops.iter().enumerate() {
-        required_bound_len(&format!("finder_drops[{index}].reason"), &drop.reason, 64)?;
-        bound_len(&format!("finder_drops[{index}].label"), &drop.label, 80)?;
+        let scope = format!("finder_drops[{index}]");
+        required_bound_len(&format!("{scope}.reason"), &drop.reason, 64)?;
+        bound_len(&format!("{scope}.label"), &drop.label, 80)?;
+        if let Some(source_finder) = &drop.source_finder {
+            required_bound_len(
+                &format!("{scope}.source_finder"),
+                source_finder,
+                crate::review::MAX_SOURCE_FINDER_BYTES,
+            )?;
+        }
+        if let Some(category) = &drop.category {
+            required_bound_len(&format!("{scope}.category"), category, 64)?;
+        }
+        if let Some(confidence) = drop.confidence {
+            confidence_bound(&format!("{scope}.confidence"), confidence)?;
+        }
+        if let Some(path) = &drop.path {
+            path_bound(&format!("{scope}.path"), path)?;
+        }
+        if let Some(line) = drop.line {
+            if line == 0 {
+                return Err(coherence_err(format!("{scope}.line must be 1-based")));
+            }
+        }
+        if let Some(count) = drop.count {
+            if count == 0 || count > u64::from(MAX_ENVELOPE_TRUNCATED_COUNT) {
+                return Err(coherence_err(format!(
+                    "{scope}.count {count} must be in 1..={MAX_ENVELOPE_TRUNCATED_COUNT}"
+                )));
+            }
+        }
     }
     for (index, skip) in capture.lane_skips.iter().enumerate() {
         required_bound_len(

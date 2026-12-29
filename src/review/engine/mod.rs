@@ -1267,6 +1267,17 @@ pub async fn run_engine<C: ChatClient>(
     } else {
         vec![synth_stage.usage.clone()]
     };
+    let budget_preset = crate::infra::config::review_budget_preset(inputs.voice_cfg)
+        .as_str()
+        .to_string();
+    let config_posture_sha256 = capture::config_posture_sha256_for_config(
+        inputs.voice_cfg,
+        &inputs.model,
+        &inputs.verifier_model,
+        inputs.budgets.coverage_token_nudge || coverage_token_nudge,
+        inputs.budgets.saturation_clean_exit_guard || saturation_clean_exit_guard,
+        capture::GATE_SIGNAL_CONFIDENCE_BANDS,
+    );
     let capture = capture::assemble_capture(capture::CaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
         meta_stamp: &result.meta,
@@ -1306,9 +1317,7 @@ pub async fn run_engine<C: ChatClient>(
         synth_usage_responses,
         // Resolved preset + prep target trio, recorded verbatim
         // (visibility only).
-        budget_preset: crate::infra::config::review_budget_preset(inputs.voice_cfg)
-            .as_str()
-            .to_string(),
+        budget_preset,
         pull_request: prep.target.pull_request,
         head_sha: prep.target.head_sha.clone(),
         merge_base_sha: prep.target.merge_base.clone(),
@@ -1316,6 +1325,9 @@ pub async fn run_engine<C: ChatClient>(
         verifier_ms,
         synth_ms,
         route_class: crate::llm::client::route_class(inputs.voice_cfg.llm.base_url.as_deref()),
+        repository: prep.target.repository.full_name(),
+        config_posture_sha256,
+        gate_signal: Some(capture::GATE_SIGNAL_CONFIDENCE_BANDS.to_string()),
     });
 
     validate_review_result(&result).map_err(|e| {

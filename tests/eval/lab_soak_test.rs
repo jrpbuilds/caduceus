@@ -1607,6 +1607,9 @@ fn run_row_folds_all_stage_usage() {
         image_repo_digest: None,
         image_pin_digest: None,
         execution_regime: None,
+        repository: String::new(),
+        config_posture_sha256: String::new(),
+        gate_signal: None,
     };
     let row = build_run_row(
         case,

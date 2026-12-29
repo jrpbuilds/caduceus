@@ -156,6 +156,7 @@ fn capture_row() -> CaptureRow {
         source_finder: "core/correctness".to_string(),
         category: "correctness".to_string(),
         title: "A warning".to_string(),
+        body: None,
         path: Some("src/main.rs".to_string()),
         line: Some(3),
         line_end: Some(3),
@@ -180,6 +181,7 @@ fn capture_row() -> CaptureRow {
         persisted_severity: Some(Severity::Warning),
         persisted_confidence: Some(80),
         final_confidence: Some(80),
+        absorbed_members: Vec::new(),
     }
 }
 
@@ -296,6 +298,9 @@ fn capture() -> CaptureRecord {
         image_repo_digest: None,
         image_pin_digest: None,
         execution_regime: None,
+        repository: String::new(),
+        config_posture_sha256: String::new(),
+        gate_signal: None,
     }
 }
 
@@ -346,6 +351,8 @@ fn intake_and_persist(
         &validated.capture,
         HOST_RUN_ID,
         "",
+        None,
+        None,
         None,
         None,
         None,
@@ -451,7 +458,18 @@ fn colliding_capture_run_id_never_overwrites_prior_record() {
 
     let mut impostor = capture();
     impostor.synth_attempts = 99;
-    match persist_envelope_capture(&state, &impostor, HOST_RUN_ID, "", None, None, None, None) {
+    match persist_envelope_capture(
+        &state,
+        &impostor,
+        HOST_RUN_ID,
+        "",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ) {
         CapturePersist::Skipped("capture_run_id_collision") => {}
         other => panic!("expected collision skip, got {other:?}"),
     }
@@ -513,11 +531,11 @@ fn unknown_fields_and_nulls_reject() {
     let mut in_capture = envelope_value();
     in_capture["capture"]["admin"] = serde_json::json!(true);
     assert_rejected(&dir.join("capture"), &in_capture);
-    // BH-CAP9 (shape half): a body-text field smuggled into a row.
+    // Unknown field smuggled into a CaptureRow rejects under deny_unknown_fields.
     let mut smuggled = envelope_value();
-    smuggled["capture"]["clusters"][0]["representative"]["body"] =
-        serde_json::json!("smuggled body");
-    assert_rejected(&dir.join("body"), &smuggled);
+    smuggled["capture"]["clusters"][0]["representative"]["smuggled_extra"] =
+        serde_json::json!("smuggled value");
+    assert_rejected(&dir.join("row_unknown"), &smuggled);
     // BH-E7: missing/null capture rejects.
     let mut no_capture = envelope_value();
     no_capture
@@ -993,8 +1011,18 @@ fn host_rescrubs_capture_text_fields_with_host_secret() {
     std::fs::create_dir_all(&state).expect("mkdir state");
     let persisted = {
         let v: ValidatedEnvelope = validated;
-        match persist_envelope_capture(&state, &v.capture, HOST_RUN_ID, "", None, None, None, None)
-        {
+        match persist_envelope_capture(
+            &state,
+            &v.capture,
+            HOST_RUN_ID,
+            "",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ) {
             CapturePersist::Written(p) => p,
             other => panic!("persist: {other:?}"),
         }
@@ -1261,6 +1289,8 @@ fn e24_host_stamps_image_digest_preserves_worker_binary() {
         Some(&acquired),
         None,
         None,
+        None,
+        None,
     ) {
         CapturePersist::Written(path) => path,
         other => panic!("expected Written, got {other:?}"),
@@ -1280,11 +1310,21 @@ fn e24_host_stamps_image_digest_preserves_worker_binary() {
     std::fs::create_dir_all(&state2).expect("mkdir state2");
     let mut cap2 = capture();
     cap2.worker_binary_sha256 = Some(worker_stamp.clone());
-    let written2 =
-        match persist_envelope_capture(&state2, &cap2, HOST_RUN_ID, "", None, None, None, None) {
-            CapturePersist::Written(path) => path,
-            other => panic!("expected Written, got {other:?}"),
-        };
+    let written2 = match persist_envelope_capture(
+        &state2,
+        &cap2,
+        HOST_RUN_ID,
+        "",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ) {
+        CapturePersist::Written(path) => path,
+        other => panic!("expected Written, got {other:?}"),
+    };
     let text2 = std::fs::read_to_string(&written2).expect("read persisted capture");
     assert!(
         !text2.contains("image_digest"),
@@ -1323,6 +1363,8 @@ fn e26_host_stamps_repo_pin_and_regime_preserves_worker_binary() {
         Some(&acquired),
         Some(&repo),
         Some(&pin),
+        None,
+        None,
     ) {
         CapturePersist::Written(path) => path,
         other => panic!("expected Written, got {other:?}"),
@@ -1350,11 +1392,21 @@ fn e26_host_stamps_repo_pin_and_regime_preserves_worker_binary() {
     std::fs::create_dir_all(&state2).expect("mkdir state2");
     let mut cap2 = capture();
     cap2.worker_binary_sha256 = Some(worker_stamp.clone());
-    let written2 =
-        match persist_envelope_capture(&state2, &cap2, HOST_RUN_ID, "", None, None, None, None) {
-            CapturePersist::Written(path) => path,
-            other => panic!("expected Written, got {other:?}"),
-        };
+    let written2 = match persist_envelope_capture(
+        &state2,
+        &cap2,
+        HOST_RUN_ID,
+        "",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ) {
+        CapturePersist::Written(path) => path,
+        other => panic!("expected Written, got {other:?}"),
+    };
     let text2 = std::fs::read_to_string(&written2).expect("read persisted capture");
     assert!(
         !text2.contains("image_repo_digest") && !text2.contains("image_pin_digest"),
@@ -1409,4 +1461,39 @@ fn e28b_stale_schema_envelope_rejects_at_intake() {
     let mut envelope = envelope_value();
     envelope["capture"]["capture_schema_version"] = serde_json::json!(CAPTURE_SCHEMA_VERSION - 1);
     assert_rejected(&tempdir("oci-tail-e28b"), &envelope);
+}
+
+#[test]
+fn host_persist_overwrites_worker_default_config_posture_and_gate_signal() {
+    let worker_posture = "1".repeat(64);
+    let host_posture = "f".repeat(64);
+
+    let dir = tempdir("oci-tail-host-posture");
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let mut cap = capture();
+    cap.config_posture_sha256 = worker_posture.clone();
+    cap.gate_signal = Some("worker_stale_signal".to_string());
+
+    let written = match persist_envelope_capture(
+        &state,
+        &cap,
+        HOST_RUN_ID,
+        "",
+        None,
+        None,
+        None,
+        None,
+        Some(&host_posture),
+        Some("confidence_bands"),
+    ) {
+        CapturePersist::Written(path) => path,
+        other => panic!("expected Written, got {other:?}"),
+    };
+    let stored: CaptureRecord =
+        serde_json::from_slice(&std::fs::read(&written).expect("read persisted"))
+            .expect("decode persisted");
+    assert_eq!(stored.config_posture_sha256, host_posture);
+    assert_ne!(stored.config_posture_sha256, worker_posture);
+    assert_eq!(stored.gate_signal.as_deref(), Some("confidence_bands"));
 }

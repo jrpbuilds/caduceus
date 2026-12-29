@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use caduceus::config::Config;
 use caduceus::error::{CaduceusError, CaduceusResult};
+use caduceus::review::engine::capture::{query_captures, CaptureQueryFilter};
 use caduceus::state::review::{ReviewPhase, ReviewQueueEntry, ReviewStore};
 
 use super::matchers::{
@@ -11,8 +12,8 @@ use super::matchers::{
     find_unique_entry, parse_repo, refuse_claim_for_entry, review_queue_display_key,
 };
 use super::render::{
-    mutation_envelope, print_review_json, print_review_json_with_diagnostic, render_list_human,
-    render_show_human,
+    mutation_envelope, print_review_json, print_review_json_with_diagnostic, render_captures_human,
+    render_list_human, render_show_human,
 };
 use super::rows::{history_summary, row_for, rows_for, HistorySummary};
 
@@ -339,6 +340,27 @@ pub(super) fn run_review_remove(
         "removed {} (dropped_state={})",
         outcome.key, outcome.dropped_state
     );
+    Ok(())
+}
+
+/// `caduceus review captures [filters...] [--json]` — read-only query
+/// over persisted `<state_dir>/capture/run-*.json` records. Never
+/// takes the daemon lock.
+pub(super) fn run_review_captures(
+    config: &Config,
+    mut filter: CaptureQueryFilter,
+    json: bool,
+) -> CaduceusResult<()> {
+    if let Some(repo_text) = filter.repo.as_deref() {
+        let parsed = parse_repo(repo_text)?;
+        filter.repo = Some(canonical_repo(&parsed));
+    }
+    let result = query_captures(&config.state_dir, &filter);
+    if json {
+        print_review_json(&config.state_dir, serde_json::to_value(&result)?)?;
+        return Ok(());
+    }
+    println!("{}", render_captures_human(config, &result));
     Ok(())
 }
 

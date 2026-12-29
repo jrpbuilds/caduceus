@@ -1,11 +1,12 @@
 //! Per-run capture record: the versioned record assembled purely
 //! from one run's outputs (`assemble_capture`), persisted
-//! fail-soft (`persist_capture`). The OCI host tail re-validates
-//! container-supplied captures against these types; the
-//! in-process path never reads a capture back.
-//! Hygiene: no finding body text is ever carried, rationales and
-//! drop labels are re-scrubbed at write, and capture IO can
-//! never fail a review. Echoed fields are visibility only.
+//! fail-soft (`persist_capture`), and queried read-only
+//! (`query_captures`, `reconstruct_run_candidates`). The OCI host
+//! tail re-validates container-supplied captures against these
+//! types; the in-process path never reads a capture back.
+//! Hygiene: finding bodies, rationales, and drop labels/paths are
+//! re-scrubbed and bounded at write, and capture IO can never fail
+//! a review. Echoed fields are visibility only.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,8 @@ pub const CAPTURE_DIR_NAME: &str = "capture";
 /// [`CAPTURE_SCHEMA_VERSION`] last scanned clean. Deliberately
 /// not `run-*.json`, so prune/scan never treat it as a record.
 pub const CAPTURE_SCHEMA_FILE_NAME: &str = "SCHEMA";
+/// Gate-signal stamp for the confidence-banded gate.
+pub const GATE_SIGNAL_CONFIDENCE_BANDS: &str = "confidence_bands";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +224,77 @@ pub struct CaptureRecord {
     /// rows and assemblies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_regime: Option<String>,
+    /// Repository slug (`owner/repo`) from the review target;
+    /// empty on pre-stamp rows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repository: String,
+    /// Deterministic sha256 hex over canonical non-secret review
+    /// configuration posture JSON; empty on pre-stamp rows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_posture_sha256: String,
+    /// Gate signal identifier stamped for calibration joins
+    /// (`confidence_bands` for the banded gate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_signal: Option<String>,
+}
+
+/// Non-secret review configuration posture hashed into
+/// [`CaptureRecord::config_posture_sha256`]. Serialized in fixed
+/// alphabetical key order; never carries secrets, URLs, or host paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConfigPosture<'a> {
+    pub budget_preset: &'a str,
+    pub coverage_token_nudge: bool,
+    pub engine: &'a str,
+    pub finder_model: &'a str,
+    pub gate_signal: &'a str,
+    pub max_changed_files: usize,
+    pub min_display_confidence: Option<u8>,
+    pub saturation_clean_exit_guard: bool,
+    pub token_ceiling: u64,
+    pub tool_batching: bool,
+    pub usd_ceiling_micro: Option<u64>,
+    pub verifier_model: &'a str,
+}
+
+/// Compute lowercase sha256 hex over deterministic canonical JSON
+/// of the non-secret review posture.
+pub fn compute_config_posture_sha256(posture: &ConfigPosture<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json::to_vec(posture).unwrap_or_default();
+    hex::encode(Sha256::digest(&canonical))
+}
+
+/// Compute the posture hash from resolved config, finder/verifier
+/// models, effective loop flags, and gate signal. Shared by the
+/// in-process engine assembly and the OCI host persist seam.
+pub fn config_posture_sha256_for_config(
+    cfg: &crate::infra::config::Config,
+    finder_model: &str,
+    verifier_model: &str,
+    coverage_token_nudge: bool,
+    saturation_clean_exit_guard: bool,
+    gate_signal: &str,
+) -> String {
+    let budget_preset = crate::infra::config::review_budget_preset(cfg);
+    let engine_wire = match cfg.review().map(|ar| ar.engine).unwrap_or_default() {
+        crate::infra::config::ReviewEngine::InProcess => "in_process",
+        crate::infra::config::ReviewEngine::Oci => "oci",
+    };
+    compute_config_posture_sha256(&ConfigPosture {
+        budget_preset: budget_preset.as_str(),
+        coverage_token_nudge,
+        engine: engine_wire,
+        finder_model,
+        gate_signal,
+        max_changed_files: crate::infra::config::review_max_changed_files(cfg),
+        min_display_confidence: cfg.review().and_then(|ar| ar.min_display_confidence),
+        saturation_clean_exit_guard,
+        token_ceiling: crate::infra::config::review_token_ceiling(cfg),
+        tool_batching: crate::infra::config::tool_batching(cfg),
+        usd_ceiling_micro: crate::infra::config::review_usd_ceiling_micro(cfg),
+        verifier_model,
+    })
 }
 
 /// Process-lifetime cache: the exe is hashed once per process.
@@ -494,12 +568,26 @@ pub struct CaptureTruncated {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureFinderDrop {
     pub reason: String,
     /// Scrubbed and capped at 80 B at capture write.
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_finder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -515,7 +603,7 @@ pub struct CaptureCluster {
     pub evidence_union_n: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureMember {
     pub finding_id: String,
@@ -532,8 +620,10 @@ pub struct CaptureRow {
     pub finding_id: String,
     pub source_finder: String,
     pub category: String,
-    /// Title retained; body text is never carried.
     pub title: String,
+    /// Scrubbed finding body, capped at `MAX_FINDING_BODY_BYTES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     pub path: Option<String>,
     pub line: Option<u32>,
     pub line_end: Option<u32>,
@@ -577,6 +667,10 @@ pub struct CaptureRow {
     pub persisted_confidence: Option<u8>,
     /// `None` on error and pass-through rows.
     pub final_confidence: Option<u8>,
+    /// Dedupe members absorbed into a dropped cluster representative
+    /// (empty on persisted representatives, which carry `CaptureCluster::members`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbed_members: Vec<CaptureMember>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -662,6 +756,9 @@ pub struct CaptureAssembly<'a> {
     pub synth_ms: Option<u64>,
     /// Closed-set route echo (host authoritative under OCI).
     pub route_class: String,
+    pub repository: String,
+    pub config_posture_sha256: String,
+    pub gate_signal: Option<String>,
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -840,12 +937,28 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         });
 
         let gate_reason = decision.reason.as_str().to_string();
+        let body = (!rep.body.is_empty()).then(|| {
+            scrub_blob_field_capped(&rep.body, secret, crate::review::MAX_FINDING_BODY_BYTES)
+        });
+        let members: Vec<CaptureMember> = cluster
+            .members
+            .iter()
+            .map(|member| CaptureMember {
+                finding_id: member.id.clone(),
+                source_finder: member.source_finder.clone(),
+                category: category_wire_name(member.category).to_string(),
+                severity: member.severity,
+                confidence: member.confidence,
+                static_tier: static_tier_for(&member.source_finder).map(tier_name),
+            })
+            .collect();
 
-        let row = CaptureRow {
+        let mut row = CaptureRow {
             finding_id: rep.id.clone(),
             source_finder: rep.source_finder.clone(),
             category: category_wire_name(rep.category).to_string(),
             title: rep.title.clone(),
+            body,
             path: rep.path.clone(),
             line: rep.line,
             line_end: rep.line_end,
@@ -875,28 +988,21 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
             persisted_severity: decision.persisted_severity,
             persisted_confidence: decision.persisted_confidence,
             final_confidence: decision.final_confidence,
+            absorbed_members: Vec::new(),
         };
 
         match decision.action {
             GateAction::Persist => persisted_clusters.push(CaptureCluster {
                 representative: row,
-                members: cluster
-                    .members
-                    .iter()
-                    .map(|member| CaptureMember {
-                        finding_id: member.id.clone(),
-                        source_finder: member.source_finder.clone(),
-                        category: category_wire_name(member.category).to_string(),
-                        severity: member.severity,
-                        confidence: member.confidence,
-                        static_tier: static_tier_for(&member.source_finder).map(tier_name),
-                    })
-                    .collect(),
+                members,
                 static_tier: cluster.static_tier.map(tier_name),
                 representative_evidence_resolved: evidence_resolved,
                 evidence_union_n: rep.evidence.len(),
             }),
-            GateAction::Drop => dropped_rows.push(row),
+            GateAction::Drop => {
+                row.absorbed_members = members;
+                dropped_rows.push(row);
+            }
         }
     }
     clusters_out.append(&mut persisted_clusters);
@@ -906,9 +1012,25 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         .finder_outcome
         .drops
         .iter()
-        .map(|drop| CaptureFinderDrop {
-            reason: drop.reason.to_string(),
-            label: scrub_blob_field_capped(&drop.label, secret, 80),
+        .map(|drop| {
+            let path = drop.path.as_deref().and_then(|raw| {
+                let scrubbed =
+                    scrub_blob_field_capped(raw, secret, crate::review::MAX_FINDING_PATH_BYTES);
+                crate::review::path_rejection_reason(&scrubbed)
+                    .is_none()
+                    .then_some(scrubbed)
+            });
+            CaptureFinderDrop {
+                reason: drop.reason.to_string(),
+                label: scrub_blob_field_capped(&drop.label, secret, 80),
+                source_finder: drop.source_finder.clone(),
+                severity: drop.severity,
+                category: drop.category.clone(),
+                confidence: drop.confidence.filter(|&c| c <= 100),
+                path,
+                line: drop.line.filter(|&l| l > 0),
+                count: Some(drop.count),
+            }
         })
         .collect();
     let mut lane_loop_stats = input.lane_loop_stats.to_vec();
@@ -992,6 +1114,9 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         image_repo_digest: None,
         image_pin_digest: None,
         execution_regime: None,
+        repository: input.repository,
+        config_posture_sha256: input.config_posture_sha256,
+        gate_signal: input.gate_signal,
     }
 }
 
@@ -1134,4 +1259,423 @@ pub fn persist_capture(
         Ok(()) => CapturePersist::Written(path),
         Err(_) => CapturePersist::Skipped("capture_write_failed"),
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispositionFilter {
+    #[default]
+    All,
+    Persisted,
+    Dropped,
+    FinderDrop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BandFilter {
+    #[default]
+    All,
+    High,
+    Mid,
+    Low,
+}
+
+/// Filter parameters for [`query_captures`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureQueryFilter {
+    pub repo: Option<String>,
+    pub pr: Option<u64>,
+    pub sha_prefix: Option<String>,
+    pub run_id: Option<String>,
+    pub disposition: DispositionFilter,
+    pub band: BandFilter,
+    pub reason: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// One reconstructed candidate view from a persisted capture record
+/// (persisted cluster representative, dropped cluster representative,
+/// or pre-dedupe `finder_drop`). Absorbed dedupe members ride on their
+/// cluster representative's `absorbed_members`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateView {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub review_run_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repository: String,
+    pub pull_request: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_model: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_template_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_posture_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_signal: Option<String>,
+    /// `"persisted"`, `"dropped"`, or `"finder_drop"`.
+    pub disposition: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_secondary_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_stratum: Option<GateStratum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_finder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_severity: Option<Severity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_severity: Option<Severity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder_confidence: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_confidence: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_confidence: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_verdict: Option<Verification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_confidence: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_error: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbed_members: Vec<CaptureMember>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureQueryCounts {
+    pub persisted: usize,
+    pub dropped: usize,
+    pub finder_drop: usize,
+    pub absorbed_members: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureQueryResult {
+    pub runs_scanned: usize,
+    pub runs_matched: usize,
+    pub unreadable_files: usize,
+    pub total_matched: usize,
+    pub truncated: bool,
+    pub counts: CaptureQueryCounts,
+    pub candidates: Vec<CandidateView>,
+}
+
+/// Confidence band label: `high` (≥70), `mid` (40..=69), `low` (<40).
+pub fn confidence_band(confidence: u8) -> &'static str {
+    if confidence >= 70 {
+        "high"
+    } else if confidence >= 40 {
+        "mid"
+    } else {
+        "low"
+    }
+}
+
+fn lane_model_for(record: &CaptureRecord, source_finder: Option<&str>) -> Option<String> {
+    if let Some(lane) = source_finder {
+        if let Some(found) = record
+            .finder_lane_usage_responses
+            .iter()
+            .find(|u| u.lane == lane && !u.model_used.is_empty())
+        {
+            return Some(found.model_used.clone());
+        }
+    }
+    record
+        .finder_lane_usage_responses
+        .iter()
+        .find(|u| !u.model_used.is_empty())
+        .map(|u| u.model_used.clone())
+}
+
+fn candidate_from_row(
+    record: &CaptureRecord,
+    row: &CaptureRow,
+    disposition: &str,
+    absorbed_members: Vec<CaptureMember>,
+) -> CandidateView {
+    let confidence = row
+        .final_confidence
+        .or(row.persisted_confidence)
+        .unwrap_or(row.finder_confidence);
+    CandidateView {
+        run_id: record.run_id.clone(),
+        review_run_id: record.review_run_id.clone(),
+        repository: record.repository.clone(),
+        pull_request: record.pull_request,
+        head_sha: record.head_sha.clone(),
+        started_at: record.started_at,
+        finished_at: record.finished_at,
+        finder_model: lane_model_for(record, Some(&row.source_finder)),
+        verifier_model: row.verifier_model_reported.clone(),
+        system_template_sha256: record.system_template_sha256.clone(),
+        config_posture_sha256: record.config_posture_sha256.clone(),
+        gate_signal: record.gate_signal.clone(),
+        disposition: disposition.to_string(),
+        reason: row.gate_reason.clone(),
+        gate_secondary_reason: row.gate_secondary_reason.clone(),
+        gate_stratum: row.gate_stratum,
+        finding_id: Some(row.finding_id.clone()),
+        source_finder: Some(row.source_finder.clone()),
+        category: Some(row.category.clone()),
+        severity: Some(row.effective_severity),
+        proposed_severity: Some(row.proposed_severity),
+        persisted_severity: row.persisted_severity,
+        confidence: Some(confidence),
+        finder_confidence: Some(row.finder_confidence),
+        persisted_confidence: row.persisted_confidence,
+        final_confidence: row.final_confidence,
+        band: Some(confidence_band(confidence).to_string()),
+        verifier_verdict: row.verifier.as_ref().map(|v| v.verdict),
+        verifier_confidence: row.verifier.as_ref().map(|v| v.confidence),
+        verifier_error: row.verifier_error.clone(),
+        title: row.title.clone(),
+        body: row.body.clone(),
+        path: row.path.clone(),
+        line: row.line,
+        line_end: row.line_end,
+        symbol: row.symbol.clone(),
+        count: None,
+        absorbed_members,
+    }
+}
+
+/// Reconstruct every candidate in one capture record in stable order:
+/// persisted cluster representatives (carrying `cluster.members`),
+/// dropped cluster representatives (carrying `row.absorbed_members`),
+/// and pre-dedupe `finder_drops`.
+pub fn reconstruct_run_candidates(record: &CaptureRecord) -> Vec<CandidateView> {
+    let mut out = Vec::with_capacity(
+        record.clusters.len() + record.dropped.len() + record.finder_drops.len(),
+    );
+    for cluster in &record.clusters {
+        out.push(candidate_from_row(
+            record,
+            &cluster.representative,
+            "persisted",
+            cluster.members.clone(),
+        ));
+    }
+    for row in &record.dropped {
+        out.push(candidate_from_row(
+            record,
+            row,
+            "dropped",
+            row.absorbed_members.clone(),
+        ));
+    }
+    for drop in &record.finder_drops {
+        out.push(CandidateView {
+            run_id: record.run_id.clone(),
+            review_run_id: record.review_run_id.clone(),
+            repository: record.repository.clone(),
+            pull_request: record.pull_request,
+            head_sha: record.head_sha.clone(),
+            started_at: record.started_at,
+            finished_at: record.finished_at,
+            finder_model: lane_model_for(record, drop.source_finder.as_deref()),
+            verifier_model: None,
+            system_template_sha256: record.system_template_sha256.clone(),
+            config_posture_sha256: record.config_posture_sha256.clone(),
+            gate_signal: record.gate_signal.clone(),
+            disposition: "finder_drop".to_string(),
+            reason: drop.reason.clone(),
+            gate_secondary_reason: None,
+            gate_stratum: None,
+            finding_id: None,
+            source_finder: drop.source_finder.clone(),
+            category: drop.category.clone(),
+            severity: drop.severity,
+            proposed_severity: None,
+            persisted_severity: None,
+            confidence: drop.confidence,
+            finder_confidence: drop.confidence,
+            persisted_confidence: None,
+            final_confidence: None,
+            band: drop.confidence.map(|c| confidence_band(c).to_string()),
+            verifier_verdict: None,
+            verifier_confidence: None,
+            verifier_error: None,
+            title: drop.label.clone(),
+            body: None,
+            path: drop.path.clone(),
+            line: drop.line,
+            line_end: None,
+            symbol: None,
+            count: drop.count,
+            absorbed_members: Vec::new(),
+        });
+    }
+    out
+}
+
+fn record_matches_filter(record: &CaptureRecord, filter: &CaptureQueryFilter) -> bool {
+    if let Some(repo) = filter.repo.as_deref() {
+        if !record.repository.eq_ignore_ascii_case(repo) {
+            return false;
+        }
+    }
+    if let Some(pr) = filter.pr {
+        if record.pull_request != pr {
+            return false;
+        }
+    }
+    if let Some(prefix) = filter.sha_prefix.as_deref() {
+        let head = record.head_sha.to_ascii_lowercase();
+        if !head.starts_with(&prefix.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(run_id) = filter.run_id.as_deref() {
+        let matches_capture_id = record.run_id == run_id;
+        let matches_review_id = !record.review_run_id.is_empty() && record.review_run_id == run_id;
+        if !matches_capture_id && !matches_review_id {
+            return false;
+        }
+    }
+    true
+}
+
+fn candidate_matches_filter(candidate: &CandidateView, filter: &CaptureQueryFilter) -> bool {
+    let disp_ok = match filter.disposition {
+        DispositionFilter::All => true,
+        DispositionFilter::Persisted => candidate.disposition == "persisted",
+        DispositionFilter::Dropped => candidate.disposition == "dropped",
+        DispositionFilter::FinderDrop => candidate.disposition == "finder_drop",
+    };
+    if !disp_ok {
+        return false;
+    }
+    let band_ok = match filter.band {
+        BandFilter::All => true,
+        BandFilter::High => candidate.band.as_deref() == Some("high"),
+        BandFilter::Mid => candidate.band.as_deref() == Some("mid"),
+        BandFilter::Low => candidate.band.as_deref() == Some("low"),
+    };
+    if !band_ok {
+        return false;
+    }
+    if let Some(reason) = filter.reason.as_deref() {
+        if !candidate.reason.eq_ignore_ascii_case(reason) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read-only scan of `<state_dir>/capture/run-*.json` without taking
+/// any daemon lock. Unreadable or corrupt files are skipped and
+/// counted in `unreadable_files`; files are scanned newest-first by
+/// ULID filename.
+pub fn query_captures(state_dir: &Path, filter: &CaptureQueryFilter) -> CaptureQueryResult {
+    let mut result = CaptureQueryResult::default();
+    let dir = state_dir.join(CAPTURE_DIR_NAME);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            result.unreadable_files = 1;
+            return result;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return result,
+        Err(_) => {
+            result.unreadable_files = 1;
+            return result;
+        }
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        result.unreadable_files = 1;
+        return result;
+    };
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("run-") || !name.ends_with(".json") {
+            continue;
+        }
+        files.push((name.to_string(), path));
+    }
+    // Reverse lexical order puts newest ULID runs first, deterministically.
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, path) in files {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            result.unreadable_files += 1;
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            result.unreadable_files += 1;
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            result.unreadable_files += 1;
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<CaptureRecord>(&bytes) else {
+            result.unreadable_files += 1;
+            continue;
+        };
+        result.runs_scanned += 1;
+        if !record_matches_filter(&record, filter) {
+            continue;
+        }
+        result.runs_matched += 1;
+        for candidate in reconstruct_run_candidates(&record) {
+            if !candidate_matches_filter(&candidate, filter) {
+                continue;
+            }
+            match candidate.disposition.as_str() {
+                "persisted" => result.counts.persisted += 1,
+                "dropped" => result.counts.dropped += 1,
+                "finder_drop" => result.counts.finder_drop += 1,
+                _ => {}
+            }
+            result.counts.absorbed_members += candidate.absorbed_members.len();
+            result.total_matched += 1;
+            if filter
+                .limit
+                .is_none_or(|limit| result.candidates.len() < limit)
+            {
+                result.candidates.push(candidate);
+            } else {
+                result.truncated = true;
+            }
+        }
+    }
+    result
 }
