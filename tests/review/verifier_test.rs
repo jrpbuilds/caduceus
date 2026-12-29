@@ -317,33 +317,40 @@ impl caduceus::llm::client::ChatClient for SlowClient {
     }
 }
 
-/// First call answers undecodable prose at once (entering
-/// the repair round); every later call sleeps 5s before
-/// answering, so a repair send slower than the wall-clock
-/// deadline aborts by the race instead of stub latency.
 #[derive(Default)]
-struct ProseThenSlowClient {
+struct ProseThenPendingClient {
     calls: std::sync::atomic::AtomicUsize,
+    repair_started_at: std::sync::OnceLock<std::time::Instant>,
+    repair_dropped: tokio_util::sync::CancellationToken,
 }
 
-impl caduceus::llm::client::ChatClient for ProseThenSlowClient {
+impl caduceus::llm::client::ChatClient for ProseThenPendingClient {
     fn complete(
         &self,
-        _request: ChatRequest,
+        request: ChatRequest,
         _cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
-            let content = if call == 0 {
-                "this is not verifier JSON".to_string()
-            } else {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                "{}".to_string()
-            };
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call > 0 {
+                self.repair_started_at
+                    .set(std::time::Instant::now())
+                    .expect("only one repair send may be polled");
+                assert!(
+                    request
+                        .messages
+                        .last()
+                        .and_then(|message| message.content.as_deref())
+                        .is_some_and(|content| content.starts_with("## Repair note (trusted)\n")),
+                    "the second send must carry the repair note"
+                );
+                let _drop_guard = self.repair_dropped.clone().drop_guard();
+                return std::future::pending().await;
+            }
             Ok(ChatResponse {
-                content: Some(content),
+                content: Some("this is not verifier JSON".to_string()),
                 tool_calls: Vec::new(),
                 raw_message: None,
                 usage: None,
@@ -390,12 +397,6 @@ async fn verifier_send_races_wall_clock_deadline() {
     assert_eq!(verified.sends, 1, "the raced send launched");
 }
 
-/// Deadline race pin (repair arm): round 1 returns
-/// undecodable prose at once (entering the repair round),
-/// but the repair send is slower than the wall-clock
-/// deadline — it aborts at the deadline and reads as a
-/// `BudgetExhausted` row with attempts=1 and both sends
-/// counted, instead of running to the 5s stub delay.
 #[tokio::test]
 async fn verifier_repair_send_races_wall_clock_deadline() {
     use std::time::{Duration, Instant};
@@ -403,16 +404,36 @@ async fn verifier_repair_send_races_wall_clock_deadline() {
     let root = tempdir("verifier-repair-deadline-race");
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
-    let client = ProseThenSlowClient::default();
+    let client = ProseThenPendingClient::default();
+    // A line-less finding avoids spending the send budget on a Git subprocess.
+    let finding = Finding {
+        line: None,
+        line_end: None,
+        ..rep()
+    };
     let mut inputs = inputs(&h.cfg, None);
-    inputs.deadline = Some(Instant::now() + Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_millis(300);
+    inputs.deadline = Some(deadline);
     let verified = tokio::time::timeout(
         Duration::from_secs(2),
-        verify_cluster(&client, "fake-model", &rep(), &prep, &h.tools, &inputs),
+        verify_cluster(&client, "fake-model", &finding, &prep, &h.tools, &inputs),
     )
     .await
-    .expect("repair send must abort by wall clock, not stub latency")
+    .expect("the verifier deadline must end the pending repair send")
     .expect("deadline abort is a budget row, not a propagated Err");
+    let repair_started_at = client
+        .repair_started_at
+        .get()
+        .unwrap_or_else(|| panic!("repair future was never polled: {verified:?}"));
+    assert!(
+        *repair_started_at < deadline,
+        "repair started before expiry"
+    );
+    assert!(Instant::now() >= deadline, "verifier returned after expiry");
+    assert!(
+        client.repair_dropped.is_cancelled(),
+        "the pending repair future was dropped"
+    );
     assert!(
         matches!(
             verified.half,
