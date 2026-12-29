@@ -5,7 +5,8 @@
 
 use caduceus::config::{Config, ForkPolicy, PublicationMode, ReviewConfig};
 use caduceus::daemon::tick::review_discovery::{
-    emit_skipped_ci_failed_for_tests, poll_review_step_for_tests, SKIPPED_CI_FAILED_EVENT,
+    emit_skipped_ci_failed_for_tests, poll_review_step_for_tests, ADMITTED_EVENT, DISCOVERED_EVENT,
+    SKIPPED_CI_FAILED_EVENT,
 };
 use caduceus::error::CaduceusError;
 use caduceus::github::{Client, HttpCache};
@@ -22,6 +23,8 @@ use std::process::Command;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "../review/event_capture.rs"]
+mod event_capture;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -839,6 +842,7 @@ async fn w_b12_other_app_failure_still_rejects_durably() {
 }
 
 #[tokio::test]
+#[serial]
 async fn rejected_fork_head_green_recheck_clears_and_admits() {
     let h = GateHarness::start("ci-fork-recheck-green").await;
     let mut cfg = h.cfg.clone();
@@ -884,6 +888,7 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
 
     let remote = h.remote_url();
     let fork_remote = h.remote_url();
+    let log = event_capture::Capture::start();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -904,4 +909,22 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
         h.store.ci_rejected_head_shas(&repo, 7).unwrap().is_empty(),
         "fork durable rejection cleared when rollup is no longer failing"
     );
+
+    let events = log.events("review_");
+    let names: Vec<_> = events
+        .iter()
+        .map(|line| line["fields"]["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [DISCOVERED_EVENT, ADMITTED_EVENT],
+        "fork event sequence"
+    );
+    for line in events {
+        let fields = &line["fields"];
+        assert_eq!(line["level"], "INFO");
+        assert_eq!(fields["repo"], "owner/r");
+        assert_eq!(fields["pr"], 7);
+        assert_eq!(fields["head_sha"], h.tip_sha);
+    }
 }

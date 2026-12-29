@@ -16,8 +16,8 @@ on JSON and SQLite. Wiremock records every GitHub request, including unmatched r
    section order, and writes the scripted result file
    (`<worktree>/worker-result.json`). The verdict is scripted FAIL.
 3. **Finalizer** publishes the FAIL verdict as a sticky comment.
-4. **Head moves** from `B` to `C` after a force-push. Discovery observes a stale SHA
-   and admits generation 2.
+4. **The mocked PR head advances** from `B` to its child `C`. Discovery observes
+   the stale SHA and admits generation 2.
 5. **Re-review** produces a scripted PASS. The finalizer updates the same comment.
    The store retains two history rows with distinct run IDs and one `sticky_comment_id`.
 
@@ -30,8 +30,11 @@ Any extra method or path fails the test, including a merge attempt at
 | FAIL publication | POST | `/repos/owner/r/issues/7/comments` |
 | PASS publication | PATCH | `/repos/owner/r/issues/comments/4242` |
 
-The PATCH targets the ID returned by the POST. A same-SHA poll admits no new work and
-leaves the sequence unchanged. When generation 2 completes first, generation 1 stays in
+The PATCH targets the ID returned by the POST. Both backends then list the same head again.
+Discovery skips the completed revision. The queue, history, review state and write sequence
+stay unchanged, with no finalization due.
+
+When generation 2 completes first, generation 1 stays in
 history and its stale finalization emits `review_publication_suppressed_stale_generation`
 without making any HTTP request.
 
@@ -65,26 +68,20 @@ publication still run the real production code.
 
 ### Why the wire SHAs are real commits
 
-The wire fixtures (`tests/fixtures/pr/open.json`,
-`force-pushed.json`) carry literal SHAs (`bbbb2222…`, `cccc3333…`)
-that do not exist in the local remote. The harness builds the bare
-remote FIRST, then injects the real commit SHAs (`base`/`mid`/`tip`)
-into the wire rows, so admission's SHA-anchored fetches and
-`git merge-base` work against the real mirror.
+The harness builds a bare remote with three commits (`A` → `B` → `C`) and points the feature
+branch at `C`. The mocked GitHub responses use these commit IDs so admission can fetch each
+revision and run `git merge-base` against the local mirror.
 
 ### Re-mount semantics
 
-wiremock serves the first matching mount when priorities tie. The
-force-push re-mount therefore uses wiremock priority `1`
-(`mount_status_priority`, added to `tests/fixtures/github.rs`) so the
-newer `/pulls` body beats the original default-priority mount. The
-publish-failure recovery mount uses the same priority mechanism.
+Wiremock serves the first matching mount when priorities tie. For the head update, the
+harness mounts the new `/pulls` response at priority `1` so it wins over the original
+default-priority mount. The publication retry uses the same priority mechanism.
 
 ## Test list
 
 | Test | Backends | Coverage |
 |---|---|---|
-| `lifecycle_json` / `lifecycle_sqlite` | one each | full FAIL→PASS lifecycle |
+| `lifecycle_json` / `lifecycle_sqlite` | one each | FAIL→PASS and same-head poll |
 | `lifecycle_out_of_order` | both | B-before-A suppression |
-| `lifecycle_same_sha_repoll` | both | zero new admissions on same-SHA re-poll |
 | `lifecycle_publish_failure_resume` | both | resume publishes without a model re-run |

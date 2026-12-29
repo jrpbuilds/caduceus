@@ -1,26 +1,5 @@
-//! In-tick PR discovery + admission tests (plan Tasks 1/4/5/6/7).
-//!
-//! Coverage per and the issue's required-tests list:
-//!
-//! - Event-constant catalog pin + structured emission capture
-//!   (`serial_test::serial`: `tracing_core` caches callsite interest
-//!   process-wide, the finding).
-//! - The pure eligibility classifier's truth table: open,
-//!   draft (default + opted-in), closed, merged, fork, nullable
-//!   head repo, already-active / already-reviewed dedup,
-//!   stale-SHA observation, malformed rows, and the
-//!   draft-beats-fork ordering pin.
-//! - Admission against a real local git remote + `ReviewStore`:
-//!   merge-base capture (AC5), generation assignment + bump (AC4),
-//!   dedup, and unavailable-SHA skip.
-//! - The `poll_review_step` loop over wiremock: per-repo failure
-//!   isolation (AC2), rate-limit surfacing, malformed body,
-//!   admission budget (AC6), zero mirror work when nothing
-//!   changed (AC7), stale event + admission, pagination, and
-//!   wire-order admission.
-//! - Tick wiring: issues-before-pulls HTTP order (AC1), disabled /
-//!   dry-run skip, corrupt review store does not starve the drain
-//!   (AC3), and the D14 rate-limit observation regression.
+//! In-tick discovery, eligibility, admission and recovery over local Git and loopback HTTP.
+//! Event assertions observe the decisions made by the real poll loop.
 
 use std::future::Future;
 use std::path::Path;
@@ -32,15 +11,12 @@ use caduceus::config::{
     Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
 };
 use caduceus::daemon::tick::review_discovery::{
-    admit_target_for_tests, classify_discovery_row_for_tests, emit_admitted_for_tests,
-    emit_skipped_already_complete_for_tests, emit_skipped_draft_for_tests,
-    emit_stale_sha_for_tests, poll_review_step_for_tests, ADMITTED_EVENT, DISCOVERED_EVENT,
-    SKIPPED_ALREADY_COMPLETE_EVENT, SKIPPED_DRAFT_EVENT, STALE_SHA_EVENT,
+    admit_target_for_tests, classify_discovery_row_for_tests, poll_review_step_for_tests,
+    RowAction, ADMITTED_EVENT, DISCOVERED_EVENT, SKIPPED_ALREADY_COMPLETE_EVENT,
+    SKIPPED_DRAFT_EVENT, STALE_SHA_EVENT,
 };
 use caduceus::error::CaduceusError;
-use caduceus::github::fork_gate::FORK_SKIP_EVENT;
 use caduceus::github::{Client, HttpCache, PullRequestDetail};
-use caduceus::infra::logging::build_test_subscriber;
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::SystemClock;
 use caduceus::repo::BareMirror;
@@ -54,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "../review/event_capture.rs"]
+mod event_capture;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
 
@@ -385,191 +363,6 @@ async fn mirror_fixture(label: &str) -> MirrorFixture {
         head_sha,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Task 1 — event constants + emission
-// ---------------------------------------------------------------------------
-
-#[test]
-fn event_constants_match_dar_13_catalog() {
-    assert_eq!(DISCOVERED_EVENT, "review_discovered");
-    assert_eq!(ADMITTED_EVENT, "review_admitted");
-    assert_eq!(SKIPPED_DRAFT_EVENT, "review_skipped_draft");
-    assert_eq!(
-        SKIPPED_ALREADY_COMPLETE_EVENT,
-        "review_skipped_already_complete"
-    );
-    assert_eq!(STALE_SHA_EVENT, "review_stale_sha_observed");
-    assert_eq!(FORK_SKIP_EVENT, "review_skipped_fork_unsupported");
-    assert_eq!(
-        caduceus::daemon::tick::review_discovery::SKIPPED_CI_FAILED_EVENT,
-        "review_skipped_ci_failed"
-    );
-}
-
-/// Capture `emit_discovered` through the plan's serial +
-/// `tracing_appender::non_blocking` discipline (fork_gate_test.rs
-/// pattern).
-#[test]
-#[serial_test::serial]
-fn discovered_event_emits_structured_line() {
-    let root = tempdir("discovery-event");
-    let log_path = root.join("discovery.log");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .expect("open capture file");
-    let (writer, guard) = tracing_appender::non_blocking(file);
-    let subscriber = build_test_subscriber(writer);
-
-    tracing::subscriber::with_default(subscriber, || {
-        caduceus::daemon::tick::review_discovery::emit_discovered_for_tests("o/r", 7, "abc");
-    });
-    drop(guard);
-
-    let body = std::fs::read_to_string(&log_path).expect("read capture file");
-    assert!(
-        body.contains(&format!("\"event\":\"{DISCOVERED_EVENT}\"")),
-        "event name missing: {body}"
-    );
-    assert!(body.contains("\"repo\":\"o/r\""), "got: {body}");
-    assert!(body.contains("\"pr\":7"), "got: {body}");
-    assert!(body.contains("\"head_sha\":\"abc\""), "got: {body}");
-}
-
-/// Capture `emit_admitted` (the `review_admitted` transition) through
-/// the same serial + `tracing_appender::non_blocking` discipline.
-#[test]
-#[serial_test::serial]
-fn admitted_event_emits_structured_line() {
-    let root = tempdir("admission-event");
-    let log_path = root.join("admission.log");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .expect("open capture file");
-    let (writer, guard) = tracing_appender::non_blocking(file);
-    let subscriber = build_test_subscriber(writer);
-
-    tracing::subscriber::with_default(subscriber, || {
-        emit_admitted_for_tests("o/r", 7, "abc");
-    });
-    drop(guard);
-
-    let body = std::fs::read_to_string(&log_path).expect("read capture file");
-    assert!(
-        body.contains(&format!("\"event\":\"{ADMITTED_EVENT}\"")),
-        "event name missing: {body}"
-    );
-    assert!(body.contains("\"repo\":\"o/r\""), "got: {body}");
-    assert!(body.contains("\"pr\":7"), "got: {body}");
-    assert!(body.contains("\"head_sha\":\"abc\""), "got: {body}");
-}
-
-/// Capture `emit_skipped_draft` (the `review_skipped_draft` skip
-/// transition).
-#[test]
-#[serial_test::serial]
-fn skipped_draft_event_emits_structured_line() {
-    let root = tempdir("draft-skip-event");
-    let log_path = root.join("draft-skip.log");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .expect("open capture file");
-    let (writer, guard) = tracing_appender::non_blocking(file);
-    let subscriber = build_test_subscriber(writer);
-
-    tracing::subscriber::with_default(subscriber, || {
-        emit_skipped_draft_for_tests("o/r", 7, "abc");
-    });
-    drop(guard);
-
-    let body = std::fs::read_to_string(&log_path).expect("read capture file");
-    assert!(
-        body.contains(&format!("\"event\":\"{SKIPPED_DRAFT_EVENT}\"")),
-        "event name missing: {body}"
-    );
-    assert!(body.contains("\"repo\":\"o/r\""), "got: {body}");
-    assert!(body.contains("\"pr\":7"), "got: {body}");
-    assert!(body.contains("\"head_sha\":\"abc\""), "got: {body}");
-    assert!(
-        body.contains("\"level\":\"DEBUG\""),
-        "draft skip must be DEBUG so idle ticks stay quiet: {body}"
-    );
-}
-
-/// Capture `emit_skipped_already_complete` (the dedup skip
-/// transition).
-#[test]
-#[serial_test::serial]
-fn skipped_already_complete_event_emits_structured_line() {
-    let root = tempdir("dedup-skip-event");
-    let log_path = root.join("dedup-skip.log");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .expect("open capture file");
-    let (writer, guard) = tracing_appender::non_blocking(file);
-    let subscriber = build_test_subscriber(writer);
-
-    tracing::subscriber::with_default(subscriber, || {
-        emit_skipped_already_complete_for_tests("o/r", 7, "abc");
-    });
-    drop(guard);
-
-    let body = std::fs::read_to_string(&log_path).expect("read capture file");
-    assert!(
-        body.contains(&format!("\"event\":\"{SKIPPED_ALREADY_COMPLETE_EVENT}\"")),
-        "event name missing: {body}"
-    );
-    assert!(body.contains("\"repo\":\"o/r\""), "got: {body}");
-    assert!(body.contains("\"pr\":7"), "got: {body}");
-    assert!(body.contains("\"head_sha\":\"abc\""), "got: {body}");
-    assert!(
-        body.contains("\"level\":\"DEBUG\""),
-        "already-complete skip must be DEBUG so idle ticks stay quiet: {body}"
-    );
-}
-
-/// Capture `emit_stale_sha` (the `review_stale_sha_observed` poll
-/// transition), including the held→observed SHA pair.
-#[test]
-#[serial_test::serial]
-fn stale_sha_event_emits_structured_line() {
-    let root = tempdir("stale-sha-event");
-    let log_path = root.join("stale-sha.log");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .expect("open capture file");
-    let (writer, guard) = tracing_appender::non_blocking(file);
-    let subscriber = build_test_subscriber(writer);
-
-    tracing::subscriber::with_default(subscriber, || {
-        emit_stale_sha_for_tests("o/r", 7, "prev", "next");
-    });
-    drop(guard);
-
-    let body = std::fs::read_to_string(&log_path).expect("read capture file");
-    assert!(
-        body.contains(&format!("\"event\":\"{STALE_SHA_EVENT}\"")),
-        "event name missing: {body}"
-    );
-    assert!(body.contains("\"repo\":\"o/r\""), "got: {body}");
-    assert!(body.contains("\"pr\":7"), "got: {body}");
-    assert!(body.contains("\"previous_sha\":\"prev\""), "got: {body}");
-    assert!(body.contains("\"observed_sha\":\"next\""), "got: {body}");
-}
-
-// Task 4 — pure eligibility classifier (truth table)
-
-use caduceus::daemon::tick::review_discovery::RowAction;
 
 #[test]
 fn open_non_draft_new_sha_admits() {
@@ -991,6 +784,29 @@ impl StepHarness {
     }
 }
 
+fn discovery_events(log: &event_capture::Capture, expected: &[&str]) -> Vec<serde_json::Value> {
+    let events = log.events("review_");
+    let names: Vec<_> = events
+        .iter()
+        .map(|line| line["fields"]["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, expected, "discovery event sequence");
+    for line in &events {
+        let fields = &line["fields"];
+        assert_eq!(fields["repo"], "owner/r");
+        assert_eq!(fields["pr"], 7);
+        let level = if fields["event"] == SKIPPED_DRAFT_EVENT
+            || fields["event"] == SKIPPED_ALREADY_COMPLETE_EVENT
+        {
+            "DEBUG"
+        } else {
+            "INFO"
+        };
+        assert_eq!(line["level"], level, "{fields}");
+    }
+    events
+}
+
 fn pulls_row_open(pr: u64, head_sha: &str) -> serde_json::Value {
     let mut row = pr_row(Some("owner/r"), Some("owner/r"));
     row["number"] = serde_json::json!(pr);
@@ -1220,6 +1036,7 @@ async fn budget_caps_admissions_across_repos() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn no_new_shas_means_no_mirror_and_no_writes() {
     let h = StepHarness::start("no-new").await;
     // Wire: one open PR whose head SHA is already held as reviewed.
@@ -1242,6 +1059,7 @@ async fn no_new_shas_means_no_mirror_and_no_writes() {
 
     let queue_before = store.review_queue_snapshot().expect("snapshot");
 
+    let log = event_capture::Capture::start();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -1272,9 +1090,12 @@ async fn no_new_shas_means_no_mirror_and_no_writes() {
         queue_before.entries, queue_after.entries,
         "queue untouched when nothing changed"
     );
+    let events = discovery_events(&log, &[SKIPPED_ALREADY_COMPLETE_EVENT]);
+    assert_eq!(events[0]["fields"]["head_sha"], "bbbb");
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn stale_sha_event_then_admission() {
     let h = StepHarness::start("stale").await;
     // Active (Queued) entry for the old SHA (commit A, on main —
@@ -1297,6 +1118,7 @@ async fn stale_sha_event_then_admission() {
         .await;
 
     let remote_url = h.remote_url();
+    let log = event_capture::Capture::start();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -1321,6 +1143,12 @@ async fn stale_sha_event_then_admission() {
         .find(|e| e.target.head_sha == h.tip_sha)
         .expect("new-head entry");
     assert_eq!(fresh.review_generation, 2, "generation advanced");
+    let events = discovery_events(&log, &[STALE_SHA_EVENT, DISCOVERED_EVENT, ADMITTED_EVENT]);
+    assert_eq!(events[0]["fields"]["previous_sha"], h.base_sha);
+    assert_eq!(events[0]["fields"]["observed_sha"], h.tip_sha);
+    for event in &events[1..] {
+        assert_eq!(event["fields"]["head_sha"], h.tip_sha);
+    }
 }
 
 #[tokio::test]
@@ -1422,6 +1250,7 @@ async fn admission_follows_wire_order() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn draft_pr_skips_with_event_and_no_admission() {
     let h = StepHarness::start("draft-skip").await;
     Mock::given(method("GET"))
@@ -1435,6 +1264,7 @@ async fn draft_pr_skips_with_event_and_no_admission() {
         .mount(&h.server)
         .await;
 
+    let log = event_capture::Capture::start();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -1452,6 +1282,8 @@ async fn draft_pr_skips_with_event_and_no_admission() {
 
     assert_eq!(stats.skipped_draft, 1);
     assert_eq!(stats.admitted, 0);
+    let events = discovery_events(&log, &[SKIPPED_DRAFT_EVENT]);
+    assert_eq!(events[0]["fields"]["head_sha"], "bbbb");
 }
 
 #[tokio::test]

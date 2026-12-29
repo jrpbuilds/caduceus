@@ -5,12 +5,10 @@
 //! queryable via docker/podman filter (integration tests, ignored
 //! on hosts without an OCI engine).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use caduceus::executor::sandbox_renderer::render;
 use caduceus::executor::sandbox_spec::{resolve, SandboxEngine, SandboxSpec};
-use caduceus::executor::ExecutorSpec;
-use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::Config;
 
 mod support;
@@ -185,27 +183,4 @@ fn labels_filter_syntax_smoke() {
         "docker ps filter failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-// Compile-only check: ExecutorSpec still constructs (the daemon-facing
-// input consumed by OciExecutor::run). This test exists purely to catch
-// structural drift at compile time — it makes no runtime assertions
-// about behaviour.
-
-#[test]
-fn executor_spec_surface_compile_only() {
-    let _ = ExecutorSpec {
-        self_exe: PathBuf::from("/usr/bin/caduceus"),
-        target: caduceus::executor::WorkTarget::Issue(caduceus::executor::IssueWorkTarget {
-            key: IssueKey::parse("owner/repo#1").expect("valid key"),
-            title: "title".to_string(),
-            body: "body".to_string(),
-            labels: Vec::new(),
-            branch_name: "automation/issue-1".to_string(),
-        }),
-        worktree: PathBuf::from("/tmp/worktree"),
-        run_id: "surface-001".to_string(),
-        context_json: r#"{"x":1}"#.to_string(),
-        cancellation: tokio_util::sync::CancellationToken::new(),
-    };
 }

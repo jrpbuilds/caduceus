@@ -246,36 +246,6 @@ pub struct ReviewRerunStats {
     pub budget_exhausted: bool,
 }
 
-// Public test seams (pattern)
-
-/// Public test seam: the structured `review_rerun_requested`
-/// emitter, for event-capture tests.
-#[cfg(feature = "test-seams")]
-pub fn emit_rerun_requested_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
-    emit_rerun_requested(repo, pr, author, head_sha)
-}
-
-/// Public test seam: the structured
-/// `review_rerun_skipped_untrusted` emitter, for event-capture tests.
-#[cfg(feature = "test-seams")]
-pub fn emit_rerun_skipped_untrusted_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
-    emit_rerun_skipped_untrusted(repo, pr, author, head_sha)
-}
-
-/// Public test seam: the structured
-/// `review_rerun_skipped_bot` emitter, for event-capture tests.
-#[cfg(feature = "test-seams")]
-pub fn emit_rerun_skipped_bot_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
-    emit_rerun_skipped_bot(repo, pr, author, head_sha)
-}
-
-/// Public test seam: the structured
-/// `review_rerun_skipped_in_progress` emitter, for event-capture tests.
-#[cfg(feature = "test-seams")]
-pub fn emit_rerun_skipped_in_progress_for_tests(repo: &str, pr: u64, author: &str, head_sha: &str) {
-    emit_rerun_skipped_in_progress(repo, pr, author, head_sha)
-}
-
 // Comment listing (bounded pagination)
 
 /// One comment row from `/issues/{n}/comments` — only the fields the

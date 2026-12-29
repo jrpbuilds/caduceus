@@ -420,37 +420,57 @@ async fn create_comment_voice_rejection_runs_before_http() {
         text.contains("public-voice"),
         "expected voice rejection: {text}"
     );
-    assert_eq!(gh.counts().post, 0, "voice gate ran before any HTTP");
+    gh.assert_no_requests_since(0).await;
 }
-
-// C3: create oversize cap before any HTTP
 
 #[tokio::test]
 async fn create_comment_oversize_rejects_before_http() {
     let gh = MockGitHub::start().await;
-    gh.mount_status(
-        "POST",
-        "/repos/octocat/hello-world/issues/7/comments",
-        201,
-        serde_json::json!({"id": 4242}),
-    )
-    .await;
-
+    let create = "/repos/octocat/hello-world/issues/7/comments";
+    let update = "/repos/octocat/hello-world/issues/comments/4242";
+    gh.mount_status("POST", create, 201, serde_json::json!({"id": 4242}))
+        .await;
+    gh.mount("PATCH", update, serde_json::json!({"id": 4242}))
+        .await;
     let (client, cfg) = mock_client(&gh);
-    let oversized = "x".repeat(70_000);
-    let err = create_pr_comment(&client, &cfg, "octocat", "hello-world", 7, &oversized)
+
+    let body = "é".repeat(32_768);
+    let id = create_pr_comment(&client, &cfg, "octocat", "hello-world", 7, &body)
         .await
-        .expect_err("oversize rejects");
-    let text = format!("{err:?}");
-    assert!(
-        text.contains("public-voice"),
-        "expected voice rejection: {text}"
-    );
-    assert!(
-        text.contains("65536"),
-        "expected the 65 536-byte cap: {text}"
-    );
-    assert_eq!(gh.counts().post, 0, "voice gate ran before any HTTP");
+        .expect("create at 65,536 bytes");
+    assert_eq!(id, 4242);
+    update_pr_comment(&client, &cfg, "octocat", "hello-world", id, &body)
+        .await
+        .expect("update at 65,536 bytes");
+    gh.assert_non_get_requests(&[("POST", create), ("PATCH", update)])
+        .await;
+    let requests = gh.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let payload: serde_json::Value = request.body_json().expect("JSON body");
+        assert!(
+            payload["body"] == body,
+            "comment truncated on {}",
+            request.method
+        );
+    }
+
+    let oversized = format!("{body}x");
+    for err in [
+        create_pr_comment(&client, &cfg, "octocat", "hello-world", 7, &oversized)
+            .await
+            .expect_err("create must reject 65,537 bytes"),
+        update_pr_comment(&client, &cfg, "octocat", "hello-world", id, &oversized)
+            .await
+            .expect_err("update must reject 65,537 bytes"),
+    ] {
+        assert!(
+            matches!(err, CaduceusError::Other(ref text)
+            if text.contains("public-voice") && text.contains("65536")),
+            "{err:?}"
+        );
+    }
+    gh.assert_no_requests_since(requests.len()).await;
 }
 
 // C4: update comment happy path
@@ -514,7 +534,7 @@ async fn update_comment_voice_rejection_runs_before_http() {
         text.contains("public-voice"),
         "expected voice rejection: {text}"
     );
-    assert_eq!(gh.counts().patch, 0, "voice gate ran before any HTTP");
+    gh.assert_no_requests_since(0).await;
 }
 
 // C6: update non-2xx propagates

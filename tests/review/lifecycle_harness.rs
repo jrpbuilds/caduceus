@@ -464,9 +464,6 @@ impl LifecycleHarness {
 
     // --- wiremock mounts ---------------------------------------------------
 
-    /// Mount `/repos/owner/r/pulls` to serve one open PR whose head is
-    /// `head_sha` (re-mounting with a new head simulates the force
-    /// push; wiremock serves the most recently mounted match).
     pub async fn mount_pulls(&self, head_sha: &str) {
         self.gh
             .mount(
