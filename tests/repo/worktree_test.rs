@@ -8,50 +8,12 @@ use caduceus::worktree::GitRunner;
 use caduceus::RepoWorktree;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_refs.rs"]
+pub mod git_refs;
 
 use fixtures::tempdir;
-use std::path::Path;
+use git_refs::init_bare_remote;
 use std::process::Command;
-
-fn run_command(cmd: &mut Command) {
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-fn init_bare_remote(path: &Path) -> String {
-    run_command(Command::new("git").arg("init").arg("--bare").arg(path));
-    run_command(Command::new("git").current_dir(path).args([
-        "symbolic-ref",
-        "HEAD",
-        "refs/heads/main",
-    ]));
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["hash-object", "-w", "-t", "tree", "/dev/null"])
-        .output()
-        .expect("hash-object");
-    let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["commit-tree", &tree, "-m", "initial"])
-        .output()
-        .expect("commit-tree");
-    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    run_command(Command::new("git").current_dir(path).args([
-        "update-ref",
-        "refs/heads/main",
-        &commit,
-    ]));
-    commit
-}
 
 #[tokio::test]
 async fn worktree_create_and_remove() {

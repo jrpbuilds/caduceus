@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use caduceus::config::{
-    Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
-};
+use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig, ReviewConfig};
 use caduceus::github::{Client, HttpCache};
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::SystemClock;
@@ -20,8 +18,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::tempdir;
+use review_support::oci_without_ci as ar_config;
 
 fn repo_id() -> RepositoryId {
     RepositoryId {
@@ -203,35 +204,6 @@ async fn dry_run_leaves_review_queue_untouched() {
     assert_eq!(queued, 2, "dry-run must not claim review entries");
     assert_eq!(skipped, 0);
     assert_eq!(other, 0);
-}
-
-fn ar_config() -> ReviewConfig {
-    ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
-    }
 }
 
 #[tokio::test]

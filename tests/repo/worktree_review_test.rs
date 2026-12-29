@@ -18,78 +18,13 @@ use caduceus::worktree::GitRunner;
 use caduceus::RepoReviewWorktree;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_refs.rs"]
+pub mod git_refs;
 
 use fixtures::tempdir;
+use git_refs::{git_out, init_bare_remote_with_feature, run_command, sorted_show_refs};
 use std::path::Path;
 use std::process::Command;
-
-fn run_command(cmd: &mut Command) {
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-/// Run `git` in *dir* and return trimmed stdout, panicking on
-/// failure.
-fn git_out(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap_or_else(|err| panic!("git {args:?}: {err}"));
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// main = A; feature = B (child of A). Returns (A, B).
-fn init_bare_remote_with_feature(path: &Path) -> (String, String) {
-    run_command(Command::new("git").arg("init").arg("--bare").arg(path));
-    run_command(Command::new("git").current_dir(path).args([
-        "symbolic-ref",
-        "HEAD",
-        "refs/heads/main",
-    ]));
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["hash-object", "-w", "-t", "tree", "/dev/null"])
-        .output()
-        .expect("hash-object");
-    let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["commit-tree", &tree, "-m", "initial"])
-        .output()
-        .expect("commit-tree");
-    let commit_a = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    run_command(Command::new("git").current_dir(path).args([
-        "update-ref",
-        "refs/heads/main",
-        &commit_a,
-    ]));
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["commit-tree", &tree, "-p", &commit_a, "-m", "feature"])
-        .output()
-        .expect("commit-tree feature");
-    let commit_b = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    run_command(Command::new("git").current_dir(path).args([
-        "update-ref",
-        "refs/heads/feature",
-        &commit_b,
-    ]));
-    (commit_a, commit_b)
-}
 
 /// Hash blob content into the object store (piped stdin).
 fn hash_blob_stdin(git_dir: &Path, content: &str) -> String {
@@ -191,27 +126,6 @@ fn init_bare_remote_base_moved(path: &Path) -> (String, String, String) {
     ]));
 
     (a, a_prime, b)
-}
-
-/// Sorted `git show-ref` output for deterministic before/after
-/// comparison (ref order across ls-refs walks is not guaranteed).
-fn sorted_show_refs(git_dir: &Path) -> Vec<String> {
-    let output = Command::new("git")
-        .current_dir(git_dir)
-        .args(["show-ref"])
-        .output()
-        .expect("show-ref");
-    assert!(
-        output.status.success(),
-        "show-ref failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let mut refs: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|line| line.to_string())
-        .collect();
-    refs.sort();
-    refs
 }
 
 fn target_for(repo: &str, pr: u64, head: &str, base: &str, merge_base: &str) -> ReviewTarget {

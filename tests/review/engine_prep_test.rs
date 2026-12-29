@@ -8,8 +8,11 @@ use caduceus::review::engine::prep::{
 use caduceus::review::{RepositoryId, ReviewTarget};
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_commit.rs"]
+pub mod git_commit;
 
 use fixtures::tempdir;
+use git_commit::{commit_all, run_command};
 
 #[test]
 fn secret_paths_are_only_dotenv_except_example() {
@@ -266,51 +269,6 @@ fn reviewable_churn_sums_added_and_deleted_included_lines() {
         prior_findings: vec![],
     };
     assert_eq!(bundle.reviewable_churn(), 3);
-}
-
-fn run_command(cmd: &mut std::process::Command) {
-    // T-m3: ambient gitconfig must not leak into fixture repos.
-    cmd.env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_SYSTEM")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_VALUE_0");
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-fn commit_all(dir: &std::path::Path, message: &str) -> String {
-    run_command(
-        std::process::Command::new("git")
-            .current_dir(dir)
-            .args(["add", "-A"]),
-    );
-    run_command(std::process::Command::new("git").current_dir(dir).args([
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-q",
-        "-m",
-        message,
-    ]));
-    let output = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("rev-parse");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 #[tokio::test]

@@ -4,19 +4,15 @@
 //! unknown value => hard error; the legacy `executor_mode`
 //! key is intercepted at load.
 
-use caduceus::config::{Config, ReviewEngine};
+use caduceus::config::ReviewEngine;
 use caduceus::infra::error::CaduceusError;
+
+#[path = "../fixtures/config_support.rs"]
+mod config_support;
+use config_support::load;
 
 const VALID_IMAGE: &str =
     "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000";
-
-fn load(body: &str) -> Result<Config, CaduceusError> {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.yaml");
-    let body = body.replace("__TMP__", &dir.path().to_string_lossy());
-    std::fs::write(&path, body).expect("write config");
-    Config::load_from(&path)
-}
 
 fn oci_body(engine_line: &str) -> String {
     let block = if engine_line.is_empty() {

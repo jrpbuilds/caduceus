@@ -25,6 +25,10 @@ use caduceus::review::{GateStratum, RepositoryId, ReviewTarget, TokenUsage, Veri
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_commit.rs"]
+pub mod git_commit;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::tempdir;
 use std::collections::VecDeque;
@@ -33,45 +37,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-fn run_command(cmd: &mut Command) {
-    cmd.env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_SYSTEM")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_VALUE_0");
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-fn commit_all(dir: &Path, message: &str) -> String {
-    run_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
-    run_command(Command::new("git").current_dir(dir).args([
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-q",
-        "-m",
-        message,
-    ]));
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("rev-parse");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
+use git_commit::{commit_all, run_command};
 
 enum SynthStep {
     Respond(ChatResponse),
@@ -1773,30 +1739,8 @@ async fn l5_finder_plus_verifier_crossing_skips_synth() {
 
 fn set_review_token_ceiling(h: &mut Harness, token_ceiling: u64) {
     h.cfg.review = Some(caduceus::infra::config::ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: caduceus::infra::config::PublicationMode::Update,
-        engine: caduceus::infra::config::ReviewEngine::Oci,
-        gate_mode: caduceus::infra::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
         token_ceiling,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..review_support::oci_with_ci()
     });
 }
 

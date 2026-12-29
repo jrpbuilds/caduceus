@@ -10,117 +10,12 @@ use caduceus::review::RepositoryId;
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_refs.rs"]
+pub mod git_refs;
 
 use fixtures::tempdir;
-use std::path::Path;
+use git_refs::{init_bare_remote, init_bare_remote_with_feature, run_command, sorted_show_refs};
 use std::process::Command;
-
-fn run_command(cmd: &mut Command) {
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-/// Initialise a bare repository at *path* with one commit on `main`.
-fn init_bare_remote(path: &Path) -> String {
-    run_command(Command::new("git").arg("init").arg("--bare").arg(path));
-    run_command(Command::new("git").current_dir(path).args([
-        "symbolic-ref",
-        "HEAD",
-        "refs/heads/main",
-    ]));
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["hash-object", "-w", "-t", "tree", "/dev/null"])
-        .output()
-        .expect("hash-object");
-    let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["commit-tree", &tree, "-m", "initial"])
-        .output()
-        .expect("commit-tree");
-    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    run_command(Command::new("git").current_dir(path).args([
-        "update-ref",
-        "refs/heads/main",
-        &commit,
-    ]));
-    commit
-}
-
-/// Initialise a bare repository at *path* with `main` (commit A) and a
-/// `feature` branch (commit B whose parent is A). Returns `(A, B)`.
-///
-/// B is a **non-ancestor** of main: deleting the `feature` ref makes B
-/// unreachable, so `git gc --prune=now` on the remote actually prunes
-/// it. (If B were an ancestor of main, gc would keep it and a later
-/// SHA-anchored fetch would succeed instead of rejecting.)
-fn init_bare_remote_with_feature(path: &Path) -> (String, String) {
-    run_command(Command::new("git").arg("init").arg("--bare").arg(path));
-    run_command(Command::new("git").current_dir(path).args([
-        "symbolic-ref",
-        "HEAD",
-        "refs/heads/main",
-    ]));
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["hash-object", "-w", "-t", "tree", "/dev/null"])
-        .output()
-        .expect("hash-object");
-    let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["commit-tree", &tree, "-m", "initial"])
-        .output()
-        .expect("commit-tree");
-    let commit_a = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    run_command(Command::new("git").current_dir(path).args([
-        "update-ref",
-        "refs/heads/main",
-        &commit_a,
-    ]));
-    let output = Command::new("git")
-        .current_dir(path)
-        .args(["commit-tree", &tree, "-p", &commit_a, "-m", "feature"])
-        .output()
-        .expect("commit-tree feature");
-    let commit_b = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    run_command(Command::new("git").current_dir(path).args([
-        "update-ref",
-        "refs/heads/feature",
-        &commit_b,
-    ]));
-    (commit_a, commit_b)
-}
-
-/// Sorted `git show-ref` output for deterministic before/after
-/// comparison (ref order across ls-refs walks is not guaranteed).
-fn sorted_show_refs(git_dir: &Path) -> Vec<String> {
-    let output = Command::new("git")
-        .current_dir(git_dir)
-        .args(["show-ref"])
-        .output()
-        .expect("show-ref");
-    assert!(
-        output.status.success(),
-        "show-ref failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let mut refs: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|line| line.to_string())
-        .collect();
-    refs.sort();
-    refs
-}
 
 #[tokio::test]
 async fn mirror_creates_bare_repo_at_storage_path() {

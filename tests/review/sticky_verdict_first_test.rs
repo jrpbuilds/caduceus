@@ -28,6 +28,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_commit.rs"]
+pub mod git_commit;
 
 use caduceus::review::sticky_comment::{
     marker_for_generation, render_sticky_comment, RenderInput, STICKY_COMMENT_MAX_BYTES,
@@ -37,6 +39,7 @@ use caduceus::review::{
     Severity, TokenUsage, Verdict,
 };
 use fixtures::{tempdir, FakeClient};
+use git_commit::run_command as run824_command;
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -968,24 +971,6 @@ fn table_cells_break_long_tokens_and_show_basename() {
 // key anywhere in the YAML), not fabricated stamps. The
 // mini-harness below duplicates the engine-loop home's
 // construction (separate test crate; same fixture modules).
-
-fn run824_command(cmd: &mut Command) {
-    cmd.env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_SYSTEM")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_VALUE_0");
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
 
 fn commit824_all(dir: &Path, message: &str) -> String {
     run824_command(Command::new("git").current_dir(dir).args(["add", "-A"]));

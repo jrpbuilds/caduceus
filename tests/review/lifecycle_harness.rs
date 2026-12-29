@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
 
-use caduceus::config::{Config, PublicationMode, ReviewConfig};
+use caduceus::config::Config;
 use caduceus::executor::{Executor, ExecutorOutcome, ExecutorSpec, SupervisorOutcome};
 use caduceus::github::{Client, HttpCache};
 use caduceus::meta::TickOutcome;
@@ -22,6 +22,13 @@ use caduceus::worktree::GitRunner;
 use tokio_util::sync::CancellationToken;
 
 use crate::fixtures::{tempdir, MockGitHub};
+
+#[path = "../fixtures/git_remote.rs"]
+pub mod git_remote;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
+
+use git_remote::init_bare_remote_with_feature;
 
 /// The PR number every wire row uses (mirrors the fixtures).
 pub const PR: u64 = 7;
@@ -49,66 +56,6 @@ impl Backend {
             Backend::Sqlite => "sqlite",
         }
     }
-}
-
-/// Bare remote with `main` (A), `feature` (B → C). Returns
-/// `(A, B, C)`; commits use empty trees (mirror of
-/// `review_discovery_test.rs`). B and C are both reachable from
-/// `refs/heads/feature`, so the SHA-anchored fetches inside admission
-/// and `ReviewWorktree::create_review` succeed against the `file://`
-/// remote.
-fn init_bare_remote_with_feature(path: &std::path::Path) -> (String, String, String) {
-    let run = |cmd: &mut Command| {
-        let output = cmd.output().expect("spawn command");
-        assert!(
-            output.status.success(),
-            "command failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    run(Command::new("git").arg("init").arg("--bare").arg(path));
-    run(Command::new("git")
-        .current_dir(path)
-        .args(["symbolic-ref", "HEAD", "refs/heads/main"]));
-    let tree = {
-        let output = Command::new("git")
-            .current_dir(path)
-            .args(["hash-object", "-w", "-t", "tree", "/dev/null"])
-            .output()
-            .expect("hash-object");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-    let commit = |message: &str, parent: Option<&str>| -> String {
-        let mut args = vec!["commit-tree".to_string(), tree.clone()];
-        if let Some(p) = parent {
-            args.push("-p".to_string());
-            args.push(p.to_string());
-        }
-        args.push("-m".to_string());
-        args.push(message.to_string());
-        let output = Command::new("git")
-            .current_dir(path)
-            .args(&args)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .output()
-            .expect("commit-tree");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-    let commit_a = commit("base", None);
-    run(Command::new("git")
-        .current_dir(path)
-        .args(["update-ref", "refs/heads/main", &commit_a]));
-    let commit_b = commit("feature", Some(&commit_a));
-    let commit_c = commit("feature tip", Some(&commit_b));
-    run(Command::new("git").current_dir(path).args([
-        "update-ref",
-        "refs/heads/feature",
-        &commit_c,
-    ]));
-    (commit_a, commit_b, commit_c)
 }
 
 /// The fork remote: a bare clone of the base
@@ -360,32 +307,7 @@ impl LifecycleHarness {
         let mut cfg = Config::test_defaults(&root);
         cfg.api_base = gh.uri();
         cfg.watched_repos = vec!["owner/r".to_string()];
-        cfg.review = Some(ReviewConfig {
-            instruction: String::new(),
-            show_spend: false,
-            tool_batching: false,
-            coverage_token_nudge: false,
-            saturation_clean_exit_guard: false,
-            checks_enabled: true,
-            min_display_confidence: None,
-            draft_pull_requests: false,
-            rerun_command: "/caduceus review".to_string(),
-            fork_policy: None,
-            publication_mode: PublicationMode::Update,
-            engine: caduceus::config::ReviewEngine::Oci,
-            gate_mode: caduceus::config::GateMode::SeverityVerdict,
-            require_ci_pass: false,
-            cancel_if_merged: true,
-            merge_poll_interval_seconds: 30,
-            token_ceiling: 6_000_000,
-            max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-            budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-            limits: caduceus::infra::config::ExpertLimits::default(),
-            usd_ceiling_micro: None,
-            usd_pricing_lookup: false,
-            usd_rates: Default::default(),
-            usd_rate_sources: Default::default(),
-        });
+        cfg.review = Some(review_support::oci_without_ci());
         cfg.state_backend = backend.state_backend().to_string();
         cfg.repo_storage_root = root.join("repos");
         cfg.git_timeout_seconds = 30;

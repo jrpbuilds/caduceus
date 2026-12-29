@@ -31,8 +31,11 @@ use caduceus::worktree::{
 };
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_command.rs"]
+mod git_command;
 
 use fixtures::tempdir;
+use git_command::run_command;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -56,21 +59,6 @@ fn key(owner: &str, repo: &str, number: u64) -> IssueKey {
         owner: owner.to_string(),
         repo: repo.to_string(),
         number,
-    }
-}
-
-/// Run a shell command via `std::process::Command` and panic on
-/// failure with the captured stderr inlined.
-fn run_command(cmd: &mut Command) {
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 }
 

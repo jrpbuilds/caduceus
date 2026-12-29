@@ -33,10 +33,15 @@ use caduceus::review::{RepositoryId, ReviewTarget, Severity, TokenUsage};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_commit.rs"]
+pub mod git_commit;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::refusal_response;
 use fixtures::tempdir;
 use fixtures::{FakeClient, FakeStep};
+use git_commit::{commit_all, run_command};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
@@ -50,47 +55,6 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-fn run_command(cmd: &mut Command) {
-    // T-m3: ambient gitconfig must not leak into fixture repos.
-    cmd.env_remove("GIT_CONFIG_GLOBAL")
-        .env_remove("GIT_CONFIG_SYSTEM")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_VALUE_0");
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-fn commit_all(dir: &Path, message: &str) -> String {
-    run_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
-    run_command(Command::new("git").current_dir(dir).args([
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-q",
-        "-m",
-        message,
-    ]));
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("rev-parse");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
 
 fn synth_empty_finder() -> ChatResponse {
     ChatResponse {
@@ -3145,30 +3109,8 @@ async fn saturation_guard_passes_through_when_evidence_saturated() {
 /// ceiling so the shared finder pool binds below the walls.
 fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
     h.cfg.review = Some(caduceus::infra::config::ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: caduceus::infra::config::PublicationMode::Update,
-        engine: caduceus::infra::config::ReviewEngine::Oci,
-        gate_mode: caduceus::infra::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
         token_ceiling,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..review_support::oci_with_ci()
     });
 }
 

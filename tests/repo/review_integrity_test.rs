@@ -34,39 +34,11 @@ use caduceus::worktree::GitRunner;
 use chrono::Utc;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/git_refs.rs"]
+pub mod git_refs;
 
 use fixtures::tempdir;
-
-// ---------------------------------------------------------------------------
-// Git fixture helpers (per-file locals; the worktree_review_test pattern)
-// ---------------------------------------------------------------------------
-
-fn run_command(cmd: &mut Command) {
-    let output = cmd.output().expect("spawn command");
-    if !output.status.success() {
-        panic!(
-            "command {:?} failed: status={:?}\nstdout={}\nstderr={}",
-            cmd,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-fn git_out(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .unwrap_or_else(|err| panic!("git {args:?}: {err}"));
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
+use git_refs::{git_out, run_command};
 
 fn hash_blob_stdin(git_dir: &Path, content: &str) -> String {
     use std::io::Write;

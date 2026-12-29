@@ -3,19 +3,15 @@
 //! accepted; unknown value => hard error naming the field
 //! (the lesson).
 
-use caduceus::config::{Config, PublicationMode};
+use caduceus::config::PublicationMode;
 use caduceus::infra::error::CaduceusError;
+
+#[path = "../fixtures/config_support.rs"]
+mod config_support;
+use config_support::load;
 
 const VALID_IMAGE: &str =
     "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000";
-
-fn load(body: &str) -> Result<Config, CaduceusError> {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.yaml");
-    let body = body.replace("__TMP__", &dir.path().to_string_lossy());
-    std::fs::write(&path, body).expect("write config");
-    Config::load_from(&path)
-}
 
 fn config_body(mode_line: &str) -> String {
     let block = if mode_line.is_empty() {

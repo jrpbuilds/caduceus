@@ -3,7 +3,7 @@
 //! Existing discovery tests keep `require_ci_pass: false`. These
 //! cases opt in and mount combined-status + check-runs responses.
 
-use caduceus::config::{Config, ForkPolicy, PublicationMode, ReviewConfig};
+use caduceus::config::{Config, ForkPolicy, ReviewConfig};
 use caduceus::daemon::tick::review_discovery::{
     emit_skipped_ci_failed_for_tests, poll_review_step_for_tests, ADMITTED_EVENT, DISCOVERED_EVENT,
     SKIPPED_CI_FAILED_EVENT,
@@ -27,43 +27,16 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 mod event_capture;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::tempdir;
-
-fn ar_gated() -> ReviewConfig {
-    ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::config::BudgetPreset::Recommended,
-        limits: caduceus::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
-    }
-}
 
 fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.review = Some(ar_gated());
+    cfg.review = Some(review_support::oci_with_ci());
     cfg
 }
 
@@ -449,30 +422,8 @@ async fn require_ci_pass_false_skips_commits_api() {
     let h = GateHarness::start("ci-off").await;
     let mut cfg = h.cfg.clone();
     cfg.review = Some(ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
         require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::config::BudgetPreset::Recommended,
-        limits: caduceus::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..review_support::oci_with_ci()
     });
     // Even with a prior rejection, flag-off must admit without CI GETs.
     let repo = RepositoryId {
@@ -529,32 +480,10 @@ async fn allowed_fork_failed_ci_skips_before_quarantine() {
     let h = GateHarness::start("ci-fork-fail").await;
     let mut cfg = h.cfg.clone();
     cfg.review = Some(ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
         fork_policy: Some(ForkPolicy {
             allow_fork_prs: vec!["owner/r".to_string()],
         }),
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::config::BudgetPreset::Recommended,
-        limits: caduceus::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..review_support::oci_with_ci()
     });
     h.mount_pulls(vec![fork_pr_row(7, &h.tip_sha, &h.base_sha)])
         .await;
@@ -847,32 +776,10 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
     let h = GateHarness::start("ci-fork-recheck-green").await;
     let mut cfg = h.cfg.clone();
     cfg.review = Some(ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
         fork_policy: Some(ForkPolicy {
             allow_fork_prs: vec!["owner/r".to_string()],
         }),
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::config::BudgetPreset::Recommended,
-        limits: caduceus::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..review_support::oci_with_ci()
     });
     let repo = RepositoryId {
         owner: "owner".to_string(),

@@ -21,19 +21,12 @@
 use caduceus::config::Config;
 use caduceus::infra::error::CaduceusError;
 
+#[path = "../fixtures/config_support.rs"]
+mod config_support;
+use config_support::load;
+
 const VALID_IMAGE: &str =
     "caduceus-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000";
-
-/// Write a standalone config body (with `__TMP__` expanded to the
-/// tempdir path) and load it through the canonical `Config::load_from`
-/// chain: YAML -> `RawConfig` -> `Config::from_raw`.
-fn load(body: &str) -> Result<Config, CaduceusError> {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.yaml");
-    let body = body.replace("__TMP__", &dir.path().to_string_lossy());
-    std::fs::write(&path, body).expect("write config");
-    Config::load_from(&path)
-}
 
 /// Valid baseline: sandbox plus a `review:` block, one watched
 /// repo, and the given `allow_fork_prs` list.

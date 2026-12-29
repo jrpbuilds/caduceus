@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use caduceus::config::{BudgetPreset, Config, ExpertLimits, PublicationMode, ReviewConfig};
+use caduceus::config::{Config, PublicationMode, ReviewConfig};
 use caduceus::github::check_run::CHECK_RUN_NAME;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::check_lane::{
@@ -29,6 +29,8 @@ use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::{tempdir, MockGitHub};
 
@@ -2471,32 +2473,7 @@ async fn w_e43_multibyte_summary_respects_byte_cap_and_reserve() {
     )
     .await;
     let (client, mut cfg) = mock_client(&gh);
-    cfg.review = Some(ReviewConfig {
-        instruction: String::new(),
-        show_spend: true,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::InProcess,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: BudgetPreset::Recommended,
-        limits: ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
-    });
+    enable_spend(&mut cfg);
     // Each finding body stays under the 16,384-byte blob limit;
     // ten multibyte bodies overflow the check summary cap.
     let huge_body = format!("{} {}", "é".repeat(4_000), "🔴".repeat(2_000));
@@ -2581,30 +2558,8 @@ const SIZED_TITLE: &str = "Pass with warnings — 5 finding(s)";
 
 fn enable_spend(cfg: &mut Config) {
     cfg.review = Some(ReviewConfig {
-        instruction: String::new(),
         show_spend: true,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::InProcess,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: BudgetPreset::Recommended,
-        limits: ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..review_support::in_process_with_ci()
     });
 }
 
