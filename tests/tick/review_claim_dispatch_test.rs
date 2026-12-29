@@ -2425,6 +2425,17 @@ fn assert_worker_retry(
     assert_eq!(after.last_probe_at, before.last_probe_at);
 }
 
+fn partial_result(store: &ReviewStore) -> caduceus::review::ReviewResult {
+    let rows = history_rows(store);
+    assert_eq!(rows.len(), 1);
+    let result: caduceus::review::ReviewResult =
+        serde_json::from_str(&rows[0].result_json).unwrap();
+    let review = result.review.as_ref().expect("partial review");
+    assert!(review.findings.is_empty());
+    assert!(review.summary.starts_with("**Incomplete review:**"));
+    result
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn llm_circuit_worker_envelope_decode_spends_only_a_worker_attempt() {
@@ -2505,7 +2516,15 @@ async fn llm_circuit_in_process_deadline_spends_only_a_worker_attempt() {
     .await
     .expect("claim routes a zero-lane partial");
     assert_worker_retry(&fixture, outcome, "skipped_deadline", &store, &before);
-    assert_eq!(history_rows(&fixture.store).len(), 1);
+    let result = partial_result(&fixture.store);
+    assert!(result.meta.lane_failures.is_empty());
+    let reason = result.meta.degraded_reason.expect("partial review reason");
+    for lane in caduceus::review::engine::lanes::LANES {
+        assert!(
+            reason.contains(&format!("lane {} skipped (skipped_deadline)", lane.id)),
+            "{reason}"
+        );
+    }
     assert!(fixture
         .server
         .received_requests()
@@ -2552,10 +2571,7 @@ async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
     assert_eq!(entry.last_run_id, None);
 
     let lanes = caduceus::review::engine::lanes::LANES;
-    let rows = history_rows(&fixture.store);
-    assert_eq!(rows.len(), 1);
-    let result: caduceus::review::ReviewResult =
-        serde_json::from_str(&rows[0].result_json).unwrap();
+    let result = partial_result(&fixture.store);
     assert_eq!(result.meta.lane_failures.len(), lanes.len());
     for (failure, lane) in result.meta.lane_failures.iter().zip(lanes) {
         assert_eq!(failure.lane, lane.id);
