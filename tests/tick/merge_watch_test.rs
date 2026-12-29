@@ -1,19 +1,5 @@
-//! In-flight merge watcher unit tests.
-//!
-//! Coverage:
-//!
-//! - Merged body cancels only the run child token and records the sha.
-//! - Parent / sibling child tokens stay uncancelled.
-//! - HTTP 500 is fail-open (no cancel).
-//! - First poll failure warns; a later success resets the streak so
-//!   the next failure warns again as a first failure.
-//! - External cancel of the run token exits promptly without kill.
-//! - Abort after return joins cleanly (no leak).
-//!
-//! Every spawn test is `#[serial_test::serial]`: `tracing_core`
-//! caches callsite interest process-wide, so a sibling test that
-//! hits `warn!` with no subscriber must not run before the
-//! warn-capture test (and `serial` only orders among `serial` tests).
+//! The watcher cancels only its run on merge and keeps polling after transport failures.
+//! Spawn tests serialize tracing capture because callsite interest is cached process-wide.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -119,14 +105,13 @@ async fn http_500_is_fail_open() {
     let _ = watch.join.await;
 }
 
-/// Sequence responses: 500, then open 200, then 500 forever.
 struct FailThenOpenThenFail {
-    hits: Arc<AtomicUsize>,
+    hits: AtomicUsize,
 }
 
 impl wiremock::Respond for FailThenOpenThenFail {
     fn respond(&self, _request: &Request) -> ResponseTemplate {
-        match self.hits.fetch_add(1, Ordering::SeqCst) {
+        match self.hits.fetch_add(1, Ordering::Relaxed) {
             0 => ResponseTemplate::new(500),
             1 => ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "state": "open",
@@ -141,79 +126,69 @@ impl wiremock::Respond for FailThenOpenThenFail {
 #[serial_test::serial]
 async fn poll_failure_warns_once_then_again_after_success_reset() {
     let server = MockServer::start().await;
-    // 500 → 200 open → 500… so the streak resets and the next
-    // failure is again a first failure (two warns total).
-    let hits = Arc::new(AtomicUsize::new(0));
-    Mock::given(method("GET"))
+    // The fourth GET proves that both failures and the intervening success were processed.
+    let polls = Mock::given(method("GET"))
         .and(path(PR_PATH))
         .respond_with(FailThenOpenThenFail {
-            hits: Arc::clone(&hits),
+            hits: AtomicUsize::new(0),
         })
-        .mount(&server)
+        .expect(4..)
+        .mount_as_scoped(&server)
         .await;
 
     let state_dir = tempdir("mw-warn");
     let capture = state_dir.join("events.log");
-    // Mutex file writer (MakeWriter): non_blocking can drop trailing
-    // lines under cargo-test load, and empty capture looks like a
-    // logic failure.
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&capture)
-        .expect("open capture file");
+    let file = std::fs::File::create(&capture).expect("open capture file");
     let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
-
     let run = CancellationToken::new();
     let client = client_for(&server, "mw-warn-client");
-    let watch = {
-        let _guard = tracing::subscriber::set_default(subscriber);
-        // Other tests in this binary may have already registered the
-        // merge_watch warn! callsite with Never interest (no subscriber
-        // was attached). Rebuild so this capture subscriber is live.
-        tracing::callsite::rebuild_interest_cache();
-        let watch = merge_watch::spawn_for_tests(
-            client,
-            OWNER.to_string(),
-            REPO.to_string(),
-            PR,
-            run.clone(),
-            Duration::from_millis(20),
-        );
-        // Wait for three completed polls (fail → open → fail) instead
-        // of a fixed sleep that flakes under cargo test --all-targets.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while hits.load(Ordering::SeqCst) < 3 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for three merge-watcher polls; hits={}",
-                hits.load(Ordering::SeqCst)
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        // One more tick of slack for the warn! to hit the file.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        watch
-    };
-
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    let watch = merge_watch::spawn_for_tests(
+        client,
+        OWNER.to_string(),
+        REPO.to_string(),
+        PR,
+        run.clone(),
+        Duration::from_millis(20),
+    );
+    tokio::time::timeout(Duration::from_secs(5), polls.wait_until_satisfied())
+        .await
+        .expect("watcher must keep polling after HTTP 500");
     assert!(!run.is_cancelled(), "fail-open must leave the run live");
+    assert!(
+        !watch.join.is_finished(),
+        "watcher stopped before cancellation"
+    );
+    run.cancel();
+    tokio::time::timeout(Duration::from_secs(1), watch.join)
+        .await
+        .expect("watcher must stop after cancellation")
+        .expect("watcher must exit normally");
     assert!(!watch.killed.load(Ordering::Acquire));
+    assert!(watch.merge_commit_sha.lock().expect("lock").is_none());
 
     let body = std::fs::read_to_string(&capture).expect("read capture");
-    let warn_hits = body
+    let warnings: Vec<_> = body
         .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log"))
         .filter(|line| {
-            line.contains("merge watcher poll failed") && line.contains(r#""level":"WARN""#)
+            line["level"] == "WARN"
+                && line["fields"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("merge watcher poll failed"))
         })
-        .count();
+        .map(|line| {
+            line["fields"]["consecutive_failures"]
+                .as_u64()
+                .expect("failure count")
+        })
+        .collect();
     assert_eq!(
-        warn_hits, 2,
-        "expected first-failure warn, reset, then another first-failure warn; got:\n{body}"
+        warnings,
+        [1, 1],
+        "first failure must warn again after success: {body}"
     );
-
-    run.cancel();
-    watch.join.abort();
-    let _ = watch.join.await;
 }
 
 #[tokio::test]
