@@ -651,7 +651,13 @@ pub async fn run_engine<C: ChatClient>(
         }
         Some(text)
     };
-    let outcome = merged;
+    let mut outcome = merged;
+    // Static-lane test/fixture suppressions ride the same drop
+    // pipeline as finder-lane drops: they surface in the capture
+    // record's finder_drops and the PR-summary drop histogram.
+    outcome
+        .drops
+        .extend(static_report.suppressed_drops.iter().cloned());
 
     let mut merged = outcome.findings();
     merged.extend(static_report.findings);

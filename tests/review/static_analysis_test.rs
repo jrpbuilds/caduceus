@@ -109,14 +109,31 @@ fn cloud_credential_and_assignment_are_tier_b_warnings() {
 }
 
 #[test]
-fn tier_b_in_test_paths_downgrades_to_suggestion() {
+fn security_rule_in_test_path_is_suppressed_not_downgraded() {
     let bundle = bundle_with(
         "tests/config_test.rs",
         vec![(5, "let password = \"hunter2hunter2\";")],
     );
     let report = run_static(&bundle);
-    assert_eq!(report.findings.len(), 1);
-    assert_eq!(report.findings[0].severity, Severity::Suggestion);
+    assert_eq!(
+        report.findings.len(),
+        0,
+        "test-path security hit is suppressed: {:?}",
+        report.findings
+    );
+    assert_eq!(report.suppressed_drops.len(), 1);
+    let drop = &report.suppressed_drops[0];
+    assert_eq!(drop.reason, "test_fixture_secret_allowlisted");
+    assert_eq!(
+        drop.source_finder.as_deref(),
+        Some("static:core/credential-assignment")
+    );
+    assert_eq!(drop.severity, Some(Severity::Warning));
+    assert_eq!(drop.category.as_deref(), Some("security"));
+    assert_eq!(drop.confidence, Some(85));
+    assert_eq!(drop.path.as_deref(), Some("tests/config_test.rs"));
+    assert_eq!(drop.line, Some(5));
+    assert_eq!(drop.count, 1);
 }
 
 #[test]
@@ -1063,4 +1080,381 @@ fn scan_window_exact_8192_edges() {
     );
     assert_eq!(report.findings[0].line, Some(1));
     assert_eq!(report.findings[0].evidence[0].line_start, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: test/fixture allowlist for static secret rules
+// ---------------------------------------------------------------------------
+
+/// Predicate coverage: every allowlisted path shape returns
+/// true; production source paths return false.
+#[test]
+fn is_test_or_fixture_path_predicate_coverage() {
+    use caduceus::review::engine::static_analysis::is_test_or_fixture_path;
+
+    // is_test_path shapes (inherited).
+    for path in [
+        "tests/config_test.rs",
+        "test/foo.rs",
+        "__tests__/bar.js",
+        "src/test_utils.rs",
+        "src/foo_test.rs",
+        "src/foo_test_bar.rs",
+    ] {
+        assert!(is_test_or_fixture_path(path), "expected allowlist: {path}");
+    }
+    // Fixture/mock/example directory components.
+    for path in [
+        "fixtures/users.yml",
+        "__fixtures__/data.json",
+        "testdata/sample.txt",
+        "test_data/input.csv",
+        "mocks/github.rs",
+        "__mocks__/fs.js",
+        "stubs/server.rs",
+        "fakes/clock.rs",
+        "factories/user_factory.rb",
+        "seeders/default_data.rb",
+        "examples/quickstart.rs",
+        "src/fixtures/keys.pem",
+    ] {
+        assert!(is_test_or_fixture_path(path), "expected allowlist: {path}");
+    }
+    // Basename patterns.
+    for path in [
+        "src/auth.spec.ts",
+        "src/auth.test.ts",
+        "src/auth.fixture.ts",
+        "src/auth.mock.ts",
+        "src/auth.stub.ts",
+        ".env.example",
+        "config/settings.example",
+        "fixture_users.rs",
+        "src/user_fixture.rs",
+        "src/user_fixture.json",
+    ] {
+        assert!(is_test_or_fixture_path(path), "expected allowlist: {path}");
+    }
+    // Production paths must NOT match.
+    for path in [
+        "src/main.rs",
+        "src/auth/keys.rs",
+        "scripts/deploy.sh",
+        "config/prod.yaml",
+        "src/review/engine/mod.rs",
+        "Cargo.toml",
+        "docs/security.md",
+        ".env",
+        "src/latest/data.rs",
+        "src/contest/results.rs",
+    ] {
+        assert!(
+            !is_test_or_fixture_path(path),
+            "production path must not be allowlisted: {path}"
+        );
+    }
+}
+
+/// Seeded real-secret proof: all 4 static secret rules still
+/// fire at full severity/confidence on non-test production paths.
+#[test]
+fn seeded_real_secrets_on_production_paths_fire_at_full_severity() {
+    // core/private-key-block: Blocking@95
+    let bundle = bundle_with(
+        "src/auth/keys.rs",
+        vec![(3, "const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\";")],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "PEM on src/ fires");
+    assert_eq!(report.findings[0].severity, Severity::Blocking);
+    assert_eq!(report.findings[0].confidence, 95);
+    assert_eq!(
+        report.findings[0].source_finder,
+        "static:core/private-key-block"
+    );
+    assert!(report.suppressed_drops.is_empty());
+
+    // core/cloud-credential: Warning@85
+    let bundle = bundle_with(
+        "scripts/deploy.sh",
+        vec![(10, "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE")],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "AKIA on scripts/ fires");
+    assert_eq!(report.findings[0].severity, Severity::Warning);
+    assert_eq!(report.findings[0].confidence, 85);
+    assert_eq!(
+        report.findings[0].source_finder,
+        "static:core/cloud-credential"
+    );
+    assert!(report.suppressed_drops.is_empty());
+
+    // core/high-confidence-token: Warning@90
+    let bundle = bundle_with(
+        "config/prod.yaml",
+        vec![(7, "github_token: ghp_1234567890abcdef")],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "ghp_ on config/ fires");
+    assert_eq!(report.findings[0].severity, Severity::Warning);
+    assert_eq!(report.findings[0].confidence, 90);
+    assert_eq!(
+        report.findings[0].source_finder,
+        "static:core/high-confidence-token"
+    );
+    assert!(report.suppressed_drops.is_empty());
+
+    // core/credential-assignment: Warning@85
+    let bundle = bundle_with(
+        "src/db/connection.rs",
+        vec![(15, "let password = \"hunter2hunter2\";")],
+    );
+    let report = run_static(&bundle);
+    assert_eq!(report.findings.len(), 1, "assignment on src/ fires");
+    assert_eq!(report.findings[0].severity, Severity::Warning);
+    assert_eq!(report.findings[0].confidence, 85);
+    assert_eq!(
+        report.findings[0].source_finder,
+        "static:core/credential-assignment"
+    );
+    assert!(report.suppressed_drops.is_empty());
+}
+
+/// Allowlist: synthetic secrets across all allowlisted path
+/// shapes emit 0 findings and record suppressed drops with
+/// full metadata.
+#[test]
+fn allowlisted_paths_emit_zero_findings_and_record_drops() {
+    let cases: Vec<(&str, &str, &str)> = vec![
+        // (path, line_text, expected_rule_id)
+        (
+            "tests/keys_test.rs",
+            "const K: &str = \"-----BEGIN RSA PRIVATE KEY-----\";",
+            "static:core/private-key-block",
+        ),
+        (
+            "fixtures/aws.yml",
+            "access_key: AKIAIOSFODNN7EXAMPLE",
+            "static:core/cloud-credential",
+        ),
+        (
+            "testdata/token.txt",
+            "token=ghp_1234567890abcdef",
+            "static:core/high-confidence-token",
+        ),
+        (
+            "mocks/creds.rs",
+            "let password = \"hunter2hunter2\";",
+            "static:core/credential-assignment",
+        ),
+        (
+            "src/auth.spec.ts",
+            "const key = \"AKIAIOSFODNN7EXAMPLE\";",
+            "static:core/cloud-credential",
+        ),
+        (
+            ".env.example",
+            "PASSWORD=\"hunter2hunter2\"",
+            "static:core/credential-assignment",
+        ),
+        (
+            "factories/user.rb",
+            "api_key = \"sk-live-1234567890\"",
+            "static:core/credential-assignment",
+        ),
+        (
+            "seeders/defaults.rb",
+            "token: ghp_1234567890abcdef",
+            "static:core/high-confidence-token",
+        ),
+        (
+            "examples/quickstart.rs",
+            "-----BEGIN PRIVATE KEY-----",
+            "static:core/private-key-block",
+        ),
+        (
+            "__mocks__/fs.js",
+            "password: \"hunter2hunter2\"",
+            "static:core/credential-assignment",
+        ),
+        (
+            "src/user_fixture.json",
+            "\"aws_key\": \"AKIAIOSFODNN7EXAMPLE\"",
+            "static:core/cloud-credential",
+        ),
+        (
+            "fixture_data.yaml",
+            "secret: \"hunter2hunter2\"",
+            "static:core/credential-assignment",
+        ),
+    ];
+    for (path, line_text, expected_rule) in &cases {
+        let bundle = bundle_with(path, vec![(1, line_text)]);
+        let report = run_static(&bundle);
+        assert_eq!(
+            report.findings.len(),
+            0,
+            "allowlisted path {path} must emit 0 findings: {:?}",
+            report.findings
+        );
+        assert!(
+            !report.suppressed_drops.is_empty(),
+            "allowlisted path {path} must record at least one suppressed drop"
+        );
+        let drop = report
+            .suppressed_drops
+            .iter()
+            .find(|d| d.source_finder.as_deref() == Some(*expected_rule))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected drop for {expected_rule} on {path}, got: {:?}",
+                    report.suppressed_drops
+                )
+            });
+        assert_eq!(drop.reason, "test_fixture_secret_allowlisted");
+        assert_eq!(drop.category.as_deref(), Some("security"));
+        assert_eq!(drop.path.as_deref(), Some(*path));
+        assert_eq!(drop.line, Some(1));
+        assert!(drop.confidence.is_some());
+        assert!(drop.severity.is_some());
+        assert!(!drop.label.is_empty());
+    }
+}
+
+/// Redaction is unaffected: dummy credentials in allowlisted
+/// files are still redacted by redact_all_credential_patterns.
+#[test]
+fn redaction_still_applies_to_allowlisted_files() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+
+    // The redactor is path-agnostic — it operates on text, not
+    // paths. Dummy credentials in test files still get redacted
+    // in any snippet/diff/log surface that calls it.
+    let out = redact_all_credential_patterns("let password = \"hunter2hunter2\";");
+    assert!(!out.contains("hunter2hunter2"), "redactor must still fire");
+    let out = redact_all_credential_patterns("key = AKIAIOSFODNN7EXAMPLE");
+    assert!(
+        !out.contains("AKIAIOSFODNN7EXAMPLE"),
+        "redactor must still fire"
+    );
+    let out = redact_all_credential_patterns("token = ghp_1234567890abcdef");
+    assert!(
+        !out.contains("ghp_1234567890abcdef"),
+        "redactor must still fire"
+    );
+    let out = redact_all_credential_patterns(
+        "-----BEGIN RSA PRIVATE KEY-----\nBODY\n-----END RSA PRIVATE KEY-----",
+    );
+    assert!(!out.contains("BODY"), "PEM body must still redact");
+}
+
+/// Starvation proof: an oversized test file packed with dummy
+/// secrets does not consume the production finding budget and
+/// respects the suppressed-drop cap.
+#[test]
+fn oversized_test_file_does_not_starve_production_hits() {
+    use caduceus::review::engine::static_analysis::{
+        MAX_HITS_PER_RULE_PER_FILE, MAX_SUPPRESSED_DROPS,
+    };
+
+    let mut bundle = bundle_with("src/prod.rs", vec![]);
+    // Production file with a real secret — must survive.
+    bundle.changed_files.push(ChangedFile {
+        path: "src/prod.rs".to_string(),
+        orig_path: None,
+        status: 'M',
+        diff: String::new(),
+        added_lines: vec![AddedLine {
+            line: 1,
+            text: "let password = \"realProductionSecret123\";".to_string(),
+        }],
+    });
+    // Adversarial test file: 500 lines of dummy credentials.
+    let noisy_lines: Vec<AddedLine> = (1..=500)
+        .map(|n| AddedLine {
+            line: n,
+            text: "let password = \"dummyvalue12345\";".to_string(),
+        })
+        .collect();
+    bundle.changed_files.push(ChangedFile {
+        path: "tests/noisy_fixture.rs".to_string(),
+        orig_path: None,
+        status: 'M',
+        diff: String::new(),
+        added_lines: noisy_lines,
+    });
+
+    let report = run_static(&bundle);
+
+    // Production hit survives at full severity.
+    let prod = report
+        .findings
+        .iter()
+        .find(|f| f.path.as_deref() == Some("src/prod.rs"))
+        .expect("production secret must still fire");
+    assert_eq!(prod.severity, Severity::Warning);
+    assert_eq!(prod.confidence, 85);
+
+    // No test-file findings leak through.
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.path.as_deref() != Some("tests/noisy_fixture.rs")),
+        "no test-file findings may leak: {:?}",
+        report.findings
+    );
+
+    // Suppressed drops are capped per-rule-per-file and in total.
+    let test_drops: Vec<_> = report
+        .suppressed_drops
+        .iter()
+        .filter(|d| d.path.as_deref() == Some("tests/noisy_fixture.rs") && d.count == 1)
+        .collect();
+    assert!(
+        test_drops.len() <= MAX_HITS_PER_RULE_PER_FILE,
+        "per-rule-per-file cap respected: {} drops",
+        test_drops.len()
+    );
+    assert!(
+        report.suppressed_drops.len() <= MAX_SUPPRESSED_DROPS + 1,
+        "total cap + aggregate entry: {} drops",
+        report.suppressed_drops.len()
+    );
+
+    // The aggregate excess entry accounts for the remainder.
+    let total_suppressed: u64 = report.suppressed_drops.iter().map(|d| d.count).sum();
+    assert!(
+        total_suppressed >= 500,
+        "all 500 noisy hits are accounted for: {total_suppressed}"
+    );
+}
+
+/// Merge-conflict-marker (Category::Correctness) is NOT
+/// allowlisted — it still fires on test paths (downgraded to
+/// Warning by the guarded-path rule, which is unchanged).
+#[test]
+fn merge_conflict_marker_still_fires_on_test_paths() {
+    let bundle = bundle_with("tests/conflict.rs", vec![(12, "<<<<<<< HEAD")]);
+    let report = run_static(&bundle);
+    assert_eq!(
+        report.findings.len(),
+        1,
+        "marker rule is Category::Correctness, not allowlisted"
+    );
+    assert_eq!(
+        report.findings[0].source_finder,
+        "static:core/merge-conflict-marker"
+    );
+    // Guarded-path downgrade still applies (is_guarded_marker_path
+    // uses is_test_path, which is unchanged).
+    assert_eq!(report.findings[0].severity, Severity::Warning);
+    assert_eq!(
+        report.findings[0].proposed_severity,
+        Some(Severity::Blocking)
+    );
+    assert!(
+        report.suppressed_drops.is_empty(),
+        "non-security rules are never suppressed"
+    );
 }
