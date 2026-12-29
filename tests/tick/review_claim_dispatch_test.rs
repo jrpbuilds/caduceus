@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use caduceus::config::{Config, PublicationMode, ReviewConfig};
+use caduceus::config::Config;
 use caduceus::daemon::tick::per_review::{
     loop_budgets_for_prep, REVIEW_EXECUTION_FAILED_EVENT, REVIEW_FAILED_VERDICT_EVENT,
     REVIEW_PASSED_EVENT, REVIEW_RETRY_SCHEDULED_EVENT, REVIEW_STARTED_EVENT,
@@ -41,6 +41,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::tempdir;
 
@@ -398,32 +400,7 @@ fn claim_config(root: &Path, server: &MockServer) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = server.uri();
     cfg.watched_repos = vec!["owner/r".to_string()];
-    cfg.review = Some(ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::config::BudgetPreset::Recommended,
-        limits: caduceus::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
-    });
+    cfg.review = Some(review_support::oci_without_ci());
     cfg.git_timeout_seconds = 30;
     cfg
 }

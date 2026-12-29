@@ -33,6 +33,8 @@ use caduceus::review::{RepositoryId, ReviewTarget, Severity, TokenUsage};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::refusal_response;
 use fixtures::tempdir;
@@ -3145,30 +3147,8 @@ async fn saturation_guard_passes_through_when_evidence_saturated() {
 /// ceiling so the shared finder pool binds below the walls.
 fn set_small_review_ceiling(h: &mut Harness, token_ceiling: u64) {
     h.cfg.review = Some(caduceus::infra::config::ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: caduceus::infra::config::PublicationMode::Update,
-        engine: caduceus::infra::config::ReviewEngine::Oci,
-        gate_mode: caduceus::infra::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
         token_ceiling,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..review_support::oci_with_ci()
     });
 }
 

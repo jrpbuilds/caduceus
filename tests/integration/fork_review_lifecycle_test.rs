@@ -24,7 +24,7 @@
 //! with the resolvers injected — the quarantine resolver seam is
 //! identical to the one `tick()` wires.
 
-use caduceus::config::{ForkPolicy, PublicationMode, ReviewConfig};
+use caduceus::config::{ForkPolicy, ReviewConfig};
 use caduceus::infra::logging::build_test_subscriber;
 use caduceus::meta::TickOutcome;
 use caduceus::review::{PublicationState, Verdict};
@@ -82,32 +82,10 @@ async fn fork_review_lifecycle_end_to_end() {
 
     // Trust policy: the repo opts INTO fork PR review.
     h.cfg.review = Some(ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
         fork_policy: Some(ForkPolicy {
             allow_fork_prs: vec!["owner/r".to_string()],
         }),
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..harness::review_support::oci_without_ci()
     });
 
     let fork_url = h.fork_url();

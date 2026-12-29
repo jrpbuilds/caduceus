@@ -7,9 +7,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
 
-use caduceus::config::{
-    Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
-};
+use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig, ReviewConfig};
 use caduceus::daemon::tick::review_discovery::{
     admit_target_for_tests, classify_discovery_row_for_tests, poll_review_step_for_tests,
     RowAction, ADMITTED_EVENT, DISCOVERED_EVENT, SKIPPED_ALREADY_COMPLETE_EVENT,
@@ -34,8 +32,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 mod event_capture;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::tempdir;
+use review_support::oci_without_ci as ar_config;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -104,61 +105,10 @@ fn decode(row: serde_json::Value) -> PullRequestDetail {
     serde_json::from_value(row).expect("wire row decodes into PullRequestDetail")
 }
 
-fn ar_config() -> ReviewConfig {
-    ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
-    }
-}
-
 fn ar_config_drafts(drafts: bool) -> ReviewConfig {
     ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
         draft_pull_requests: drafts,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
+        ..review_support::oci_without_ci()
     }
 }
 

@@ -25,6 +25,8 @@ use caduceus::review::{RepositoryId, ReviewTarget, TokenUsage};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::tempdir;
 
@@ -816,30 +818,9 @@ async fn prep_for(h: &Harness) -> PrepBundle {
 
 fn set_usd(h: &mut Harness, ceiling_micro: Option<u64>, rates: BTreeMap<String, UsdRates>) {
     h.cfg.review = Some(caduceus::infra::config::ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: caduceus::infra::config::PublicationMode::Update,
-        engine: caduceus::infra::config::ReviewEngine::Oci,
-        gate_mode: caduceus::infra::config::GateMode::SeverityVerdict,
-        require_ci_pass: true,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
         usd_ceiling_micro: ceiling_micro,
-        usd_pricing_lookup: false,
         usd_rates: rates,
-        usd_rate_sources: Default::default(),
+        ..review_support::oci_with_ci()
     });
 }
 

@@ -13,12 +13,13 @@
 //! suite; this file pins the per-tick controller's
 //! decision logic against deterministic local fixtures.
 
-use caduceus::config::{
-    Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
-};
+use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig};
 use caduceus::error::CaduceusError;
 use caduceus::meta::TickOutcome;
 use caduceus::orchestration::FailureClass;
+
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 #[test]
 fn exit_code_mapping_table_is_canonical() {
@@ -256,35 +257,6 @@ use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-fn ar_config() -> ReviewConfig {
-    ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
-    }
-}
 
 fn tick_config(
     base: &Path,
@@ -1840,7 +1812,7 @@ fn assert_listing(daemon_id: &str) {
 fn reconcile_config(root: &Path) -> Config {
     let mut cfg = tick_config(root, vec!["owner/r".into()], None, None);
     cfg.sandbox = Config::test_defaults(root).sandbox;
-    cfg.review = Some(ar_config());
+    cfg.review = Some(review_support::oci_without_ci());
     cfg.poll_interval_seconds = 0;
     cfg.state_backend = "sqlite".into();
     cfg
@@ -2198,7 +2170,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
     let root = base.path();
     let mut cfg = tick_config(root, vec!["owner/r".to_string()], None, None);
     cfg.poll_interval_seconds = 1;
-    cfg.review = Some(ar_config());
+    cfg.review = Some(review_support::oci_without_ci());
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))

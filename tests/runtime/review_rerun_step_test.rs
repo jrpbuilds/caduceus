@@ -6,7 +6,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
 
-use caduceus::config::{Config, ForkPolicy, PublicationMode, ReviewConfig};
+use caduceus::config::{Config, ForkPolicy};
 use caduceus::daemon::tick::review_discovery::poll_review_step_for_tests;
 use caduceus::daemon::tick::review_rerun::{
     poll_rerun_step_for_tests, poll_rerun_step_for_tests_with_fork, ReviewRerunStats,
@@ -31,6 +31,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 mod event_capture;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::tempdir;
 
@@ -49,35 +51,6 @@ fn repo_id() -> RepositoryId {
     }
 }
 
-fn ar_config() -> ReviewConfig {
-    ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::config::BudgetPreset::Recommended,
-        limits: caduceus::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
-    }
-}
-
 /// Config with the `review` block enabled, the allowlist set, and
 /// discovery pointed at the wiremock base (`test_defaults` bypasses
 /// `from_raw` and carries the sandbox section the OCI engine would
@@ -86,7 +59,7 @@ fn rerun_config(root: &Path, api_base: &str, allowlist: &[&str]) -> Config {
     let mut cfg = Config::test_defaults(root);
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec![format!("{OWNER}/{REPO}")];
-    cfg.review = Some(ar_config());
+    cfg.review = Some(review_support::oci_without_ci());
     cfg.feedback_author_allowlist = allowlist.iter().map(|s| s.to_string()).collect();
     cfg
 }

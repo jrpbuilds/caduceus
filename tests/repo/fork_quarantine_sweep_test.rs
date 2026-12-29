@@ -12,9 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use caduceus::config::{
-    Config, LoadContext, PublicationMode, RawConfig, RawSandboxConfig, ReviewConfig,
-};
+use caduceus::config::{Config, LoadContext, RawConfig, RawSandboxConfig};
 use caduceus::github::{Client, HttpCache};
 use caduceus::orchestration::SystemClock;
 use caduceus::repo::fork_quarantine::{
@@ -31,6 +29,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
+#[path = "../fixtures/review_support.rs"]
+pub mod review_support;
 
 use fixtures::tempdir;
 
@@ -85,35 +85,6 @@ fn base_remote(root: &Path) -> (PathBuf, String) {
     (dir, commit)
 }
 
-fn ar_config() -> ReviewConfig {
-    ReviewConfig {
-        instruction: String::new(),
-        show_spend: false,
-        tool_batching: false,
-        coverage_token_nudge: false,
-        saturation_clean_exit_guard: false,
-        checks_enabled: true,
-        min_display_confidence: None,
-        draft_pull_requests: false,
-        rerun_command: "/caduceus review".to_string(),
-        fork_policy: None,
-        publication_mode: PublicationMode::Update,
-        engine: caduceus::config::ReviewEngine::Oci,
-        gate_mode: caduceus::config::GateMode::SeverityVerdict,
-        require_ci_pass: false,
-        cancel_if_merged: true,
-        merge_poll_interval_seconds: 30,
-        token_ceiling: 6_000_000,
-        max_changed_files: caduceus::infra::config::DEFAULT_MAX_CHANGED_FILES,
-        budget_preset: caduceus::infra::config::BudgetPreset::Recommended,
-        limits: caduceus::infra::config::ExpertLimits::default(),
-        usd_ceiling_micro: None,
-        usd_pricing_lookup: false,
-        usd_rates: Default::default(),
-        usd_rate_sources: Default::default(),
-    }
-}
-
 fn tick_cfg(base: &Path, api_base: &str) -> Config {
     let raw = RawConfig {
         state_dir: Some(base.join("state")),
@@ -131,7 +102,7 @@ fn tick_cfg(base: &Path, api_base: &str) -> Config {
     cfg.sandbox = None;
     cfg.workdir_base = base.to_path_buf();
     cfg.api_base = api_base.to_string();
-    cfg.review = Some(ar_config());
+    cfg.review = Some(review_support::oci_without_ci());
     cfg.repo_storage_root = base.join("repos");
     cfg.git_timeout_seconds = 30;
     cfg
