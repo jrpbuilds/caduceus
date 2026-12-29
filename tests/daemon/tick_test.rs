@@ -1834,16 +1834,22 @@ async fn run_with_config_long_lived_continues_after_tick_errors() {
     assert!(matches!(joined, Ok(TickOutcome::Cancelled)), "{joined:?}");
 }
 
-const RECONCILE_DOCKER: &str = "#!/bin/sh\n\
-        DIR=\"$(dirname \"$0\")\"\n\
-        case \"$1\" in\n\
-          ps) if [ -f \"$DIR/ps-output\" ]; then cat \"$DIR/ps-output\"; fi ;;\n\
-          stop) touch \"$DIR/stopped\" ;;\n\
-          kill) touch \"$DIR/killed\" ;;\n\
-          rm) touch \"$DIR/removed\" ;;\n\
-          inspect) echo \"not found\" >&2; exit 1 ;;\n\
-          *) exit 0 ;;\n\
-        esac\n";
+const RECONCILE_DOCKER: &str = r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+echo "$1" >> calls
+case "$1" in
+  ps)
+    [ "$#" = 6 ] && [ "$2 $3" = "-a --filter" ] && [ "$5" = --format ] || exit 125
+    echo "$4" >> filters
+    if [ -f deny ]; then echo "fixture denied listing" >&2; exit 125; fi
+    if [ -f ps-output ]; then cat ps-output; fi ;;
+  stop) : > stopped ;;
+  rm) : > removed ;;
+  inspect) echo "not found" >&2; exit 1 ;;
+  *) exit 125 ;;
+esac
+"#;
 
 #[tokio::test]
 async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
@@ -1854,7 +1860,6 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     const VERIFIED: &str = "verified straggler survival and startup teardown";
 
     // Only this exact re-exec gets the private working directory and docker on PATH.
-    let search_path = std::env::var_os("PATH").expect("PATH");
     if std::env::args_os().next().as_deref() != Some(std::ffi::OsStr::new(CHILD)) {
         let stub = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -1868,7 +1873,10 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
             .expect("write docker stub");
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700))
             .expect("chmod docker stub");
-        let paths = std::iter::once(dir.clone()).chain(std::env::split_paths(&search_path));
+        // The missing-binary control must never fall through to a host engine.
+        for tool in ["git", "dirname", "cat"] {
+            std::os::unix::fs::symlink(which::which(tool).unwrap(), dir.join(tool)).unwrap();
+        }
         let output = Command::new(std::env::current_exe().expect("tick test executable"))
             .arg0(CHILD)
             .current_dir(&dir)
@@ -1877,7 +1885,11 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
                 "oci_reconcile_first_iteration_only_spares_cohort_straggler",
                 "--nocapture",
             ])
-            .env("PATH", std::env::join_paths(paths).expect("stub PATH"))
+            .env_clear()
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PATH", std::env::join_paths([&dir]).expect("stub PATH"))
             .output()
             .expect("run reconciliation child");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1890,14 +1902,12 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
         return;
     }
     let stub_dir = std::env::current_dir().expect("child working directory");
-    assert_eq!(
-        std::env::split_paths(&search_path).next().as_ref(),
-        Some(&stub_dir)
-    );
+    assert_eq!(std::env::var_os("PATH").unwrap(), stub_dir.as_os_str());
     let docker = stub_dir.join("docker");
     assert_eq!(std::fs::read_to_string(&docker).unwrap(), RECONCILE_DOCKER);
     nix::unistd::access(&docker, nix::unistd::AccessFlags::X_OK).expect("executable docker stub");
     let stopped = stub_dir.join("stopped");
+    let calls = || std::fs::read_to_string(stub_dir.join("calls")).expect("engine calls");
 
     // Regression pin for the 137 supervision deaths (Owen/Marta):
     // a run dispatched in cohort N that is still Running when
@@ -1916,6 +1926,7 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     let sentinel = root.path().join("worker-release");
     let mut cfg = tick_config(root.path(), vec!["owner/r".to_string()], None, None);
     cfg.sandbox = Config::test_defaults(root.path()).sandbox;
+    cfg.review = Some(ar_config());
     assert!(cfg.sandbox.is_some(), "pin needs the sandbox gate open");
     assert_eq!(
         cfg.sandbox().engine,
@@ -1988,6 +1999,13 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     .await
     .expect("iteration 1 must not time out")
     .expect("iteration 1 succeeds");
+    assert_eq!(calls(), "ps\n");
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.url.path() == "/repos/owner/r/pulls"));
 
     // The straggler's durable row + labeled container now exist,
     // still Running — exactly the state reconcile used to kill.
@@ -2048,6 +2066,32 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
         "straggler row must survive iteration 2 untouched"
     );
     assert!(!set.is_empty(), "carried task still supervised");
+    assert_eq!(calls(), "ps\n");
+
+    let requests = server.received_requests().await.unwrap().len();
+    std::fs::write("deny", "").unwrap();
+    let err = run_tick(cfg.clone(), &server)
+        .await
+        .expect_err("failed listing must abort startup");
+    assert!(
+        matches!(&err, CaduceusError::OciEngineUnavailable { detail }
+        if detail.trim() == "fixture denied listing"),
+        "{err:?}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), requests);
+    std::fs::remove_file("deny").unwrap();
+
+    std::fs::rename(&docker, "disabled").unwrap();
+    run_tick(cfg.clone(), &server)
+        .await
+        .expect("absent binary skips recovery");
+    assert!(server.received_requests().await.unwrap().len() > requests);
+    std::fs::rename("disabled", &docker).unwrap();
+    assert_eq!(calls(), "ps\nps\n");
+    assert_eq!(
+        dao.get("straggler-run").unwrap().unwrap().state,
+        OciLifecycleState::Running
+    );
 
     // Control (first=true again): startup recovery is armed and
     // does tear the labeled container down — proving the shim and
@@ -2070,6 +2114,15 @@ async fn oci_reconcile_first_iteration_only_spares_cohort_straggler() {
     assert!(
         stopped.exists(),
         "first-iteration control must run startup reconciliation teardown"
+    );
+    assert_eq!(calls(), "ps\nps\nps\nstop\nrm\ninspect\n");
+    assert_eq!(
+        std::fs::read_to_string("filters").unwrap(),
+        format!("label=caduceus.daemon_id={daemon_id}\n").repeat(3)
+    );
+    assert_eq!(
+        dao.get("straggler-run").unwrap().unwrap().state,
+        OciLifecycleState::Removed
     );
 
     std::fs::write(&sentinel, "").expect("release carried task");
