@@ -13,10 +13,7 @@ use crate::scheduler::circuit::CircuitStore;
 use crate::state::review::ReviewStore;
 use crate::worktree::git_runner::GitRunner;
 
-use super::events::{
-    emit_admitted, emit_discovered, emit_skipped_already_complete, emit_skipped_ci_failed,
-    emit_skipped_draft, emit_stale_sha,
-};
+use super::events::emit_skipped_ci_failed;
 use super::poll::poll_review_step;
 use super::types::{HeldShas, ReviewDiscoveryStats, RowDecision};
 use super::ForkRemoteResolver;
@@ -91,41 +88,10 @@ pub fn classify_discovery_row_for_tests(
     classify_discovery_row(row, ar, held)
 }
 
-/// Public test seam: the structured `review_discovered`
-/// emitter, for event-capture tests.
-pub fn emit_discovered_for_tests(repo: &str, pr: u64, head_sha: &str) {
-    emit_discovered(repo, pr, head_sha)
-}
-
-/// Public test seam: the structured `review_admitted` emitter,
-/// for event-capture tests.
-pub fn emit_admitted_for_tests(repo: &str, pr: u64, head_sha: &str) {
-    emit_admitted(repo, pr, head_sha)
-}
-
-/// Public test seam: the structured `review_skipped_draft`
-/// emitter, for event-capture tests.
-pub fn emit_skipped_draft_for_tests(repo: &str, pr: u64, head_sha: &str) {
-    emit_skipped_draft(repo, pr, head_sha)
-}
-
-/// Public test seam: the structured
-/// `review_skipped_already_complete` emitter, for event-capture
-/// tests.
-pub fn emit_skipped_already_complete_for_tests(repo: &str, pr: u64, head_sha: &str) {
-    emit_skipped_already_complete(repo, pr, head_sha)
-}
-
 /// Public test seam: the structured `review_skipped_ci_failed`
 /// emitter, for event-capture tests.
 pub fn emit_skipped_ci_failed_for_tests(repo: &str, pr: u64, head_sha: &str) {
     emit_skipped_ci_failed(repo, pr, head_sha)
-}
-
-/// Public test seam: the structured `review_stale_sha_observed`
-/// emitter, for event-capture tests.
-pub fn emit_stale_sha_for_tests(repo: &str, pr: u64, previous_sha: &str, observed_sha: &str) {
-    emit_stale_sha(repo, pr, previous_sha, observed_sha)
 }
 
 /// Public test seam: one admission (fetch head SHA, fetch base

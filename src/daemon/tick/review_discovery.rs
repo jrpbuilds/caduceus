@@ -68,8 +68,7 @@ pub(crate) use self::poll::poll_review_step;
 #[cfg(feature = "test-seams")]
 pub use self::seams::{
     admit_fork_target_for_tests, admit_target_for_tests, classify_discovery_row_for_tests,
-    emit_admitted_for_tests, emit_discovered_for_tests, emit_skipped_already_complete_for_tests,
-    emit_skipped_ci_failed_for_tests, emit_skipped_draft_for_tests, emit_stale_sha_for_tests,
-    poll_review_step_for_tests, poll_review_step_for_tests_with_surface,
+    emit_skipped_ci_failed_for_tests, poll_review_step_for_tests,
+    poll_review_step_for_tests_with_surface,
 };
 pub use self::types::{HeldShas, ReviewDiscoveryStats, RowAction, RowDecision};
