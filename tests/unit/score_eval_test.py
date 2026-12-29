@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import random
 from pathlib import Path
 from typing import Any
 
@@ -61,7 +60,8 @@ def _run_pr(pr: int, findings: list[dict[str, Any]],
 
 def _run(prs: list[dict[str, Any]], version: str = "v-test",
          **over: Any) -> dict[str, Any]:
-    run = {"eval_set_version": version, "caduceus_sha": "test-sha",
+    run = {"eval_set_version": version, "synthetic_smoke": True,
+           "caduceus_sha": "test-sha",
            "finder_model": "f", "verifier_model": "v",
            "prompt_hash": "p", "config_hash": "c"}
     run.update(over)
@@ -468,6 +468,23 @@ def test_fp_regression_boundary(count: int, expected_exit: int, tmp_path: Path,
         ["FP/PR increased >0.25"] if expected_exit else [])
 
 
+@pytest.mark.parametrize("true,total,expected_exit", [(3, 4, 0), (299, 400, 3), (0, 0, 0)])
+def test_material_precision_regression_boundary(true: int, total: int, expected_exit: int) -> None:
+    def run(hits: int, decided: int) -> dict[str, Any]:
+        return _run([_run_pr(1, [
+            _finding(str(i), "true_defect" if i < hits else "style_or_nit")
+            for i in range(decided)
+        ])])
+
+    gt = _gt([_gt_pr(1, "clean", [])])
+    base, candidate = run(4, 5), run(true, total)
+    paired = score_eval.compare(gt, base, candidate)
+    assert score_eval.regression_exit(paired) == expected_exit
+    assert [flag.split(":")[0] for flag in paired["regression_flags"]] == (
+        ["material precision dropped >5pp"] if expected_exit else [])
+    assert score_eval.compare(gt, candidate, base)["regression_flags"] == []
+
+
 def test_paired_diff_fail_on_regression_exit(tmp_path: Path) -> None:
     gt, base, cand = _paired_fixture()
     gt_path, base_path, cand_path = tmp_path / "gt.json", tmp_path / "b.json", tmp_path / "c.json"
@@ -563,8 +580,8 @@ def _row(rid: str, gate: str, *, verdict: str | None = None,
 
 def _capture(pr: int, *, rows: list[dict[str, Any]], finder_drops: int = 0,
              micro_usd: int | None = 1_500_000,
-             config_hash: str | None = "cfg-posture",
-             worker_sha: str | None = None) -> dict[str, Any]:
+             config_hash: str | None = "c" * 64,
+             worker_sha: str | None = "0f11" * 16) -> dict[str, Any]:
     persisted = [r for r in rows if r["gate_action"] == "persist"]
     rec: dict[str, Any] = {
         "capture_schema_version": 1,
@@ -581,7 +598,10 @@ def _capture(pr: int, *, rows: list[dict[str, Any]], finder_drops: int = 0,
         "dropped": [r for r in rows if r["gate_action"] == "drop"],
         "finder_drops": [{"reason": "trim", "label": "x"}] * finder_drops,
         "pull_request": pr,
-        "system_template_sha256": "tpl-hash",
+        "repository": "jrpbuilds/caduceus",
+        "head_sha": "b" * 40,
+        "merge_base_sha": "d" * 40,
+        "system_template_sha256": "e" * 64,
     }
     if micro_usd is not None:
         rec["pooled_judged_micro_usd"] = micro_usd
@@ -614,8 +634,10 @@ def test_from_captures_maps_counts_cost_latency_and_findings(
         _capture(613, rows=rows, finder_drops=2,
                  worker_sha="0f11" * 16)))
     (cap_dir / "run-2.json").write_text("{ not json")
-    (cap_dir / "run-3.json").write_text(json.dumps(
-        _capture(9999, rows=[])))
+    foreign = dict(_capture(9999, rows=[], worker_sha="9" * 64, config_hash="8" * 64),
+                   repository="elsewhere/fork", head_sha="6" * 40,
+                   system_template_sha256="7" * 64, engine_version="other")
+    (cap_dir / "run-0.json").write_text(json.dumps(foreign))
     (cap_dir / "run-4.json").write_text(json.dumps(
         _capture(720, rows=[_row("keep-720", "persist", conf=55)])))
     gt_path = tmp_path / "gt.json"
@@ -635,8 +657,23 @@ def test_from_captures_maps_counts_cost_latency_and_findings(
     data = json.loads(out.read_text())
     assert data["run"]["eval_set_version"] == "v-test"
     assert data["run"]["caduceus_sha"] == "0f11" * 16
-    assert data["run"]["prompt_hash"] == "tpl-hash"
-    assert data["run"]["config_hash"] == "cfg-posture"
+    assert data["run"]["system_template_sha256"] == "e" * 64
+    assert data["run"]["config_hash"] == "c" * 64
+    assert data["run"]["engine_version"] == "caduceus-engine-3"
+    assert data["run"]["repository"] == "jrpbuilds/caduceus"
+    assert data["run"]["provenance"] == "unverified"
+    for field in ("finder_model", "verifier_model", "endpoint_id", "prompt_hash"):
+        assert data["run"][field] is None
+    assert data["prs"][0]["head_sha"] == "b" * 40
+    assert data["prs"][0]["merge_base_sha"] == "d" * 40
+    (cap_dir / "run-0.json").rename(cap_dir / "run-8.json")
+    (cap_dir / "run-1.json").rename(cap_dir / "run-7.json")
+    assert run_eval.main([
+        "--from-captures", str(cap_dir), "--output", str(out),
+        "--eval-set-version", "v-test", "--ground-truth", str(gt_path),
+        "--allow-partial",
+    ]) == 0
+    assert json.loads(out.read_text()) == data
     assert [e["pr"] for e in data["prs"]] == [613, 720]
     entry = data["prs"][0]
     assert entry["finder_candidates"] == 4 + 2  # rows + finder drops
@@ -664,17 +701,17 @@ def test_from_captures_tolerates_schema1_without_optional_fields(
     cap_dir.mkdir()
     (cap_dir / "run-9.json").write_text(json.dumps(
         _capture(720, rows=[_row("keep-9", "persist", with_body=False)],
-                 config_hash=None, micro_usd=None)))
+                 config_hash=None, micro_usd=None, worker_sha=None)))
     out = tmp_path / "run.json"
     rc = run_eval.main(["--from-captures", str(cap_dir),
                         "--output", str(out),
                         "--eval-set-version", "v-test"])
     assert rc == 0
     data = json.loads(out.read_text())
-    # pre-Step-1 capture shape: no config-posture stamp, no USD pool,
-    # no provenance stamp -> engine_version fallback and unknown cost
-    assert data["run"]["config_hash"] == ""
-    assert data["run"]["caduceus_sha"] == "caduceus-engine-3"
+    assert data["run"]["config_hash"] is None
+    assert data["run"]["caduceus_sha"] is None
+    assert data["run"]["engine_version"] == "caduceus-engine-3"
+    assert data["run"]["provenance"] == "unverified"
     finding = data["prs"][0]["findings"][0]
     assert "body" not in finding or finding["body"] is None
     assert finding["confidence"] == 77
@@ -708,7 +745,10 @@ def test_from_captures_refuses_partial_by_default(
                         "--ground-truth", str(gt_path),
                         "--allow-partial"])
     assert rc == 0
-    assert json.loads(out.read_text())["prs"][0]["pr"] == 613
+    partial = json.loads(out.read_text())
+    assert [row["pr"] for row in partial["prs"]] == [613]
+    assert partial["run"]["provenance"] == "unverified"
+    assert any("no scan entry" in e for e in score_eval.validate(_capture_gt(), partial))
 
 
 def test_from_captures_skips_unstamped_and_bad_records(
@@ -728,7 +768,139 @@ def test_from_captures_skips_unstamped_and_bad_records(
     err = capsys.readouterr().err
     assert "unstamped" in err
     assert "not a JSON object" in err
-    assert json.loads(out.read_text())["prs"] == []
+    data = json.loads(out.read_text())
+    assert data["prs"] == []
+    assert data["run"]["caduceus_sha"] is None
+    assert data["run"]["config_hash"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("repository", "elsewhere/fork"),
+    ("pull_request", 613),
+    ("head_sha", "f" * 40),
+    ("worker_binary_sha256", "f" * 64),
+    ("engine_version", "another-engine"),
+    ("system_template_sha256", "f" * 64),
+    ("config_posture_sha256", "f" * 64),
+    ("worker_binary_sha256", None),
+    ("capture_schema_version", 8),
+    ("eval_set_version", "different"),
+    ("eval_set_version", ""),
+    ("duplicate PR", 613),
+])
+def test_from_captures_refuses_contradictions_before_writing(
+        tmp_path: Path, capsys: Any, field: str, value: Any) -> None:
+    gt = tmp_path / "gt.json"
+    gt.write_text(json.dumps(_capture_gt()))
+    out = tmp_path / "out.json"
+    out.write_text("untouched")
+    (tmp_path / "run-1.json").write_text(json.dumps(_capture(613, rows=[])))
+    other = _capture(720, rows=[])
+    version = "v-test"
+    if field == "eval_set_version":
+        version = value
+    elif field == "duplicate PR":
+        fixture = _capture_gt()
+        fixture["prs"].append(_gt_pr(value, "clean", []))
+        gt.write_text(json.dumps(fixture))
+    else:
+        other[field] = value
+    (tmp_path / "run-2.json").write_text(json.dumps(other))
+    for flags in (["--allow-partial"], []):
+        assert run_eval.main([
+            "--from-captures", str(tmp_path), "--output", str(out),
+            "--ground-truth", str(gt), "--eval-set-version", version, *flags,
+        ]) != 0
+        error = capsys.readouterr().err
+        assert ("duplicate PR" if field == "pull_request" else field) in error
+        assert out.read_text() == "untouched"
+
+
+def test_from_captures_planted_patch_and_paired_provenance(
+        tmp_path: Path, capsys: Any) -> None:
+    gt = json.loads(GROUND_TRUTH.read_text())
+    gt["prs"] = [p for p in gt["prs"] if p["pr"] in (725, 847)]
+    planted, proposal = sorted(gt["prs"], key=lambda p: p["pr"])
+    fixture = tmp_path / "gt.json"
+    fixture.write_text(json.dumps(gt))
+    meta = tmp_path / "metadata.json"
+    out = tmp_path / "out.json"
+    for pr in gt["prs"]:
+        rec = dict(_capture(pr["pr"], rows=[]), head_sha=pr["head_sha"])
+        (tmp_path / f"run-{pr['pr']}.json").write_text(json.dumps(rec))
+    args = ["--from-captures", str(tmp_path), "--ground-truth", str(fixture),
+            "--eval-set-version", gt["eval_set_version"], "--output", str(out)]
+    assert run_eval.main(args) == 0
+    original = json.loads(out.read_text())
+    assert original["run"]["provenance"] == "unverified"
+    assert run_eval.main(["--diff-baseline", str(fixture), str(out), str(out)]) == 2
+    assert "provenance" in capsys.readouterr().err
+    assert all(not p.get("patch_sha256") for p in original["prs"])
+
+    patched = dict(_capture(725, rows=[]), head_sha="1" * 40)
+    (tmp_path / "run-725.json").write_text(json.dumps(patched))
+    assert run_eval.main([*args, "--allow-partial"]) != 0
+    assert "head_sha" in capsys.readouterr().err
+    assert json.loads(out.read_text()) == original
+
+    patch = {"frozen_head_sha": planted["head_sha"], "head_sha": patched["head_sha"],
+             "patch_sha256": planted["defects"][0]["patch_sha256"]}
+    metadata = {"eval_set_version": gt["eval_set_version"],
+                "repository": "jrpbuilds/caduceus", "finder_model": "finder",
+                "verifier_model": "verifier", "endpoint_id": "offline",
+                "capture_ids": {"725": "run-725", "847": "run-847"},
+                "prompt_hash": "2" * 64, "patches": {"725-S1": patch}}
+    args.extend(["--run-metadata", str(meta)])
+    for field in patch:
+        bad = dict(patch, **{field: "0" * len(patch[field])})
+        meta.write_text(json.dumps(dict(metadata, patches={"725-S1": bad})))
+        assert run_eval.main([*args, "--allow-partial"]) != 0
+        assert field in capsys.readouterr().err
+        assert json.loads(out.read_text()) == original
+    for bad, message in [
+        (dict(metadata, capture_ids={"725": "different", "847": "run-847"}), "run_id"),
+        (dict(metadata, patches={"847-S1": patch}), "unplanted"),
+        (dict(metadata, patches={"725-S1": dict(patch, head_sha=planted["head_sha"])}),
+         "head_sha"),
+    ]:
+        meta.write_text(json.dumps(bad))
+        assert run_eval.main([*args, "--allow-partial"]) != 0
+        assert message in capsys.readouterr().err
+        assert json.loads(out.read_text()) == original
+    meta.write_text(json.dumps(metadata))
+    assert run_eval.main(args) == 0
+    base = json.loads(out.read_text())
+    assert base["run"]["provenance"] == "verified"
+    scans = {entry["pr"]: entry for entry in base["prs"]}
+    assert patch.items() <= scans[725].items()
+    assert scans[proposal["pr"]]["head_sha"] == proposal["head_sha"]
+    assert score_eval.validate(gt, base) == []
+    assert run_eval.main(["--diff-baseline", str(fixture), str(out), str(out)]) == 0
+    assert "provenance verified" in capsys.readouterr().out
+    scored = score_eval.score(gt, base)
+    assert scored["scanned_prs"] == 2
+    assert scored["missed_defects"] == ["725-S1"]
+    assert scored["recall"] == (0, 1)
+    assert scored["unplanted_seeded_ids"] == ["847-S1"]
+
+    candidate = json.loads(out.read_text())
+    candidate["run"].update(caduceus_sha="9" * 64, engine_version="new",
+                            config_hash="8" * 64, system_template_sha256="7" * 64)
+    assert score_eval.validate(gt, candidate) == []
+    assert score_eval.compare(gt, base, candidate)["regression_flags"] == []
+    scan = next(p for p in candidate["prs"] if p["pr"] == proposal["pr"])
+    scan["head_sha"] = "4" * 40
+    with pytest.raises(SystemExit, match="head_sha"):
+        score_eval.compare(gt, base, candidate)
+    scan["head_sha"] = proposal["head_sha"]
+    for other in (original, _run(base["prs"], version=gt["eval_set_version"]),
+                  {"run": {"eval_set_version": gt["eval_set_version"]}, "prs": base["prs"]}):
+        with pytest.raises(SystemExit, match="provenance"):
+            score_eval.compare(gt, base, other)
+    del candidate["run"]["endpoint_id"]
+    assert any("endpoint_id" in e for e in score_eval.validate(gt, candidate))
+    scans[725]["patch_sha256"] = "0" * 64
+    assert any("patch_sha256" in e for e in score_eval.validate(gt, base))
 
 
 # ---------------------------------------------------------------------------
@@ -758,18 +930,42 @@ def _blind_input() -> dict[str, Any]:
     ], version="v-test")
 
 
-def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path) -> None:
+def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path, capsys: Any) -> None:
     src = tmp_path / "run.json"
     blind = tmp_path / "blind.json"
     key = tmp_path / "key.json"
-    src.write_text(json.dumps(_blind_input()))
+    source = _blind_input()
+    source["run"]["note"] = "PR 613"
+    first = source["prs"][0]["findings"][0]
+    first.update(pull_request=613, unknown="true_defect")
+    first["body"] += " PR #613, f1, 613-D1, true_defect"
+    first["evidence"][0].update(pr=613, answer="true_defect")
+    source["prs"][0]["findings"].append(
+        _finding("f1-detail", "false_positive", body="Related: f1 and 613-D1",
+                 evidence=["warning: check this"]))
+    second = source["prs"][1]["findings"][0]
+    second["body"] += ". See f1-detail, /pull/613 and src/pull/123/data.rs"
+    second["body"] += ". Compare refs/pull/613/head with refs/pull/720/merge."
+    second["evidence"] = [
+        {"path": "src/y.rs", "line_start": 20, "line_end": 22,
+         "snippet": "Compare 613-D1 in [review](https://github.com/org/repo/pull/613/files)."},
+        {"path": "src/refs/pull/123/head",
+         "snippet": "See [review](/org/repo/pull/613/files) and [diff]( </org/repo/pull/720>)."},
+        "git diff origin/main...refs/pull/613/head",
+        "git log refs/pull/613/head..refs/pull/720/merge",
+        "Keep test.refs/pull/123/merge",
+        "Keep /src/tests/pull/123/data.rs and [docs](https://example.com/org/repo/pull/123).",
+        "See /pull/720#discussion_r123 or https://example.com/pull/123",
+        "From https://api.github.com/repos/org/repo/pulls/613, line 20.",
+    ]
+    src.write_text(json.dumps(source))
     rc = run_eval.main(["--blind-export", str(src), str(blind),
-                        "--key-out", str(key), "--seed", "7"])
+                        "--key-out", str(key), "--seed", "42"])
     assert rc == 0
+    assert "seed 42" not in capsys.readouterr().err
 
     data = json.loads(blind.read_text())
-    assert data["run"]["blind_export"] is True
-    assert data["run"]["eval_set_version"] == "v-test"
+    assert data["run"] == {"blind_export": True, "eval_set_version": "v-test"}
     items = data["items"]
     assert [i["item_id"] for i in items] == [1, 2]
     assert all("pr" not in i for i in items)
@@ -781,39 +977,71 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path) -> None:
                              "remediation", "matched_defect_id", "label"):
                 assert stripped not in finding, stripped
 
-    blob = json.dumps(items).lower()
+    rendered = items[1]["findings"][0]
+    assert rendered["path"] == "src/x.rs" and rendered["line"] == 10
+    assert "race in scheduler" in rendered["title"]
+    assert rendered["evidence"] == [{"path": "src/x.rs", "line_start": 1, "line_end": 2,
+                                     "snippet": "[scrubbed] [scrubbed] [scrubbed]"}]
+    assert items[1]["findings"][1]["body"] == "Related: [scrubbed] and [scrubbed]"
+    assert items[1]["findings"][1]["evidence"] == ["[scrubbed]: check this"]
+    other = items[0]["findings"][0]
+    assert other["body"] == (
+        "[scrubbed]: check this. See [scrubbed], [scrubbed] and src/pull/123/data.rs. "
+        "Compare [scrubbed] with [scrubbed].")
+    assert other["evidence"] == [
+        {"path": "src/y.rs", "line_start": 20, "line_end": 22,
+         "snippet": "Compare [scrubbed] in [review]([scrubbed])."},
+        {"path": "src/refs/pull/123/head",
+         "snippet": "See [review]([scrubbed]) and [diff]( <[scrubbed]>)."},
+        "git diff origin/main...[scrubbed]",
+        "git log [scrubbed]..[scrubbed]",
+        "Keep test.refs/pull/123/merge",
+        "Keep /src/tests/pull/123/data.rs and [docs](https://example.com/org/repo/pull/123).",
+        "See [scrubbed] or https://example.com/pull/123",
+        "From [scrubbed], line 20.",
+    ]
+    blob = json.dumps(data).lower()
     for leak in ("blocking", "warning", "suggestion", "confidence: 82",
                  "confidence 82", "high band", "mid band", ">=70", "40-69",
-                 "<40", "true_defect", "613-d1"):
+                 "<40", "true_defect", "613", "720", "false_positive", "seed",
+                 "unknown", "pull_request", "f1", "f2"):
         assert leak not in blob, leak
     assert "[scrubbed]" in blob
 
     sealed = json.loads(key.read_text())
-    assert isinstance(sealed["seed"], int)
-    # the key joins every blind item back to its PR and finding ids, and
-    # covers the same items the blind file exported
-    assert sum(len(v["finding_ids"]) for v in sealed["items"].values()) == 2
-    assert {v["pr"] for v in sealed["items"].values()} == {613, 720}
-    for item in items:
+    assert sealed["seed"] == 42
+    assert [sealed["items"][str(i["item_id"])]["pr"] for i in items] == [720, 613]
+    # Raters may return their rows in any order.
+    restored = []
+    for item in reversed(items):
         entry = sealed["items"][str(item["item_id"])]
-        assert [f["id"] for f in item["findings"]] == entry["finding_ids"]
-    # shuffled, not fixture-ordered: the exported order is exactly the
-    # seeded shuffle of the input PR order, reproducible rater-side
-    expected_order = [613, 720]
-    random.Random(7).shuffle(expected_order)
-    assert [v["pr"] for v in sealed["items"].values()] == expected_order
+        for f in reversed(item["findings"]):
+            restored.append((entry["pr"], entry["finding_ids"][f["id"]]))
+    assert restored == [(613, "f1-detail"), (613, "f1"), (720, "f2")]
+    assert len({f["id"] for i in items for f in i["findings"]}) == 3
+    assert key.stat().st_mode & 0o077 == 0
 
 
 def test_blind_export_same_seed_is_deterministic(tmp_path: Path) -> None:
-    src = tmp_path / "run.json"
-    src.write_text(json.dumps(_blind_input()))
+    src = FIXTURE_DIR / "baseline-synthetic.json"
     first, second = tmp_path / "b1.json", tmp_path / "b2.json"
     k1, k2 = tmp_path / "k1.json", tmp_path / "k2.json"
     for blind, key in ((first, k1), (second, k2)):
         assert run_eval.main(["--blind-export", str(src), str(blind),
                               "--key-out", str(key), "--seed", "42"]) == 0
     assert first.read_bytes() == second.read_bytes()
-    assert json.loads(k1.read_text())["seed"] == 42
+    assert k1.read_bytes() == k2.read_bytes()
+    sealed = json.loads(k1.read_text())
+    assert sealed["seed"] == 42
+    blob = first.read_text()
+    for leak in ("s-732-fp", "732", "false_positive", "true_defect", "matched_defect_id"):
+        assert leak not in blob
+    restored = {}
+    for item in json.loads(blob)["items"]:
+        entry = sealed["items"][str(item["item_id"])]
+        restored[entry["pr"]] = [entry["finding_ids"][f["id"]] for f in item["findings"]]
+    assert restored == {p["pr"]: [f["id"] for f in p["findings"]]
+                        for p in json.loads(src.read_text())["prs"]}
 
 
 def test_blind_export_requires_sealed_key(tmp_path: Path) -> None:
@@ -822,6 +1050,24 @@ def test_blind_export_requires_sealed_key(tmp_path: Path) -> None:
     src.write_text(json.dumps(_blind_input()))
     with pytest.raises(SystemExit):
         run_eval.main(["--blind-export", str(src), str(blind)])
+    assert not blind.exists()
+
+
+def test_blind_export_refuses_colliding_paths(tmp_path: Path) -> None:
+    src, blind, key = (tmp_path / name for name in ("run.json", "blind.json", "key.json"))
+    original = json.dumps(_blind_input())
+    src.write_text(original)
+    alias = tmp_path / "alias"
+    alias.symlink_to(blind)
+    for output, sealed in ((blind, blind), (blind, alias), (src, key), (blind, src)):
+        assert run_eval.main(["--blind-export", str(src), str(output),
+                              "--key-out", str(sealed)]) != 0
+        assert src.read_text() == original
+        assert not blind.exists() and not key.exists()
+    key.write_text("do not overwrite")
+    blind.hardlink_to(key)
+    assert run_eval.main(["--blind-export", str(src), str(blind), "--key-out", str(key)]) != 0
+    assert blind.read_text() == key.read_text() == "do not overwrite"
 
 
 # ---------------------------------------------------------------------------

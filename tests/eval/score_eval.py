@@ -58,6 +58,7 @@ Usage:
 import argparse
 import json
 import math
+import re
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -136,19 +137,100 @@ def _num_or_none(value):
     return value
 
 
-def validate(gt, run):
+# The frozen v1 JSON predates a repository field.
+FIXTURE_REPOSITORY = "jrpbuilds/caduceus"
+RUN_FIELDS = ("repository", "caduceus_sha", "engine_version", "system_template_sha256",
+              "config_hash", "finder_model", "verifier_model", "endpoint_id", "prompt_hash")
+
+
+def provenance(run):
+    if run.get("synthetic_smoke") is True:
+        return "synthetic"
+    return run.get("provenance", "unverified")
+
+
+def planted_patch(pr):
+    return next((d for d in pr.get("defects", []) if d.get("status") == "planted"), None)
+
+
+def patch_errors(entry, scan):
+    pr, frozen = entry["pr"], entry.get("head_sha")
+    patch = planted_patch(entry)
     errors = []
+    if (not patch or not patch.get("patch_file")
+            or not re.fullmatch("[0-9a-f]{64}", patch.get("patch_sha256") or "")
+            or scan.get("patch_sha256") != patch["patch_sha256"]):
+        errors.append(f"PR {pr}: patch_sha256 does not match a planted defect")
+    if not frozen or scan.get("frozen_head_sha") != frozen:
+        errors.append(f"PR {pr}: frozen_head_sha mismatch")
+    if not scan.get("head_sha") or scan["head_sha"] == frozen:
+        errors.append(f"PR {pr}: expected a distinct patched head_sha")
+    return errors
+
+
+def identity_errors(gt, run):
+    # Check supplied evidence even on diagnostic exports. Only a complete run may
+    # claim verification, and the scorer checks it again after blind labelling.
+    meta = run.get("run") or {}
+    verified = provenance(meta) == "verified"
+    errors = []
+    if "provenance" in meta and meta["provenance"] not in ("verified", "unverified"):
+        errors.append("invalid run provenance")
+    if "provenance" in meta and meta.get("synthetic_smoke"):
+        errors.append("synthetic smoke cannot claim capture provenance")
+    if "provenance" in meta:
+        for field in RUN_FIELDS:
+            value = meta.get(field)
+            if value is None and not verified:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"missing or invalid {field}")
+            elif field in ("caduceus_sha", "system_template_sha256", "config_hash",
+                           "prompt_hash") and not re.fullmatch("[0-9a-f]{64}", value):
+                errors.append(f"invalid SHA-256 for {field}")
+    if gt is None:
+        return errors
+    repository = gt.get("repository", FIXTURE_REPOSITORY)
+    if meta.get("repository") is not None and meta["repository"] != repository:
+        errors.append(f"repository mismatch: expected {repository!r}")
+    fixture = {e["pr"]: e for e in gt["prs"]}
+    for scan in run.get("prs", []):
+        pr = scan.get("pr")
+        if verified and (not isinstance(scan.get("run_id"), str) or not scan["run_id"].strip()):
+            errors.append(f"PR {pr}: missing run_id")
+        if pr not in fixture:
+            continue
+        frozen = fixture[pr].get("head_sha")
+        head = scan.get("head_sha")
+        patch = planted_patch(fixture[pr])
+        if scan.get("patch_sha256") is not None or scan.get("frozen_head_sha") is not None:
+            errors.extend(patch_errors(fixture[pr], scan))
+        else:
+            if head is not None and head != frozen:
+                errors.append(f"PR {pr}: head_sha mismatch")
+            if verified and patch:
+                errors.append(f"PR {pr}: missing patch_sha256 for {patch['id']}")
+        if verified or head is not None:
+            for field, sha in (("head_sha", head), ("frozen head_sha", frozen)):
+                if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+                    errors.append(f"PR {pr}: missing or invalid {field}")
+    return errors
+
+
+def validate(gt, run):
+    errors = identity_errors(gt, run)
     gt_version = gt.get("eval_set_version")
     run_version = (run.get("run") or {}).get("eval_set_version")
-    if gt_version:
-        if not run_version:
-            errors.append(f"run eval_set_version missing: ground truth is "
-                          f"{gt_version!r}; every scored run must name the "
-                          f"frozen set it was produced under")
-        elif run_version != gt_version:
-            errors.append(f"eval_set_version mismatch: ground truth "
-                          f"{gt_version!r} vs run {run_version!r} -- "
-                          f"refusing to compare unlike sets")
+    if not isinstance(gt_version, str) or not gt_version.strip():
+        errors.append("ground truth eval_set_version missing")
+    elif not run_version:
+        errors.append(f"run eval_set_version missing: ground truth is "
+                      f"{gt_version!r}; every scored run must name the "
+                      f"frozen set it was produced under")
+    elif run_version != gt_version:
+        errors.append(f"eval_set_version mismatch: ground truth "
+                      f"{gt_version!r} vs run {run_version!r} -- "
+                      f"refusing to compare unlike sets")
     defect_owner = {}
     unplanted = set()
     gt_prs = set()
@@ -324,7 +406,7 @@ def score(gt, run):
 
     gt_prs_ordered = [e["pr"] for e in gt["prs"]]
     result = {
-        "run": run.get("run", {}),
+        "run": dict(run["run"], provenance=provenance(run["run"])),
         "eval_prs": len(gt["prs"]),
         "scanned_prs": len(run["prs"]),
         "posted_findings": len(posted),
@@ -367,7 +449,8 @@ def render(r):
     lines = []
     run = r["run"]
     lines.append("Caduceus frozen eval score (regression fixture)")
-    lines.append(f"  eval set {run.get('eval_set_version', '?')} | "
+    lines.append(f"  provenance {run['provenance']} | "
+                 f"eval set {run.get('eval_set_version', '?')} | "
                  f"caduceus {run.get('caduceus_sha', '?')} | "
                  f"finder {run.get('finder_model', '?')} | "
                  f"verifier {run.get('verifier_model', '?')}")
@@ -439,8 +522,6 @@ def per_pr_delta(base, cand):
 
 
 def compare(gt, base, cand):
-    base_r = score(gt, base)
-    cand_r = score(gt, cand)
     gt_version = gt.get("eval_set_version")
     base_version = (base.get("run") or {}).get("eval_set_version")
     cand_version = (cand.get("run") or {}).get("eval_set_version")
@@ -451,6 +532,14 @@ def compare(gt, base, cand):
             f"{gt_version!r}, baseline {base_version!r}, candidate "
             f"{cand_version!r} -- paired comparison requires one frozen set")
 
+    source = provenance(base.get("run") or {})
+    if source not in ("verified", "synthetic") or provenance(cand.get("run") or {}) != source:
+        raise SystemExit("paired provenance requires two verified runs or two synthetic smokes")
+    errors = validate(gt, base) + validate(gt, cand)
+    if errors:
+        raise SystemExit("; ".join(errors))
+    base_r = score(gt, base)
+    cand_r = score(gt, cand)
     base_recalled = set(base_r["recalled_primary"])
     cand_recalled = set(cand_r["recalled_primary"])
     gained = sorted(cand_recalled - base_recalled)
@@ -530,11 +619,9 @@ def regression_flags(base_r, cand_r):
                      f"(of {base_r['recall'][1]})")
     bm = base_r["precision_overall"]["material"]
     cm = cand_r["precision_overall"]["material"]
-    base_mat, cand_mat = rate(*bm), rate(*cm)
-    if base_mat is not None and cand_mat is not None and \
-            100.0 * (base_mat - cand_mat) > REGRESSION_MATERIAL_PP:
+    if bm[1] and cm[1] and 100 * (Fraction(*bm) - Fraction(*cm)) > REGRESSION_MATERIAL_PP:
         flags.append(f"material precision dropped >{REGRESSION_MATERIAL_PP:g}pp: "
-                     f"{base_mat:.1%} -> {cand_mat:.1%}")
+                     f"{rate(*bm):.1%} -> {rate(*cm):.1%}")
     delta = per_pr_delta(base_r["fp_per_pr"], cand_r["fp_per_pr"])
     if delta is not None and delta > REGRESSION_FP_PER_PR:
         base_fp = rate(*base_r["fp_per_pr"])
@@ -582,7 +669,7 @@ def render_compare_markdown(c):
         "regression check against the frozen fixture, **not** an accuracy "
         "certification and not a repeat of the retired G0-G6 gates.",
         "",
-        f"eval set `{c['eval_set_version']}` | "
+        f"provenance `{c['baseline']['provenance']}` | eval set `{c['eval_set_version']}` | "
         f"caduceus `{c['baseline'].get('caduceus_sha', '?')}` -> "
         f"`{c['candidate'].get('caduceus_sha', '?')}` | "
         f"primary defects {c['primary_defects']}",
@@ -644,7 +731,8 @@ def render_compare_text(c):
     claim = c["claim_truth_precision"]
     lines = [
         "Caduceus eval paired diff (regression fixture, not a certification)",
-        f"  eval set {c['eval_set_version']} | baseline "
+        f"  provenance {c['baseline']['provenance']} | "
+        f"eval set {c['eval_set_version']} | baseline "
         f"{c['baseline'].get('caduceus_sha', '?')} -> candidate "
         f"{c['candidate'].get('caduceus_sha', '?')} | primary defects "
         f"{c['primary_defects']}",
@@ -715,7 +803,8 @@ EXAMPLE_GT = {
     ],
 }
 EXAMPLE_RUN = {
-    "run": {"eval_set_version": "synthetic-example", "caduceus_sha": "EXAMPLE",
+    "run": {"eval_set_version": "synthetic-example", "synthetic_smoke": True,
+            "caduceus_sha": "EXAMPLE",
             "finder_model": "example-finder", "verifier_model": "example-verifier",
             "prompt_hash": "EXAMPLE", "config_hash": "EXAMPLE"},
     "prs": [
@@ -783,11 +872,6 @@ def main(argv=None):
             base = json.load(fh)
         with open(args.findings) as fh:
             cand = json.load(fh)
-        errors = validate(gt, base) + validate(gt, cand)
-        if errors:
-            for e in errors:
-                print(f"ERROR: {e}", file=sys.stderr)
-            return 2
         try:
             comparison = compare(gt, base, cand)
         except SystemExit as exc:

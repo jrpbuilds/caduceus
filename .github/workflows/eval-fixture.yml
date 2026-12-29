@@ -1,22 +1,17 @@
-# Zero-spend regression-fixture smoke for the frozen eval fixture.
-#
-# Runs the scorer's unit tests, its inline synthetic example, and a paired
-# diff over the synthetic smoke pair (fixture files marked
-# synthetic_smoke: true). This renders the paired-diff path on prompt /
-# gate / config / eval changes with no LLM spend. It is NOT an eval run,
-# carries no accuracy claims, and is not a certification gate: live
-# capture-only evals are run out-of-band by the operator with
-# tests/eval/run_eval.py (see tests/eval/fixture/eval-set.md).
+# Synthetic inputs only. The canonical Python job in ci.yml owns pytest.
 name: eval-fixture
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'src/review/packs/**'
       - 'src/review/engine/**'
       - 'src/review/gate.rs'
+      - 'src/review/mod.rs'
       - 'src/infra/config/**'
       - 'tests/eval/**'
+      - 'tests/review/capture_test.rs'
       - 'tests/unit/score_eval_test.py'
       - '.github/workflows/eval-fixture.yml'
   push:
@@ -25,8 +20,10 @@ on:
       - 'src/review/packs/**'
       - 'src/review/engine/**'
       - 'src/review/gate.rs'
+      - 'src/review/mod.rs'
       - 'src/infra/config/**'
       - 'tests/eval/**'
+      - 'tests/review/capture_test.rs'
       - 'tests/unit/score_eval_test.py'
       - '.github/workflows/eval-fixture.yml'
   workflow_dispatch:
@@ -56,8 +53,8 @@ jobs:
           version: "0.11.x"
       - name: sync locked Python dependencies
         run: uv sync --frozen --group test
-      - name: run eval scorer unit tests
-        run: uv run pytest -q tests/unit/score_eval_test.py
+      - name: check synthetic seed corpus for drift
+        run: uv run python tests/eval/gen_seed_corpus.py --check
       - name: run scorer synthetic example
         run: uv run python3 tests/eval/score_eval.py --example
       - name: paired diff smoke to job summary
@@ -78,3 +75,23 @@ jobs:
               --findings tests/eval/fixture/candidate-synthetic.json \
               --markdown
           } >> "$GITHUB_STEP_SUMMARY"
+
+  capture-adapter:
+    name: eval capture adapter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+      - name: adapt a synthetic Rust capture
+        run: |
+          cargo nextest run --locked --test capture_test \
+            --run-ignored ignored-only --no-tests=fail --retries 0 \
+            -E 'test(=current_capture_round_trips_through_eval_adapter)'

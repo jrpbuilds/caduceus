@@ -1,4 +1,4 @@
-"""Fixture pins for the soak aggregates script.
+"""Fixture pins for historical soak aggregates.
 
 Synthetic capture JSON only — no live daemon data. Pins cohort
 selection (PRIMARY schema >= 8, literal AC schema >= 4, eras never
@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from tests.unit.soak_581_aggregates import (
     B0_WALL,
@@ -250,17 +252,31 @@ def test_main_prints_census_trigger_and_primary_tables(
     main(argv=["prog", str(capture_dir)], env={})
     out = capsys.readouterr().out
 
+    assert "# Historical soak aggregates" in out
     assert "## Census by capture_schema_version" in out
     assert "| 8 | 1 | 1 |" in out
     assert "| 7 | 1 | 0 |" in out
     assert "- literal AC cohort (schema>=4 with stats): 3" in out
-    assert "- PRIMARY current-era cohort (schema>=8 with stats): 2" in out
+    assert "- PRIMARY historical cohort (schema>=8 with stats): 2" in out
     assert "- tier span (B0+B1 present): True (B0=1, B1=1)" in out
     assert "- clean: 2 (50.0%)" in out
     assert "compliance (complied/(complied+repeated_again)): 2/3 = 66.7%" in out
     assert "- excuse rate: 6/12 = 50.0%" in out
     assert "share of those lanes' finder_tokens: 40/400 = 10.0%" in out
     assert "max_pair_occurrences >=3 lanes: 3/4" in out
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["schema-1-only", "mixed"])
+def test_schema_one_refused_before_historical_report(
+    tmp_path: Path, capsys: Any, mixed: bool
+) -> None:
+    capture_dir = _write_capture_dir(tmp_path) if mixed else tmp_path
+    current = _capture(1, [_lane()], pull_request=613)
+    (capture_dir / "run-current.json").write_text(json.dumps(current), encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="schema 1.*historical"):
+        main(argv=["prog", str(capture_dir)], env={})
+    assert capsys.readouterr().out == ""
 
 
 def test_main_on_empty_dir_reports_no_lanes(tmp_path: Path, capsys: Any) -> None:
