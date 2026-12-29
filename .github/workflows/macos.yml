@@ -11,11 +11,8 @@
 #
 # Mirrors ci.yml structure (Swatinem/rust-cache keyed on Cargo.lock,
 # configure git identity for tests, timeout-minutes: 30 job, 15-min
-# test step). Path filter keeps macOS runner burn low — only Rust
-# crate, test tree, or this workflow file changes fire the runner on
-# push. `tests/**` is included because test-only changes are exactly
-# where macOS-only flakes hide (#586: a fixture race that a src-only
-# filter never re-ran on macOS).
+# test step). Keep tests and the shared reporter in the push filter
+# so changes to either get exercised on macOS.
 #
 # GITHUB_TOKEN is unset for the test step so the
 # `with_config_falls_back_to_none_when_env_var_dropped` case in
@@ -34,6 +31,7 @@ on:
       - 'tests/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/ci-nextest-report.ps1'
       - '.github/workflows/macos.yml'
   # ci-opt: no pull_request trigger — the macOS gate re-paid the full
   # Linux suite serially on every PR (9.9m avg, the longest wall item)
@@ -100,44 +98,7 @@ jobs:
         id: attempts
         if: always() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure')
         shell: pwsh
-        run: |
-          # Even without captured streams, JUnit failure messages can contain test output.
-          $junit = "$PWD/target/nextest/ci/junit.xml"
-          $xml = [System.Xml.XmlDocument]::new()
-          try {
-            $reader = [System.Xml.XmlReader]::Create($junit)
-            try { $xml.Load($reader) } finally { $reader.Dispose() }
-            $cases = $xml.SelectNodes('/testsuites/testsuite/testcase[not(skipped)]')
-          } catch {
-            $cases = @()
-          } finally {
-            # Keep the raw report out of the target cache.
-            if (Test-Path -LiteralPath $junit -PathType Leaf) { Remove-Item -LiteralPath $junit }
-          }
-          $retries = $failed = 0
-          $details = @(foreach ($case in $cases) {
-            $count = $case.SelectNodes('flakyFailure|flakyError|rerunFailure|rerunError').Count
-            $final = if ($case.SelectSingleNode('failure|error')) {
-              $failed++
-              'FAIL'
-            } elseif ($count) { 'PASS' } else { continue }
-            $retries += $count
-            $id = $case.GetAttribute('classname') + ' ' + $case.GetAttribute('name')
-            $id = $id -replace '[^\w:./ -]', '_'
-            "    $id  $('FAIL -> ' * $count)$final"
-          })
-          $summary = if ($cases.Count) {
-            "Nextest · Tests $($cases.Count) · First-attempt failures $($details.Count) · " +
-              "Retries $retries · Final passes $($cases.Count - $failed) · Final failures $failed"
-          } else {
-            'Nextest ran but the JUnit report is missing, empty or invalid.'
-          }
-          $path = [System.IO.Directory]::CreateTempSubdirectory().FullName + '/nextest-results.txt'
-          @($summary, '') + $details | Set-Content -LiteralPath $path
-          "path=$path" >> $env:GITHUB_OUTPUT
-          Get-Content -LiteralPath $path -TotalCount 22 >> $env:GITHUB_STEP_SUMMARY
-          if ($details.Count -gt 20) { "Full list in the nextest artifact." >> $env:GITHUB_STEP_SUMMARY }
-          if (!$cases.Count) { throw $summary }
+        run: ./scripts/ci-nextest-report.ps1
       - name: upload nextest attempts
         if: always() && steps.attempts.outputs.path != ''
         uses: actions/upload-artifact@v7
