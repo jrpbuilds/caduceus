@@ -1,26 +1,5 @@
-//! In-tick PR discovery + admission tests (plan Tasks 1/4/5/6/7).
-//!
-//! Coverage per and the issue's required-tests list:
-//!
-//! - Event-constant catalog pin + structured emission capture
-//!   (`serial_test::serial`: `tracing_core` caches callsite interest
-//!   process-wide, the finding).
-//! - The pure eligibility classifier's truth table: open,
-//!   draft (default + opted-in), closed, merged, fork, nullable
-//!   head repo, already-active / already-reviewed dedup,
-//!   stale-SHA observation, malformed rows, and the
-//!   draft-beats-fork ordering pin.
-//! - Admission against a real local git remote + `ReviewStore`:
-//!   merge-base capture (AC5), generation assignment + bump (AC4),
-//!   dedup, and unavailable-SHA skip.
-//! - The `poll_review_step` loop over wiremock: per-repo failure
-//!   isolation (AC2), rate-limit surfacing, malformed body,
-//!   admission budget (AC6), zero mirror work when nothing
-//!   changed (AC7), stale event + admission, pagination, and
-//!   wire-order admission.
-//! - Tick wiring: issues-before-pulls HTTP order (AC1), disabled /
-//!   dry-run skip, corrupt review store does not starve the drain
-//!   (AC3), and the D14 rate-limit observation regression.
+//! In-tick discovery, eligibility, admission and recovery over local Git and loopback HTTP.
+//! Event assertions observe the decisions made by the real poll loop.
 
 use std::future::Future;
 use std::path::Path;
@@ -991,6 +970,46 @@ impl StepHarness {
     }
 }
 
+fn capture_discovery() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+    let log = tempfile::NamedTempFile::new().expect("event log");
+    let writer = std::sync::Mutex::new(log.reopen().expect("event writer"));
+    let guard = tracing::subscriber::set_default(build_test_subscriber(writer));
+    tracing::callsite::rebuild_interest_cache();
+    (log, guard)
+}
+
+fn discovery_events(log: &tempfile::NamedTempFile, expected: &[&str]) -> Vec<serde_json::Value> {
+    let body = std::fs::read_to_string(log.path()).expect("read events");
+    let events: Vec<_> = body
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log"))
+        .filter(|line| {
+            line["fields"]["event"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("review_"))
+        })
+        .collect();
+    let names: Vec<_> = events
+        .iter()
+        .map(|line| line["fields"]["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, expected, "discovery event sequence");
+    for line in &events {
+        let fields = &line["fields"];
+        assert_eq!(fields["repo"], "owner/r");
+        assert_eq!(fields["pr"], 7);
+        let level = if fields["event"] == SKIPPED_DRAFT_EVENT
+            || fields["event"] == SKIPPED_ALREADY_COMPLETE_EVENT
+        {
+            "DEBUG"
+        } else {
+            "INFO"
+        };
+        assert_eq!(line["level"], level, "{fields}");
+    }
+    events
+}
+
 fn pulls_row_open(pr: u64, head_sha: &str) -> serde_json::Value {
     let mut row = pr_row(Some("owner/r"), Some("owner/r"));
     row["number"] = serde_json::json!(pr);
@@ -1220,6 +1239,7 @@ async fn budget_caps_admissions_across_repos() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn no_new_shas_means_no_mirror_and_no_writes() {
     let h = StepHarness::start("no-new").await;
     // Wire: one open PR whose head SHA is already held as reviewed.
@@ -1242,6 +1262,7 @@ async fn no_new_shas_means_no_mirror_and_no_writes() {
 
     let queue_before = store.review_queue_snapshot().expect("snapshot");
 
+    let (log, _guard) = capture_discovery();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -1272,9 +1293,12 @@ async fn no_new_shas_means_no_mirror_and_no_writes() {
         queue_before.entries, queue_after.entries,
         "queue untouched when nothing changed"
     );
+    let events = discovery_events(&log, &[SKIPPED_ALREADY_COMPLETE_EVENT]);
+    assert_eq!(events[0]["fields"]["head_sha"], "bbbb");
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn stale_sha_event_then_admission() {
     let h = StepHarness::start("stale").await;
     // Active (Queued) entry for the old SHA (commit A, on main —
@@ -1297,6 +1321,7 @@ async fn stale_sha_event_then_admission() {
         .await;
 
     let remote_url = h.remote_url();
+    let (log, _guard) = capture_discovery();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -1321,6 +1346,12 @@ async fn stale_sha_event_then_admission() {
         .find(|e| e.target.head_sha == h.tip_sha)
         .expect("new-head entry");
     assert_eq!(fresh.review_generation, 2, "generation advanced");
+    let events = discovery_events(&log, &[STALE_SHA_EVENT, DISCOVERED_EVENT, ADMITTED_EVENT]);
+    assert_eq!(events[0]["fields"]["previous_sha"], h.base_sha);
+    assert_eq!(events[0]["fields"]["observed_sha"], h.tip_sha);
+    for event in &events[1..] {
+        assert_eq!(event["fields"]["head_sha"], h.tip_sha);
+    }
 }
 
 #[tokio::test]
@@ -1422,6 +1453,7 @@ async fn admission_follows_wire_order() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn draft_pr_skips_with_event_and_no_admission() {
     let h = StepHarness::start("draft-skip").await;
     Mock::given(method("GET"))
@@ -1435,6 +1467,7 @@ async fn draft_pr_skips_with_event_and_no_admission() {
         .mount(&h.server)
         .await;
 
+    let (log, _guard) = capture_discovery();
     let stats = poll_review_step_for_tests(
         &["owner/r".to_string()],
         &h.client(),
@@ -1452,6 +1485,8 @@ async fn draft_pr_skips_with_event_and_no_admission() {
 
     assert_eq!(stats.skipped_draft, 1);
     assert_eq!(stats.admitted, 0);
+    let events = discovery_events(&log, &[SKIPPED_DRAFT_EVENT]);
+    assert_eq!(events[0]["fields"]["head_sha"], "bbbb");
 }
 
 #[tokio::test]

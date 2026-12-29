@@ -1,21 +1,5 @@
-//! Trusted-comment re-review listener integration tests:
-//! wiremock GitHub + a real local bare remote, mirroring
-//! `review_discovery_test.rs`'s StepHarness.
-//!
-//! Coverage:
-//! - Trusted author `/caduceus review` → explicit re-review enqueued
-//!   for the current head SHA (AC1).
-//! - Untrusted author → ignored with the skip event, never enqueued,
-//!   and never even fetches the current PR (AC2 security posture).
-//! - Bot-authored trigger (`user.type == "Bot"`) → ignored with the
-//!   bot-skip event even when the bot login is allowlisted;
-//!   a bot trigger does not shadow an older operator trigger.
-//! - Same-SHA re-review after completion appends a SECOND history row
-//!   without migration (AC3).
-//! - Repeated trigger lines in one tick → one enqueue (per-tick
-//!   dedup).
-//! - Auto-discovery polling never triggers same-SHA re-review; the
-//!   explicit path does (AC2).
+//! Trusted-comment reruns over loopback GitHub and a local bare remote.
+//! Capture decisions on the polling thread alongside queue and claim checks.
 
 use std::future::Future;
 use std::path::Path;
@@ -32,6 +16,10 @@ use caduceus::repo::fork_quarantine::fork_quarantine_root;
 use caduceus::review::{
     ExecutionStatus, RepositoryId, ReviewResultV1, ReviewTarget, ReviewV1, Verdict,
     REVIEW_SCHEMA_VERSION_V1,
+};
+use caduceus::runtime::audit::review_events::{
+    RERUN_REQUESTED_EVENT, RERUN_SKIPPED_BOT_EVENT, RERUN_SKIPPED_IN_PROGRESS_EVENT,
+    RERUN_SKIPPED_UNTRUSTED_EVENT,
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewPhase, ReviewStore};
 use caduceus::worktree::GitRunner;
@@ -305,6 +293,39 @@ impl StepHarness {
         .expect("rerun step returns Ok")
     }
 
+    async fn run_expect_event(&self, event: &str, author: &str) -> ReviewRerunStats {
+        let log = tempfile::NamedTempFile::new().expect("event log");
+        let writer = std::sync::Mutex::new(log.reopen().expect("event writer"));
+        let subscriber = caduceus::infra::logging::build_test_subscriber(writer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let stats = self.run_rerun().await;
+
+        let body = std::fs::read_to_string(log.path()).expect("read events");
+        let events: Vec<_> = body
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log"))
+            .filter(|line| {
+                line["fields"]["event"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("review_rerun_"))
+            })
+            .collect();
+        assert_eq!(
+            events.len(),
+            1,
+            "expected one rerun event {event}: {events:?}"
+        );
+        let fields = &events[0]["fields"];
+        assert_eq!(events[0]["level"], "INFO");
+        assert_eq!(fields["event"], event);
+        assert_eq!(fields["repo"], "owner/r");
+        assert_eq!(fields["pr"], PR);
+        assert_eq!(fields["author"], author);
+        assert_eq!(fields["head_sha"], self.tip_sha);
+        stats
+    }
+
     fn target(&self, head_sha: &str) -> ReviewTarget {
         ReviewTarget {
             repository: repo_id(),
@@ -332,6 +353,7 @@ async fn received_paths(server: &MockServer) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial_test::serial]
 async fn trusted_author_rerun_enqueues_explicit_review() {
     let h = StepHarness::start(&["alice"]).await;
     h.mount_prs(vec![h.pr_row(&h.tip_sha)]).await;
@@ -339,7 +361,7 @@ async fn trusted_author_rerun_enqueues_explicit_review() {
     h.mount_comments(vec![StepHarness::comment("alice", "/caduceus review")])
         .await;
 
-    let stats = h.run_rerun().await;
+    let stats = h.run_expect_event(RERUN_REQUESTED_EVENT, "alice").await;
     assert_eq!(stats.enqueued, 1, "explicit re-review enqueued");
     assert_eq!(stats.trigger_matched, 1);
     assert_eq!(stats.skipped_untrusted, 0);
@@ -357,13 +379,16 @@ async fn trusted_author_rerun_enqueues_explicit_review() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+#[serial_test::serial]
 async fn untrusted_author_ignored_with_event() {
     let h = StepHarness::start(&["alice"]).await;
     h.mount_prs(vec![h.pr_row(&h.tip_sha)]).await;
     h.mount_comments(vec![StepHarness::comment("mallory", "/caduceus review")])
         .await;
 
-    let stats = h.run_rerun().await;
+    let stats = h
+        .run_expect_event(RERUN_SKIPPED_UNTRUSTED_EVENT, "mallory")
+        .await;
     assert_eq!(stats.skipped_untrusted, 1, "skip event counted");
     assert_eq!(stats.trigger_matched, 1);
     assert_eq!(stats.enqueued, 0, "never enqueued");
@@ -385,6 +410,7 @@ async fn untrusted_author_ignored_with_event() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn bot_authored_trigger_ignored_even_when_allowlisted() {
     // Bot-authored comments never count as operator rerun
     // triggers — even with the bot login ON the allowlist (the
@@ -398,7 +424,9 @@ async fn bot_authored_trigger_ignored_even_when_allowlisted() {
     )])
     .await;
 
-    let stats = h.run_rerun().await;
+    let stats = h
+        .run_expect_event(RERUN_SKIPPED_BOT_EVENT, "caduceus-review[bot]")
+        .await;
     assert_eq!(stats.skipped_bot, 1, "bot skip counted");
     assert_eq!(stats.skipped_untrusted, 0);
     assert_eq!(stats.trigger_matched, 1);
@@ -782,6 +810,7 @@ async fn consumed_trigger_does_not_shadow_untrusted_fresh_comment() {
 // completion.
 
 #[tokio::test]
+#[serial_test::serial]
 async fn trigger_while_in_progress_skips_then_fires_after_completion() {
     let h = StepHarness::start(&["alice"]).await;
     let store = &h.store;
@@ -813,7 +842,9 @@ async fn trigger_while_in_progress_skips_then_fires_after_completion() {
 
     // Tick 1: the explicit enqueue is REFUSED (InProgress) — benign
     // skip with the dedicated event, NO replacement, NO claim orphan.
-    let stats = h.run_rerun().await;
+    let stats = h
+        .run_expect_event(RERUN_SKIPPED_IN_PROGRESS_EVENT, "alice")
+        .await;
     assert_eq!(stats.enqueued, 0, "in-flight review is never replaced");
     assert_eq!(stats.skipped_in_progress, 1, "dedicated skip event");
     assert_eq!(stats.failed_prs, 0, "benign skip, not a PR failure");
@@ -834,7 +865,7 @@ async fn trigger_while_in_progress_skips_then_fires_after_completion() {
 
     // Tick 2: after completion the same fresh trigger fires — the
     // requested re-review is NOT wedged.
-    let stats2 = h.run_rerun().await;
+    let stats2 = h.run_expect_event(RERUN_REQUESTED_EVENT, "alice").await;
     assert_eq!(stats2.enqueued, 1, "re-review runs after completion");
     let q = store.review_queue_snapshot().unwrap();
     let entry = q.entries.values().next().expect("entry");
