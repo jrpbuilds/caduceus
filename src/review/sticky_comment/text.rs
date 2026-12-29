@@ -348,8 +348,14 @@ pub(super) fn render_finding_row(finding: &Finding, link: Option<(&str, &str)>) 
 
 /// One finding's details block, emitted after the full table.
 /// Row+block are budgeted as one unit (see renderer): a
-/// finding appears in both or neither.
-pub(super) fn render_finding_details(finding: &Finding, link: Option<(&str, &str)>) -> String {
+/// finding appears in both or neither. `display_only_confidence`
+/// marks the confidence figure as display-only (severity-verdict
+/// gate); off keeps the pre-mode summary byte-identical.
+pub(super) fn render_finding_details(
+    finding: &Finding,
+    link: Option<(&str, &str)>,
+    display_only_confidence: bool,
+) -> String {
     let location = escape_table_cell(&finding_location(finding));
     let location_html = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
         Some(url) => format!("<a href=\"{url}\">{location}</a>"),
@@ -360,8 +366,14 @@ pub(super) fn render_finding_details(finding: &Finding, link: Option<(&str, &str
     // line that fits one visual line even at worst-case paths.
     // The full title repeats at the body top, so truncation in
     // the header (and the table cell) loses nothing.
+    let confidence_note = if display_only_confidence {
+        " (display-only)"
+    } else {
+        ""
+    };
     let mut block = format!(
-        "<details><summary><strong>{}</strong><br><strong>{}</strong> · {} · {} · confidence {}%</summary>\n\n",
+        "<details><summary><strong>{}</strong><br><strong>{}</strong> · {} · {} · \
+         confidence {}%{}</summary>\n\n",
         escape_table_cell(&neutralise_model_text(&truncate_title(
             &finding.title,
             SUMMARY_TITLE_MAX_CHARS
@@ -370,6 +382,7 @@ pub(super) fn render_finding_details(finding: &Finding, link: Option<(&str, &str
         location_html,
         category_wire_name(finding.category),
         finding.confidence,
+        confidence_note,
     );
     block.push_str(&format!(
         "**Finding — {}**\n\n",

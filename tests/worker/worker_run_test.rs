@@ -63,6 +63,7 @@ fn budgets_wire() -> WorkerBudgetsWire {
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
+        gate_mode: None,
     }
 }
 
@@ -1105,6 +1106,99 @@ async fn binary_worker_run_stamps_usd_meta_from_wire_posture() {
         .and_then(|v| v.as_u64())
         .expect("capture pooled judged USD");
     assert!(capture_pooled > 0, "capture must carry pooled judged USD");
+}
+
+/// Gate-mode parity pin: the wire's `budgets.gate_mode` reaches the
+/// worker engine. A default envelope (no key) stamps
+/// `severity_verdict` on meta and capture; the rollback envelope
+/// stamps `confidence_bands`; an unknown value refuses the envelope
+/// before anything is written.
+#[tokio::test]
+async fn binary_worker_run_stamps_gate_mode_from_wire() {
+    async fn run_once(
+        root: &Path,
+        bare: &Path,
+        envelope: &WorkerInputEnvelope,
+        server: &MockServer,
+        tag: &str,
+    ) -> (std::process::Output, PathBuf) {
+        let result_path = root.join(format!("result-{tag}.json"));
+        let mut envs = base_env(root, bare, envelope, &result_path);
+        set_env(&mut envs, ENV_BASE_URL, &format!("{}/v1", server.uri()));
+        let output = spawn_worker_run(envs).await;
+        (output, result_path)
+    }
+
+    let root = tempdir("worker-run-gate-mode");
+    let (bare, base, head) = init_v2_remote(&root);
+    let server = MockServer::start().await;
+    mount_empty_findings(&server).await;
+
+    let mut control = real_envelope(&base, &head);
+    control.verifier_model = control.model.clone();
+    let (output, result_path) = run_once(&root, &bare, &control, &server, "default").await;
+    assert!(
+        output.status.success(),
+        "default: exit={:?}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out: WorkerOutputEnvelope =
+        serde_json::from_str(&std::fs::read_to_string(&result_path).expect("result written"))
+            .expect("typed output");
+    assert_eq!(
+        out.result.meta.gate_mode.as_deref(),
+        Some("severity_verdict"),
+        "default envelope gates under severity_verdict"
+    );
+    assert_eq!(
+        out.capture.get("gate_signal").and_then(|v| v.as_str()),
+        Some("severity_verdict"),
+        "default envelope stamps the capture signal"
+    );
+
+    let mut rollback = real_envelope(&base, &head);
+    rollback.verifier_model = rollback.model.clone();
+    rollback.budgets.gate_mode = Some("confidence_bands".to_string());
+    let (output, result_path) = run_once(&root, &bare, &rollback, &server, "rollback").await;
+    assert!(
+        output.status.success(),
+        "rollback: exit={:?}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out: WorkerOutputEnvelope =
+        serde_json::from_str(&std::fs::read_to_string(&result_path).expect("result written"))
+            .expect("typed output");
+    assert_eq!(
+        out.result.meta.gate_mode.as_deref(),
+        Some("confidence_bands"),
+        "rollback envelope gates under confidence_bands"
+    );
+    assert_eq!(
+        out.capture.get("gate_signal").and_then(|v| v.as_str()),
+        Some("confidence_bands"),
+        "rollback envelope stamps the capture signal"
+    );
+
+    let mut unknown = real_envelope(&base, &head);
+    unknown.verifier_model = unknown.model.clone();
+    unknown.budgets.gate_mode = Some("banana".to_string());
+    let (output, result_path) = run_once(&root, &bare, &unknown, &server, "unknown").await;
+    assert!(
+        !output.status.success(),
+        "unknown mode must refuse the envelope"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("budgets.gate_mode"),
+        "stderr names the field: {stderr}"
+    );
+    assert!(
+        stderr.contains("banana"),
+        "stderr names the value: {stderr}"
+    );
+    assert!(!result_path.exists(), "refusal writes no result envelope");
 }
 
 #[tokio::test]

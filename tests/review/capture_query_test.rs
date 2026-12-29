@@ -135,6 +135,7 @@ fn sample_meta() -> RunMeta {
         finder_tool_calls: None,
         verifier_tool_calls: None,
         synth_tool_calls: None,
+        gate_mode: None,
     }
 }
 

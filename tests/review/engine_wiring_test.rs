@@ -3,6 +3,7 @@
 //! join, capture recompute, and the stamp arms.
 //! Every assert message is static text by repo rule.
 
+use caduceus::config::GateMode;
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusError;
 use caduceus::llm::types::ChatResponse;
@@ -18,7 +19,8 @@ use caduceus::review::gate::{
 };
 use caduceus::review::{
     is_provisional, rubric_stratum, validate_review_result, Category, Finding, GateStratum,
-    RepositoryId, ReviewResult, ReviewTarget, RubricStratum, Severity, TokenUsage, VerifierOutcome,
+    RepositoryId, ReviewResult, ReviewTarget, RubricStratum, Severity, TokenUsage, Verdict,
+    VerifierOutcome,
 };
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
@@ -938,11 +940,15 @@ async fn d4_verifiable_rows_never_gateoff_fallback() {
 
 /// N2 re-check once wired: the capped-category
 /// conversion (tests Blocking→Warning) is the severity the
-/// gate consumes; the proposal rides through untouched.
+/// gate consumes; the proposal rides through untouched. Pins
+/// the `confidence_bands` rollback so the banded gate reason
+/// (`confirmed_high`) stays stable regardless of the default mode.
 #[tokio::test]
 async fn n2_conversion_cap_feeds_gate_end_to_end() {
     let root = tempdir("n2");
     let h = harness(&root, false).await;
+    let mut cfg = h.cfg.clone();
+    cfg.apply_gate_mode(GateMode::ConfidenceBands);
     let prep = prep_for(&h).await;
     let finder = findings_body(&[item("blocking", "tests", 90, "missing coverage", 2)]);
     let client = FakeClient::laned_steps(
@@ -954,7 +960,7 @@ async fn n2_conversion_cap_feeds_gate_end_to_end() {
             "verifier-model",
         ))],
     );
-    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&h.cfg))
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &base_inputs(&cfg))
         .await
         .expect("n2 run");
     assert_invariant(&result);
@@ -986,6 +992,91 @@ async fn n2_conversion_cap_feeds_gate_end_to_end() {
     assert_eq!(
         cap_row.gate_reason, "confirmed_high",
         "n2 capture gate reason"
+    );
+}
+
+/// The configured gate mode reaches the wired gate: a verifier-
+/// confirmed blocking row at 55 persists as Blocking under the
+/// default severity-verdict mode and caps to Warning under the
+/// rollback, with meta and capture stamping the mode either way.
+#[tokio::test]
+async fn n5_gate_mode_reaches_the_wired_gate() {
+    let root = tempdir("n5-gate-mode");
+    let h = harness(&root, false).await;
+    let prep = prep_for(&h).await;
+    let finder = findings_body(&[item("blocking", "security", 60, "hardcoded secret", 2)]);
+    let verifier = verifier_body("confirmed", 55, "Confirmed by reread.", true);
+
+    let sv_client = FakeClient::laned_steps(
+        vec![],
+        vec![Step::Ok(resp(&finder, "finder-model"))],
+        vec![],
+        vec![Step::Ok(resp(&verifier, "verifier-model"))],
+    );
+    let (result, capture) = run_engine(&sv_client, &prep, &h.tools, &base_inputs(&h.cfg))
+        .await
+        .expect("severity_verdict run");
+    assert_invariant(&result);
+    assert_eq!(
+        result.meta.gate_mode.as_deref(),
+        Some("severity_verdict"),
+        "meta stamps the default mode"
+    );
+    let row = &rows(&result)[0];
+    assert_eq!(
+        row.severity,
+        Severity::Blocking,
+        "confirmed blocking persists under severity_verdict"
+    );
+    assert_eq!(row.confidence, 55, "final confidence recorded for display");
+    assert_eq!(row.gate, Some(GateStratum::Gated), "row stays gated");
+    assert_eq!(
+        result.review.as_ref().expect("review").verdict,
+        Verdict::Fail,
+        "blocking row fails the review"
+    );
+    assert_eq!(
+        capture.gate_signal.as_deref(),
+        Some("severity_verdict"),
+        "capture stamps the mode"
+    );
+    assert_eq!(
+        capture.clusters[0].representative.gate_reason, "confirmed_severity",
+        "capture names the severity-verdict reason"
+    );
+
+    let mut cfg = h.cfg.clone();
+    cfg.apply_gate_mode(GateMode::ConfidenceBands);
+    let cb_client = FakeClient::laned_steps(
+        vec![],
+        vec![Step::Ok(resp(&finder, "finder-model"))],
+        vec![],
+        vec![Step::Ok(resp(&verifier, "verifier-model"))],
+    );
+    let (result, capture) = run_engine(&cb_client, &prep, &h.tools, &base_inputs(&cfg))
+        .await
+        .expect("confidence_bands run");
+    assert_invariant(&result);
+    assert_eq!(
+        result.meta.gate_mode.as_deref(),
+        Some("confidence_bands"),
+        "meta stamps the rollback"
+    );
+    let row = &rows(&result)[0];
+    assert_eq!(
+        row.severity,
+        Severity::Warning,
+        "rollback caps a confirmed row below the high band"
+    );
+    assert_eq!(row.confidence, 55, "rollback keeps the final confidence");
+    assert_eq!(
+        capture.gate_signal.as_deref(),
+        Some("confidence_bands"),
+        "capture stamps the rollback"
+    );
+    assert_eq!(
+        capture.clusters[0].representative.gate_reason, "band_downgrade",
+        "rollback keeps the banded reason"
     );
 }
 

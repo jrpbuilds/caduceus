@@ -21,6 +21,7 @@ use crate::infra::config::{Config, LlmConfig};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::llm::client::{ReqwestChatClient, LLM_REQUEST_TIMEOUT};
 use crate::repo::mirror::BareMirror;
+use crate::review::gate::GateMode;
 use crate::review::{ReviewResult, REVIEW_SCHEMA_VERSION};
 use crate::worktree::GitRunner;
 
@@ -84,6 +85,16 @@ pub struct WorkerBudgetsWire {
     pub coverage_token_nudge: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub saturation_clean_exit_guard: bool,
+    /// Host-resolved gate mode. Absent = `severity_verdict` (the
+    /// default), so default envelopes stay wire-identical; a
+    /// mode-bearing envelope requires the matching worker, which
+    /// refuses unknown values rather than gating blind.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::infra::config::de_reject_null"
+    )]
+    pub gate_mode: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -120,6 +131,20 @@ impl WorkerBudgetsWire {
             tool_batching: self.tool_batching,
             deadline,
         })
+    }
+
+    /// Resolve the host gate mode: absent = `severity_verdict`;
+    /// any other value outside the closed set refuses the envelope.
+    pub fn gate_mode(&self) -> CaduceusResult<GateMode> {
+        match self.gate_mode.as_deref() {
+            None => Ok(GateMode::SeverityVerdict),
+            Some(value) => GateMode::parse_wire(value).ok_or_else(|| {
+                CaduceusError::Other(format!(
+                    "worker-run: budgets.gate_mode {value:?} is outside the closed set; \
+                     refusing envelope"
+                ))
+            }),
+        }
     }
 }
 
@@ -281,6 +306,7 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
 
     let llm_config = llm_config_from_env(get)?;
     check_model_coherence(&envelope, &llm_config)?;
+    let gate_mode = envelope.budgets.gate_mode()?;
 
     let client = ReqwestChatClient::new(&llm_config, LLM_REQUEST_TIMEOUT)?;
     seed_client_from_envelope(&client, &envelope);
@@ -302,6 +328,9 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
             envelope.budgets.usd_pricing_lookup,
         );
     }
+    // Gate-mode parity: the worker always applies the host-resolved
+    // mode so worker authority is independent of Config::test_defaults.
+    voice_cfg.apply_gate_mode(gate_mode);
 
     let budgets = envelope.budgets.rebuild(Instant::now())?;
 

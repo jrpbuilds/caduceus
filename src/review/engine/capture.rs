@@ -46,6 +46,8 @@ pub const CAPTURE_DIR_NAME: &str = "capture";
 pub const CAPTURE_SCHEMA_FILE_NAME: &str = "SCHEMA";
 /// Gate-signal stamp for the confidence-banded gate.
 pub const GATE_SIGNAL_CONFIDENCE_BANDS: &str = "confidence_bands";
+/// Gate-signal stamp for the severity-verdict gate (the default).
+pub const GATE_SIGNAL_SEVERITY_VERDICT: &str = "severity_verdict";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,7 +235,7 @@ pub struct CaptureRecord {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub config_posture_sha256: String,
     /// Gate signal identifier stamped for calibration joins
-    /// (`confidence_bands` for the banded gate).
+    /// ([`crate::review::gate::GateMode::as_str`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_signal: Option<String>,
 }

@@ -1,6 +1,7 @@
 //! Canonical v3 sticky-comment renderer.
 
 use crate::infra::config::PublicationMode;
+use crate::review::engine::capture::GATE_SIGNAL_SEVERITY_VERDICT;
 use crate::review::{Finding, Review, RunMeta, Severity, Verdict};
 
 use super::marker::marker_for_generation;
@@ -26,6 +27,21 @@ const TRUNCATION_NOTICE: &str = "_Additional findings truncated to fit the comme
 /// the note always fits when some collapsed findings are
 /// omitted.
 const COLLAPSED_NOTE_RESERVE: usize = 96;
+
+/// Header line under the severity-verdict gate on a FAIL: the
+/// verdict follows persisted severity, and the confidence figure
+/// never gated the row. Rendered only when `meta.gate_mode`
+/// names that mode, so banded and unstamped rows stay byte-identical.
+const SEVERITY_VERDICT_BLOCKING_RATIONALE: &str = concat!(
+    "Blocking verdict by severity: persisted blocking findings fail the review; ",
+    "confidence is display-only.\n"
+);
+
+/// Whether `meta` was decided under the severity-verdict gate.
+/// An absent or unknown stamp reads as legacy (banded) rendering.
+fn is_severity_verdict(meta: Option<&RunMeta>) -> bool {
+    meta.and_then(|meta| meta.gate_mode.as_deref()) == Some(GATE_SIGNAL_SEVERITY_VERDICT)
+}
 
 /// Whether the mode renders the update banner on re-publication:
 /// the in-place-edit modes (`update`, and the hybrid's sticky
@@ -380,6 +396,10 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     }
     head.push_str(&meta_line);
     head.push('\n');
+    let severity_verdict = is_severity_verdict(input.meta);
+    if severity_verdict && review.verdict == Verdict::Fail {
+        head.push_str(SEVERITY_VERDICT_BLOCKING_RATIONALE);
+    }
     if let Some(current) = input.current_head_sha {
         if current != input.reviewed_head_sha {
             head.push_str("> Stale revision: this review covers ");
@@ -546,7 +566,7 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     let mut dropped = false;
     for finding in above {
         let row = render_finding_row(finding, link);
-        let details = render_finding_details(finding, link);
+        let details = render_finding_details(finding, link, severity_verdict);
         let cost = row.len() + details.len();
         if cost + units_cost > remaining {
             dropped = true;
@@ -579,7 +599,7 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
         // collapsed_reserve outside this budget; charging it
         // again here would drop findings that fit.
         for finding in below.iter() {
-            let details = render_finding_details(finding, link);
+            let details = render_finding_details(finding, link, severity_verdict);
             if details.len() > budget {
                 break;
             }

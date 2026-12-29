@@ -794,6 +794,7 @@ pub async fn run_engine<C: ChatClient>(
 
     // Gate + apply per cluster; drops omit the row. Gate inputs join
     // the finder capture by representative identity.
+    let gate_mode = crate::infra::config::review_gate_mode(inputs.voice_cfg);
     let mut decisions: Vec<GateDecision> = Vec::with_capacity(clusters.len());
     let mut findings: Vec<Finding> = Vec::new();
     for (cluster, (pre, verified)) in clusters.iter().zip(pres.iter().zip(verified_all.iter())) {
@@ -820,7 +821,11 @@ pub async fn run_engine<C: ChatClient>(
             },
             category: rep.category,
         };
-        let mut decision = crate::review::gate::gate(&input, crate::review::gate::PRODUCTION_BANDS);
+        let mut decision = crate::review::gate::gate_with_mode(
+            &input,
+            crate::review::gate::PRODUCTION_BANDS,
+            gate_mode,
+        );
         if let Some(applied) =
             crate::review::gate::apply_decision(rep, verified.outcome.as_ref(), &decision)
         {
@@ -1143,7 +1148,7 @@ pub async fn run_engine<C: ChatClient>(
         verifier_usd.micro_usd,
         synth_usd.micro_usd,
     );
-    let meta = synth::build_meta(
+    let mut meta = synth::build_meta(
         finder_model,
         verifier_model,
         synth_stage.model.clone(),
@@ -1182,6 +1187,7 @@ pub async fn run_engine<C: ChatClient>(
         cached_read_incomplete_n,
         stage_legs,
     );
+    meta.gate_mode = Some(gate_mode.as_str().to_string());
 
     // Drop histogram: finder drops merged with dedupe absorptions and gate drops, sorted.
     let mut drop_histogram = outcome.drop_histogram();
@@ -1282,7 +1288,7 @@ pub async fn run_engine<C: ChatClient>(
         &inputs.verifier_model,
         inputs.budgets.coverage_token_nudge || coverage_token_nudge,
         inputs.budgets.saturation_clean_exit_guard || saturation_clean_exit_guard,
-        capture::GATE_SIGNAL_CONFIDENCE_BANDS,
+        gate_mode.as_str(),
     );
     let capture = capture::assemble_capture(capture::CaptureAssembly {
         run_id: ulid::Ulid::generate().to_string(),
@@ -1333,7 +1339,7 @@ pub async fn run_engine<C: ChatClient>(
         route_class: crate::llm::client::route_class(inputs.voice_cfg.llm.base_url.as_deref()),
         repository: prep.target.repository.full_name(),
         config_posture_sha256,
-        gate_signal: Some(capture::GATE_SIGNAL_CONFIDENCE_BANDS.to_string()),
+        gate_signal: Some(gate_mode.as_str().to_string()),
     });
 
     validate_review_result(&result).map_err(|e| {

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::executor::SandboxEngine;
 use crate::infra::error::{CaduceusError, CaduceusResult};
+pub use crate::review::gate::GateMode;
 
 /// GitHub App credentials for installation-token authentication.
 /// When a `github_app` block is present, App auth takes
@@ -520,6 +521,15 @@ pub struct ReviewConfig {
     /// Engine selector: `in_process` (default) or `oci`
     /// (permanently selectable rollback).
     pub engine: ReviewEngine,
+    /// Verifier gate regime (`review.gate_mode`).
+    /// `SeverityVerdict` (default) persists a confirmed blocking
+    /// finding at its severity when the evidence resolved and the
+    /// category agrees — confidence is display-only there.
+    /// `ConfidenceBands` is the rollback to the banded gate that
+    /// caps confirmed rows below 70%. Absent key = `SeverityVerdict`;
+    /// unknown value = hard config error.
+    #[serde(default)]
+    pub gate_mode: GateMode,
     /// Display-only confidence collapse: persisted
     /// findings with confidence BELOW this threshold (percent,
     /// 0..=100) render inside one collapsed section at the
@@ -849,6 +859,8 @@ pub struct RawReviewConfig {
     pub publication_mode: Option<String>,
     #[serde(default, deserialize_with = "de_reject_null")]
     pub engine: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub gate_mode: Option<String>,
     pub min_display_confidence: Option<u64>,
     #[serde(default, deserialize_with = "de_reject_null")]
     pub require_ci_pass: Option<bool>,
@@ -1218,7 +1230,7 @@ impl LlmConfig {
 /// Reject explicit YAML `null` on operator-critical optional keys so
 /// `watched_repos: null` cannot silently switch to discover-all or
 /// clear an allowlist; omitting the key still takes `#[serde(default)]`.
-fn de_reject_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn de_reject_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::de::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -1881,6 +1893,23 @@ impl Config {
                     ReviewEngine::InProcess
                 }
             };
+            // Gate mode: absent key => `SeverityVerdict`; the wire
+            // names come from `GateMode::parse_wire` so config, the
+            // OCI envelope, and capture coherence share one mapping.
+            // An unknown value is a HARD error, never a silent default.
+            let gate_mode = match raw_ar.gate_mode.as_deref() {
+                None => GateMode::default(),
+                Some(value) => match GateMode::parse_wire(value) {
+                    Some(mode) => mode,
+                    None => {
+                        errors.push(format!(
+                            "review.gate_mode: unknown value '{value}' \
+                             (expected 'severity_verdict' or 'confidence_bands')"
+                        ));
+                        GateMode::default()
+                    }
+                },
+            };
             // Display threshold: absent = the low
             // default 40 (Medium and above — gate-decided
             // findings are all ≥40, so only rare gate-exempt
@@ -2009,6 +2038,7 @@ impl Config {
                 fork_policy,
                 publication_mode,
                 engine,
+                gate_mode,
                 min_display_confidence,
                 // Default ON — skip known-red revisions (pending
                 // CI admits; see the field doc).
@@ -2967,6 +2997,44 @@ pub fn review_usd_rates(cfg: &Config) -> Option<&std::collections::BTreeMap<Stri
     cfg.review().map(|ar| &ar.usd_rates)
 }
 
+/// Resolved `review.gate_mode` when a block is present;
+/// `SeverityVerdict` otherwise (mirrors [`review_token_ceiling`]).
+pub fn review_gate_mode(cfg: &Config) -> GateMode {
+    cfg.review().map(|ar| ar.gate_mode).unwrap_or_default()
+}
+
+/// The resolver's absent-key `review` block: every field at the
+/// value an omitted YAML key resolves to, so a transplanted block
+/// leaves every unrelated accessor reading exactly as before.
+fn absent_key_review_config() -> ReviewConfig {
+    ReviewConfig {
+        instruction: String::new(),
+        draft_pull_requests: false,
+        rerun_command: DEFAULT_RERUN_COMMAND.to_string(),
+        fork_policy: None,
+        publication_mode: PublicationMode::Update,
+        engine: ReviewEngine::InProcess,
+        gate_mode: GateMode::default(),
+        min_display_confidence: Some(40),
+        require_ci_pass: true,
+        cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
+        show_spend: false,
+        tool_batching: false,
+        coverage_token_nudge: false,
+        saturation_clean_exit_guard: false,
+        checks_enabled: true,
+        merge_poll_interval_seconds: DEFAULT_MERGE_POLL_INTERVAL_SECONDS,
+        token_ceiling: BudgetPreset::Recommended.default_token_ceiling(),
+        max_changed_files: DEFAULT_MAX_CHANGED_FILES,
+        budget_preset: BudgetPreset::Recommended,
+        limits: ExpertLimits::default(),
+        usd_ceiling_micro: None,
+        usd_pricing_lookup: false,
+        usd_rates: std::collections::BTreeMap::new(),
+        usd_rate_sources: std::collections::BTreeMap::new(),
+    }
+}
+
 impl Config {
     /// Transplant a host-resolved USD posture (ceiling, standard
     /// rates, and pricing lookup) onto this config. The OCI worker
@@ -2986,34 +3054,20 @@ impl Config {
         rates: std::collections::BTreeMap<String, UsdRates>,
         usd_pricing_lookup: bool,
     ) {
-        let ar = self.review.get_or_insert_with(|| ReviewConfig {
-            instruction: String::new(),
-            draft_pull_requests: false,
-            rerun_command: DEFAULT_RERUN_COMMAND.to_string(),
-            fork_policy: None,
-            publication_mode: PublicationMode::Update,
-            engine: ReviewEngine::InProcess,
-            min_display_confidence: Some(40),
-            require_ci_pass: true,
-            cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
-            show_spend: false,
-            tool_batching: false,
-            coverage_token_nudge: false,
-            saturation_clean_exit_guard: false,
-            checks_enabled: true,
-            merge_poll_interval_seconds: DEFAULT_MERGE_POLL_INTERVAL_SECONDS,
-            token_ceiling: BudgetPreset::Recommended.default_token_ceiling(),
-            max_changed_files: DEFAULT_MAX_CHANGED_FILES,
-            budget_preset: BudgetPreset::Recommended,
-            limits: ExpertLimits::default(),
-            usd_ceiling_micro: None,
-            usd_pricing_lookup: false,
-            usd_rates: std::collections::BTreeMap::new(),
-            usd_rate_sources: std::collections::BTreeMap::new(),
-        });
+        let ar = self.review.get_or_insert_with(absent_key_review_config);
         ar.usd_ceiling_micro = ceiling;
         ar.usd_rates = rates;
         ar.usd_pricing_lookup = usd_pricing_lookup;
+    }
+
+    /// Transplant the host-resolved gate mode so the OCI worker
+    /// engine gates under the same regime as the host (the parity
+    /// seam for `review.gate_mode`). An absent block is created
+    /// with the same absent-key defaults as [`Config::apply_usd_posture`].
+    pub fn apply_gate_mode(&mut self, gate_mode: GateMode) {
+        self.review
+            .get_or_insert_with(absent_key_review_config)
+            .gate_mode = gate_mode;
     }
 }
 

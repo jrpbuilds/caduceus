@@ -61,6 +61,7 @@ use crate::review::engine::synth::scrub_blob_field_capped;
 pub use crate::review::engine::worker_run::{
     WorkerBudgetsWire, WorkerInputEnvelope, WorkerOutputEnvelope, WorkerVoiceWire,
 };
+use crate::review::gate::GateMode;
 use crate::review::{
     validate_review_result, LaneFailureRecord, ReviewResult, TokenUsage, REVIEW_SCHEMA_VERSION,
 };
@@ -202,6 +203,7 @@ impl WorkerBudgetsWire {
             tool_batching: budgets.tool_batching,
             coverage_token_nudge: budgets.coverage_token_nudge,
             saturation_clean_exit_guard: budgets.saturation_clean_exit_guard,
+            gate_mode: None,
         }
     }
 }
@@ -702,8 +704,15 @@ pub fn persist_envelope_capture(
     if let Some(posture) = config_posture_sha256.filter(|value| !value.is_empty()) {
         host_stamped.config_posture_sha256 = posture.to_string();
     }
-    if let Some(signal) = gate_signal.filter(|value| !value.is_empty()) {
-        host_stamped.gate_signal = Some(signal.to_string());
+    // `gate_signal` is fill-if-absent, matching the never-relabel
+    // provenance invariant of `worker_binary_sha256`: a worker-stamped
+    // signal is the worker's own gate authority and must not be
+    // silently overwritten by the host (version-skew is rejected at
+    // intake, never relabeled at persist).
+    if host_stamped.gate_signal.is_none() {
+        if let Some(signal) = gate_signal.filter(|value| !value.is_empty()) {
+            host_stamped.gate_signal = Some(signal.to_string());
+        }
     }
     if let Some(digest) = image_digest.filter(|value| !value.is_empty()) {
         host_stamped.image_digest = Some(digest.to_string());
@@ -954,6 +963,39 @@ fn sha256_digest_shape(value: &str) -> bool {
         && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Version-skew guard at OCI intake: a worker-stamped gate signal
+/// that disagrees with the host's resolved gate mode means the
+/// worker ran a different regime (e.g. a pre-mode worker applying
+/// the old banded gate while the host resolves severity_verdict).
+/// Reject the envelope rather than persisting a mislabeled capture.
+/// Absent stamps are tolerated for pre-stamp workers. Errors are
+/// `CaduceusError::Worker` (like every envelope-validate failure)
+/// so the LLM circuit breaker stays untouched and retry consumes
+/// the worker budget.
+pub fn check_gate_signal_skew(
+    capture: &CaptureRecord,
+    meta: &crate::review::RunMeta,
+    host_gate_mode: &str,
+) -> CaduceusResult<()> {
+    if let Some(sig) = capture.gate_signal.as_deref() {
+        if sig != host_gate_mode {
+            return Err(envelope_worker_error(
+                "validate",
+                format!("capture.gate_signal {sig:?} != host gate_mode {host_gate_mode:?}"),
+            ));
+        }
+    }
+    if let Some(mode) = meta.gate_mode.as_deref() {
+        if mode != host_gate_mode {
+            return Err(envelope_worker_error(
+                "validate",
+                format!("meta.gate_mode {mode:?} != host gate_mode {host_gate_mode:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Full capture-coherence validation of a *deserialized*
 /// container capture against its result. Re-derives every
 /// producer invariant the envelope path would otherwise
@@ -1165,6 +1207,28 @@ pub fn validate_capture_coherence(
     }
     if let Some(signal) = &capture.gate_signal {
         required_bound_len("gate_signal", signal, 64)?;
+        if GateMode::parse_wire(signal).is_none() {
+            return Err(coherence_err(format!(
+                "gate_signal {signal:?} is outside the closed set"
+            )));
+        }
+    }
+    if let Some(mode) = &meta.gate_mode {
+        if GateMode::parse_wire(mode).is_none() {
+            return Err(coherence_err(format!(
+                "meta.gate_mode {mode:?} is outside the closed set"
+            )));
+        }
+    }
+    // The worker stamps both from one resolved mode; a divergence
+    // is a forged envelope, never a stale one (absent is tolerated
+    // for pre-mode workers).
+    if let (Some(signal), Some(mode)) = (&capture.gate_signal, &meta.gate_mode) {
+        if signal != mode {
+            return Err(coherence_err(format!(
+                "gate_signal {signal:?} != result meta gate_mode {mode:?}"
+            )));
+        }
     }
 
     // Per-row bounds + finding accounting: the union of
