@@ -1,15 +1,5 @@
-//! Tests for the OciExecutor implementation.
-//!
-//! Verifies that `OciExecutor::run` attempts to dispatch via the
-//! configured OCI CLI. In CI without Docker/Podman, the executor
-//! returns a typed OCI error: the pre-flight engine probe fails
-//! fail-closed with `OciIdentityUnsupported` (the engine mode cannot
-//! be determined without a reachable engine), surfaced from the
-//! lifecycle path as `OciEngineUnavailable`/`OciCreateFailed` in
-//! older configurations. The tests verify the typed error and
-//! that no subprocess is spawned for config-only errors.
+//! Dispatch must refuse an unavailable engine even with a cached READY report.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -69,51 +59,45 @@ fn test_spec(cfg: &Config) -> ExecutorSpec {
     }
 }
 
-// oci_executor_returns_typed_error
-
-/// Force the live readiness gate to refuse before any real engine CLI
-/// call. Release runners have Docker installed, so relying on "no
-/// engine on PATH" races with `docker info` latency under parallel
-/// `cargo test` load and flakes the fast-path assertion.
-fn unavailable_engine_options() -> ProbeOptions {
+fn unavailable_engine_options(cfg: &Config) -> ProbeOptions {
     ProbeOptions {
-        engine_binary: Some(PathBuf::from("/nonexistent/caduceus-oci-engine")),
+        engine_binary: Some(cfg.state_dir.join("absent-engine")),
         ..ProbeOptions::default()
     }
 }
 
-/// `OciExecutor::run` returns a typed `CaduceusError` (not a panic)
-/// when the engine binary is unavailable.
 #[tokio::test]
 async fn oci_executor_returns_typed_error() {
-    let (cfg, _tmp) = setup();
-    let executor: Arc<dyn Executor> = Arc::new(OciExecutor::new_with_readiness_options(
-        cfg.clone(),
-        Arc::new(DiskPressureGuard::from_config(&cfg)),
-        unavailable_engine_options(),
-    ));
-    let spec = test_spec(&cfg);
-    let err = executor
-        .run(&spec)
-        .await
-        .expect_err("OciExecutor::run must return an error without an engine");
-
-    let is_oci_error = matches!(
-        &err,
-        CaduceusError::OciEngineUnavailable { .. }
-            | CaduceusError::OciCreateFailed { .. }
-            | CaduceusError::OciCliNotFound { .. }
-            | CaduceusError::OciPullFailed { .. }
-            | CaduceusError::OciIdentityUnsupported { .. }
-            | CaduceusError::OciReadinessUnavailable { .. }
-    );
-    assert!(
-        is_oci_error,
-        "expected a typed OCI error without an engine; got: {err:?}"
-    );
+    for missing_sandbox in [false, true] {
+        let (mut cfg, _tmp) = setup();
+        if missing_sandbox {
+            cfg.sandbox = None;
+        }
+        let executor = OciExecutor::new_with_readiness_options(
+            cfg.clone(),
+            Arc::new(DiskPressureGuard::from_config(&cfg)),
+            unavailable_engine_options(&cfg),
+        );
+        let err = executor
+            .run(&test_spec(&cfg))
+            .await
+            .expect_err("dispatch must fail closed");
+        let CaduceusError::OciReadinessUnavailable { failed_checks } = err else {
+            panic!("expected readiness refusal, got {err:?}");
+        };
+        let engine = failed_checks
+            .iter()
+            .find(|failure| failure.check == "engine")
+            .unwrap_or_else(|| panic!("missing engine failure: {failed_checks:?}"));
+        let expected = if missing_sandbox {
+            "no sandbox configuration"
+        } else {
+            "engine command could not start"
+        };
+        assert!(engine.detail.contains(expected), "{engine:?}");
+        assert!(!cfg.state_dir.join("oci-runs").exists());
+    }
 }
-
-// oci_executor_does_not_spawn_process
 
 /// `OciExecutor::run` returns quickly without spawning a long-lived
 /// subprocess when the engine is unavailable.
@@ -123,7 +107,7 @@ async fn oci_executor_does_not_spawn_process() {
     let executor: Arc<dyn Executor> = Arc::new(OciExecutor::new_with_readiness_options(
         cfg.clone(),
         Arc::new(DiskPressureGuard::from_config(&cfg)),
-        unavailable_engine_options(),
+        unavailable_engine_options(&cfg),
     ));
     let spec = test_spec(&cfg);
     let started = Instant::now();
@@ -148,7 +132,11 @@ async fn oci_executor_checks_disk_pressure_before_readiness() {
         free_bytes: 0,
         representative_path: cfg.state_dir.clone(),
     }]);
-    let executor: Arc<dyn Executor> = Arc::new(OciExecutor::new(cfg.clone(), guard));
+    let executor: Arc<dyn Executor> = Arc::new(OciExecutor::new_with_readiness_options(
+        cfg.clone(),
+        guard,
+        unavailable_engine_options(&cfg),
+    ));
 
     let err = executor
         .run(&test_spec(&cfg))
@@ -175,9 +163,10 @@ async fn oci_executor_ignores_cached_doctor_verdict() {
     caduceus::readiness::write_informational_report(&cfg.state_dir, &report)
         .expect("write cached doctor result");
 
-    let executor: Arc<dyn Executor> = Arc::new(OciExecutor::new(
+    let executor: Arc<dyn Executor> = Arc::new(OciExecutor::new_with_readiness_options(
         cfg.clone(),
         Arc::new(DiskPressureGuard::from_config(&cfg)),
+        unavailable_engine_options(&cfg),
     ));
     let err = executor
         .run(&test_spec(&cfg))
