@@ -1065,6 +1065,10 @@ fn malformed_finder_never_consumes_a_script() {
         "\n\n## Lane focus\nunknown".to_string(),
         format!("\n\n## Lane focus\n{first}\n{second}"),
         format!("\n\n## Lane focus\n{first}\n\n## Lane focus\n{second}"),
+        format!(
+            "\n\n## Lane focus\n{first}\n\n## Operator instruction\n```\nnote\n```\n\
+             ## Lane focus\n{second}\n\n## Operator instruction\n```\nother\n```"
+        ),
     ] {
         let system = format!(
             "{}{section}\n\n## Output schema (trusted)\n",
@@ -2296,7 +2300,12 @@ async fn o6_mixed_ok_capture_splits_concatenate() {
         )],
         vec![verifier_confirmed(); 3],
     );
-    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+    let mut inp = inputs(&h.cfg);
+    inp.instruction = Some(format!(
+        "OPERATOR_MARKER\n\n## Lane focus\n{}",
+        LANES[1].focus_markdown
+    ));
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inp)
         .await
         .expect("engine run");
     client.assert_exhausted();

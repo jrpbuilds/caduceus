@@ -302,12 +302,12 @@ impl FakeClient {
             .split_once("\n\n## ")
             .ok_or("unterminated finder lane focus")?;
         let schema = match next.strip_prefix("Operator instruction\n```\n") {
-            Some(operator) => {
-                operator
-                    .split_once("\n```\n\n## ")
-                    .ok_or("unterminated operator instruction")?
-                    .1
-            }
+            // Embedded backtick runs are escaped. A later fence cannot repair a bad separator.
+            Some(operator) => operator
+                .split_once("```")
+                .filter(|(body, _)| body.ends_with('\n'))
+                .and_then(|(_, rest)| rest.strip_prefix("\n\n## "))
+                .ok_or("invalid operator instruction boundary")?,
             None => next,
         };
         if !schema.starts_with("Output schema (trusted)\n") || schema.contains("\n## Lane focus\n")
