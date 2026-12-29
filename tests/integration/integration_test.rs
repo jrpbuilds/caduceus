@@ -596,10 +596,10 @@ mod run {
     use super::fixtures::{tempdir, MockGitHub};
     use caduceus::config::Config;
     use caduceus::error::CaduceusError;
-    use caduceus::meta::{StateMeta, TickOutcome};
+    use caduceus::meta::{MetaStore, StateMeta, TickOutcome};
     use caduceus::review::{RepositoryId, ReviewTarget};
-    use caduceus::scheduler::LeaderToken;
     use caduceus::state::review::{ReviewPhase, ReviewStore};
+    use caduceus::state::LoopLock;
     use chrono::Utc;
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
@@ -705,6 +705,20 @@ mod run {
             meta
         }
 
+        async fn repeat_after_cadence(&self, first: &StateMeta, outcome: TickOutcome) -> StateMeta {
+            // A normal cadence skip must no longer be possible on restart.
+            let due = first.last_tick_finished.unwrap()
+                + chrono::Duration::seconds(self.config["poll_interval_seconds"].as_i64().unwrap());
+            if let Ok(delay) = (due - Utc::now()).to_std() {
+                assert!(delay <= DEADLINE);
+                sleep(delay).await;
+            }
+            self.once(0).await;
+            let second = self.meta(outcome);
+            assert!(second.last_tick_started.unwrap() >= due);
+            second
+        }
+
         async fn restart_within_cadence(&self, first: &StateMeta) {
             assert!(first.next_allowed_poll_at.is_some());
             self.once(0).await;
@@ -750,6 +764,20 @@ mod run {
             }
             assert!(!cli.dir.join("runs").exists());
         }
+
+        let mut cli = Cli::new().await;
+        cli.config["poll_interval_seconds"] = json!(1);
+        let pulls = "/repos/owner/r/pulls";
+        cli.gh
+            .mount("GET", REPOS, json!([{"full_name":"owner/r"}]))
+            .await;
+        cli.gh.mount("GET", pulls, json!([])).await;
+        cli.once(0).await;
+        cli.gets(&[REPOS, pulls]).await;
+        let first = cli.meta(TickOutcome::IdleEmpty);
+        cli.repeat_after_cadence(&first, TickOutcome::IdleEmpty)
+            .await;
+        cli.gets(&[REPOS, pulls, REPOS, pulls]).await;
     }
 
     #[tokio::test]
@@ -777,6 +805,15 @@ mod run {
             .expect("missing corrupt metadata backup");
         assert_eq!(fs::read(backup.path()).unwrap(), bad);
         assert!(!cli.dir.join("runs").exists());
+
+        let dir = tempdir("corrupt-meta-open");
+        let input = dir.join("state_meta.json");
+        fs::write(&input, bad).unwrap();
+        let err = MetaStore::open(&dir).unwrap_err();
+        assert!(
+            matches!(&err, CaduceusError::StateCorrupt { path, .. } if path == &input),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -826,15 +863,9 @@ mod run {
             assert!((reset - elapsed..=reset).contains(&quota.reset_at.timestamp()));
             assert_eq!(first.next_allowed_poll_at, Some(quota.reset_at));
 
-            // A normal cadence skip must no longer be possible on restart.
-            let due = first.last_tick_finished.unwrap() + chrono::Duration::seconds(1);
-            if let Ok(delay) = (due - Utc::now()).to_std() {
-                assert!(delay <= DEADLINE);
-                sleep(delay).await;
-            }
-            cli.once(0).await;
-            let second = cli.meta(TickOutcome::RateLimited);
-            assert!(second.last_tick_started.unwrap() >= due);
+            let second = cli
+                .repeat_after_cadence(&first, TickOutcome::RateLimited)
+                .await;
             assert_eq!(second.rate_limit, first.rate_limit);
             assert_eq!(second.next_allowed_poll_at, Some(quota.reset_at));
             cli.gets(expected).await;
@@ -844,7 +875,9 @@ mod run {
     #[tokio::test]
     async fn scheduler_lock_blocks_until_released() {
         let cli = Cli::healthy().await;
-        let leader = LeaderToken::try_acquire(&cli.dir).unwrap().unwrap();
+        // A scheduler from another version must still exclude this process.
+        let lock = fs::File::create_new(cli.dir.join("scheduler.lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
         cli.once(0).await;
         cli.gets(&[]).await;
         for name in [
@@ -852,6 +885,9 @@ mod run {
             "installation_uuid",
             "state.db",
             "review_queue.json",
+            "review_state.json",
+            "review_history.json",
+            "review-claims",
             "runs",
         ] {
             assert!(
@@ -859,7 +895,7 @@ mod run {
                 "contended tick created {name}"
             );
         }
-        drop(leader);
+        fs2::FileExt::unlock(&lock).unwrap();
         cli.once(0).await;
         cli.gets(&[REPOS]).await;
         cli.meta(TickOutcome::IdleEmpty);
@@ -983,8 +1019,10 @@ mod run {
             child.try_wait().unwrap().is_none(),
             "loop exited before SIGTERM"
         );
+        assert!(LoopLock::try_acquire(&cli.dir).unwrap().is_none());
         kill(Pid::from_raw(child.id().unwrap() as i32), Signal::SIGTERM).unwrap();
         cli.wait(child, 0).await;
+        assert!(LoopLock::try_acquire(&cli.dir).unwrap().is_some());
         cli.restart_within_cadence(&first).await;
         assert_eq!(fs::read(identity).unwrap(), before);
     }
