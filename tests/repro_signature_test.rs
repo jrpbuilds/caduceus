@@ -1,6 +1,6 @@
 //! Fixture and contract tests for `.github/workflows/repro-attribution.yml`.
 //!
-//! All executable blocks (signature normalization, JUnit extraction,
+//! Executable blocks (merge-base resolution, signature normalization, JUnit extraction,
 //! binary-scoped subset selection, and 5-class attribution comparison)
 //! are extracted directly from the workflow file at test time so the
 //! bytes exercised here are the bytes that ship.
@@ -332,6 +332,64 @@ fn duration_boundaries_are_exact_and_portable() {
     );
 }
 
+fn assert_event_head_resolution(workflow: &str) {
+    let doc: Value = serde_yaml::from_str(workflow).expect("parse attribution workflow");
+    let jobs = &doc["jobs"];
+    let resolver = &jobs["resolve"]["steps"][1];
+    let head = "${{ github.event.pull_request.head.sha }}";
+    assert_eq!(resolver["env"]["PR_HEAD"], head);
+    assert_eq!(jobs["test-head"]["steps"][1]["with"]["ref"], head);
+
+    // A later PR tip merges the base, changing its merge-base while the event stays fixed.
+    let dir = tempfile::tempdir().unwrap();
+    let script = resolver["run"].as_str().expect("merge-base step");
+    fs::write(dir.path().join("resolve.sh"), script).unwrap();
+    let output = Command::new("bash")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GITHUB_OUTPUT", "result")
+        .env("PR_NUMBER", "1")
+        .arg("-ec")
+        .arg(
+            r#"
+git init -q
+git config user.name ci
+git config user.email ci@example.invalid
+tree=$(git mktree </dev/null)
+root=$(git commit-tree "$tree" -m root)
+base=$(git commit-tree "$tree" -p "$root" -m base)
+PR_HEAD=$(git commit-tree "$tree" -p "$root" -m event)
+export PR_HEAD
+moved=$(git commit-tree "$tree" -p "$PR_HEAD" -p "$base" -m moved)
+git update-ref HEAD "$base"
+for tip in "$PR_HEAD" "$moved" "$base"; do
+    git update-ref refs/pull/1/head "$tip"
+    git init -q "$tip"
+    cd "$tip"
+    git remote add origin ..
+    git fetch -q origin HEAD
+    git update-ref HEAD "$base"
+    if [[ "$tip" == "$base" ]]; then
+        if bash ../resolve.sh; then exit 1; fi
+        [[ ! -s result ]]
+    else
+        bash ../resolve.sh
+        [[ "$(<result)" == "merge_base=$root" ]]
+    fi
+    cd ..
+done
+"#,
+        )
+        .output()
+        .expect("run merge-base resolver");
+    assert!(output.status.success(), "event head resolution: {output:?}");
+}
+
 #[test]
 fn workflow_keeps_hardened_shape() {
     let workflow = workflow_text();
@@ -363,10 +421,7 @@ fn workflow_keeps_hardened_shape() {
         2,
         "both test-head and test-base must keep the pinned container digest"
     );
-    assert!(
-        workflow.contains("refs/pull/") && workflow.contains("merge-base"),
-        "merge-base must be computed from the PR ref, never base tip"
-    );
+    assert_event_head_resolution(&workflow);
     for action in [
         "actions/checkout@",
         "actions/upload-artifact@",

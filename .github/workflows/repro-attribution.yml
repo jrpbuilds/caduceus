@@ -12,7 +12,7 @@
 # Hardened pull_request_target form: this workflow file is read from
 # the base branch, permissions are contents:read and nothing more,
 # credentials are never persisted, and no secrets are referenced.
-# Head SHAs are checkout data only; workflow bytes always come from
+# Head SHAs identify commits only; workflow bytes always come from
 # the base branch.
 #
 # There is no enforceable offline test phase in Actions (container
@@ -70,12 +70,24 @@ jobs:
         id: mb
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          mb=$(git merge-base FETCH_HEAD HEAD || true)
-          if [ -z "$mb" ]; then
-            echo "merge-base unavailable - no verdict (never forced)"
+          if [[ ! "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid event head - no verdict"
+            exit 1
+          fi
+          base=$(git rev-parse HEAD)
+          echo "base: $base event head: $PR_HEAD"
+          # The fork's PR ref supplies history, but may have moved since the event.
+          if ! git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"; then
+            echo "PR ref unavailable - no verdict"
+            exit 1
+          fi
+          fetched=$(git rev-parse FETCH_HEAD)
+          echo "fetched PR head: $fetched"
+          if ! mb=$(git merge-base "$PR_HEAD" "$base"); then
+            echo "event head or merge-base unavailable - no verdict"
             exit 1
           fi
           echo "merge_base=$mb" >> "$GITHUB_OUTPUT"
