@@ -468,6 +468,23 @@ def test_fp_regression_boundary(count: int, expected_exit: int, tmp_path: Path,
         ["FP/PR increased >0.25"] if expected_exit else [])
 
 
+@pytest.mark.parametrize("true,total,expected_exit", [(3, 4, 0), (299, 400, 3), (0, 0, 0)])
+def test_material_precision_regression_boundary(true: int, total: int, expected_exit: int) -> None:
+    def run(hits: int, decided: int) -> dict[str, Any]:
+        return _run([_run_pr(1, [
+            _finding(str(i), "true_defect" if i < hits else "style_or_nit")
+            for i in range(decided)
+        ])])
+
+    gt = _gt([_gt_pr(1, "clean", [])])
+    base, candidate = run(4, 5), run(true, total)
+    paired = score_eval.compare(gt, base, candidate)
+    assert score_eval.regression_exit(paired) == expected_exit
+    assert [flag.split(":")[0] for flag in paired["regression_flags"]] == (
+        ["material precision dropped >5pp"] if expected_exit else [])
+    assert score_eval.compare(gt, candidate, base)["regression_flags"] == []
+
+
 def test_paired_diff_fail_on_regression_exit(tmp_path: Path) -> None:
     gt, base, cand = _paired_fixture()
     gt_path, base_path, cand_path = tmp_path / "gt.json", tmp_path / "b.json", tmp_path / "c.json"

@@ -619,11 +619,9 @@ def regression_flags(base_r, cand_r):
                      f"(of {base_r['recall'][1]})")
     bm = base_r["precision_overall"]["material"]
     cm = cand_r["precision_overall"]["material"]
-    base_mat, cand_mat = rate(*bm), rate(*cm)
-    if base_mat is not None and cand_mat is not None and \
-            100.0 * (base_mat - cand_mat) > REGRESSION_MATERIAL_PP:
+    if bm[1] and cm[1] and 100 * (Fraction(*bm) - Fraction(*cm)) > REGRESSION_MATERIAL_PP:
         flags.append(f"material precision dropped >{REGRESSION_MATERIAL_PP:g}pp: "
-                     f"{base_mat:.1%} -> {cand_mat:.1%}")
+                     f"{rate(*bm):.1%} -> {rate(*cm):.1%}")
     delta = per_pr_delta(base_r["fp_per_pr"], cand_r["fp_per_pr"])
     if delta is not None and delta > REGRESSION_FP_PER_PR:
         base_fp = rate(*base_r["fp_per_pr"])
