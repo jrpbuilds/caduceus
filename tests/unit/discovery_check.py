@@ -100,52 +100,126 @@ def inventory(root, listings):
     return result
 
 
-def masked_code(text):
-    # Preserve compiler offsets and simple path literals, never Rust examples inside strings.
-    def mask(match):
-        token = match[0]
-        if re.fullmatch(r'(?:r#*)?"[\w ./-]+\.rs"#*', token):
-            return token
-        if token.startswith("/*") and "/*" in token[2:]:
-            return token  # The first closing delimiter cannot establish where code resumes.
-        return re.sub(r"[^\n]", " ", token)
+def group_end(text, start, *, comment=False):
+    # A mismatched or unfinished token tree has no reliable resumption point.
+    pairs = {"(": ")", "[": "]", "{": "}", "/*": "*/"}
+    marks = re.compile(r"/\*|\*/" if comment else r"[][(){}]")
+    stack = []
+    for mark in marks.finditer(text, start):
+        if mark[0] in pairs:
+            stack.append(pairs[mark[0]])
+        elif stack.pop() != mark[0]:
+            break
+        elif not stack:
+            return mark.end()
+    return len(text)
 
-    return re.sub(
-        r'''//[^\n]*|/\*.*?(?:\*/|\Z)|'(?:\\.|[^'\\])'|r(#*)".*?"\1|"(?:\\.|[^"\\])*"''',
-        mask,
-        text,
-        flags=re.DOTALL,
+
+def masked_code(text, *, keep_paths=False):
+    # Keep compiler offsets and literal module paths. Block comments nest even inside examples.
+    literal = re.compile(
+        r'''//[^\n]*|/\*|'(?:\\.|[^'\\])'|r(#*)".*?(?:"\1|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)''',
+        re.DOTALL,
     )
+    parts = []
+    pos = 0
+    while token := literal.search(text, pos):
+        parts.append(text[pos : token.start()])
+        pos = token.end()
+        if token[0] == "/*":
+            pos = group_end(text, token.start(), comment=True)
+        if keep_paths and re.fullmatch(r'(?:r#*)?"[\w ./-]+\.rs"#*', token[0]):
+            parts.append(token[0])
+        else:
+            parts.append(re.sub(r"[^\n]", " ", text[token.start() : pos]))
+    return "".join(parts) + text[pos:]
 
 
-def possibly_gated(prefix):
-    for gate in re.finditer(r"#!?\s*\[\s*(cfg(?:_attr)?)\s*\(", prefix):
-        tail = prefix[gate.end() :]
-        # An ignore reason is already masked. Neither ignore nor a lint removes a test.
-        if gate[1] == "cfg_attr" and re.match(
-            r"[^],]+,\s*(?:ignore\s*=?|allow\(\w+\))\s*\)\s*\]", tail
-        ):
+def possibly_gated(attr):
+    if not re.match(r"cfg_attr\b", attr):
+        return bool(re.match(r"cfg\b", attr))
+    # Commas inside the predicate or a lint list do not separate attributes.
+    body = attr.partition("(")[2].rpartition(")")[0]
+    while "(" in body:
+        start = body.index("(")
+        body = body[:start] + body[group_end(body, start) :]
+    return not re.fullmatch(r"[^,]+(?:,\s*(?:ignore(?:\s*=)?|allow)\s*)+,?", body.strip())
+
+
+def module_items(code):
+    # Outer attributes end with their item. Inner attributes apply until the module closes.
+    scopes = [False]
+    attrs = []
+    start = pos = 0
+    boundary = re.compile(r"#\s*(!?)\s*\[|[;{}(\[]")
+    while mark := boundary.search(code, pos):
+        kind = mark[0][-1]
+        pos = mark.end()
+        if kind in "([":
+            pos = group_end(code, pos - 1)
+            if mark[1] is not None:
+                attr = code[mark.end() : pos - 1].strip()
+                if mark[1]:
+                    scopes[-1] |= possibly_gated(attr)
+                else:
+                    attrs.append(attr)
+                start = pos
             continue
-        # More closing braces means the scope containing the attribute has ended.
-        if tail.count("}") <= tail.count("{"):
-            return True
-    return False
+        if kind == "}":
+            if len(scopes) == 1:
+                return
+            scopes.pop()
+        else:
+            head = code[start:pos]
+            gated = scopes[-1] or any(map(possibly_gated, attrs))
+            yield start, head, attrs, gated
+            # Only descend into inline modules. Macro inputs and function bodies are opaque.
+            if kind == "{":
+                if re.search(r"\bmod\s+\w+\s*\{$", head):
+                    scopes.append(gated)
+                else:
+                    pos = group_end(code, pos - 1)
+        attrs = []
+        start = pos
 
 
 def direct_tests(path, *, allow_gates=False):
     code = masked_code(path.read_text())
-    code = re.split(r"/\*|\bmacro_rules\s*!|!\s*\{", code, maxsplit=1)[0]
-    for match in re.finditer(
-        r"(?m)^[ \t]*#\[(?:tokio::)?test(?:\([^\]\n]*\))?\]\s*"
-        r"(?:#\[(?:ignore|should_panic|(?:serial_test::)?serial|cfg|cfg_attr\([^]]*,\s*ignore)"
-        r"\b[^]]*\]\s*)*(?:async\s+)?fn\s+(\w+)\s*\(",
-        code,
-    ):
-        prefix = code[: match.start(1)]
-        if not allow_gates and possibly_gated(prefix):
+    for start, head, attrs, gated in module_items(code):
+        if gated and not allow_gates:
             continue
-        if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):
-            yield prefix.count("\n") + 1, len(prefix.rpartition("\n")[2]) + 1, match[1]
+        names = {re.split(r"[\s(=]", attr, 1)[0] for attr in attrs}
+        if not names.intersection({"test", "tokio::test"}):
+            continue
+        # An unfamiliar procedural attribute may expand one declaration into several cases.
+        if names - {
+            "test", "tokio::test", "ignore", "should_panic", "serial", "serial_test::serial",
+            "cfg", "cfg_attr", "allow", "deny", "warn", "expect", "forbid", "doc",
+        }:
+            continue
+        match = re.match(r"\s*(?:async\s+)?fn\s+(\w+)\s*\(", head)
+        if match:
+            offset = start + match.start(1)
+            yield code.count("\n", 0, offset) + 1, offset - code.rfind("\n", 0, offset), match[1]
+
+
+def module_references(code):
+    include = re.compile(
+        r'\s*include\s*!\s*[(\[{]\s*(?:concat!\s*\([^;]*?,\s*)?(?:r#*)?"([\w ./-]+\.rs)"'
+    )
+    for start, head, attrs, _ in module_items(code):
+        if module := re.search(r"\bmod\s+(\w+)\s*;$", head):
+            if not any(re.match(r"path\s*=", a) for a in attrs):
+                yield module[1], None
+            for attr in attrs:
+                if path := re.match(
+                    r'(?:cfg_attr\s*\(.*?,\s*)?path\s*=\s*(?:r#*)?"([\w ./-]+\.rs)"',
+                    attr,
+                    re.S,
+                ):
+                    yield None, path[1]
+        elif link := include.match(code, start):
+            yield None, link[1]
 
 
 def module_links(root):
@@ -158,14 +232,10 @@ def module_links(root):
             text = path.read_text()
             if "_test" not in text:
                 continue
-            code = masked_code(text)
-            for name in re.findall(r"\bmod\s+(\w+)\s*;", code):
-                yield from candidates[f"{name}.rs"]  # Inline modules can change the directory.
-            for link in re.findall(
-                r'(?:#\[\s*(?:cfg_attr\s*\([^]]*,\s*)?path\s*=|'
-                r'\binclude!\s*\(\s*(?:concat!\s*\([^;]*?,\s*)?)\s*'
-                r'(?:r#*)?"([\w ./-]+\.rs)"', code
-            ):
+            for name, link in module_references(masked_code(text, keep_paths=True)):
+                if name:
+                    yield from candidates[f"{name}.rs"]  # Inline modules can change the directory.
+                    continue
                 resolved = (path.parent / link).resolve()
                 if resolved.is_relative_to(root) and resolved.is_file():
                     yield resolved

@@ -32,6 +32,17 @@ def case(path, name="works", *, line=2, ignored=False):
         "#[cfg_attr(not(unix), allow(unused_imports))]\nuse std::fs;\n#[test]\n",
         '#[test]\n#[cfg_attr(not(env = "LIVE"), ignore)]\n',
         '#[test]\n#[cfg_attr(\n    not(env = "LIVE"),\n    ignore = "live only"\n)]\n',
+        "#[cfg(unix)] use std::fs;\n#[test]\n",
+        "#[cfg(unix)] fn helper() {}\n#[test]\n",
+        "#[cfg(unix)] mod gated { #[test] fn hidden() {} }\n#[test]\n",
+        "mod gated { #![cfg(unix)] #[test] fn hidden() {} }\n#[test]\n",
+        "#[test]\n#[cfg_attr(any(unix, windows), allow(dead_code, unused))]\n",
+        "#[test]\n#[cfg_attr(any(unix, windows), ignore, )]\n",
+        '#[cfg_attr(all(unix, not(test)), ignore = "live.rs", allow(unused))]\n#[test]\n',
+        "macro_rules! helper { () => {} }\n#[test]\n",
+        "helper! { [({ #[test] fn hidden() {} })] }\n#[test]\n",
+        "/* outer /* inner */ #[test] fn hidden() {} */\n#[test]\n",
+        "/* /* λ */ */ #[test] ",
     ],
 )
 def test_unregistered_nested_file_and_missing_compiled_target(tmp_path, before):
@@ -39,7 +50,7 @@ def test_unregistered_nested_file_and_missing_compiled_target(tmp_path, before):
     entry = f'//! lost_test.rs\n/* {link} */\nconst SAMPLE: &str = r#"{link}"#;'
     source(tmp_path, "src/lib.rs", entry + '\n#[path = "../tests/other/lost_test.rs"] mod other;')
     source(tmp_path, "tests/other/lost_test.rs")
-    direct = before + "fn works() {}\n#[cfg(unix)]\nfn helper() {}"
+    direct = before + "fn works() {}\n#[cfg(unix)]\nfn later() {}"
     lost = source(tmp_path, "tests/net/lost_test.rs", direct)
     target = ("test/renamed", source(tmp_path, "tests/net/client_test.rs"))
     errors = discovery.check(tmp_path, [target], {})
@@ -48,14 +59,26 @@ def test_unregistered_nested_file_and_missing_compiled_target(tmp_path, before):
     assert "tests/net/lost_test.rs" in errors[1] and "[[test]]" in errors[1]
     listed = case(lost, line=before.count("\n") + 1, ignored="ignore" in before)
     listed["start_col"] += len(before.rpartition("\n")[2])
+    assert list(discovery.direct_tests(lost)) == [
+        (listed["start_line"], listed["start_col"], "works")
+    ]
     assert discovery.check(tmp_path, [target], {target: [listed]}) == []
 
 
-@pytest.mark.parametrize("extra", ["", "#[serial_test::serial]", "#[serial]", "#[should_panic]"])
-def test_shared_fixture_across_aliases_including_ignored(tmp_path, extra):
+@pytest.mark.parametrize(
+    "prefix, extra",
+    [
+        ("/* license */", ""),
+        ("macro_rules! helper { () => {} }", "#[serial_test::serial]"),
+        ("""helper! { [("}", r#")"#, ']')] }""", "#[serial]"),
+        ("/* license /* nested */ } */", "#[should_panic]"),
+        ("#[cfg(unix)]", ""),
+    ],
+)
+def test_shared_fixture_across_aliases_including_ignored(tmp_path, prefix, extra):
     a = ("test/first", source(tmp_path, "tests/first.rs"))
     b = ("test/second", source(tmp_path, "tests/net/second_test.rs"))
-    text = f"/* license */\n#[test]\n{extra}\n#[ignore]\nfn works() {{}}"
+    text = f"{prefix}\n#[test]\n{extra}\n#[ignore]\nfn works() {{}}"
     shared = source(tmp_path, "tests/fixtures/shared.rs", text)
     listings = {
         a: [case(shared, "fixtures::works", line=5, ignored=True)],
@@ -74,6 +97,9 @@ def test_shared_fixture_across_aliases_including_ignored(tmp_path, extra):
         ("variants!(red, blue, fn works() {});", 1, 1),
         ("#[test]\nfn works() {}", 2, 1),
         ("/* outer /* inner */\n#[test]\nfn works() {}\n*/", 3, 4),
+        ("variants! { ( [ { } ] )\n#[test]\nfn works() {}\n}", 3, 4),
+        ("variants![ {\n#[test]\nfn works() {}\n} ];", 3, 4),
+        ("#[test]\n#[generate_cases]\nfn works() {}", 3, 4),
     ],
 )
 def test_equal_names_on_distinct_paths_and_generated_cases(tmp_path, capsys, template, line, col):
@@ -126,6 +152,7 @@ def test_path_loaded_module_platform_gates_and_empty_helper(tmp_path, macos, spa
     [
         '#[path = "net/gated_test.rs"] mod gated;',
         'include!("net/gated_test.rs");',
+        'include! { r#"net/gated_test.rs"# }',
         "mod net { mod gated_test; }",
         'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/net/gated_test.rs"));',
     ],
@@ -140,6 +167,19 @@ def test_platform_module_can_be_inactive_or_listed(tmp_path, capsys, entry):
     assert not capsys.readouterr().err
 
 
+def test_examples_cannot_supply_module_links(tmp_path):
+    link = '#[path = "net/lost_test.rs"] mod lost;'
+    text = f"""/* outer /* inner */ {link} */
+macro_rules! demo {{ () => {{ {link} }}; ($item:item) => {{}} }}
+demo! {{ mod lost_test; }}
+#[path = "other.rs"] mod lost_test;"""
+    source(tmp_path, "tests/other.rs", "")
+    source(tmp_path, "tests/suite.rs", text)
+    source(tmp_path, "tests/net/lost_test.rs")
+    (error,) = discovery.check(tmp_path, [], {})
+    assert "tests/net/lost_test.rs" in error
+
+
 def test_uncertain_sources_are_advisory(tmp_path, capsys):
     source(tmp_path, "tests/net/generated_test.rs", "cases!(one, two);")
     source(tmp_path, "tests/net/comment_test.rs", "/*\n#[test]\nfn example() {}\n*/")
@@ -147,6 +187,27 @@ def test_uncertain_sources_are_advisory(tmp_path, capsys):
     assert discovery.check(tmp_path, [], {}) == []
     warnings = capsys.readouterr().err
     assert warnings.count("no active owner") == 3
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "#![cfg(unix)]\nfn helper() {}\nTEST",
+        "#[cfg(unix)] pub(crate) mod inner { fn helper() {}\nTEST\n}",
+        "mod outer { #![cfg(unix)] mod inner {\nTEST\n} }",
+        "#[cfg_attr(any(unix, windows), allow(unused), cfg(debug_assertions))]\nTEST",
+        "#[generate_cases]\nTEST",
+        "macro_rules! m { () => {\nTEST\n} }",
+        "generate!({\nTEST\n});",
+        "/* outer /* inner */\nTEST\n*/",
+    ],
+)
+def test_gated_or_generated_file_has_no_proven_omission(tmp_path, capsys, template):
+    text = template.replace("TEST", "#[test]\nfn works() {}")
+    path = source(tmp_path, "tests/net/uncertain_test.rs", text)
+    assert not list(discovery.direct_tests(path))
+    assert discovery.check(tmp_path, [], {}) == []
+    assert "no active owner" in capsys.readouterr().err
 
 
 def test_cli_lists_only_local_harnesses_and_keeps_ignored(tmp_path, monkeypatch, capsys):
