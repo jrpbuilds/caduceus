@@ -21,7 +21,6 @@ use caduceus::review::engine::r#loop::{
     pool_cap_tokens, run_finder_loop_with, weighted_countable_tokens, FinderPool, FloorGuard,
     LegWeights, LoopBudgets, VERIFIER_MINIMUM_TOKENS,
 };
-use caduceus::review::engine::synth::SYNTH_INSTRUCTION;
 use caduceus::review::engine::tool_exec::{
     execute_reply_batch, is_read_only_tool, BatchContext, CallOutcome, FreezeKind, LaunchGate,
     RepoToolExecutor, ToolExecutor,
@@ -63,31 +62,6 @@ fn synth_empty_finder() -> ChatResponse {
         raw_message: None,
         usage: None,
         model: "fake-model".to_string(),
-        finish_reason: Some("stop".to_string()),
-        http_attempts: 0,
-        retry_sleep_ms: 0,
-    }
-}
-
-/// 2.3 synth call detection: the synth request's first
-/// message is the trusted `SYNTH_INSTRUCTION` system text.
-/// Scripted fakes answer it with an empty reply (F2 template
-/// fallback) so landed template assertions stay put.
-fn is_synth_request(request: &ChatRequest) -> bool {
-    request
-        .messages
-        .first()
-        .and_then(|m| m.content.as_deref())
-        .is_some_and(|c| c.starts_with(caduceus::review::engine::synth::SYNTH_INSTRUCTION))
-}
-
-fn synth_fallback_response() -> ChatResponse {
-    ChatResponse {
-        content: Some(String::new()),
-        tool_calls: Vec::new(),
-        raw_message: None,
-        usage: None,
-        model: String::new(),
         finish_reason: Some("stop".to_string()),
         http_attempts: 0,
         retry_sleep_ms: 0,
@@ -379,19 +353,7 @@ fn correctness_lane_requests(client: &FakeClient) -> Vec<ChatRequest> {
         .expect("lock")
         .iter()
         .filter(|r| {
-            r.tool_choice.as_deref() == Some("auto")
-                && r.messages
-                    .first()
-                    .and_then(|m| m.content.as_deref())
-                    .is_some_and(|c| {
-                        c.split("## Lane focus")
-                            .nth(1)
-                            .unwrap_or("")
-                            .split("\n\n## ")
-                            .next()
-                            .unwrap_or("")
-                            .contains("wrong behaviour, crashes")
-                    })
+            r.tool_choice.as_deref() == Some("auto") && client.route(r).finder_index() == Some(0)
         })
         .cloned()
         .collect()
@@ -839,13 +801,9 @@ async fn token_scaffold_nudge_completes_cleanly_and_keeps_tools_open() {
     );
     let all_requests = client.requests.lock().expect("lock");
     assert!(
-        !all_requests.iter().any(|r| {
-            r.tool_choice.as_deref() == Some("none")
-                && r.messages
-                    .first()
-                    .and_then(|m| m.content.as_deref())
-                    .is_some_and(|c| c.contains("wrong behaviour"))
-        }),
+        !all_requests
+            .iter()
+            .any(|r| r.tool_choice.as_deref() == Some("none")),
         "clean completion must not reach the forced final"
     );
 }
@@ -2375,6 +2333,7 @@ async fn loop_tool_error_fence_escape_neutralised() {
 }
 
 struct FailOnceFinalClient {
+    fallback: FakeClient,
     calls: Mutex<u32>,
     requests: Mutex<Vec<ChatRequest>>,
 }
@@ -2387,27 +2346,8 @@ impl ChatClient for FailOnceFinalClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        if is_synth_request(&request) {
-            return Box::pin(async move { Ok(synth_fallback_response()) });
-        }
-        let first = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .unwrap_or("")
-            .to_string();
-        let focus = first
-            .split("## Lane focus")
-            .nth(1)
-            .unwrap_or("")
-            .split("\n\n## ")
-            .next()
-            .unwrap_or("");
-        if !focus.contains("wrong behaviour, crashes") {
-            if first.contains("## Lane focus") {
-                return Box::pin(async move { Ok(synth_empty_finder()) });
-            }
-            return Box::pin(async move { Ok(verifier_confirmed()) });
+        if self.fallback.route(&request).finder_index() != Some(0) {
+            return self.fallback.complete(request, None);
         }
         self.requests.lock().expect("lock").push(request);
         let mut calls = self.calls.lock().expect("lock");
@@ -2441,6 +2381,7 @@ async fn forced_final_retry_recovers_findings_after_one_transport_failure() {
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = FailOnceFinalClient {
+        fallback: FakeClient::laned(vec![], vec![], vec![], vec![verifier_confirmed()]),
         calls: Mutex::new(0),
         requests: Mutex::new(Vec::new()),
     };
@@ -2473,6 +2414,7 @@ enum FinalScript {
 }
 
 struct ScriptedFinalClient {
+    fallback: FakeClient,
     script: FinalScript,
     calls: Mutex<u32>,
     requests: Mutex<Vec<ChatRequest>>,
@@ -2486,27 +2428,8 @@ impl ChatClient for ScriptedFinalClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        if is_synth_request(&request) {
-            return Box::pin(async move { Ok(synth_fallback_response()) });
-        }
-        let first = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .unwrap_or("")
-            .to_string();
-        let focus = first
-            .split("## Lane focus")
-            .nth(1)
-            .unwrap_or("")
-            .split("\n\n## ")
-            .next()
-            .unwrap_or("");
-        if !focus.contains("wrong behaviour, crashes") {
-            if first.contains("## Lane focus") {
-                return Box::pin(async move { Ok(synth_empty_finder()) });
-            }
-            return Box::pin(async move { Ok(verifier_confirmed()) });
+        if self.fallback.route(&request).finder_index() != Some(0) {
+            return self.fallback.complete(request, None);
         }
         self.requests.lock().expect("lock").push(request);
         let mut calls = self.calls.lock().expect("lock");
@@ -2558,6 +2481,7 @@ async fn terminal_final_failure_is_not_retried_and_names_cause() {
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = ScriptedFinalClient {
+        fallback: FakeClient::laned(vec![], vec![], vec![], vec![]),
         script: FinalScript::Terminal401,
         calls: Mutex::new(0),
         requests: Mutex::new(Vec::new()),
@@ -2594,6 +2518,7 @@ async fn final_retry_stops_at_deadline_without_second_send() {
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = ScriptedFinalClient {
+        fallback: FakeClient::laned(vec![], vec![], vec![], vec![]),
         script: FinalScript::SlowTransient,
         calls: Mutex::new(0),
         requests: Mutex::new(Vec::new()),
@@ -2627,6 +2552,7 @@ async fn final_retry_cancellation_between_attempts_propagates() {
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = ScriptedFinalClient {
+        fallback: FakeClient::laned(vec![], vec![], vec![], vec![]),
         script: FinalScript::CancelThenTransient,
         calls: Mutex::new(0),
         requests: Mutex::new(Vec::new()),
@@ -3933,19 +3859,7 @@ async fn history_shaping_is_append_only() {
     let lane_requests: Vec<&ChatRequest> = requests
         .iter()
         .filter(|r| {
-            r.tool_choice.as_deref() == Some("auto")
-                && r.messages
-                    .first()
-                    .and_then(|m| m.content.as_deref())
-                    .is_some_and(|c| {
-                        c.split("## Lane focus")
-                            .nth(1)
-                            .unwrap_or("")
-                            .split("\n\n## ")
-                            .next()
-                            .unwrap_or("")
-                            .contains("wrong behaviour, crashes")
-                    })
+            r.tool_choice.as_deref() == Some("auto") && client.route(r).finder_index() == Some(0)
         })
         .collect();
     assert_eq!(
@@ -4127,19 +4041,7 @@ async fn diet_truncates_body_containing_marker_text() {
     let lane_requests: Vec<&ChatRequest> = requests
         .iter()
         .filter(|r| {
-            r.tool_choice.as_deref() == Some("auto")
-                && r.messages
-                    .first()
-                    .and_then(|m| m.content.as_deref())
-                    .is_some_and(|c| {
-                        c.split("## Lane focus")
-                            .nth(1)
-                            .unwrap_or("")
-                            .split("\n\n## ")
-                            .next()
-                            .unwrap_or("")
-                            .contains("wrong behaviour, crashes")
-                    })
+            r.tool_choice.as_deref() == Some("auto") && client.route(r).finder_index() == Some(0)
         })
         .collect();
     assert_eq!(
@@ -4761,18 +4663,7 @@ async fn assistant_echo_preserves_extra_ids_order_and_round_shape() {
     let requests = client.requests.lock().expect("lock");
     let lane_requests: Vec<&ChatRequest> = requests
         .iter()
-        .filter(|r| {
-            r.messages
-                .first()
-                .and_then(|m| m.content.as_deref())
-                .and_then(|c| c.split("## Lane focus").nth(1))
-                .is_some_and(|focus| {
-                    focus
-                        .split("\n\n## ")
-                        .next()
-                        .is_some_and(|seg| seg.contains("wrong behaviour, crashes"))
-                })
-        })
+        .filter(|r| client.route(r).finder_index() == Some(0))
         .collect();
     assert_eq!(lane_requests.len(), 2, "tool round + findings round");
     assert_eq!(
@@ -4943,6 +4834,7 @@ async fn forced_final_decode_failure_degrades_empty_pass() {
 }
 
 struct FailAfterClient {
+    fallback: FakeClient,
     first: ChatResponse,
     calls: Mutex<u32>,
 }
@@ -4955,29 +4847,8 @@ impl ChatClient for FailAfterClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        let is_correctness_lane = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .is_some_and(|c| {
-                c.split("## Lane focus")
-                    .nth(1)
-                    .unwrap_or("")
-                    .contains("wrong behaviour, crashes")
-            });
-        if !is_correctness_lane {
-            return Box::pin(async move {
-                Ok(ChatResponse {
-                    content: Some("{\"findings\":[]}".to_string()),
-                    tool_calls: Vec::new(),
-                    raw_message: None,
-                    usage: None,
-                    model: "fake-model".to_string(),
-                    finish_reason: Some("stop".to_string()),
-                    http_attempts: 0,
-                    retry_sleep_ms: 0,
-                })
-            });
+        if self.fallback.route(&request).finder_index() != Some(0) {
+            return self.fallback.complete(request, None);
         }
         let mut calls = self.calls.lock().expect("lock");
         *calls += 1;
@@ -5001,6 +4872,7 @@ async fn final_call_transport_failure_degrades_not_aborts() {
     let h = harness(&root).await;
     let prep = prep_for(&h).await;
     let client = FailAfterClient {
+        fallback: FakeClient::laned(vec![], vec![], vec![], vec![]),
         first: tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
         calls: Mutex::new(0),
     };
@@ -5629,11 +5501,7 @@ impl ChatClient for SynthUsageClient {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
     > {
-        let is_synth = request
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .is_some_and(|c| c.starts_with(SYNTH_INSTRUCTION));
+        let is_synth = self.inner.route(&request).is_synth();
         let usage = self.synth_usage.clone();
         let fut = self.inner.complete(request, cancel);
         Box::pin(async move {
