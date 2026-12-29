@@ -1195,18 +1195,22 @@ async fn run_review_claim_in_process(
     // a bad value fails once instead of re-running prep on
     // every infra requeue. Per-request timeout is the code
     // constant; the run deadline below is run_timeout_seconds.
-    let chat_client = Arc::new(
-        match crate::llm::client::ReqwestChatClient::new(
-            &cfg.llm,
-            crate::llm::client::LLM_REQUEST_TIMEOUT,
-        ) {
-            Ok(client) => client,
-            Err(err) => {
-                let class = classify_error(&err);
-                return handle_review_infra_or_retry(cfg, guard, &err, class).await;
-            }
-        },
-    );
+    let chat_client = match crate::llm::client::ReqwestChatClient::new(
+        &cfg.llm,
+        crate::llm::client::LLM_REQUEST_TIMEOUT,
+    ) {
+        Ok(client) => client,
+        Err(err) => {
+            let class = classify_error(&err);
+            return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+        }
+    };
+    #[cfg(feature = "test-seams")]
+    let chat_client = match services.llm_retry_base_delay {
+        Some(delay) => chat_client.with_base_delay(delay),
+        None => chat_client,
+    };
+    let chat_client = Arc::new(chat_client);
 
     // Seed the client ladder from persisted capability rows
     // and arm the coalesced flush guard: dropped on

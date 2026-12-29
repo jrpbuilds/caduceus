@@ -368,6 +368,7 @@ fn ok_outcome(result_path: PathBuf) -> ExecutorOutcome {
 struct ClaimFixture {
     server: MockServer,
     cfg: Config,
+    llm_retry_base_delay: Option<Duration>,
     client: Arc<Client>,
     store: Arc<ReviewStore>,
     claimed: ClaimedReview,
@@ -483,6 +484,7 @@ async fn claim_fixture(
     ClaimFixture {
         server,
         cfg,
+        llm_retry_base_delay: None,
         client,
         store,
         claimed,
@@ -2304,13 +2306,14 @@ async fn run_bound_claim(
     binding: caduceus::daemon::tick::llm_circuit::LlmProbeBinding,
     executor: Arc<dyn Executor>,
 ) -> CaduceusResult<TickOutcome> {
-    let services = Services::for_tests(
+    let mut services = Services::for_tests(
         Arc::new(SystemClock),
         Arc::clone(&fixture.client),
         fixture.runner.clone(),
         executor,
         Arc::clone(&fixture.pool),
     );
+    services.llm_retry_base_delay = fixture.llm_retry_base_delay;
     let admit = fixture
         .pool
         .admit("repo:owner/r", "owner/r")
@@ -2355,6 +2358,13 @@ fn mount_llm_status(server: &MockServer, status: u16) -> impl Future<Output = ()
                 .set_body_json(json!({"error": {"message": "upstream unavailable"}})),
         )
         .mount(server)
+}
+
+async fn in_process_llm_503(fixture: &mut ClaimFixture) {
+    in_process_llm(fixture);
+    // Retry-After: 0 still observes the client's exponential backoff floor.
+    fixture.llm_retry_base_delay = Some(Duration::from_millis(8));
+    mount_llm_status(&fixture.server, 503).await;
 }
 
 /// Success pin: a completing in-process engine run
@@ -2548,8 +2558,7 @@ async fn llm_circuit_infra_failure_counts_and_opens_at_threshold() {
         pr_row_open(&head_sha),
     )
     .await;
-    in_process_llm(&mut fixture);
-    mount_llm_status(&fixture.server, 503).await;
+    in_process_llm_503(&mut fixture).await;
     let (store, origin) = llm_circuit_parts(&fixture);
     seed_llm_failures(&store, &origin, 2);
     let before = llm_row(&store, &origin);
@@ -2616,8 +2625,7 @@ async fn llm_circuit_static_only_zero_ok_keeps_success_route() {
         pr_row_open(&head_sha),
     )
     .await;
-    in_process_llm(&mut fixture);
-    mount_llm_status(&fixture.server, 503).await;
+    in_process_llm_503(&mut fixture).await;
     let (store, origin) = llm_circuit_parts(&fixture);
     seed_llm_failures(&store, &origin, 2);
 
@@ -2738,8 +2746,7 @@ async fn llm_circuit_probe_failure_reopens_and_audit_emits() {
         pr_row_open(&head_sha),
     )
     .await;
-    in_process_llm(&mut fixture);
-    mount_llm_status(&fixture.server, 503).await;
+    in_process_llm_503(&mut fixture).await;
     let (store, origin) = llm_circuit_parts(&fixture);
     seed_llm_failures(&store, &origin, 3);
     // Age the open row into half-open probe shape.

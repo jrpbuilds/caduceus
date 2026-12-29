@@ -1289,17 +1289,66 @@ fn token_totals_sum_rows() {
     assert_eq!(token_totals(&[]), (0, 0));
 }
 
-fn git_show(work: &Path, sha: &str, path: &str) -> Option<String> {
-    let output = Command::new("git")
-        .current_dir(work)
-        .args(["show", &format!("{sha}:{path}")])
-        .output()
-        .expect("spawn git show");
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        None
+async fn git_batch(built: &BuiltCase, files: &[ChangedFile]) -> Vec<u8> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut requests = String::new();
+    for file in files {
+        assert!(!file.path.contains(['\n', '\0']), "invalid batch path");
+        for sha in [&built.base, &built.head] {
+            requests.push_str(&format!("{sha}:{}\n", file.path));
+        }
     }
+    let mut child = tokio::process::Command::new("git")
+        .current_dir(built.root.join("work"))
+        .args(["cat-file", "--batch=%(objecttype) %(objectsize)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn git cat-file");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap().take(16 * 1024 * 1024 + 1);
+    let mut output = Vec::new();
+    // Either pipe can fill before the last request. Git needs stdin EOF to exit.
+    let (sent, ()) = tokio::join!(
+        async move { stdin.write_all(requests.as_bytes()).await },
+        async {
+            stdout
+                .read_to_end(&mut output)
+                .await
+                .expect("read git cat-file");
+            assert_ne!(stdout.limit(), 0, "git cat-file exceeded 16 MiB");
+        }
+    );
+    let status = child.wait().await.expect("wait for git cat-file");
+    assert!(status.success(), "git cat-file failed: {status}");
+    sent.expect("write git cat-file requests");
+    output
+}
+
+fn batch_blob<'a>(output: &mut &'a [u8], sha: &str, path: &str) -> Option<&'a str> {
+    use std::io::BufRead;
+
+    let mut header = String::new();
+    output.read_line(&mut header).expect("read cat-file header");
+    if header == format!("{sha}:{path} missing\n") {
+        return None;
+    }
+    let size = header
+        .strip_prefix("blob ")
+        .and_then(|s| s.strip_suffix('\n'))
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid cat-file header for {sha}:{path}: {header:?}"));
+    let (blob, rest) = output
+        .split_at_checked(size)
+        .unwrap_or_else(|| panic!("truncated blob for {sha}:{path}"));
+    *output = rest
+        .strip_prefix(b"\n")
+        .unwrap_or_else(|| panic!("missing cat-file delimiter for {sha}:{path}"));
+    Some(std::str::from_utf8(blob).expect("UTF-8 fixture blob"))
 }
 
 /// Round-trip pin: the builder's two commits must carry,
@@ -1322,8 +1371,7 @@ async fn frozen_case_round_trips_through_builder_and_prep() {
 
 async fn round_trip_one_case(case: &LabCase) {
     let built = build_case_repo(case);
-    let work = built.root.join("work");
-    let (_cfg, _runner, _tools, prep) = build_case_prep(case, &built).await;
+    let (cfg, _runner, _tools, prep) = build_case_prep(case, &built).await;
 
     assert_eq!(
         prep.changed_files.len(),
@@ -1338,6 +1386,13 @@ async fn round_trip_one_case(case: &LabCase) {
         .map(|f| (f.path.as_str(), f))
         .collect();
     let mut rebuilt_paths: HashSet<&str> = HashSet::new();
+    let batch = tokio::time::timeout(
+        Duration::from_secs(cfg.git_timeout_seconds),
+        git_batch(&built, &prep.changed_files),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{} git cat-file timed out", case.case_id));
+    let mut output = batch.as_slice();
     for file in &prep.changed_files {
         let frozen = frozen_by_path
             .get(file.path.as_str())
@@ -1349,21 +1404,22 @@ async fn round_trip_one_case(case: &LabCase) {
         );
         let (want_base, want_head) = reconstruct_file(frozen).expect("reconstruct");
         assert_eq!(
-            git_show(&work, &built.base, &file.path),
-            want_base,
+            batch_blob(&mut output, &built.base, &file.path),
+            want_base.as_deref(),
             "{} base content drift for {}",
             case.case_id,
             file.path
         );
         assert_eq!(
-            git_show(&work, &built.head, &file.path),
-            want_head,
+            batch_blob(&mut output, &built.head, &file.path),
+            want_head.as_deref(),
             "{} head content drift for {}",
             case.case_id,
             file.path
         );
         rebuilt_paths.insert(file.path.as_str());
     }
+    assert!(output.is_empty(), "{} extra cat-file output", case.case_id);
     assert_eq!(
         rebuilt_paths.len(),
         frozen_by_path.len(),
