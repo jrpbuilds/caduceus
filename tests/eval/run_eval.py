@@ -44,6 +44,18 @@ except ImportError:  # direct script execution
 # (GateReason::as_str() values from src/review/gate.rs).
 KILL_GATE_REASONS = {"refuted", "below_drop_band"}
 
+# Match standalone relative references without consuming other sites' URLs or source paths.
+PR_LINK = re.compile(r"""
+    (?<![\w./-])
+    (?:
+        (?:(?:https?:)?//)?
+        (?: (?:www\.)?github\.com/[\w.-]+/[\w.-]+/pull
+          | api\.github\.com/repos/[\w.-]+/[\w.-]+/pulls )
+      | /pull
+    )/\d+\b
+    (?:[/?#][^\s<>()\[\]"']*[\w/=-])?
+""", re.IGNORECASE | re.VERBOSE)
+
 # Blind-render scrubbing: severity/band/confidence mentions must not reach
 # raters (Lane 4). Word-bounded so prose like "suggest" survives.
 SCRUB_PATTERNS = [
@@ -292,12 +304,11 @@ def from_captures(capture_dir, output, eval_set_version, ground_truth_path,
         return 2
 
 
-def scrub_finding(finding, alias):
-    tokens = [finding["id"], finding.get("matched_defect_id")]
-    ids = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(t) for t in tokens if t) + r")(?!\w)")
-
+def scrub_finding(finding, alias, ids):
     def scrub(text):
-        text = ids.sub("[scrubbed]", text)
+        text = PR_LINK.sub("[scrubbed]", text)
+        if ids:
+            text = ids.sub("[scrubbed]", text)
         for pattern, replacement in SCRUB_PATTERNS:
             text = pattern.sub(replacement, text)
         return text
@@ -322,7 +333,12 @@ def blind_items(data, seed):
     random.Random(seed).shuffle(entries)
     items, key = [], {}
     seen_prs = set()
-    originals = {f["id"] for entry in entries for f in entry["findings"]}
+    originals = {token for entry in entries for f in entry["findings"]
+                 for token in (f["id"], f.get("matched_defect_id")) if token}
+    # Cross-references can precede the referenced row. Match longer IDs before their prefixes.
+    tokens = sorted(originals, key=lambda t: (-len(t), t))
+    ids = (re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, tokens)) + r")(?!\w)")
+           if tokens else None)
     counter = 0
     for position, entry in enumerate(entries, start=1):
         pr = entry["pr"]
@@ -340,7 +356,7 @@ def blind_items(data, seed):
                 counter += 1
             alias = f"item-{counter}"
             mapping[alias] = fid
-            findings.append(scrub_finding(f, alias))
+            findings.append(scrub_finding(f, alias, ids))
         key[str(position)] = {"pr": pr, "finding_ids": mapping}
         items.append({"item_id": position, "findings": findings})
     run = {"blind_export": True}

@@ -941,7 +941,16 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path, capsys: Any
     first["body"] += " PR #613, f1, 613-D1, true_defect"
     first["evidence"][0].update(pr=613, answer="true_defect")
     source["prs"][0]["findings"].append(
-        _finding("f3", "false_positive", evidence=["warning: check this"]))
+        _finding("f1-detail", "false_positive", body="Related: f1 and 613-D1",
+                 evidence=["warning: check this"]))
+    second = source["prs"][1]["findings"][0]
+    second["body"] += ". See f1-detail, /pull/613 and src/pull/123/data.rs"
+    second["evidence"] = [
+        {"path": "src/y.rs", "line_start": 20, "line_end": 22,
+         "snippet": "Compare 613-D1 in [review](https://github.com/org/repo/pull/613/files)."},
+        "See /pull/720#discussion_r123 or https://example.com/pull/123",
+        "From https://api.github.com/repos/org/repo/pulls/613, line 20.",
+    ]
     src.write_text(json.dumps(source))
     rc = run_eval.main(["--blind-export", str(src), str(blind),
                         "--key-out", str(key), "--seed", "42"])
@@ -966,12 +975,22 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path, capsys: Any
     assert "race in scheduler" in rendered["title"]
     assert rendered["evidence"] == [{"path": "src/x.rs", "line_start": 1, "line_end": 2,
                                      "snippet": "[scrubbed] [scrubbed] [scrubbed]"}]
+    assert items[1]["findings"][1]["body"] == "Related: [scrubbed] and [scrubbed]"
     assert items[1]["findings"][1]["evidence"] == ["[scrubbed]: check this"]
+    other = items[0]["findings"][0]
+    assert other["body"] == (
+        "[scrubbed]: check this. See [scrubbed], [scrubbed] and src/pull/123/data.rs")
+    assert other["evidence"] == [
+        {"path": "src/y.rs", "line_start": 20, "line_end": 22,
+         "snippet": "Compare [scrubbed] in [review]([scrubbed])."},
+        "See [scrubbed] or https://example.com/pull/123",
+        "From [scrubbed], line 20.",
+    ]
     blob = json.dumps(data).lower()
     for leak in ("blocking", "warning", "suggestion", "confidence: 82",
                  "confidence 82", "high band", "mid band", ">=70", "40-69",
                  "<40", "true_defect", "613", "720", "false_positive", "seed",
-                 "unknown", "pull_request", "f1", "f2", "f3"):
+                 "unknown", "pull_request", "f1", "f2"):
         assert leak not in blob, leak
     assert "[scrubbed]" in blob
 
@@ -984,7 +1003,7 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path, capsys: Any
         entry = sealed["items"][str(item["item_id"])]
         for f in reversed(item["findings"]):
             restored.append((entry["pr"], entry["finding_ids"][f["id"]]))
-    assert restored == [(613, "f3"), (613, "f1"), (720, "f2")]
+    assert restored == [(613, "f1-detail"), (613, "f1"), (720, "f2")]
     assert len({f["id"] for i in items for f in i["findings"]}) == 3
     assert key.stat().st_mode & 0o077 == 0
 
