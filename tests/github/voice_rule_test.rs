@@ -1,9 +1,4 @@
-//! Covers the contract: defaults, case variants, substring matching,
-//! explicit replacement of the default forbidden-term list, empty
-//! forbidden entries rejected by config, PR-body and artifact
-//! enforcement, max-length limit, and proof that a rejected
-//! request never reaches the HTTP layer (the validator gates
-//! every legitimate helper).
+//! Public-text validators and error conversion. See `pr_wire_test.rs` for HTTP gating.
 
 use caduceus::config::{Config, RawConfig};
 use caduceus::error::VoiceError;
@@ -156,10 +151,22 @@ fn forbidden_term_takes_precedence_over_too_long() {
 
 // PR body / artifact enforcement
 
+fn assert_body_limit(validate: fn(&str, &Config) -> Result<(), VoiceError>) {
+    let cfg = sample_config(&[]);
+    for mut body in ["x".repeat(65_536), "é".repeat(32_768)] {
+        validate(&body, &cfg).expect("65,536 bytes must fit");
+        body.push('x');
+        let err = validate(&body, &cfg).expect_err("65,537 bytes must fail");
+        assert!(
+            matches!(err, VoiceError::TooLong { limit: 65_536 }),
+            "{err:?}"
+        );
+    }
+}
+
 #[test]
 fn pr_body_helper_uses_65536_limit() {
-    let cfg = sample_config(&[]);
-    validate_pr_body("ok", &cfg).expect("ok");
+    assert_body_limit(validate_pr_body);
 }
 
 #[test]
@@ -174,8 +181,7 @@ fn pr_title_helper_uses_256_limit() {
 
 #[test]
 fn comment_helper_uses_65536_limit() {
-    let cfg = sample_config(&[]);
-    validate_comment("ok", &cfg).expect("ok");
+    assert_body_limit(validate_comment);
 }
 
 // Empty forbidden entry is rejected by config
@@ -195,18 +201,8 @@ comment_forbidden_strings: ["foo", "", "bar"]
     );
 }
 
-// HTTP helper integration: rejected request never reaches the wire
-
 #[test]
 fn rejected_pr_body_never_reaches_post_helper() {
-    // The validator must reject the body before any HTTP layer is
-    // reached. The orchestrator routes every outbound
-    // PR-body / PR-title / comment through `check_voice_or_error`
-    // first; this test exercises the validator chokepoint
-    // directly. A real HTTP integration that would otherwise
-    // surface as a 422 from GitHub is covered by the
-    // `pr_forbidden_text_prevents_http_request` test in
-    // `pr_test.rs`.
     let cfg = sample_config(&["forbidden"]);
     let err = check_voice_or_error("contains forbidden wording", &cfg, VoiceChannel::PrBody)
         .expect_err("must reject");
