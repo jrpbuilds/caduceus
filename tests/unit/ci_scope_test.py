@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tomllib
 
 import pytest
 import yaml
@@ -186,6 +187,42 @@ def test_push_with_missing_history_certifies(repo):
 
 def normalized_guard(config):
     return " ".join(config["if"].split())
+
+
+def test_attribution_reports_outside_read_only_checkout():
+    def argument(command, flag):
+        words = command.split()
+        assert words.count(flag) == 1
+        return words[words.index(flag) + 1]
+
+    jobs = yaml.load((ROOT / REPRO).read_text(), Loader=yaml.BaseLoader)["jobs"]
+    for job in ("test-head", "test-base"):
+        scripts = [step.get("run", "") for step in jobs[job]["steps"]]
+        (runner,) = (script for script in scripts if "cargo nextest run" in script)
+        lines = [line.strip() for line in runner.replace("\\\n", "").splitlines()]
+        (nextest,) = (line for line in lines if "cargo nextest run " in line)
+        (reader,) = (line for line in lines if "/junit-extract.py " in line)
+        assert argument(nextest, "--profile") == "ci"
+        path = argument(nextest, "--config-file")
+        marker = f"> {path}\n"
+        (setup,) = (script for script in scripts if marker in script)
+        config = tomllib.loads(setup.split(marker, 1)[1].split("\nEOF", 1)[0])
+        store = Path(config["store"]["dir"])
+        assert store == Path("/home/ci/target/nextest")
+        assert config["profile"]["ci"]["junit"]["path"] == "junit.xml"
+        report = str(store / "ci" / "junit.xml")
+        if job == "test-head":
+            assert argument(reader, "--junit") == report
+        else:
+            selected = lines.index("if [ -s /run/repro-attribution/subset-filterset.txt ]; then")
+            empty = lines.index("else", selected)
+            end = lines.index("fi", empty)
+            actual, missing = (i for i, line in enumerate(lines) if line.startswith("junit_path="))
+            assert selected < lines.index(nextest) < actual < empty
+            assert empty < missing < end < lines.index(reader)
+            assert lines[actual] == f'junit_path="{report}"'
+            assert lines[missing] == 'junit_path="/run/repro-attribution/no-junit.xml"'
+            assert argument(reader, "--junit") == '"$junit_path"'
 
 
 def test_scheduled_and_ready_for_review_runs(repo):
