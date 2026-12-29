@@ -116,7 +116,10 @@ python3 tests/eval/score_eval.py --ground-truth \
 Use distinct, unused paths for both outputs. Share only the blind copy. It contains the fixture
 version, a blind marker, shuffled items and opaque finding aliases. The exporter keeps title,
 body, path, line and evidence (path, line range and snippet or plain text). It scrubs known
-scoring phrases and PR references. Review free text for indirect clues before distribution.
+scoring phrases, finding and matched defect IDs from the input, and explicit PR references.
+These include `#N`, `PR N`, GitHub web and API pull links, standalone `/pull/N`,
+inline Markdown links to `/owner/repo/pull/N`, and `refs/pull/N/head` or `refs/pull/N/merge`.
+Review paths and free text for other link formats, unknown IDs and indirect clues before sharing.
 
 Keep the owner-only JSON key private. It records the shuffle seed and original identities.
 Pass `--seed` to replay an export. For each returned label, read

@@ -945,9 +945,13 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path, capsys: Any
                  evidence=["warning: check this"]))
     second = source["prs"][1]["findings"][0]
     second["body"] += ". See f1-detail, /pull/613 and src/pull/123/data.rs"
+    second["body"] += ". Compare refs/pull/613/head with refs/pull/720/merge."
     second["evidence"] = [
         {"path": "src/y.rs", "line_start": 20, "line_end": 22,
          "snippet": "Compare 613-D1 in [review](https://github.com/org/repo/pull/613/files)."},
+        {"path": "src/refs/pull/123/head",
+         "snippet": "See [review](/org/repo/pull/613/files) and [diff]( </org/repo/pull/720>)."},
+        "Keep /src/tests/pull/123/data.rs and [docs](https://example.com/org/repo/pull/123).",
         "See /pull/720#discussion_r123 or https://example.com/pull/123",
         "From https://api.github.com/repos/org/repo/pulls/613, line 20.",
     ]
@@ -979,10 +983,14 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path, capsys: Any
     assert items[1]["findings"][1]["evidence"] == ["[scrubbed]: check this"]
     other = items[0]["findings"][0]
     assert other["body"] == (
-        "[scrubbed]: check this. See [scrubbed], [scrubbed] and src/pull/123/data.rs")
+        "[scrubbed]: check this. See [scrubbed], [scrubbed] and src/pull/123/data.rs. "
+        "Compare [scrubbed] with [scrubbed].")
     assert other["evidence"] == [
         {"path": "src/y.rs", "line_start": 20, "line_end": 22,
          "snippet": "Compare [scrubbed] in [review]([scrubbed])."},
+        {"path": "src/refs/pull/123/head",
+         "snippet": "See [review]([scrubbed]) and [diff]( <[scrubbed]>)."},
+        "Keep /src/tests/pull/123/data.rs and [docs](https://example.com/org/repo/pull/123).",
         "See [scrubbed] or https://example.com/pull/123",
         "From [scrubbed], line 20.",
     ]

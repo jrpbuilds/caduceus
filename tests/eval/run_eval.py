@@ -44,14 +44,17 @@ except ImportError:  # direct script execution
 # (GateReason::as_str() values from src/review/gate.rs).
 KILL_GATE_REASONS = {"refuted", "below_drop_band"}
 
-# Match standalone relative references without consuming other sites' URLs or source paths.
+PR_REF = re.compile(r"(?<![\w./-])refs/pull/\d+/(?:head|merge)(?![\w/-]|\.\w)")
+
+# A repository-qualified path can also be a source path. Require a Markdown destination
+# for that form and preserve its opening delimiter in the replacement.
 PR_LINK = re.compile(r"""
-    (?<![\w./-])
     (?:
-        (?:(?:https?:)?//)?
+        (?<![\w./-])(?:(?:https?:)?//)?
         (?: (?:www\.)?github\.com/[\w.-]+/[\w.-]+/pull
           | api\.github\.com/repos/[\w.-]+/[\w.-]+/pulls )
-      | /pull
+      | (?<![\w./-])/pull
+      | (?P<markdown>\]\(\s*<?)/[\w.-]+/[\w.-]+/pull
     )/\d+\b
     (?:[/?#][^\s<>()\[\]"']*[\w/=-])?
 """, re.IGNORECASE | re.VERBOSE)
@@ -306,7 +309,8 @@ def from_captures(capture_dir, output, eval_set_version, ground_truth_path,
 
 def scrub_finding(finding, alias, ids):
     def scrub(text):
-        text = PR_LINK.sub("[scrubbed]", text)
+        text = PR_LINK.sub(r"\g<markdown>[scrubbed]", text)
+        text = PR_REF.sub("[scrubbed]", text)
         if ids:
             text = ids.sub("[scrubbed]", text)
         for pattern, replacement in SCRUB_PATTERNS:
