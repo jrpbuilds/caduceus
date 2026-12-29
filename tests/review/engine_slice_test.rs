@@ -2959,7 +2959,7 @@ async fn single_shot_repair_note_wording_bound_and_position() {
     // The single-shot repair (`run_finder_single` in finder.rs)
     // echoes the failed assistant reply before the note, at
     // parity with both loop repair sites in loop.rs (loop echo
-    // pinned in engine_loop_test.rs). The echo rides one
+    // pinned in engine_loop/retries_test.rs). The echo rides one
     // bounded, scrubbed helper (256 KiB cap, credential-pattern
     // and secret-value scrub, truncation marker) — a clean
     // short reply passes through unchanged. This test pins the
