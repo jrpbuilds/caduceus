@@ -55,11 +55,7 @@ PR #817 is deliberately absent: its host-LLM-key reuse is a contested design
 call, and labelling it clean would poison the clean-stratum false-positive
 measurement.
 
-A scored run is identified by the fixture version plus per-PR SHAs, the
-Caduceus binary SHA, engine, full config hash (budget preset, ceilings,
-`min_display_confidence`), finder/verifier model IDs and endpoint, and the
-prompt hashes. Anything else that changes mid-run invalidates the run.
-`score_eval.py` refuses a ground-truth/run version mismatch.
+[Run provenance](#run-provenance) determines which exports can be paired.
 
 ## 2. Seeded defects
 
@@ -97,7 +93,7 @@ findings — its defects count as missed; never drop it after the fact.
 # adapt capture records to the findings JSON the scorer consumes
 python3 tests/eval/run_eval.py --from-captures <capture_dir> \
     --output run.json \
-    --eval-set-version 2026-12-28-v1 \
+    --eval-set-version 2026-12-28-v1 --run-metadata metadata.json \
     --ground-truth tests/eval/fixture/eval-ground-truth.json
 
 # blind labelling loop: strip scoring signals, shuffle, label, re-attach
@@ -127,13 +123,47 @@ afterwards against the ground truth. The scorer rejects a
 `matched_defect_id` referencing an unplanted defect and any `matched_defect_id`
 on a non-`true_defect` finding.
 
-The capture adapter maps `caduceus_sha` from `worker_binary_sha256`
-(falling back to `engine_version` on pre-stamp captures) and `config_hash`
-from `config_posture_sha256` (empty on older captures that predate the stamp). A capture
-with no `pooled_judged_micro_usd` adapts to
-`cost_usd: null` (unknown spend), never 0. Corrupt records, unstamped
-captures, and missing ground-truth PRs are refused with a non-zero exit
-unless `--allow-partial` is passed; problems are always listed on stderr.
+### Run provenance
+
+Use `--ground-truth` and the matching `--eval-set-version`. This fixture belongs to
+`jrpbuilds/caduceus`. The adapter skips PR numbers outside the set before checking identity.
+It rejects duplicate PRs, another repository, an unexpected head or schema, and mixed stamps
+(including a stamp present on only some retained records). The captured `merge_base_sha`
+can differ from the fixture's `base_sha`. Each run may use a different configuration.
+
+| Capture field | Export |
+|---|---|
+| `worker_binary_sha256`, `engine_version` | `caduceus_sha` and separate engine echo |
+| `config_posture_sha256` | `config_hash` over [posture](../../../src/review/engine/capture.rs) |
+| `system_template_sha256` | Template only, excluding lane focus and operator instructions |
+| `execution_regime`, `gate_signal`, `route_class` | Consistent echoes when present |
+| `pooled_judged_micro_usd` | `cost_usd`, or `null` for unknown spend |
+
+Supply `--run-metadata` as a JSON object from the scan operator. Use non-secret identifiers.
+The adapter checks consistency with the captures and fixture. The operator attests the model
+selection, full prompt inputs, endpoint and patch application.
+
+| Metadata field | Value |
+|---|---|
+| `eval_set_version`, `repository` | Same fixture and repository |
+| `capture_ids` | Map decimal PR strings to their captured `run_id` |
+| `finder_model`, `verifier_model`, `endpoint_id` | Model IDs and a stable endpoint identifier |
+| `prompt_hash` | Lowercase SHA-256 of the full prompt bundle |
+| `patches` | Map planted defect IDs to the patch records below |
+
+For `725-S1`, set `frozen_head_sha` and `patch_sha256` to the original head and patch digest
+from [ground truth](eval-ground-truth.json). Set `head_sha` to the **distinct patched commit**
+reviewed in the capture. The original head alone leaves the run unverified. Omit proposals.
+
+Corrupt records, unstamped PRs, missing fixture heads or repository stamps, and missing scans
+produce diagnostics on stderr. `--allow-partial` permits diagnostic output despite these gaps.
+Contradictions always fail before writing. A missing scan stays missing. Record failed scans
+explicitly with empty findings so they still count as misses.
+
+Only two `verified` exports can be paired for evaluation. The scorer rechecks identity after
+labelling. Legacy files and exports lacking the fixture, required stamps or metadata are
+`unverified` and support single-run diagnostics once complete and labelled. Two inputs with
+`synthetic_smoke: true` can be paired separately for offline rendering tests.
 
 ## 4. Scoring rules
 

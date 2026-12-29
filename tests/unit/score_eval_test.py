@@ -61,7 +61,8 @@ def _run_pr(pr: int, findings: list[dict[str, Any]],
 
 def _run(prs: list[dict[str, Any]], version: str = "v-test",
          **over: Any) -> dict[str, Any]:
-    run = {"eval_set_version": version, "caduceus_sha": "test-sha",
+    run = {"eval_set_version": version, "synthetic_smoke": True,
+           "caduceus_sha": "test-sha",
            "finder_model": "f", "verifier_model": "v",
            "prompt_hash": "p", "config_hash": "c"}
     run.update(over)
@@ -563,8 +564,8 @@ def _row(rid: str, gate: str, *, verdict: str | None = None,
 
 def _capture(pr: int, *, rows: list[dict[str, Any]], finder_drops: int = 0,
              micro_usd: int | None = 1_500_000,
-             config_hash: str | None = "cfg-posture",
-             worker_sha: str | None = None) -> dict[str, Any]:
+             config_hash: str | None = "c" * 64,
+             worker_sha: str | None = "0f11" * 16) -> dict[str, Any]:
     persisted = [r for r in rows if r["gate_action"] == "persist"]
     rec: dict[str, Any] = {
         "capture_schema_version": 1,
@@ -581,7 +582,10 @@ def _capture(pr: int, *, rows: list[dict[str, Any]], finder_drops: int = 0,
         "dropped": [r for r in rows if r["gate_action"] == "drop"],
         "finder_drops": [{"reason": "trim", "label": "x"}] * finder_drops,
         "pull_request": pr,
-        "system_template_sha256": "tpl-hash",
+        "repository": "jrpbuilds/caduceus",
+        "head_sha": "b" * 40,
+        "merge_base_sha": "d" * 40,
+        "system_template_sha256": "e" * 64,
     }
     if micro_usd is not None:
         rec["pooled_judged_micro_usd"] = micro_usd
@@ -614,8 +618,10 @@ def test_from_captures_maps_counts_cost_latency_and_findings(
         _capture(613, rows=rows, finder_drops=2,
                  worker_sha="0f11" * 16)))
     (cap_dir / "run-2.json").write_text("{ not json")
-    (cap_dir / "run-3.json").write_text(json.dumps(
-        _capture(9999, rows=[])))
+    foreign = dict(_capture(9999, rows=[], worker_sha="9" * 64, config_hash="8" * 64),
+                   repository="elsewhere/fork", head_sha="6" * 40,
+                   system_template_sha256="7" * 64, engine_version="other")
+    (cap_dir / "run-0.json").write_text(json.dumps(foreign))
     (cap_dir / "run-4.json").write_text(json.dumps(
         _capture(720, rows=[_row("keep-720", "persist", conf=55)])))
     gt_path = tmp_path / "gt.json"
@@ -635,8 +641,23 @@ def test_from_captures_maps_counts_cost_latency_and_findings(
     data = json.loads(out.read_text())
     assert data["run"]["eval_set_version"] == "v-test"
     assert data["run"]["caduceus_sha"] == "0f11" * 16
-    assert data["run"]["prompt_hash"] == "tpl-hash"
-    assert data["run"]["config_hash"] == "cfg-posture"
+    assert data["run"]["system_template_sha256"] == "e" * 64
+    assert data["run"]["config_hash"] == "c" * 64
+    assert data["run"]["engine_version"] == "caduceus-engine-3"
+    assert data["run"]["repository"] == "jrpbuilds/caduceus"
+    assert data["run"]["provenance"] == "unverified"
+    for field in ("finder_model", "verifier_model", "endpoint_id", "prompt_hash"):
+        assert data["run"][field] is None
+    assert data["prs"][0]["head_sha"] == "b" * 40
+    assert data["prs"][0]["merge_base_sha"] == "d" * 40
+    (cap_dir / "run-0.json").rename(cap_dir / "run-8.json")
+    (cap_dir / "run-1.json").rename(cap_dir / "run-7.json")
+    assert run_eval.main([
+        "--from-captures", str(cap_dir), "--output", str(out),
+        "--eval-set-version", "v-test", "--ground-truth", str(gt_path),
+        "--allow-partial",
+    ]) == 0
+    assert json.loads(out.read_text()) == data
     assert [e["pr"] for e in data["prs"]] == [613, 720]
     entry = data["prs"][0]
     assert entry["finder_candidates"] == 4 + 2  # rows + finder drops
@@ -664,17 +685,17 @@ def test_from_captures_tolerates_schema1_without_optional_fields(
     cap_dir.mkdir()
     (cap_dir / "run-9.json").write_text(json.dumps(
         _capture(720, rows=[_row("keep-9", "persist", with_body=False)],
-                 config_hash=None, micro_usd=None)))
+                 config_hash=None, micro_usd=None, worker_sha=None)))
     out = tmp_path / "run.json"
     rc = run_eval.main(["--from-captures", str(cap_dir),
                         "--output", str(out),
                         "--eval-set-version", "v-test"])
     assert rc == 0
     data = json.loads(out.read_text())
-    # pre-Step-1 capture shape: no config-posture stamp, no USD pool,
-    # no provenance stamp -> engine_version fallback and unknown cost
-    assert data["run"]["config_hash"] == ""
-    assert data["run"]["caduceus_sha"] == "caduceus-engine-3"
+    assert data["run"]["config_hash"] is None
+    assert data["run"]["caduceus_sha"] is None
+    assert data["run"]["engine_version"] == "caduceus-engine-3"
+    assert data["run"]["provenance"] == "unverified"
     finding = data["prs"][0]["findings"][0]
     assert "body" not in finding or finding["body"] is None
     assert finding["confidence"] == 77
@@ -708,7 +729,10 @@ def test_from_captures_refuses_partial_by_default(
                         "--ground-truth", str(gt_path),
                         "--allow-partial"])
     assert rc == 0
-    assert json.loads(out.read_text())["prs"][0]["pr"] == 613
+    partial = json.loads(out.read_text())
+    assert [row["pr"] for row in partial["prs"]] == [613]
+    assert partial["run"]["provenance"] == "unverified"
+    assert any("no scan entry" in e for e in score_eval.validate(_capture_gt(), partial))
 
 
 def test_from_captures_skips_unstamped_and_bad_records(
@@ -728,7 +752,139 @@ def test_from_captures_skips_unstamped_and_bad_records(
     err = capsys.readouterr().err
     assert "unstamped" in err
     assert "not a JSON object" in err
-    assert json.loads(out.read_text())["prs"] == []
+    data = json.loads(out.read_text())
+    assert data["prs"] == []
+    assert data["run"]["caduceus_sha"] is None
+    assert data["run"]["config_hash"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("repository", "elsewhere/fork"),
+    ("pull_request", 613),
+    ("head_sha", "f" * 40),
+    ("worker_binary_sha256", "f" * 64),
+    ("engine_version", "another-engine"),
+    ("system_template_sha256", "f" * 64),
+    ("config_posture_sha256", "f" * 64),
+    ("worker_binary_sha256", None),
+    ("capture_schema_version", 8),
+    ("eval_set_version", "different"),
+    ("eval_set_version", ""),
+    ("duplicate PR", 613),
+])
+def test_from_captures_refuses_contradictions_before_writing(
+        tmp_path: Path, capsys: Any, field: str, value: Any) -> None:
+    gt = tmp_path / "gt.json"
+    gt.write_text(json.dumps(_capture_gt()))
+    out = tmp_path / "out.json"
+    out.write_text("untouched")
+    (tmp_path / "run-1.json").write_text(json.dumps(_capture(613, rows=[])))
+    other = _capture(720, rows=[])
+    version = "v-test"
+    if field == "eval_set_version":
+        version = value
+    elif field == "duplicate PR":
+        fixture = _capture_gt()
+        fixture["prs"].append(_gt_pr(value, "clean", []))
+        gt.write_text(json.dumps(fixture))
+    else:
+        other[field] = value
+    (tmp_path / "run-2.json").write_text(json.dumps(other))
+    for flags in (["--allow-partial"], []):
+        assert run_eval.main([
+            "--from-captures", str(tmp_path), "--output", str(out),
+            "--ground-truth", str(gt), "--eval-set-version", version, *flags,
+        ]) != 0
+        error = capsys.readouterr().err
+        assert ("duplicate PR" if field == "pull_request" else field) in error
+        assert out.read_text() == "untouched"
+
+
+def test_from_captures_planted_patch_and_paired_provenance(
+        tmp_path: Path, capsys: Any) -> None:
+    gt = json.loads(GROUND_TRUTH.read_text())
+    gt["prs"] = [p for p in gt["prs"] if p["pr"] in (725, 847)]
+    planted, proposal = sorted(gt["prs"], key=lambda p: p["pr"])
+    fixture = tmp_path / "gt.json"
+    fixture.write_text(json.dumps(gt))
+    meta = tmp_path / "metadata.json"
+    out = tmp_path / "out.json"
+    for pr in gt["prs"]:
+        rec = dict(_capture(pr["pr"], rows=[]), head_sha=pr["head_sha"])
+        (tmp_path / f"run-{pr['pr']}.json").write_text(json.dumps(rec))
+    args = ["--from-captures", str(tmp_path), "--ground-truth", str(fixture),
+            "--eval-set-version", gt["eval_set_version"], "--output", str(out)]
+    assert run_eval.main(args) == 0
+    original = json.loads(out.read_text())
+    assert original["run"]["provenance"] == "unverified"
+    assert run_eval.main(["--diff-baseline", str(fixture), str(out), str(out)]) == 2
+    assert "provenance" in capsys.readouterr().err
+    assert all(not p.get("patch_sha256") for p in original["prs"])
+
+    patched = dict(_capture(725, rows=[]), head_sha="1" * 40)
+    (tmp_path / "run-725.json").write_text(json.dumps(patched))
+    assert run_eval.main([*args, "--allow-partial"]) != 0
+    assert "head_sha" in capsys.readouterr().err
+    assert json.loads(out.read_text()) == original
+
+    patch = {"frozen_head_sha": planted["head_sha"], "head_sha": patched["head_sha"],
+             "patch_sha256": planted["defects"][0]["patch_sha256"]}
+    metadata = {"eval_set_version": gt["eval_set_version"],
+                "repository": "jrpbuilds/caduceus", "finder_model": "finder",
+                "verifier_model": "verifier", "endpoint_id": "offline",
+                "capture_ids": {"725": "run-725", "847": "run-847"},
+                "prompt_hash": "2" * 64, "patches": {"725-S1": patch}}
+    args.extend(["--run-metadata", str(meta)])
+    for field in patch:
+        bad = dict(patch, **{field: "0" * len(patch[field])})
+        meta.write_text(json.dumps(dict(metadata, patches={"725-S1": bad})))
+        assert run_eval.main([*args, "--allow-partial"]) != 0
+        assert field in capsys.readouterr().err
+        assert json.loads(out.read_text()) == original
+    for bad, message in [
+        (dict(metadata, capture_ids={"725": "different", "847": "run-847"}), "run_id"),
+        (dict(metadata, patches={"847-S1": patch}), "unplanted"),
+        (dict(metadata, patches={"725-S1": dict(patch, head_sha=planted["head_sha"])}),
+         "head_sha"),
+    ]:
+        meta.write_text(json.dumps(bad))
+        assert run_eval.main([*args, "--allow-partial"]) != 0
+        assert message in capsys.readouterr().err
+        assert json.loads(out.read_text()) == original
+    meta.write_text(json.dumps(metadata))
+    assert run_eval.main(args) == 0
+    base = json.loads(out.read_text())
+    assert base["run"]["provenance"] == "verified"
+    scans = {entry["pr"]: entry for entry in base["prs"]}
+    assert patch.items() <= scans[725].items()
+    assert scans[proposal["pr"]]["head_sha"] == proposal["head_sha"]
+    assert score_eval.validate(gt, base) == []
+    assert run_eval.main(["--diff-baseline", str(fixture), str(out), str(out)]) == 0
+    assert "provenance verified" in capsys.readouterr().out
+    scored = score_eval.score(gt, base)
+    assert scored["scanned_prs"] == 2
+    assert scored["missed_defects"] == ["725-S1"]
+    assert scored["recall"] == (0, 1)
+    assert scored["unplanted_seeded_ids"] == ["847-S1"]
+
+    candidate = json.loads(out.read_text())
+    candidate["run"].update(caduceus_sha="9" * 64, engine_version="new",
+                            config_hash="8" * 64, system_template_sha256="7" * 64)
+    assert score_eval.validate(gt, candidate) == []
+    assert score_eval.compare(gt, base, candidate)["regression_flags"] == []
+    scan = next(p for p in candidate["prs"] if p["pr"] == proposal["pr"])
+    scan["head_sha"] = "4" * 40
+    with pytest.raises(SystemExit, match="head_sha"):
+        score_eval.compare(gt, base, candidate)
+    scan["head_sha"] = proposal["head_sha"]
+    for other in (original, _run(base["prs"], version=gt["eval_set_version"]),
+                  {"run": {"eval_set_version": gt["eval_set_version"]}, "prs": base["prs"]}):
+        with pytest.raises(SystemExit, match="provenance"):
+            score_eval.compare(gt, base, other)
+    del candidate["run"]["endpoint_id"]
+    assert any("endpoint_id" in e for e in score_eval.validate(gt, candidate))
+    scans[725]["patch_sha256"] = "0" * 64
+    assert any("patch_sha256" in e for e in score_eval.validate(gt, base))
 
 
 # ---------------------------------------------------------------------------
