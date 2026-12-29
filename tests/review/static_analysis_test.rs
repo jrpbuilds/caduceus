@@ -1112,6 +1112,37 @@ fn redact_single_line_pem_before_a_pgp_block() {
     );
 }
 
+#[test]
+fn redact_pem_keeps_block_open_after_same_line_end_then_begin() {
+    use caduceus::review::engine::static_analysis::redact_all_credential_patterns;
+
+    let begin = "-----BEGIN RSA PRIVATE KEY-----";
+    let end = "-----END RSA PRIVATE KEY-----";
+    let cases = [
+        (
+            format!("{begin}BODYONE{end} {begin}"),
+            "«redacted»«redacted»".to_string(),
+        ),
+        (
+            format!("{begin}\n{end} {begin}"),
+            format!("«redacted»\n{end}«redacted»"),
+        ),
+        (
+            format!("{begin}BODYONE{end} {begin}BODYTWO{end} {begin}"),
+            "«redacted»«redacted»".to_string(),
+        ),
+    ];
+
+    for (prefix, redacted_prefix) in cases {
+        let text = format!("{prefix}\nLEAKCANDIDATE\n{end}\nafter");
+        assert_eq!(
+            redact_all_credential_patterns(&text),
+            format!("{redacted_prefix}\n«redacted»\n{end}\nafter"),
+            "case: {prefix}"
+        );
+    }
+}
+
 /// Exact scan-window edges: the
 /// 8 KiB window pin previously bracketed the bound only loosely
 /// (hit at ~4000 fires, hit at ~9000 does not). A credential

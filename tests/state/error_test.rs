@@ -305,6 +305,60 @@ fn scrub_redacts_escaped_pgp_inside_an_open_block_with_utf8() {
 }
 
 #[test]
+fn scrub_redacts_pem_after_same_line_end_then_begin() {
+    let kind = "RSA PRIVATE KEY";
+    let begin = format!("-----BEGIN {kind}-----");
+    let end = format!("-----END {kind}-----");
+    let cases = [
+        (
+            format!("{begin}BODYONE{end} {begin}"),
+            "<redacted><redacted>".to_string(),
+        ),
+        (
+            format!("{begin}\n{end} {begin}"),
+            format!("<redacted>\n{end}<redacted>"),
+        ),
+    ];
+
+    for (prefix, redacted_prefix) in cases {
+        let text = format!("{prefix}\nLEAKCANDIDATE\n{end}\nafter");
+        assert_eq!(
+            scrub(&text),
+            format!("{redacted_prefix}\n<redacted>\n{end}\nafter"),
+            "case: {prefix}"
+        );
+    }
+}
+
+#[test]
+fn scrub_redacts_pem_with_stray_suffixes_before_markers() {
+    let suffix = "PRIVATE KEY-----";
+    let begin = format!("-----BEGIN RSA {suffix}");
+    let end = format!("-----END RSA {suffix}");
+    let text = format!("{suffix} {begin}FIRSTBODY\nSECONDBODY {suffix} {end}TAIL\nafter");
+
+    assert_eq!(
+        scrub(&text),
+        format!("{suffix} <redacted><redacted>\n<redacted>{end}<redacted>\nafter")
+    );
+}
+
+#[test]
+fn scrub_requires_a_pem_suffix_after_the_prefix() {
+    let suffix = "PRIVATE KEY-----";
+    let stray_begin = format!("{suffix} -----BEGIN");
+    let begin = format!("-----BEGIN RSA {suffix}");
+    let end = format!("-----END RSA {suffix}");
+    let text =
+        format!("{stray_begin}\nbefore\n{begin}\n{suffix} -----END\nSTILLBODY\n{end}\nafter");
+
+    assert_eq!(
+        scrub(&text),
+        format!("{stray_begin}\nbefore\n<redacted>\n<redacted>\n<redacted>\n{end}\nafter")
+    );
+}
+
+#[test]
 fn scrub_helper_preserves_unrelated_strings() {
     assert_eq!(scrub("hello world"), "hello world");
     assert_eq!(scrub(""), "");

@@ -76,11 +76,27 @@ pub fn scrub(value: &str) -> String {
 fn find_marker_span(line: &str, prefix: &str) -> Option<(usize, usize)> {
     let start = line.find(prefix)?;
     let remainder = &line[start..];
-    let (suffix_start, suffix_len) = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"]
-        .into_iter()
-        .filter_map(|suffix| remainder.find(suffix).map(|offset| (offset, suffix.len())))
-        .min()?;
-    Some((start, start + suffix_start + suffix_len))
+    let end = remainder
+        .match_indices("PRIVATE KEY")
+        .find_map(|(offset, label)| {
+            let suffix_start = offset + label.len();
+            let suffix = ["-----", " BLOCK-----"]
+                .into_iter()
+                .find(|&suffix| remainder[suffix_start..].starts_with(suffix))?;
+            Some(suffix_start + suffix.len())
+        })?;
+    Some((start, start + end))
+}
+
+fn pem_body_continues(mut remainder: &str, mut in_body: bool) -> bool {
+    loop {
+        let prefix = if in_body { "-----END" } else { "-----BEGIN" };
+        let Some((_, end)) = find_marker_span(remainder, prefix) else {
+            return in_body;
+        };
+        remainder = &remainder[end..];
+        in_body = !in_body;
+    }
 }
 
 /// Redact PEM / OpenPGP private-key body lines and same-line remainders
@@ -94,13 +110,14 @@ pub(crate) fn redact_pem_bodies_with_marker(text: &str, marker: &str) -> String 
     for line in text.split('\n') {
         if in_body {
             if let Some((start, end)) = find_marker_span(line, "-----END") {
-                in_body = false;
+                let remainder = &line[end..];
+                in_body = pem_body_continues(remainder, false);
                 let mut rendered = String::new();
                 if !line[..start].trim().is_empty() {
                     rendered.push_str(marker);
                 }
                 rendered.push_str(&line[start..end]);
-                if !line[end..].trim().is_empty() {
+                if !remainder.trim().is_empty() {
                     rendered.push_str(marker);
                 }
                 out.push(rendered);
@@ -113,7 +130,7 @@ pub(crate) fn redact_pem_bodies_with_marker(text: &str, marker: &str) -> String 
                 in_body = true;
                 out.push(line.to_string());
             } else {
-                in_body = find_marker_span(remainder, "-----END").is_none();
+                in_body = pem_body_continues(remainder, true);
                 out.push(format!("{}{marker}", &line[..end]));
             }
         } else {
