@@ -21,16 +21,34 @@ def list_cases(executable):
     cases = events[1:-1]
     if (
         len(events) < 2
+        or not all(isinstance(row, dict) for row in events)
         or events[0].get("type") != "suite"
         or events[0].get("event") != "discovery"
         or events[-1].get("type") != "suite"
         or events[-1].get("event") != "completed"
-        or any(row.get("type") != "test" or row.get("event") != "discovered" for row in cases)
-        or events[-1].get("tests") != len(cases)
-        or events[-1].get("ignored") != sum(row["ignore"] for row in cases)
+        or not all(valid_case(row) for row in cases)
     ):
         raise ValueError(f"{executable}: incomplete libtest discovery")
+    end = events[-1]
+    counts = {"tests": len(cases), "ignored": sum(row["ignore"] for row in cases)}
+    # The JSON format is unstable. Check optional counts when the harness supplies them.
+    if "total" in end:
+        counts["total"] = len(cases)
+    if "benchmarks" in end:
+        counts["benchmarks"] = 0
+    if any(type(end.get(key)) is not int or end[key] != count for key, count in counts.items()):
+        raise ValueError(f"{executable}: incomplete libtest discovery counts")
     return cases
+
+
+def valid_case(row):
+    return (
+        row.get("type") == "test"
+        and row.get("event") == "discovered"
+        and isinstance(row.get("ignore"), bool)
+        and all(isinstance(row.get(key), str) for key in ("name", "source_path"))
+        and all(type(row.get(key)) is int for key in ("start_line", "start_col"))
+    )
 
 
 def target_id(target):
@@ -38,21 +56,34 @@ def target_id(target):
     return f"{kind}/{target['name']}", Path(target["src_path"]).resolve()
 
 
-def direct_tests(path, *, allow_gates=False):
-    # Mask strings and line comments without moving compiler spans. Stop at syntax that
-    # can enclose arbitrary examples or templates rather than guessing where it ends.
-    code = re.sub(
-        r'''//[^\n]*|'(?:\\.|[^'\\])'|r(#*)".*?"\1|"(?:\\.|[^"\\])*"''',
-        lambda match: re.sub(r"[^\n]", " ", match[0]),
-        path.read_text(),
+def masked_code(text):
+    # Preserve compiler offsets and simple path literals, never Rust examples inside strings.
+    def mask(match):
+        token = match[0]
+        if re.fullmatch(r'(?:r#*)?"[\w ./-]+\.rs"#*', token):
+            return token
+        if token.startswith("/*") and "/*" in token[2:]:
+            return token  # The first closing delimiter cannot establish where code resumes.
+        return re.sub(r"[^\n]", " ", token)
+
+    return re.sub(
+        r'''//[^\n]*|/\*.*?(?:\*/|\Z)|'(?:\\.|[^'\\])'|r(#*)".*?"\1|"(?:\\.|[^"\\])*"''',
+        mask,
+        text,
         flags=re.DOTALL,
     )
+
+
+def direct_tests(path, *, allow_gates=False):
+    code = masked_code(path.read_text())
     code = re.split(r"/\*|\bmacro_rules\s*!|!\s*\{", code, maxsplit=1)[0]
-    if not allow_gates and re.search(r"#!?\s*\[\s*cfg(?:_attr)?\s*\(", code):
-        return
+    # Only compiled spans prove that a gate is active. Earlier declarations are unaffected.
+    if not allow_gates:
+        code = re.split(r"#!?\s*\[\s*cfg(?:_attr)?\s*\(", code, maxsplit=1)[0]
     for match in re.finditer(
         r"(?m)^[ \t]*#\[(?:tokio::)?test(?:\([^\]\n]*\))?\]\s*"
-        r"(?:#\[ignore[^\]\n]*\]\s*)?(?:async\s+)?fn\s+(\w+)\s*\(",
+        r"(?:#\[(?:ignore|should_panic|(?:serial_test::)?serial|cfg|cfg_attr\([^]]*,\s*ignore)"
+        r"\b[^]]*\]\s*)*(?:async\s+)?fn\s+(\w+)\s*\(",
         code,
     ):
         prefix = code[: match.start(1)]
@@ -62,17 +93,30 @@ def direct_tests(path, *, allow_gates=False):
 
 def module_links(root):
     # Inactive modules have no spans on this host. A plausible link can only soften a finding.
+    candidates = defaultdict(list)
+    for source in (root / "tests").rglob("*_test.rs"):
+        candidates[source.name].append(source)
     for directory in ("src", "tests"):
         for path in (root / directory).rglob("*.rs"):
-            code = re.sub(r"//.*", "", path.read_text())
+            text = path.read_text()
+            if "_test" not in text:
+                continue
+            code = masked_code(text)
             for name in re.findall(r"\bmod\s+(\w+)\s*;", code):
-                yield path.parent / f"{name}.rs"
-                yield path.with_suffix("") / f"{name}.rs"
+                yield from candidates[f"{name}.rs"]  # Inline modules can change the directory.
             for link in re.findall(
-                r'(?:#\[\s*(?:cfg_attr\([^]\n]*,\s*)?path\s*=|\binclude!\s*\()\s*'
-                r'(?:r#*)?"([^"\n]+\.rs)"', code
+                r'(?:#\[\s*(?:cfg_attr\([^]\n]*,\s*)?path\s*=|'
+                r'\binclude!\s*\(\s*(?:concat!\s*\([^;]*?,\s*)?)\s*'
+                r'(?:r#*)?"([\w ./-]+\.rs)"', code
             ):
-                yield (path.parent / link).resolve()
+                resolved = (path.parent / link).resolve()
+                if resolved.is_relative_to(root) and resolved.is_file():
+                    yield resolved
+                else:
+                    suffix = link.lstrip("./")
+                    for source in candidates[Path(link).name]:
+                        if source.match(suffix):
+                            yield source
 
 
 def check(root, targets, listings, optional=()):
@@ -93,6 +137,7 @@ def check(root, targets, listings, optional=()):
             location = (path, case["start_line"], case["start_col"], name.rsplit("::", 1)[-1])
             owners[location].add((binary, name))
 
+    declarations = {}
     for (path, line, column, name), registrations in owners.items():
         if len(registrations) < 2:
             continue
@@ -100,7 +145,10 @@ def check(root, targets, listings, optional=()):
             print(f"warning: shared span outside crate for {name}", file=sys.stderr)
             continue
         label = f"{path.relative_to(root)}:{line}:{column} {name}"
-        if not path.is_file() or (line, column, name) not in direct_tests(path, allow_gates=True):
+        if path not in declarations:
+            spans = direct_tests(path, allow_gates=True) if path.is_file() else ()
+            declarations[path] = set(spans)
+        if (line, column, name) not in declarations[path]:
             print(f"warning: ambiguous shared span at {label}", file=sys.stderr)
             continue
         examples = ", ".join(f"{binary} {case}" for binary, case in sorted(registrations)[:3])

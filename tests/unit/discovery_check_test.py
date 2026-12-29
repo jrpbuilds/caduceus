@@ -26,10 +26,12 @@ def case(path, name="works", *, line=2, ignored=False):
 
 
 def test_unregistered_nested_file_and_missing_compiled_target(tmp_path):
-    entry = '//! See lost_test.rs\n#[path = "../tests/other/lost_test.rs"] mod other;'
-    source(tmp_path, "src/lib.rs", entry)
+    link = '#[path = "../tests/net/lost_test.rs"] mod lost;'
+    entry = f'//! lost_test.rs\n/* {link} */\nconst SAMPLE: &str = r#"{link}"#;'
+    source(tmp_path, "src/lib.rs", entry + '\n#[path = "../tests/other/lost_test.rs"] mod other;')
     source(tmp_path, "tests/other/lost_test.rs")
-    source(tmp_path, "tests/net/lost_test.rs", "fn cfg() {}\n#[tokio::test]\nasync fn works() {}")
+    direct = "fn cfg() {}\n#[tokio::test]\nasync fn works() {}"
+    source(tmp_path, "tests/net/lost_test.rs", direct + "\n#[cfg(unix)]\nfn helper() {}")
     target = ("test/renamed", source(tmp_path, "tests/net/client_test.rs"))
     errors = discovery.check(tmp_path, [target], {})
     assert len(errors) == 2
@@ -37,16 +39,18 @@ def test_unregistered_nested_file_and_missing_compiled_target(tmp_path):
     assert "tests/net/lost_test.rs" in errors[1] and "[[test]]" in errors[1]
 
 
-def test_shared_fixture_across_aliases_including_ignored(tmp_path):
+@pytest.mark.parametrize("extra", ["", "#[serial_test::serial]", "#[serial]", "#[should_panic]"])
+def test_shared_fixture_across_aliases_including_ignored(tmp_path, extra):
     a = ("test/first", source(tmp_path, "tests/first.rs"))
     b = ("test/second", source(tmp_path, "tests/net/second_test.rs"))
-    shared = source(tmp_path, "tests/fixtures/shared.rs")
+    text = f"/* license */\n#[test]\n{extra}\n#[ignore]\nfn works() {{}}"
+    shared = source(tmp_path, "tests/fixtures/shared.rs", text)
     listings = {
-        a: [case(shared, "fixtures::works", ignored=True)],
-        b: [case("tests/net/../fixtures/shared.rs", "alias::works", ignored=True)],
+        a: [case(shared, "fixtures::works", line=5, ignored=True)],
+        b: [case("tests/net/../fixtures/shared.rs", "alias::works", line=5, ignored=True)],
     }
     (error,) = discovery.check(tmp_path, [a, b], listings)
-    assert "tests/fixtures/shared.rs:2" in error
+    assert "tests/fixtures/shared.rs:5:4" in error
     assert "test/first fixtures::works" in error and "test/second alias::works" in error
 
 
@@ -57,6 +61,7 @@ def test_shared_fixture_across_aliases_including_ignored(tmp_path):
         ("macro_rules! m { () => {\n#[test]\nfn works() {}\n}; }", 3, 4),
         ("variants!(red, blue, fn works() {});", 1, 1),
         ("#[test]\nfn works() {}", 2, 1),
+        ("/* outer /* inner */\n#[test]\nfn works() {}\n*/", 3, 4),
     ],
 )
 def test_equal_names_on_distinct_paths_and_generated_cases(tmp_path, capsys, template, line, col):
@@ -95,18 +100,30 @@ def test_path_loaded_module_platform_gates_and_empty_helper(tmp_path, macos, cap
 
 @pytest.mark.parametrize(
     "entry",
-    ['#[path = "gated_test.rs"] mod gated;', 'include!("gated_test.rs");', "mod gated_test;"],
+    [
+        '#[path = "net/gated_test.rs"] mod gated;',
+        'include!("net/gated_test.rs");',
+        "mod net { mod gated_test; }",
+        'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/net/gated_test.rs"));',
+    ],
 )
-def test_inactive_modules_and_uncertain_sources_are_advisory(tmp_path, capsys, entry):
+def test_platform_module_can_be_inactive_or_listed(tmp_path, capsys, entry):
     entry = '#[cfg(target_os = "macos")]\n' + entry
-    source(tmp_path, "tests/net/mod.rs", entry)
-    source(tmp_path, "tests/net/gated_test.rs")
+    target = ("test/suite", source(tmp_path, "tests/suite.rs", entry))
+    module = source(tmp_path, "tests/net/gated_test.rs")
+    assert discovery.check(tmp_path, [target], {target: []}) == []
+    assert "gated_test.rs" in capsys.readouterr().err
+    assert discovery.check(tmp_path, [target], {target: [case(module)]}) == []
+    assert not capsys.readouterr().err
+
+
+def test_uncertain_sources_are_advisory(tmp_path, capsys):
     source(tmp_path, "tests/net/generated_test.rs", "cases!(one, two);")
     source(tmp_path, "tests/net/comment_test.rs", "/*\n#[test]\nfn example() {}\n*/")
     source(tmp_path, "tests/net/raw_test.rs", 'const S: &str = r#"\n#[test]\nfn example() {}\n"#;')
     assert discovery.check(tmp_path, [], {}) == []
     warnings = capsys.readouterr().err
-    assert warnings.count("no active owner") == 4
+    assert warnings.count("no active owner") == 3
 
 
 def test_cli_lists_only_local_harnesses_and_keeps_ignored(tmp_path, monkeypatch, capsys):
@@ -168,6 +185,7 @@ def test_discovery_requires_suite_bookends_and_counts(monkeypatch, cases):
         return discovery.list_cases("helper")
 
     assert read(start, *cases, end) == cases
+    assert read(start, *cases, dict(end, total=len(cases), benchmarks=0)) == cases
     for rows in (
         [],
         [*cases, end],
@@ -175,6 +193,10 @@ def test_discovery_requires_suite_bookends_and_counts(monkeypatch, cases):
         [dict(start, type="test"), *cases, end],
         [start, *cases, dict(end, type="test")],
         [start, *cases, dict(end, ignored=2)],
+        [start, *cases, dict(end, total=len(cases) + 1)],
+        [start, *cases, dict(end, benchmarks=1)],
+        [start, None, end],
+        [start, dict(case("example.rs"), start_line="bad"), dict(end, tests=1, ignored=0)],
     ):
         with pytest.raises(ValueError, match="incomplete libtest discovery"):
             read(*rows)
