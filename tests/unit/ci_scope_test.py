@@ -182,21 +182,25 @@ def test_push_with_missing_history_certifies(repo):
     assert scope(repo, OCI, "0" * 40, head, "push") == "cert_needed=true"
 
 
+def normalized_guard(config):
+    return " ".join(config["if"].split())
+
+
 def test_scheduled_and_ready_for_review_runs(repo):
     assert WORKFLOW["on"]["schedule"]
     assert "ready_for_review" in WORKFLOW["on"]["pull_request"]["types"]
     for job in (*RUST_JOBS, OCI):
         config = WORKFLOW["jobs"][job]
         assert config["name"] == job
-        assert config["if"] == (
+        assert normalized_guard(config) == (
             "github.event_name != 'pull_request' || github.event.pull_request.draft == false "
             "|| github.event.action == 'ready_for_review'"
         )
         output = "cert_needed" if job == OCI else "rust_needed"
         command = "cargo clippy" if job == "clippy" else "cargo nextest run"
         runner = next(step for step in config["steps"] if command in step.get("run", ""))
-        assert runner["if"] == f"steps.scope.outputs.{output} != 'false'"
+        assert normalized_guard(runner) == f"steps.scope.outputs.{output} != 'false'"
     for job in RUST_JOBS:
-        assert scope_step(job)["if"] == "github.event_name == 'pull_request'"
+        assert normalized_guard(scope_step(job)) == "github.event_name == 'pull_request'"
     assert "if" not in scope_step(OCI)
     assert scope(repo, OCI, event="schedule") == "cert_needed=true"
