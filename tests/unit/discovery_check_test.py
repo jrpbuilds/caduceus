@@ -43,6 +43,13 @@ def case(path, name="works", *, line=2, column=4, ignored=False):
         "helper! { [({ #[test] fn hidden() {} })] }\n#[test]\n",
         "/* outer /* inner */ #[test] fn hidden() {} */\n#[test]\n",
         "/* /* λ */ */ #[test] ",
+        pytest.param("#[test]\npub ", id="pub"),
+        pytest.param("#[test]\npub(crate)", id="pub-crate"),
+        pytest.param("#[test]\npub(self) ", id="pub-self"),
+        pytest.param("#[tokio::test]\npub(crate) async ", id="pub-async"),
+        pytest.param("#[test]\npub const ", id="pub-const"),
+        pytest.param("#[test]\nextern ", id="extern"),
+        pytest.param('#[test]\npub extern "C" ', id="pub-extern-abi"),
     ],
 )
 def test_direct_test_after_other_items(tmp_path, before):
@@ -52,7 +59,19 @@ def test_direct_test_after_other_items(tmp_path, before):
     assert list(discovery.direct_tests(path)) == [(line, column, "works")]
 
 
-def test_unregistered_nested_file_and_missing_compiled_target(tmp_path):
+@pytest.mark.parametrize(
+    "declaration, line, column",
+    [
+        pytest.param("pub(super) fn works() {}", 3, 15, id="pub-super"),
+        pytest.param("pub(in\n    crate :: outer /* λ */) fn works() {}", 4, 32, id="pub-in"),
+    ],
+)
+def test_direct_test_with_module_visibility(tmp_path, declaration, line, column):
+    path = source(tmp_path, "nested.rs", f"mod outer {{\n#[test]\n{declaration}\n}}")
+    assert list(discovery.direct_tests(path)) == [(line, column, "works")]
+
+
+def test_unregistered_nested_file_and_missing_compiled_target(tmp_path, capsys):
     link = '#[path = "../tests/net/lost_test.rs"] mod lost;'
     entry = f'//! lost_test.rs\n/* {link} */\nconst SAMPLE: &str = r#"{link}"#;'
     source(tmp_path, "src/lib.rs", entry + '\n#[path = "../tests/other/lost_test.rs"] mod other;')
@@ -62,14 +81,19 @@ macro_rules! example { () => {} }
 /* outer /* inner */ */
 #[test]
 #[cfg_attr(any(unix, windows), ignore)]
-fn works() {}"""
+pub fn works() {}"""
     lost = source(tmp_path, "tests/net/lost_test.rs", direct)
     target = ("test/renamed", source(tmp_path, "tests/net/client_test.rs"))
     errors = discovery.check(tmp_path, [target], {})
     assert len(errors) == 2
     assert "tests/net/client_test.rs: missing test/renamed" in errors[0]
     assert "tests/net/lost_test.rs" in errors[1] and "[[test]]" in errors[1]
-    assert discovery.check(tmp_path, [target], {target: [case(lost, line=6, ignored=True)]}) == []
+    assert discovery.check(
+        tmp_path, [target], {target: [case(lost, line=6, column=8, ignored=True)]}
+    ) == []
+    (duplicate,) = discovery.check(tmp_path, [target], {target: aliases(lost, line=6, column=8)})
+    assert "tests/net/lost_test.rs:6:8 works: registered 2 times" in duplicate
+    assert "tests/net/lost_test.rs" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

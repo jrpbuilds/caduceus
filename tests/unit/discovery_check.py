@@ -196,6 +196,12 @@ def module_items(code):
 
 
 def direct_tests(path, *, allow_gates=False):
+    # The optional ABI string after extern is already masked to whitespace.
+    signature = re.compile(
+        r"\s*(?:pub\b\s*(?:\(\s*(?:crate|self|super|in\s+(?:crate|self|super)"
+        r"(?:\s*::\s*(?:r#)?\w+)*)\s*\)\s*)?)?"
+        r"(?:(?:async|const|extern)\s+)?fn\s+(\w+)\s*\("
+    )
     code = masked_code(path.read_text())
     for start, head, attrs, names in module_items(code):
         if "cfg" in names and not allow_gates:
@@ -208,7 +214,7 @@ def direct_tests(path, *, allow_gates=False):
             "cfg", "path", "allow", "deny", "warn", "expect", "forbid", "doc",
         }:
             continue
-        match = re.match(r"\s*(?:async\s+)?fn\s+(\w+)\s*\(", head)
+        match = signature.match(head)
         if match:
             offset = start + match.start(1)
             yield code.count("\n", 0, offset) + 1, offset - code.rfind("\n", 0, offset), match[1]
