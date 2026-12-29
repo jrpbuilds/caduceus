@@ -328,12 +328,9 @@ async fn run_worker_run_with(get: &dyn Fn(&str) -> Option<String>) -> CaduceusRe
             envelope.budgets.usd_pricing_lookup,
         );
     }
-    // Gate-mode parity: an absent block already resolves to
-    // `SeverityVerdict` through `review_gate_mode`, so only the
-    // rollback needs a block on the worker config.
-    if gate_mode == GateMode::ConfidenceBands {
-        voice_cfg.apply_gate_mode(gate_mode);
-    }
+    // Gate-mode parity: the worker always applies the host-resolved
+    // mode so worker authority is independent of Config::test_defaults.
+    voice_cfg.apply_gate_mode(gate_mode);
 
     let budgets = envelope.budgets.rebuild(Instant::now())?;
 

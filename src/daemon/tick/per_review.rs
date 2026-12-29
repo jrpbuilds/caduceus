@@ -2038,6 +2038,27 @@ async fn run_review_claim_oci_binary(
     };
     let (result, capture) = (validated.result, validated.capture);
 
+    // Version-skew guard: a pre-mode worker returns the old banded
+    // gate's signal while the host resolves severity_verdict (default
+    // envelopes omit budgets.gate_mode for wire compatibility). Reject
+    // the envelope rather than persisting a mislabeled capture.
+    if let Err(err) = crate::executor::oci_tail::check_gate_signal_skew(
+        &capture,
+        &result.meta,
+        host_gate_mode.as_str(),
+    ) {
+        record_llm_failure(&llm_binding, services.clock.as_ref(), classify_error(&err));
+        tracing::error!(
+            target: "caduceus",
+            event = "oci_binary_envelope_rejected",
+            run_id = guard.run_id(),
+            error = %err,
+            "binary OCI result envelope rejected at intake (gate_signal skew); nothing persisted"
+        );
+        let class = classify_error(&err);
+        return handle_review_infra_or_retry(cfg, guard, &err, class).await;
+    }
+
     // LLM circuit recording parity with the in-process arm:
     // a validated envelope is real provider signal (a zero-Ok
     // partial records by its dominant lane class, not success).

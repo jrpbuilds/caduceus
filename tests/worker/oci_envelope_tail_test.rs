@@ -11,10 +11,10 @@
 use std::path::{Path, PathBuf};
 
 use caduceus::executor::oci_tail::{
-    parse_worker_output_envelope_file, persist_envelope_capture, validate_capture_coherence,
-    write_prep_input_envelope, EnvelopeExpectation, ValidatedEnvelope, WorkerBudgetsWire,
-    WorkerInputEnvelope, WorkerOutputEnvelope, WorkerVoiceWire, MAX_ENVELOPE_FILE_BYTES,
-    PREP_INPUT_FILE_NAME,
+    check_gate_signal_skew, parse_worker_output_envelope_file, persist_envelope_capture,
+    validate_capture_coherence, write_prep_input_envelope, EnvelopeExpectation, ValidatedEnvelope,
+    WorkerBudgetsWire, WorkerInputEnvelope, WorkerOutputEnvelope, WorkerVoiceWire,
+    MAX_ENVELOPE_FILE_BYTES, PREP_INPUT_FILE_NAME,
 };
 use caduceus::infra::error::CaduceusError;
 use caduceus::review::engine::capture::{
@@ -1467,7 +1467,7 @@ fn e28b_stale_schema_envelope_rejects_at_intake() {
 }
 
 #[test]
-fn host_persist_overwrites_worker_default_config_posture_and_gate_signal() {
+fn host_persist_overwrites_config_posture_preserves_worker_gate_signal() {
     let worker_posture = "1".repeat(64);
     let host_posture = "f".repeat(64);
 
@@ -1476,7 +1476,7 @@ fn host_persist_overwrites_worker_default_config_posture_and_gate_signal() {
     std::fs::create_dir_all(&state).expect("mkdir state");
     let mut cap = capture();
     cap.config_posture_sha256 = worker_posture.clone();
-    cap.gate_signal = Some("worker_stale_signal".to_string());
+    cap.gate_signal = Some("confidence_bands".to_string());
 
     let written = match persist_envelope_capture(
         &state,
@@ -1488,7 +1488,7 @@ fn host_persist_overwrites_worker_default_config_posture_and_gate_signal() {
         None,
         None,
         Some(&host_posture),
-        Some("confidence_bands"),
+        Some("severity_verdict"),
     ) {
         CapturePersist::Written(path) => path,
         other => panic!("expected Written, got {other:?}"),
@@ -1496,18 +1496,21 @@ fn host_persist_overwrites_worker_default_config_posture_and_gate_signal() {
     let stored: CaptureRecord =
         serde_json::from_slice(&std::fs::read(&written).expect("read persisted"))
             .expect("decode persisted");
+    // config_posture_sha256 is host-authoritative (worker cannot know
+    // host budget_preset/token_ceiling/engine=oci): overwritten.
     assert_eq!(stored.config_posture_sha256, host_posture);
     assert_ne!(stored.config_posture_sha256, worker_posture);
+    // gate_signal is never relabeled: the worker-stamped value wins.
     assert_eq!(stored.gate_signal.as_deref(), Some("confidence_bands"));
 }
 
 #[test]
-fn host_persist_stamps_severity_verdict_gate_signal() {
+fn host_persist_fills_absent_gate_signal() {
     let dir = tempdir("oci-tail-host-sv");
     let state = dir.join("state");
     std::fs::create_dir_all(&state).expect("mkdir state");
-    let mut cap = capture();
-    cap.gate_signal = Some("worker_stale_signal".to_string());
+    let cap = capture();
+    assert!(cap.gate_signal.is_none(), "fixture: unstamped capture");
     let posture = "a".repeat(64);
     let written = match persist_envelope_capture(
         &state,
@@ -1528,6 +1531,7 @@ fn host_persist_stamps_severity_verdict_gate_signal() {
         serde_json::from_slice(&std::fs::read(&written).expect("read persisted"))
             .expect("decode persisted");
     assert_eq!(stored.config_posture_sha256, posture);
+    // Absent worker signal is filled with the host resolution.
     assert_eq!(stored.gate_signal.as_deref(), Some("severity_verdict"));
 }
 
@@ -1615,4 +1619,82 @@ fn gate_signal_and_meta_gate_mode_rejections_at_intake() {
                 .expect("decode persisted");
         assert_eq!(stored.gate_signal.as_deref(), Some(mode), "mode: {mode}");
     }
+}
+
+/// Version-skew: a pre-mode worker stamps the old banded gate's
+/// signal while the host resolves severity_verdict. The skew check
+/// fails closed at intake; persist never silently relabels.
+#[test]
+fn pre_mode_worker_gate_signal_skew_fails_closed() {
+    // Capture-only skew: worker stamped confidence_bands, host is severity_verdict.
+    let mut cap = capture();
+    cap.gate_signal = Some("confidence_bands".to_string());
+    let meta = result().meta;
+    let err = check_gate_signal_skew(&cap, &meta, "severity_verdict")
+        .expect_err("capture skew must reject");
+    assert!(
+        err.to_string().contains("gate_signal"),
+        "err names the field: {err}"
+    );
+    assert!(
+        err.to_string().contains("severity_verdict"),
+        "err names the host mode: {err}"
+    );
+
+    // Meta-only skew: worker meta stamped confidence_bands, host is severity_verdict.
+    let base_cap = capture();
+    let mut skewed_meta = result().meta;
+    skewed_meta.gate_mode = Some("confidence_bands".to_string());
+    let err = check_gate_signal_skew(&base_cap, &skewed_meta, "severity_verdict")
+        .expect_err("meta skew must reject");
+    assert!(
+        err.to_string().contains("gate_mode"),
+        "err names the field: {err}"
+    );
+
+    // Absent stamps are tolerated (pre-Step-1 workers).
+    let absent_cap = capture();
+    let absent_meta = result().meta;
+    check_gate_signal_skew(&absent_cap, &absent_meta, "severity_verdict")
+        .expect("absent stamps tolerated");
+
+    // Agreeing stamps pass.
+    let mut agree_cap = capture();
+    agree_cap.gate_signal = Some("severity_verdict".to_string());
+    let mut agree_meta = result().meta;
+    agree_meta.gate_mode = Some("severity_verdict".to_string());
+    check_gate_signal_skew(&agree_cap, &agree_meta, "severity_verdict")
+        .expect("agreeing stamps pass");
+
+    // Persist never relabels a disagreeing worker signal: the
+    // worker-stamped value survives even when the host disagrees.
+    let dir = tempdir("oci-tail-skew-persist");
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let mut skew_cap = capture();
+    skew_cap.gate_signal = Some("confidence_bands".to_string());
+    let posture = "b".repeat(64);
+    let written = match persist_envelope_capture(
+        &state,
+        &skew_cap,
+        HOST_RUN_ID,
+        "",
+        None,
+        None,
+        None,
+        None,
+        Some(&posture),
+        Some("severity_verdict"),
+    ) {
+        CapturePersist::Written(path) => path,
+        other => panic!("expected Written, got {other:?}"),
+    };
+    let stored: CaptureRecord =
+        serde_json::from_slice(&std::fs::read(&written).expect("read persisted"))
+            .expect("decode persisted");
+    assert_eq!(
+        stored.gate_signal.as_deref(),
+        Some("confidence_bands"),
+        "worker signal preserved, never relabeled"
+    );
 }
