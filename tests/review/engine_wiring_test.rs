@@ -450,7 +450,7 @@ async fn a9_rubric_stamp_iff_gate_entered() {
     // Arm 5 · mid-batch exhaustion (GR1 rides here too: the
     // Gated prefix validates inside the entered run).
     {
-        let (result, capture) = arm5_run(None).await;
+        let (result, capture) = arm5_run(Exhaustion::Deadline, None).await;
         assert_invariant(&result);
         assert!(result.meta.gate_ran, "arm5 gate entered");
         assert_eq!(
@@ -513,10 +513,13 @@ async fn a9_rubric_stamp_iff_gate_entered() {
     }
 }
 
-/// Arm-5 shape shared with L2: two LLM findings, deadline
-/// 200 ms out; the first verifier reply sleeps 400 ms past it,
-/// so the second cluster rows BudgetExhausted at the loop top.
+enum Exhaustion {
+    Deadline,
+    Tokens,
+}
+
 async fn arm5_run(
+    exhaustion: Exhaustion,
     secret: Option<String>,
 ) -> (
     ReviewResult,
@@ -529,24 +532,36 @@ async fn arm5_run(
         item("blocking", "correctness", 90, "first finding", 2),
         item("blocking", "correctness", 85, "second finding", 20),
     ]);
+    let reply = resp(
+        &verifier_body("confirmed", 95, "Confirmed by reread.", true),
+        "verifier-model",
+    );
+    let mut inputs = base_inputs(&h.cfg);
+    inputs.secret = secret;
+    let step = match exhaustion {
+        Exhaustion::Deadline => {
+            inputs.budgets.deadline = Some(Instant::now() + Duration::from_millis(200));
+            Step::SleepOk(400, reply)
+        }
+        Exhaustion::Tokens => {
+            // Finder spend 15 fits the pooled 21. The first verifier adds 15, crossing
+            // both the verifier cap (15 + 7) and the pre-synthesis cap (4 × 7).
+            inputs.budgets.max_tokens = 7;
+            Step::Ok(reply)
+        }
+    };
     let client = FakeClient::laned_steps(
         vec![Step::Ok(resp(&finder, "finder-model"))],
         vec![],
         vec![],
-        vec![Step::SleepOk(
-            400,
-            resp(
-                &verifier_body("confirmed", 95, "Confirmed by reread.", true),
-                "verifier-model",
-            ),
-        )],
+        vec![step],
     );
-    let mut inputs = base_inputs(&h.cfg);
-    inputs.secret = secret;
-    inputs.budgets.deadline = Some(Instant::now() + Duration::from_millis(200));
-    run_engine(&client, &prep, &h.tools, &inputs)
+    let run = run_engine(&client, &prep, &h.tools, &inputs)
         .await
-        .expect("arm5 shape run")
+        .expect("arm5 shape run");
+    client.assert_exhausted();
+    assert_eq!(client.request_count(), 4, "three finders and one verifier");
+    run
 }
 
 #[tokio::test]
@@ -860,29 +875,54 @@ async fn l1_lane_failures_present_empty() {
     );
 }
 
-/// L2 · exhaustion-path degraded note flows through the same
-/// scrub composition: the frozen gate-stage string with a
-/// planted secret-shaped token is redacted and bounded.
 #[tokio::test]
 async fn l2_exhaustion_degraded_scrubbed() {
-    let (result, _capture) = arm5_run(Some("budget_exhausted".to_string())).await;
+    let secret = "budget_exhausted";
+    let (result, capture) = arm5_run(Exhaustion::Tokens, Some(secret.to_string())).await;
+    assert!(
+        result.meta.gate_ran && capture.degraded,
+        "l2 entered gate degraded"
+    );
+    assert_eq!(capture.synth_attempts, 0, "l2 synthesis suppressed");
+    let [first, second] = capture.clusters.as_slice() else {
+        panic!("l2 both clusters persist");
+    };
+    assert_eq!(
+        first.representative.gate_stratum,
+        Some(GateStratum::Gated),
+        "l2 gated prefix"
+    );
+    assert_eq!(first.representative.verify_sends, 1, "l2 one verifier send");
+    assert_eq!(second.representative.verify_sends, 0, "l2 unsent remainder");
+    assert_eq!(
+        second.representative.verifier_error.as_deref(),
+        Some("verifier_error:budget_exhausted"),
+        "l2 exhausted remainder"
+    );
     let degraded = result
         .meta
         .degraded_reason
+        .as_deref()
         .expect("l2 exhaustion degraded note present");
-    assert!(
-        degraded.starts_with("verifier gate incomplete:"),
-        "l2 frozen gate-stage prefix"
+    assert_eq!(
+        degraded, "verifier gate incomplete: «redacted»_mid_batch",
+        "l2 scrubbed mid-batch note"
     );
-    assert!(
-        !degraded.contains("budget_exhausted"),
-        "l2 planted token redacted"
+    assert_eq!(
+        capture.degraded_reason.as_deref(),
+        Some(degraded),
+        "l2 capture echoes scrubbed note"
     );
+    assert!(!degraded.contains(secret), "l2 planted token redacted");
     assert!(degraded.len() <= 512, "l2 note bounded");
     let summary = &result.review.as_ref().expect("review present").summary;
     assert!(
-        summary.contains("**Incomplete review:** verifier gate incomplete:"),
+        summary.contains(&format!("**Incomplete review:** {degraded}")),
         "l2 summary carries scrubbed note"
+    );
+    assert!(
+        !summary.contains(secret),
+        "l2 summary redacts planted token"
     );
 }
 
