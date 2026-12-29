@@ -711,7 +711,8 @@ jobs:
           CADUCEUS_RUN_ISOLATION_TESTS: "1"
         run: |
           set -euo pipefail
-          cargo nextest run --locked --all-targets --run-ignored all --profile ci \
+          cargo nextest run --locked --run-ignored all --profile ci \
+            --test oci_isolation_live_test --test oci_env_live_test --test certification_mapping_test \
             -E 'binary(oci_isolation_live_test) or binary(oci_env_live_test) or binary(certification_mapping_test)'
       - name: upload diagnostics on failure
         if: failure() && steps.scope.outputs.cert_needed != 'false'
