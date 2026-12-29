@@ -242,6 +242,7 @@ fn idle_cancellation_does_not_mutate_state() {
     daemon.send(Signal::SIGINT);
     daemon.assert_clean_exit(Signal::SIGINT);
     assert_eq!((entries(), daemon.meta()), before);
+    assert!(!before.0.contains(std::ffi::OsStr::new("state.db")));
     assert!(!state.join("state.json").exists());
 }
 
