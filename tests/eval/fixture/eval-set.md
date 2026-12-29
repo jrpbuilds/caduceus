@@ -111,17 +111,22 @@ python3 tests/eval/score_eval.py --ground-truth \
     --baseline baseline.json --findings candidate.json --markdown
 ```
 
-`--blind-export` strips confidence, band, severity, verifier, gate metadata,
-remediation, the label/matched answers themselves, and PR identity,
-regex-scrubs severity/confidence leakage from text fields, and shuffles
-items before assigning `item_id` — the output order never leaks fixture
-order, and the item→PR join plus the shuffle seed exist only in
-`--key-out` (required; pass `--seed` for a reproducible order). Labels
-(`true_defect`, `false_positive`, `style_or_nit`, `unverifiable_from_diff`)
-are attached by raters who never see bands; `matched_defect_id` is assigned
-afterwards against the ground truth. The scorer rejects a
-`matched_defect_id` referencing an unplanted defect and any `matched_defect_id`
-on a non-`true_defect` finding.
+### Blind labelling
+
+Use distinct, unused paths for both outputs. Share only the blind copy. It contains the fixture
+version, a blind marker, shuffled items and opaque finding aliases. The exporter keeps title,
+body, path, line and evidence (path, line range and snippet or plain text). It scrubs known
+scoring phrases and PR references. Review free text for indirect clues before distribution.
+
+Keep the owner-only JSON key private. It records the shuffle seed and original identities.
+Pass `--seed` to replay an export. For each returned label, read
+`entry = key["items"][str(item_id)]` and recover the original finding with
+`(entry["pr"], entry["finding_ids"][alias])`. The mapping works in any order.
+PRs must be unique and each finding needs a unique ID within its PR.
+
+Raters assign `true_defect`, `false_positive`, `style_or_nit` or `unverifiable_from_diff`.
+After rejoining, assign `matched_defect_id` against the ground truth. The scorer rejects
+matches to unplanted defects and matches on any label other than `true_defect`.
 
 ### Run provenance
 

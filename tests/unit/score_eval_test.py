@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import random
 from pathlib import Path
 from typing import Any
 
@@ -914,18 +913,26 @@ def _blind_input() -> dict[str, Any]:
     ], version="v-test")
 
 
-def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path) -> None:
+def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path, capsys: Any) -> None:
     src = tmp_path / "run.json"
     blind = tmp_path / "blind.json"
     key = tmp_path / "key.json"
-    src.write_text(json.dumps(_blind_input()))
+    source = _blind_input()
+    source["run"]["note"] = "PR 613"
+    first = source["prs"][0]["findings"][0]
+    first.update(pull_request=613, unknown="true_defect")
+    first["body"] += " PR #613, f1, 613-D1, true_defect"
+    first["evidence"][0].update(pr=613, answer="true_defect")
+    source["prs"][0]["findings"].append(
+        _finding("f3", "false_positive", evidence=["warning: check this"]))
+    src.write_text(json.dumps(source))
     rc = run_eval.main(["--blind-export", str(src), str(blind),
-                        "--key-out", str(key), "--seed", "7"])
+                        "--key-out", str(key), "--seed", "42"])
     assert rc == 0
+    assert "seed 42" not in capsys.readouterr().err
 
     data = json.loads(blind.read_text())
-    assert data["run"]["blind_export"] is True
-    assert data["run"]["eval_set_version"] == "v-test"
+    assert data["run"] == {"blind_export": True, "eval_set_version": "v-test"}
     items = data["items"]
     assert [i["item_id"] for i in items] == [1, 2]
     assert all("pr" not in i for i in items)
@@ -937,39 +944,54 @@ def test_blind_export_strips_keys_and_scrubs_leakage(tmp_path: Path) -> None:
                              "remediation", "matched_defect_id", "label"):
                 assert stripped not in finding, stripped
 
-    blob = json.dumps(items).lower()
+    rendered = items[1]["findings"][0]
+    assert rendered["path"] == "src/x.rs" and rendered["line"] == 10
+    assert "race in scheduler" in rendered["title"]
+    assert rendered["evidence"] == [{"path": "src/x.rs", "line_start": 1, "line_end": 2,
+                                     "snippet": "[scrubbed] [scrubbed] [scrubbed]"}]
+    assert items[1]["findings"][1]["evidence"] == ["[scrubbed]: check this"]
+    blob = json.dumps(data).lower()
     for leak in ("blocking", "warning", "suggestion", "confidence: 82",
                  "confidence 82", "high band", "mid band", ">=70", "40-69",
-                 "<40", "true_defect", "613-d1"):
+                 "<40", "true_defect", "613", "720", "false_positive", "seed",
+                 "unknown", "pull_request", "f1", "f2", "f3"):
         assert leak not in blob, leak
     assert "[scrubbed]" in blob
 
     sealed = json.loads(key.read_text())
-    assert isinstance(sealed["seed"], int)
-    # the key joins every blind item back to its PR and finding ids, and
-    # covers the same items the blind file exported
-    assert sum(len(v["finding_ids"]) for v in sealed["items"].values()) == 2
-    assert {v["pr"] for v in sealed["items"].values()} == {613, 720}
-    for item in items:
+    assert sealed["seed"] == 42
+    assert [sealed["items"][str(i["item_id"])]["pr"] for i in items] == [720, 613]
+    # Raters may return their rows in any order.
+    restored = []
+    for item in reversed(items):
         entry = sealed["items"][str(item["item_id"])]
-        assert [f["id"] for f in item["findings"]] == entry["finding_ids"]
-    # shuffled, not fixture-ordered: the exported order is exactly the
-    # seeded shuffle of the input PR order, reproducible rater-side
-    expected_order = [613, 720]
-    random.Random(7).shuffle(expected_order)
-    assert [v["pr"] for v in sealed["items"].values()] == expected_order
+        for f in reversed(item["findings"]):
+            restored.append((entry["pr"], entry["finding_ids"][f["id"]]))
+    assert restored == [(613, "f3"), (613, "f1"), (720, "f2")]
+    assert len({f["id"] for i in items for f in i["findings"]}) == 3
+    assert key.stat().st_mode & 0o077 == 0
 
 
 def test_blind_export_same_seed_is_deterministic(tmp_path: Path) -> None:
-    src = tmp_path / "run.json"
-    src.write_text(json.dumps(_blind_input()))
+    src = FIXTURE_DIR / "baseline-synthetic.json"
     first, second = tmp_path / "b1.json", tmp_path / "b2.json"
     k1, k2 = tmp_path / "k1.json", tmp_path / "k2.json"
     for blind, key in ((first, k1), (second, k2)):
         assert run_eval.main(["--blind-export", str(src), str(blind),
                               "--key-out", str(key), "--seed", "42"]) == 0
     assert first.read_bytes() == second.read_bytes()
-    assert json.loads(k1.read_text())["seed"] == 42
+    assert k1.read_bytes() == k2.read_bytes()
+    sealed = json.loads(k1.read_text())
+    assert sealed["seed"] == 42
+    blob = first.read_text()
+    for leak in ("s-732-fp", "732", "false_positive", "true_defect", "matched_defect_id"):
+        assert leak not in blob
+    restored = {}
+    for item in json.loads(blob)["items"]:
+        entry = sealed["items"][str(item["item_id"])]
+        restored[entry["pr"]] = [entry["finding_ids"][f["id"]] for f in item["findings"]]
+    assert restored == {p["pr"]: [f["id"] for f in p["findings"]]
+                        for p in json.loads(src.read_text())["prs"]}
 
 
 def test_blind_export_requires_sealed_key(tmp_path: Path) -> None:
@@ -978,6 +1000,24 @@ def test_blind_export_requires_sealed_key(tmp_path: Path) -> None:
     src.write_text(json.dumps(_blind_input()))
     with pytest.raises(SystemExit):
         run_eval.main(["--blind-export", str(src), str(blind)])
+    assert not blind.exists()
+
+
+def test_blind_export_refuses_colliding_paths(tmp_path: Path) -> None:
+    src, blind, key = (tmp_path / name for name in ("run.json", "blind.json", "key.json"))
+    original = json.dumps(_blind_input())
+    src.write_text(original)
+    alias = tmp_path / "alias"
+    alias.symlink_to(blind)
+    for output, sealed in ((blind, blind), (blind, alias), (src, key), (blind, src)):
+        assert run_eval.main(["--blind-export", str(src), str(output),
+                              "--key-out", str(sealed)]) != 0
+        assert src.read_text() == original
+        assert not blind.exists() and not key.exists()
+    key.write_text("do not overwrite")
+    blind.hardlink_to(key)
+    assert run_eval.main(["--blind-export", str(src), str(blind), "--key-out", str(key)]) != 0
+    assert blind.read_text() == key.read_text() == "do not overwrite"
 
 
 # ---------------------------------------------------------------------------

@@ -17,9 +17,7 @@ named on the command line. Three modes:
    item->PR key (plus the shuffle seed) only to ``--key-out`` (required):
      python3 run_eval.py --blind-export run.json blind.json \
          --key-out key.json [--seed 12345]
-   Items are shuffled before ``item_id`` is assigned, so output order
-   never leaks fixture order; the sealed key file is the only place the
-   join and seed exist.
+   Only the sealed key records the shuffle seed, PRs and original IDs.
 
 3. Delegate a paired diff to ``score_eval.py``:
      python3 run_eval.py --diff-baseline gt.json baseline.json candidate.json \
@@ -58,14 +56,9 @@ SCRUB_PATTERNS = [
     (re.compile(r">=70"), "[scrubbed]"),
     (re.compile(r"40-69"), "[scrubbed]"),
     (re.compile(r"<40"), "[scrubbed]"),
+    (re.compile(r"(?:\b(?:pr|pull request)\s*#?|#)\d+\b", re.IGNORECASE), "[scrubbed]"),
+    (re.compile(r"\b(?:" + "|".join(score_eval.LABELS) + r")\b", re.IGNORECASE), "[scrubbed]"),
 ]
-
-# Blind exports also strip the scoring answers themselves: re-exporting a
-# labelled file must not leak labels or defect matches.
-STRIP_FINDING_KEYS = ("confidence", "band", "severity", "verifier",
-                      "gate_action", "gate_reason", "source_finder",
-                      "remediation", "matched_defect_id", "label")
-STRIP_PR_KEYS = ("pr", "pull_request")
 
 
 def warn(message):
@@ -299,58 +292,82 @@ def from_captures(capture_dir, output, eval_set_version, ground_truth_path,
         return 2
 
 
-def scrub_text(value):
-    for pattern, replacement in SCRUB_PATTERNS:
-        value = pattern.sub(replacement, value)
-    return value
+def scrub_finding(finding, alias):
+    tokens = [finding["id"], finding.get("matched_defect_id")]
+    ids = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(t) for t in tokens if t) + r")(?!\w)")
 
+    def scrub(text):
+        text = ids.sub("[scrubbed]", text)
+        for pattern, replacement in SCRUB_PATTERNS:
+            text = pattern.sub(replacement, text)
+        return text
 
-def scrub_finding(finding):
-    out = {k: v for k, v in finding.items()
-           if k not in STRIP_FINDING_KEYS}
-    for key in ("title", "body"):
-        if isinstance(out.get(key), str):
-            out[key] = scrub_text(out[key])
-    evidence = out.get("evidence")
-    if isinstance(evidence, list):
-        cleaned = []
-        for item in evidence:
-            if isinstance(item, dict):
-                item = dict(item)
-                if isinstance(item.get("snippet"), str):
-                    item["snippet"] = scrub_text(item["snippet"])
-            elif isinstance(item, str):
-                item = scrub_text(item)
-            cleaned.append(item)
-        out["evidence"] = cleaned
+    def fields(row, text_fields, line_fields):
+        result = {key: scrub(row[key]) for key in text_fields if isinstance(row.get(key), str)}
+        result.update({key: row[key] for key in line_fields if type(row.get(key)) is int})
+        return result
+
+    out = {"id": alias, **fields(finding, ("title", "body", "path"), ("line",))}
+    if isinstance(finding.get("evidence"), list):
+        out["evidence"] = [
+            scrub(item) if isinstance(item, str)
+            else fields(item, ("path", "snippet"), ("line_start", "line_end"))
+            for item in finding["evidence"] if isinstance(item, (dict, str))
+        ]
     return out
 
 
-def blind_export(findings_path, output, key_out, seed):
-    with open(findings_path) as fh:
-        data = json.load(fh)
-    entries = list(data.get("prs", []))
+def blind_items(data, seed):
+    entries = list(data["prs"])
     random.Random(seed).shuffle(entries)
     items, key = [], {}
+    seen_prs = set()
+    originals = {f["id"] for entry in entries for f in entry["findings"]}
+    counter = 0
     for position, entry in enumerate(entries, start=1):
-        pr = entry.get("pr")
-        finding_ids = [f.get("id") for f in entry.get("findings", [])
-                       if isinstance(f, dict)]
-        key[str(position)] = {"pr": pr, "finding_ids": finding_ids}
-        findings = [scrub_finding(f) for f in entry.get("findings", [])
-                    if isinstance(f, dict)]
+        pr = entry["pr"]
+        if type(pr) is not int or pr in seen_prs:
+            raise ValueError("blind export requires unique PRs")
+        seen_prs.add(pr)
+        findings, mapping = [], {}
+        for f in entry["findings"]:
+            fid = f["id"]
+            if not isinstance(fid, str) or not fid.strip() or fid in mapping.values():
+                raise ValueError("blind export requires unique finding IDs within each PR")
+            # Number only after shuffling. Even an input ID in the alias namespace must change.
+            counter += 1
+            while f"item-{counter}" in originals:
+                counter += 1
+            alias = f"item-{counter}"
+            mapping[alias] = fid
+            findings.append(scrub_finding(f, alias))
+        key[str(position)] = {"pr": pr, "finding_ids": mapping}
         items.append({"item_id": position, "findings": findings})
-    run = {k: v for k, v in (data.get("run") or {}).items()
-           if k not in STRIP_PR_KEYS}
-    run["blind_export"] = True
-    with open(output, "w") as fh:
-        json.dump({"run": run, "items": items}, fh, indent=2)
-        fh.write("\n")
-    with open(key_out, "w") as fh:
-        json.dump({"seed": seed, "items": key}, fh, indent=2)
-        fh.write("\n")
-    print(f"{len(items)} blind items -> {output}; sealed key (seed {seed}) "
-          f"-> {key_out}", file=sys.stderr)
+    run = {"blind_export": True}
+    version = (data.get("run") or {}).get("eval_set_version")
+    if isinstance(version, str):
+        run["eval_set_version"] = version
+    return {"run": run, "items": items}, {"seed": seed, "items": key}
+
+
+def blind_export(findings_path, output, key_out, seed):
+    try:
+        if (os.path.realpath(output) == os.path.realpath(key_out)
+                or os.path.lexists(output) or os.path.lexists(key_out)):
+            raise ValueError("blind output and key require distinct, unused paths")
+        with open(findings_path) as fh:
+            blind, key = blind_items(json.load(fh), seed)
+        with open(key_out, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as fh:
+            json.dump(key, fh, indent=2)
+            fh.write("\n")
+        with open(output, "x") as fh:
+            json.dump(blind, fh, indent=2)
+            fh.write("\n")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(f"{len(blind['items'])} blind items -> {output}; sealed key -> {key_out}",
+          file=sys.stderr)
     return 0
 
 
