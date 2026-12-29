@@ -3,7 +3,7 @@ name: release
 # Cut a GitHub release from a version tag. This workflow is the
 # release's only gate: the main CI workflow is branch-scoped, so a
 # tag push runs nothing else. Keep the gates here in sync with
-# ci.yml (fmt, clippy -D warnings, cargo test).
+# ci.yml (fmt, clippy -D warnings, nextest). Releases disable retries.
 #
 # Live OCI certification runs as three parallel jobs (one engine
 # each) via the reusable oci-certify workflow so rootful Docker's
@@ -86,8 +86,40 @@ jobs:
       - name: Gate — clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-nextest@0.9.154
+          fallback: none
+
       - name: Gate — tests
-        run: cargo test --locked --all-targets
+        id: suite
+        run: |
+          rm -f target/nextest/ci/junit.xml
+          cargo nextest run --locked --all-targets --profile ci --retries 0 --no-fail-fast
+
+      - name: Summarize nextest attempts
+        id: attempts
+        if: always() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure')
+        shell: pwsh
+        run: ./scripts/ci-nextest-report.ps1
+
+      - name: Upload nextest attempts
+        if: always() && steps.attempts.outputs.path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-${{ runner.os }}
+          path: ${{ steps.attempts.outputs.path }}
+          retention-days: 14
+          if-no-files-found: error
+
+      # Nextest isolates each case, hiding interference through process-wide state.
+      - name: Gate — parallel libtest smoke
+        run: |
+          cargo test --locked \
+            --test worktree_create_test --test git_runner_test --test token_resolution_test \
+            --test fixtures_self_test --test git_daemon_reap_test --test sticky_adoption_test \
+            --test tick_test --test logging_test -- --test-threads=6
 
       - name: Build release binary (EL9 glibc-2.34 floor)
         run: |

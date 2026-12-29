@@ -47,8 +47,7 @@ on:
   # target caches warm so the next human push does not pay the
   # cold-cache build cost (5-10 minutes on ubuntu-24.04 with a
   # minimal rustup profile). The trigger runs the full gate under
-  # the default nextest profile; because the previous run cached
-  # its results, the warm run finishes quickly. cron: "0 6 * * 0"
+  # the CI nextest profile. cron: "0 6 * * 0"
   # is Sunday 06:00 UTC, which is off-peak for the public Actions
   # runner pool.
   schedule:
@@ -101,6 +100,7 @@ jobs:
         if: steps.scope.outputs.rust_needed == 'false'
         run: |
           echo "no Rust-surface changes in this PR; reporting success (not skipped) so the required check stays green"
+          echo "Rust suite skipped by path scope. No nextest report expected." >> "$GITHUB_STEP_SUMMARY"
       - name: install stable Rust
         if: steps.scope.outputs.rust_needed != 'false'
         run: |
@@ -130,9 +130,25 @@ jobs:
         if: steps.scope.outputs.rust_needed != 'false'
         run: cargo fmt --check
       - name: test
+        id: suite
         if: steps.scope.outputs.rust_needed != 'false'
         timeout-minutes: 15
-        run: cargo nextest run --locked --all-targets --retries 2
+        run: |
+          rm -f target/nextest/ci/junit.xml
+          cargo nextest run --locked --all-targets --retries 2 --profile ci
+      - name: summarize nextest attempts
+        id: attempts
+        if: always() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure')
+        shell: pwsh
+        run: ./scripts/ci-nextest-report.ps1
+      - name: upload nextest attempts
+        if: always() && steps.attempts.outputs.path != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: nextest-${{ runner.os }}
+          path: ${{ steps.attempts.outputs.path }}
+          retention-days: 14
+          if-no-files-found: error
 
   clippy:
     name: clippy

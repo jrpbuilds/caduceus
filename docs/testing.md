@@ -14,6 +14,21 @@ See [AGENTS.md](../AGENTS.md) for sandbox `TMPDIR`, `--target-dir`, and `-j` bui
 
 The default Rust suite needs `git daemon` for loopback Git origins. On Fedora, install the
 separate `git-daemon` package. Check availability with `git daemon -h` and look for the usage text.
+Git fixtures create commits in temporary repositories. Make sure Git can resolve a name and
+email address outside this checkout.
+
+## Rust test gates
+
+[Linux CI](../.github/workflows/ci.yml) and [macOS CI](../.github/workflows/macos.yml) retry
+failed nextest cases up to twice. The [release workflow](../.github/workflows/release.yml)
+disables retries and runs a parallel libtest smoke check. Its six threads share process state
+within each test binary, exposing interference through environment variables, caches and
+file size limits.
+
+Check the job summary for first-attempt failures, retries and final outcomes. The
+`nextest-<OS>` artifact lists every affected case, including those that passed on retry.
+A missing report fails the job if the suite ran. Linux CI records deliberate scope skips
+separately.
 
 ## Suite scope and fakes
 
