@@ -175,26 +175,19 @@ async fn drain_blocks_new_admissions() {
 
 #[tokio::test]
 async fn pool_state_transitions() {
-    // GIVEN an idle pool
     let pool = Pool::new(2, drain_config());
     assert_eq!(pool.state(), PoolState::Idle);
 
-    // WHEN one slot is acquired
-    let _permit = pool.admit("owner/repo-a", "owner/repo-a").await.unwrap();
+    let first = pool.admit("owner/repo-a", "owner/repo-a").await.unwrap();
     assert_eq!(pool.state(), PoolState::Active(1));
 
-    // WHEN both slots are acquired
-    let _permit2 = pool.admit("owner/repo-b", "owner/repo-b").await.unwrap();
+    let second = pool.admit("owner/repo-b", "owner/repo-b").await.unwrap();
     assert_eq!(pool.state(), PoolState::Saturated);
 
-    // WHEN one is released
-    drop(_permit);
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(first);
     assert_eq!(pool.state(), PoolState::Active(1));
 
-    // WHEN all are released
-    drop(_permit2);
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(second);
     assert_eq!(pool.state(), PoolState::Idle);
 }
 
