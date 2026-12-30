@@ -61,6 +61,15 @@ sentinel digest. The `caduceus doctor --canary-command` flag is deleted
 with the worker argv it fed; the diagnostic canary runs the configured
 image entrypoint.
 
+### Canonical OCI worker image (#705)
+
+The published v3.0.0 worker image is
+`ghcr.io/jrpbuilds/caduceus-worker@sha256:f2bf8aa303bfff31701d46f934fe2de7a3be95649aed1edbc9dd6fb3b0db3e05`
+— digest-only (`name@sha256:<64hex>`); `:<tag>@sha256:` and
+tag-only forms fail load. Build provenance (commit, apt pins,
+asserted git version) is recorded in
+[../oci-images/worker-image/README.md](../oci-images/worker-image/README.md).
+
 ### Flat YAML only; 2.x keys fail load (#961)
 
 Flat YAML is the sole config format. The 2.x key-mapping scanner is

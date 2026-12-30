@@ -202,8 +202,8 @@ at all. Not required (and unused) by the in-process engine.
 | `kill_timeout_seconds` | `5` | SIGKILL escalation window. |
 | `reconcile_timeout_seconds` | `60` | Startup reconciliation budget. |
 
-- `image` must be digest-pinned; releases publish
-  `ghcr.io/jrpbuilds/caduceus-worker@sha256:...`.
+- `image` must be digest-pinned (`v3.0.0`:
+  `ghcr.io/jrpbuilds/caduceus-worker@sha256:f2bf8aa303bfff31701d46f934fe2de7a3be95649aed1edbc9dd6fb3b0db3e05`).
 - Default `resources`: `{cpus: 2.0, memory_mb: 2048, pids: 256,
   tmpfs_mb: 256, shm_mb: 64}`. Ceilings: `cpus` ≤ 256,
   `memory_mb`/`pids`/`tmpfs_mb`/`shm_mb` ≤ 1048576.
