@@ -197,8 +197,8 @@ backend; SQLite installs should back up `state.db`.
   captures` (#1169).** Additive schema-v1 capture fields —
   `repository`, `config_posture_sha256`, and the full finder candidate
   set including dropped and refuted rows — are queryable locally with
-  `caduceus review captures [--repo] [--pr] [--sha] [--run-id]
-  [--json]`.
+  `caduceus review captures [filters...] [--json]`; the filter flags
+  are documented in [docs/cli.md](docs/cli.md).
 - **`review.max_changed_files` (default 300, range 1..=1000)
   (#1151).** The prep non-deleted changed-file cap is
   operator-configurable in both the in-process and OCI modes; the raw
@@ -235,10 +235,10 @@ backend; SQLite installs should back up `state.db`.
   binaries (#1090).
 - **Static secret rules allowlist test/fixture paths (#1170) and
   finder prompts suppress cosmetic noise (#1174).** Security static
-  rules record hits under test, fixture, mock, spec, and example paths
-  as structured `test_fixture_secret_allowlisted` drops instead of
-  findings, and the finder prompts tighten style and cosmetic noise
-  filtering.
+  rules record hits under test, fixture, mock, stub, fake, spec,
+  example, testdata, and database factory/seeder paths as structured
+  `test_fixture_secret_allowlisted` drops instead of findings, and the
+  finder prompts tighten style and cosmetic noise filtering.
 
 ### Fixed
 

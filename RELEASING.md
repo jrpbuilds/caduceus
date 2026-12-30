@@ -223,7 +223,7 @@ CADUCEUS_GPG_KEY=<release-key> packaging/sign-packages.sh \
   caduceus_X.Y.Z_amd64.deb SHA256SUMS
 ```
 
-Publish the `.rpm`, `.deb`, `.deb.asc`, `SHA256SUMS`,
+Publish the `.tar.gz`, `.rpm`, `.deb`, `.deb.asc`, `SHA256SUMS`,
 `SHA256SUMS.asc`, and the ASCII-armored public key.
 Installer verification commands are in
 [docs/install.md](docs/install.md).

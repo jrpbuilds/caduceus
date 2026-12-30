@@ -85,7 +85,7 @@ Missing keys fail closed.
 
 ```bash
 CADUCEUS_GPG_KEY=<key-id> packaging/sign-packages.sh caduceus-*.rpm
-sha256sum caduceus-*.tar.gz caduceus-*.rpm caduceus_*.deb > SHA256SUMS
+sha256sum caduceus-*.rpm caduceus_*.deb > SHA256SUMS
 CADUCEUS_GPG_KEY=<key-id> packaging/sign-packages.sh \
   caduceus_*.deb SHA256SUMS
 ```
@@ -93,7 +93,8 @@ CADUCEUS_GPG_KEY=<key-id> packaging/sign-packages.sh \
 RPM signatures are embedded (`rpmsign --addsign` rewrites the `.rpm`
 bytes in place), so the RPMs are signed before `SHA256SUMS` is built
 over them. Deb and checksum signatures are detached armored files
-(`*.deb.asc`, `SHA256SUMS.asc`).
+(`*.deb.asc`, `SHA256SUMS.asc`). Full GitHub releases also include
+`caduceus-*.tar.gz` in `SHA256SUMS` (see [RELEASING.md](../RELEASING.md)).
 
 Verify:
 
