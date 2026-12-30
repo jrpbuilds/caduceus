@@ -187,6 +187,22 @@ backend; SQLite installs should back up `state.db`.
 - **Operator docs regenerated for 3.0.** Install, configuration,
   operations, recovery, CLI reference, GitHub App setup, migration, and
   auto-review guides rewritten against the shipped daemon.
+- **Severity-verdict verifier gate (`review.gate_mode` default
+  `severity_verdict` with `confidence_bands` rollback) (#1171).**
+  Verifier-confirmed blocking findings publish at their severity when
+  the evidence resolves and the category agrees — confidence is
+  display-only above the drop floor — and the OCI host fails closed on
+  mismatched worker gate signals.
+- **Full candidate-set capture recording and `caduceus review
+  captures` (#1169).** Additive schema-v1 capture fields —
+  `repository`, `config_posture_sha256`, and the full finder candidate
+  set including dropped and refuted rows — are queryable locally with
+  `caduceus review captures [--repo] [--pr] [--sha] [--run-id]
+  [--json]`.
+- **`review.max_changed_files` (default 300, range 1..=1000)
+  (#1151).** The prep non-deleted changed-file cap is
+  operator-configurable in both the in-process and OCI modes; the raw
+  changed-file listing remains capped at 1000.
 
 ### Changed
 
@@ -217,6 +233,12 @@ backend; SQLite installs should back up `state.db`.
   `*_for_tests`, `Services::for_tests`, and `with_jitter_seed` compile
   only for the test suite and are excluded from shipped release
   binaries (#1090).
+- **Static secret rules allowlist test/fixture paths (#1170) and
+  finder prompts suppress cosmetic noise (#1174).** Security static
+  rules record hits under test, fixture, mock, spec, and example paths
+  as structured `test_fixture_secret_allowlisted` drops instead of
+  findings, and the finder prompts tighten style and cosmetic noise
+  filtering.
 
 ### Fixed
 
@@ -273,6 +295,16 @@ backend; SQLite installs should back up `state.db`.
   auth token caching and check-lane FSM transitions are hardened; and
   the fork-quarantine sweep aborts on a snapshot error while finish
   errors propagate.
+- **USD lane clamp removal and OCI token ceiling forwarding (#1180).**
+  The launch-time max-rate USD lane clamp is removed — under
+  `usd_ceiling` it could trip token-budget exhaustion prematurely —
+  and a custom `review.token_ceiling` is forwarded into OCI workers.
+- **State, daemon, and CLI reliability hardening (#1145, #1148).**
+  Live state.db vacuum rebuilds hold `scheduler.lock` (#1128), failed
+  review ticks report failures instead of IdleEmpty (#1133), terminal
+  review state commits before fork-quarantine teardown (#1135), and
+  `caduceus doctor --config-check` runs the full config validation
+  directly (#1132).
 
 ### Security
 
@@ -314,6 +346,27 @@ backend; SQLite installs should back up `state.db`.
   canary runs with no network and inherits no host environment; and
   pre-3.0 config validation and worktree-GC day bounds fail closed
   instead of wrapping or ignoring values.
+- **PEM redaction panic fix and fork, worktree, and scrubber hardening
+  (#1147, #1148, #1172).** The PEM marker end search is anchored so a
+  single-line PEM string can no longer panic the redactor (#1172),
+  rerun-triggered fork PRs are routed through quarantine (#1129), fork
+  SHAs are hex-validated before `git fetch` (#1130), review-worktree
+  GC is contained to the review root (#1134), and remaining
+  secret-path and log-scrubber gaps are closed (#1131).
+
+### Known Limitations
+
+- **Clean-slate one-way upgrade and rollback envelope.** Rollback
+  restores the prior binary, prior config, and full pre-upgrade
+  `state_dir` backup together; in-place downgrade of a live 3.0
+  schema-v1 store is not supported.
+- **Bounded graceful shutdown.** Drain waits `drain_timeout_seconds`;
+  in-flight permits still active at the deadline are logged as timed
+  out.
+- **Initial packaged builds are x86_64 / amd64 only** (aarch64
+  deferred post-3.0).
+- **The eval/calibration seed corpus is synthetic-only at the 3.0 cut**
+  (real=0, synthetic=49; real GT2 labelling tracked post-3.0 in #826).
 
 ## [2.3.0] - 2026-12-13
 
