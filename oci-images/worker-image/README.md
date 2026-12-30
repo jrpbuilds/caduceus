@@ -77,8 +77,9 @@ pin:
   non-canonical — never use it for the published pin.
 
 The stanza pin is **digest-only** —
-`ghcr.io/jrpbuilds/caduceus-worker@sha256:<64hex>`
-— because the shipped `sandbox.image` validator accepts
+`ghcr.io/jrpbuilds/caduceus-worker@sha256:f2bf8aa303bfff31701d46f934fe2de7a3be95649aed1edbc9dd6fb3b0db3e05`
+(v3.0.0; form `name@sha256:<64hex>`) —
+because the shipped `sandbox.image` validator accepts
 exactly that form; `:<tag>@sha256:` and tag-only refs are
 load errors. The digest documented for operators lives in
 [docs/auto-review.md](../../docs/auto-review.md).
@@ -88,6 +89,12 @@ The Containerfile pins exact apt versions
 and asserts `git --version` at build. Record both pins and
 the asserted version alongside each published digest, and
 update the pins with any base bump.
+
+Published record — v3.0.0, commit `73fd3ead`:
+`sha256:f2bf8aa303bfff31701d46f934fe2de7a3be95649aed1edbc9dd6fb3b0db3e05`
+(apt pins `git=1:2.47.3-0+deb13u1`,
+`ca-certificates=20250419+deb13u1`; asserted
+`git version 2.47.3`).
 
 ## Runtime defaults
 

@@ -78,7 +78,7 @@ watched_repos:
   - owner/repo
 sandbox:
   engine: docker                                   # docker | podman
-  image: ghcr.io/jrpbuilds/caduceus-worker@sha256:<64-hex-digest>
+  image: ghcr.io/jrpbuilds/caduceus-worker@sha256:f2bf8aa303bfff31701d46f934fe2de7a3be95649aed1edbc9dd6fb3b0db3e05
   network: unrestricted                            # isolated bridge for LLM egress (never host)
   base_url: https://api.example.com/v1
   model: <finder-model-id>
