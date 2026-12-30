@@ -203,21 +203,27 @@ CADUCEUS_PACKAGE_BINARY=/path/to/caduceus \
   bash scripts/packaging-ci-deb.sh
 ```
 
-GPG signing remains a maintainer step. Sign the RPM, deb,
-and `SHA256SUMS` with the release key via
-`packaging/sign-packages.sh` before publishing signed
-artifacts; it refuses to run when `CADUCEUS_GPG_KEY` is
-unset or the key UID does not match
+GPG signing remains a maintainer step, done with the release
+key via `packaging/sign-packages.sh` before publishing signed
+artifacts. `rpmsign --addsign` embeds the OpenPGP signature
+into `.rpm` files in place, changing their bytes: sign the
+RPMs first, then build `SHA256SUMS` over the `.tar.gz`, the
+signed RPMs, and the `.deb`, and detach-sign the `.deb` and
+`SHA256SUMS` last. The script refuses to run when
+`CADUCEUS_GPG_KEY` is unset or the key UID does not match
 `Jake Paine <jrp.builds@proton.me>`. Confirm the signed
 package versions match `Cargo.toml` and the release tag.
 
 ```bash
-sha256sum caduceus-*.rpm caduceus_X.Y.Z_amd64.deb > SHA256SUMS
 CADUCEUS_GPG_KEY=<release-key> packaging/sign-packages.sh \
-  caduceus-X.Y.Z-1.*.rpm caduceus_X.Y.Z_amd64.deb SHA256SUMS
+  caduceus-X.Y.Z-1.*.rpm
+sha256sum caduceus-*.tar.gz caduceus-X.Y.Z-1.*.rpm \
+  caduceus_X.Y.Z_amd64.deb > SHA256SUMS
+CADUCEUS_GPG_KEY=<release-key> packaging/sign-packages.sh \
+  caduceus_X.Y.Z_amd64.deb SHA256SUMS
 ```
 
-Publish the `.rpm`, `.deb`, `.deb.asc`, `SHA256SUMS`,
+Publish the `.tar.gz`, `.rpm`, `.deb`, `.deb.asc`, `SHA256SUMS`,
 `SHA256SUMS.asc`, and the ASCII-armored public key.
 Installer verification commands are in
 [docs/install.md](docs/install.md).
