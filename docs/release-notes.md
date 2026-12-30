@@ -93,7 +93,9 @@ GitHub auth or state directories.
 
 Rollback envelope: keep the pre-upgrade config, whole-`state_dir` backup,
 and the prior binary, and restore them together. A live 3.0 v1 store cannot
-be opened in place by a pre-3.0 binary.
+be opened in place by a pre-3.0 binary. Graceful shutdown is bounded by
+`drain_timeout_seconds`; in-flight permits still active at the deadline are
+logged as timed out.
 
 ### Compatibility shims removed
 

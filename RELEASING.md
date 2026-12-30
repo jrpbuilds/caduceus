@@ -55,7 +55,9 @@ Record all operator-visible changes in
    Conventional Commit rules in `AGENTS.md` /
    `CONTRIBUTING.md`.
 2. **Bump the version.** `Cargo.toml` is the source of
-   truth (`version = "X.Y.Z"`). Set
+   truth (`version = "X.Y.Z"`). Update `Cargo.lock`,
+   `pyproject.toml`, and `uv.lock` alongside it so
+   `--locked` and `uv sync --frozen` stay green. Set
    `packaging/rpm/caduceus.spec` `Version:` to the same
    value, then confirm the crate and spec agree:
 
