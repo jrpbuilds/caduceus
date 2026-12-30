@@ -23,7 +23,7 @@
 #
 # Example:
 #   cargo build --release --locked   # in a glibc 2.34 environment
-#   packaging/debian/build-deb.sh target/release/caduceus 2.3.0
+#   packaging/debian/build-deb.sh target/release/caduceus 3.0.0
 set -eu
 
 prog=$0

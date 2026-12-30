@@ -23,7 +23,7 @@
 %global debug_package %{nil}
 
 Name:           caduceus
-Version:        2.3.0
+Version:        3.0.0
 Release:        1%{?dist}
 Summary:        GitHub pull request review daemon
 
@@ -174,5 +174,8 @@ fi
 %systemd_postun_with_restart caduceus.service
 
 %changelog
+* Wed Dec 30 2026 Jake Paine <jrp.builds@proton.me> - 3.0.0-1
+- Release v3.0.0.
+
 * Sat Dec 26 2026 Jake Paine <jrp.builds@proton.me> - 2.3.0-1
 - Initial published RPM metadata: maintainer identity and changelog.

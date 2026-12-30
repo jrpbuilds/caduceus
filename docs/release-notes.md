@@ -1,6 +1,6 @@
 # Release Notes
 
-## Upgrading to 3.0 (unreleased)
+## Upgrading to 3.0.0 (2026-12-30)
 
 3.0 is a clean-slate release. Start with a fresh `state_dir` and a fresh
 flat YAML config; the step-by-step guide is
