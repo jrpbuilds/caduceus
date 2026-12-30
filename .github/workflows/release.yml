@@ -3,7 +3,7 @@ name: release
 # Cut a GitHub release from a version tag. This workflow is the
 # release's only gate: the main CI workflow is branch-scoped, so a
 # tag push runs nothing else. Keep the gates here in sync with
-# ci.yml (fmt, clippy -D warnings, nextest). Releases disable retries.
+# ci.yml (fmt, clippy -D warnings, nextest, pytest). Releases disable retries.
 #
 # Live OCI certification runs as three parallel jobs (one engine
 # each) via the reusable oci-certify workflow so rootful Docker's
@@ -120,6 +120,17 @@ jobs:
             --test worktree_create_test --test git_runner_test --test token_resolution_test \
             --test fixtures_self_test --test git_daemon_reap_test --test sticky_adoption_test \
             --test tick_test --test logging_test -- --test-threads=6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.x"
+
+      - name: Sync locked Python dependencies
+        run: uv sync --frozen --group test
+
+      - name: Gate — Python unit tests
+        run: uv run pytest -q tests/unit/
 
       - name: Build release binary (EL9 glibc-2.34 floor)
         run: |

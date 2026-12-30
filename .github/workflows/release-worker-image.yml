@@ -40,6 +40,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # workflow_dispatch tags (e.g. 3.0.0-pre) are arbitrary OCI tags,
+      # so only tag pushes must match the Cargo.toml package version.
+      - name: Verify tag matches Cargo.toml
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version=$(awk '
+            /^\[package\][ \t]*(#.*)?$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[ \t]*=[ \t]*"[^"]*"[ \t]*(#.*)?$/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$cargo_version" ] || [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version '$cargo_version'"
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME matches Cargo.toml version $cargo_version"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -244,6 +267,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # workflow_dispatch tags (e.g. 3.0.0-pre) are arbitrary OCI tags,
+      # so only tag pushes must match the Cargo.toml package version.
+      - name: Verify tag matches Cargo.toml
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version=$(awk '
+            /^\[package\][ \t]*(#.*)?$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[ \t]*=[ \t]*"[^"]*"[ \t]*(#.*)?$/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$cargo_version" ] || [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version '$cargo_version'"
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME matches Cargo.toml version $cargo_version"
+
       - name: Install stable Rust
         run: |
           set -euo pipefail
@@ -260,6 +306,20 @@ jobs:
           cargo build --release --locked --bin caduceus
           cp target/release/caduceus oci-images/worker-image/caduceus
           chmod 0755 oci-images/worker-image/caduceus
+
+      # The staged binary is what the image bakes in; on tag pushes its
+      # --version must equal the tag (workflow_dispatch skips this check).
+      - name: Verify staged binary version matches tag
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          expected="caduceus ${GITHUB_REF_NAME#v}"
+          actual="$(./oci-images/worker-image/caduceus --version)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::staged binary --version reports '$actual', expected '$expected'"
+            exit 1
+          fi
+          echo "staged binary version verified: $actual"
 
       # Verify BEFORE publishing (gen-2 finding): the tag that
       # produces the digest of record never passes ci.yml (PR /
