@@ -96,10 +96,16 @@ over them. Deb and checksum signatures are detached armored files
 (`*.deb.asc`, `SHA256SUMS.asc`). Full GitHub releases also include
 `caduceus-*.tar.gz` in `SHA256SUMS` (see [RELEASING.md](../RELEASING.md)).
 
-Verify:
+Verify any release (signed or unsigned):
 
 ```bash
 sha256sum -c SHA256SUMS
+```
+
+For signed artifacts only (when `.asc` files and the release public key
+are published):
+
+```bash
 gpg --verify SHA256SUMS.asc SHA256SUMS
 gpg --verify caduceus_<version>_amd64.deb.asc caduceus_<version>_amd64.deb
 rpm --import <pubkey.asc>

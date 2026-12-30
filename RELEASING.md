@@ -55,7 +55,9 @@ Record all operator-visible changes in
    Conventional Commit rules in `AGENTS.md` /
    `CONTRIBUTING.md`.
 2. **Bump the version.** `Cargo.toml` is the source of
-   truth (`version = "X.Y.Z"`). Set
+   truth (`version = "X.Y.Z"`). Update `Cargo.lock`,
+   `pyproject.toml`, and `uv.lock` alongside it so
+   `--locked` and `uv sync --frozen` stay green. Set
    `packaging/rpm/caduceus.spec` `Version:` to the same
    value, then confirm the crate and spec agree:
 
@@ -103,10 +105,11 @@ Record all operator-visible changes in
 
 1. Commit the version, changelog, and documentation
    updates.
-2. Create a signed annotated tag for that exact commit:
+2. Create an annotated tag for that exact commit (use `-s`
+   when a GPG signing key is configured):
 
    ```bash
-   git tag -s vX.Y.Z -m "caduceus vX.Y.Z"
+   git tag -a vX.Y.Z -m "caduceus vX.Y.Z"
    ```
 
 3. Push `main` and the tag without force-pushing:
@@ -203,16 +206,17 @@ CADUCEUS_PACKAGE_BINARY=/path/to/caduceus \
   bash scripts/packaging-ci-deb.sh
 ```
 
-GPG signing remains a maintainer step, done with the release
-key via `packaging/sign-packages.sh` before publishing signed
-artifacts. `rpmsign --addsign` embeds the OpenPGP signature
-into `.rpm` files in place, changing their bytes: sign the
-RPMs first, then build `SHA256SUMS` over the `.tar.gz`, the
-signed RPMs, and the `.deb`, and detach-sign the `.deb` and
-`SHA256SUMS` last. The script refuses to run when
-`CADUCEUS_GPG_KEY` is unset or the key UID does not match
-`Jake Paine <jrp.builds@proton.me>`. Confirm the signed
-package versions match `Cargo.toml` and the release tag.
+GPG signing is optional and required only when publishing
+signed artifacts. When signing, use the release key via
+`packaging/sign-packages.sh`. `rpmsign --addsign` embeds the
+OpenPGP signature into `.rpm` files in place, changing their
+bytes: sign the RPMs first, then build `SHA256SUMS` over the
+`.tar.gz`, the signed RPMs, and the `.deb`, and detach-sign
+the `.deb` and `SHA256SUMS` last. The script refuses to run
+when `CADUCEUS_GPG_KEY` is unset or the key UID does not
+match `Jake Paine <jrp.builds@proton.me>`. Confirm the
+signed package versions match `Cargo.toml` and the release
+tag.
 
 ```bash
 CADUCEUS_GPG_KEY=<release-key> packaging/sign-packages.sh \
@@ -223,7 +227,8 @@ CADUCEUS_GPG_KEY=<release-key> packaging/sign-packages.sh \
   caduceus_X.Y.Z_amd64.deb SHA256SUMS
 ```
 
-Publish the `.tar.gz`, `.rpm`, `.deb`, `.deb.asc`, `SHA256SUMS`,
+Unsigned releases publish the `.tar.gz`, `.rpm`, `.deb`, and
+`SHA256SUMS`. Signed releases also publish `.deb.asc`,
 `SHA256SUMS.asc`, and the ASCII-armored public key.
 Installer verification commands are in
 [docs/install.md](docs/install.md).

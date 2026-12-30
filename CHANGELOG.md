@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-30
+
 Caduceus 3.0 is a standalone, pull-only, review-only daemon for GitHub
 pull requests: it reviews PRs and nothing else. The upgrade from 2.x is
 a clean slate and one-way — start with a fresh `state_dir` and a fresh
@@ -948,7 +950,8 @@ authentication, JSON state, dry runs, investigation tickets, and Hermes Agent.
 
 - Did not publish a security contact or disclosure policy.
 
-[Unreleased]: https://github.com/jrpbuilds/caduceus/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/jrpbuilds/caduceus/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v3.0.0
 [2.3.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v2.3.0
 [2.2.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v2.2.0
 [2.1.0]: https://github.com/jrpbuilds/caduceus/releases/tag/v2.1.0

@@ -126,16 +126,12 @@ leases, `publish.lock` + CAS, per-run `lifecycle.lock`, and `CadenceGate` (`last
 ## RPM and deb
 
 RPM and deb packages from `packaging/` install the binary, units, system
-user, config skeletons, and a man page
-([packaging/README.md](../packaging/README.md)). Verify published files
-(`PUBKEY` is the release public key) before install:
+user, config skeletons, and a man page. Verify downloaded files before
+install (see [packaging/README.md](../packaging/README.md) for optional
+maintainer GPG signing tooling):
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
-gpg --verify SHA256SUMS.asc SHA256SUMS
-gpg --verify caduceus_<version>_amd64.deb.asc caduceus_<version>_amd64.deb
-rpm --import PUBKEY
-rpm -K caduceus-<version>-1.*.rpm
 ```
 
 Removing a package never deletes `/var/lib/caduceus`; purge by hand after stopping the service.
