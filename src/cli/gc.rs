@@ -2,6 +2,8 @@
 
 use caduceus::config::Config;
 use caduceus::error::{CaduceusError, CaduceusResult};
+use caduceus::ui::sanitize::neutralize_controls;
+use caduceus::ui::{layout, Glyphs, LayoutMode, TermCaps, Theme};
 use caduceus::DaemonLock;
 
 /// `caduceus worktree-gc [--older-than-days N] [--dry-run]` —
@@ -13,10 +15,27 @@ use caduceus::DaemonLock;
 /// [`caduceus::worktree::gc`]; it owns config loading, the
 /// `DaemonLock` (so a tick is not concurrent with the sweep),
 /// and the report rendering.
-pub(super) fn run_worktree_gc(older_than_days: Option<u64>, dry_run: bool) -> CaduceusResult<()> {
+pub(super) fn run_worktree_gc(
+    older_than_days: Option<u64>,
+    dry_run: bool,
+    caps: TermCaps,
+) -> CaduceusResult<()> {
     let config = Config::load_for_cli()?;
+    let out_caps = caps.stdout;
+    let theme = Theme::for_stream(out_caps);
+    let glyphs = Glyphs::for_stream(out_caps);
     if config.worktree_gc_disabled {
-        println!("caduceus worktree-gc: skipped (worktree_gc_disabled is true)");
+        if out_caps.layout == LayoutMode::Rich {
+            println!(
+                "{}",
+                theme.paint(
+                    theme.neutral,
+                    "skipped worktree-gc (worktree_gc_disabled is true)"
+                )
+            );
+        } else {
+            println!("caduceus worktree-gc: skipped (worktree_gc_disabled is true)");
+        }
         return Ok(());
     }
     let older_than_days = older_than_days.unwrap_or(config.worktree_gc_older_than_days);
@@ -40,7 +59,7 @@ pub(super) fn run_worktree_gc(older_than_days: Option<u64>, dry_run: bool) -> Ca
         None => {
             eprintln!(
                 "caduceus: another tick holds {}/daemon.lock; refusing to GC",
-                state_dir.display()
+                neutralize_controls(&state_dir.display().to_string())
             );
             return Err(CaduceusError::Worktree {
                 context: "gc",
@@ -66,7 +85,24 @@ pub(super) fn run_worktree_gc(older_than_days: Option<u64>, dry_run: bool) -> Ca
         ))?
     };
     if dry_run {
-        println!("caduceus worktree-gc: dry-run complete; 0 worktrees removed (use without --dry-run to apply)");
+        if out_caps.layout == LayoutMode::Rich {
+            print!(
+                "{}",
+                layout::dry_run_callout(
+                    "caduceus worktree-gc",
+                    &["0 worktrees removed (use without --dry-run to apply)".to_string()],
+                    out_caps,
+                    &theme,
+                )
+            );
+        } else {
+            println!("caduceus worktree-gc: dry-run complete; 0 worktrees removed (use without --dry-run to apply)");
+        }
+    } else if out_caps.layout == LayoutMode::Rich {
+        println!(
+            "{} removed {removed} worktree(s) and {review_removed} review worktree(s)",
+            theme.paint(theme.ok, glyphs.ok)
+        );
     } else {
         println!(
             "caduceus worktree-gc: removed {removed} worktree(s) and {review_removed} review worktree(s)"

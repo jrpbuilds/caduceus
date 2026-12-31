@@ -6,6 +6,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 
 use caduceus::llm::ThinkingClass;
+use caduceus::ui::ColorChoice;
 
 /// Thinking-mode class recorded by
 /// `doctor --llm-probe --record-thinking` (the manual thinking-mode
@@ -41,7 +42,8 @@ impl From<ThinkingArg> for ThinkingClass {
     bin_name = "caduceus",
     version,
     about = "Standalone GitHub PR review daemon",
-    long_about = None
+    long_about = None,
+    styles = caduceus::ui::theme::cli_styles()
 )]
 pub struct Cli {
     /// Print the roff man page to stdout and exit. Hidden; used by
@@ -49,6 +51,10 @@ pub struct Cli {
     /// single CLI definition.
     #[arg(long = "generate-man", hide = true)]
     pub generate_man: bool,
+
+    /// Control ANSI color output (`auto`, `always`, `never`).
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    pub color: ColorChoice,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -172,5 +178,8 @@ configuration untouched."
         /// Keep printing lines as they are appended (Ctrl-C stops).
         #[arg(long, short = 'f')]
         follow: bool,
+        /// Print raw log lines without TTY formatting, headers, or footers.
+        #[arg(long, default_value_t = false)]
+        raw: bool,
     },
 }

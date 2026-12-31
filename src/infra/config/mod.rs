@@ -1507,6 +1507,24 @@ pub struct SetupReport {
 /// Uses [`crate::infra::install::atomic_write_0600`] (randomized temp
 /// name with `create_new`, mode `0600`, `sync_all`, atomic rename).
 pub fn setup_config(config_dir: &Path, dry_run: bool) -> CaduceusResult<SetupReport> {
+    let report = setup_config_silent(config_dir, dry_run)?;
+    if dry_run {
+        let action = if report.path.is_file() {
+            "leave existing"
+        } else {
+            "create"
+        };
+        println!(
+            "caduceus setup: dry-run, would {action} {}",
+            report.path.display(),
+        );
+    }
+    Ok(report)
+}
+
+/// Same contract as [`setup_config`] without printing the dry-run line, so the
+/// CLI can format it through `crate::ui`.
+pub fn setup_config_silent(config_dir: &Path, dry_run: bool) -> CaduceusResult<SetupReport> {
     if std::env::var_os("CADUCEUS_CONFIG").is_some() {
         return Err(CaduceusError::Config(
             "refusing to generate config when CADUCEUS_CONFIG is set".to_string(),
@@ -1516,15 +1534,6 @@ pub fn setup_config(config_dir: &Path, dry_run: bool) -> CaduceusResult<SetupRep
     let config_path = config_dir.join("config.yaml");
 
     if dry_run {
-        let action = if config_path.is_file() {
-            "leave existing"
-        } else {
-            "create"
-        };
-        println!(
-            "caduceus setup: dry-run, would {action} {}",
-            config_path.display(),
-        );
         return Ok(SetupReport {
             path: config_path,
             action: SetupAction::Skipped,

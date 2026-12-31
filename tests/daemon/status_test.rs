@@ -1087,13 +1087,23 @@ fn status_disk_classes_label_matches_across_renderers() {
 
     let (report, diagnostic) = build_report(&cfg.state_dir, "json").expect("status report");
     assert!(diagnostic.is_none());
-    for style in [DisplayStyle::PLAIN, DisplayStyle::INTERACTIVE] {
-        let human = render_human_styled(&report, None, style, 80);
-        assert!(
-            human.contains("disk classes (bytes): run_artifacts=100"),
-            "label drift in {style:?} render:\n{human}"
-        );
-    }
+    let plain = render_human_styled(&report, None, DisplayStyle::PLAIN, 80);
+    assert!(
+        plain.contains("disk classes (bytes): run_artifacts=100"),
+        "label drift in plain render:\n{plain}"
+    );
+    let interactive = caduceus::ui::measure::strip_ansi(&render_human_styled(
+        &report,
+        None,
+        DisplayStyle::INTERACTIVE,
+        80,
+    ));
+    assert!(
+        interactive.contains("Storage")
+            && interactive.contains("run_artifacts")
+            && interactive.contains("100 B"),
+        "missing storage class in rich render:\n{interactive}"
+    );
 }
 
 // LOOP-05 is an end-to-end test that runs the real

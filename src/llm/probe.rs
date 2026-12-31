@@ -153,13 +153,34 @@ impl ProbeReport {
         })
     }
 
-    /// Human table: scheme+host+port origins, enums, counts.
+    /// Deterministic plain human table for library callers and tests.
+    /// CLI handlers call [`Self::render_human_with_caps`] for TTY-styled output.
     pub fn render_human(&self) -> String {
+        self.render_human_with_caps(crate::ui::StreamCaps::plain(
+            crate::ui::caps::FALLBACK_WIDTH,
+        ))
+    }
+
+    /// Render the probe report using explicit [`crate::ui::StreamCaps`].
+    ///
+    /// Plain mode keeps the exact legacy layout; Rich mode renders Rule & Rail
+    /// sections with semantic tier verdict colors.
+    pub fn render_human_with_caps(&self, caps: crate::ui::StreamCaps) -> String {
+        if caps.layout == crate::ui::LayoutMode::Plain {
+            return self.render_human_plain();
+        }
+        self.render_human_rich(caps)
+    }
+
+    fn render_human_plain(&self) -> String {
+        use crate::ui::sanitize::neutralize_controls;
+
         let mut out = String::from("LLM capability probe\n");
         for model in &self.models {
             out.push_str(&format!(
                 "- model {} @ {}\n",
-                model.model, model.origin_display
+                neutralize_controls(&model.model),
+                neutralize_controls(&model.origin_display)
             ));
             if model.ladder_level.is_none() {
                 out.push_str("  gateway unreachable or unauthorized; no row written\n");
@@ -187,22 +208,22 @@ impl ProbeReport {
             ));
             out.push_str(&format!(
                 "  effort_ok: [{}] usage: {} thinking: {}\n",
-                model.effort_ok.join(", "),
+                neutralize_controls(&model.effort_ok.join(", ")),
                 usage_name(model.usage_shape),
                 thinking_name(model.thinking)
             ));
             out.push_str(&format!(
                 "  dropped_params: [{}] (rejected {})\n",
-                model.dropped_params.join(", "),
+                neutralize_controls(&model.dropped_params.join(", ")),
                 model.dropped_params_dropped
             ));
             out.push_str(&format!(
                 "  attempts: {} strikes: {} (first {}, last {}) probed_at: {}\n",
                 model.attempts,
                 model.suspect_strikes,
-                model.suspect_first_at.as_deref().unwrap_or("-"),
-                model.suspect_last_at.as_deref().unwrap_or("-"),
-                model.probed_at.as_deref().unwrap_or("-")
+                neutralize_controls(model.suspect_first_at.as_deref().unwrap_or("-")),
+                neutralize_controls(model.suspect_last_at.as_deref().unwrap_or("-")),
+                neutralize_controls(model.probed_at.as_deref().unwrap_or("-"))
             ));
         }
         out.push_str(&format!(
@@ -210,9 +231,144 @@ impl ProbeReport {
             self.capabilities_dropped_rows
         ));
         match &self.diagnostic {
-            Some(diagnostic) => out.push_str(&format!("diagnostic: {diagnostic}\n")),
+            Some(diagnostic) => out.push_str(&format!(
+                "diagnostic: {}\n",
+                neutralize_controls(diagnostic)
+            )),
             None => out.push_str("diagnostic: none\n"),
         }
+        out
+    }
+
+    fn render_human_rich(&self, caps: crate::ui::StreamCaps) -> String {
+        use crate::ui::layout::{rail_block, section_header, KvBlock};
+        use crate::ui::sanitize::neutralize_controls;
+        use crate::ui::Theme;
+
+        let theme = Theme::for_stream(caps);
+        let mut out = section_header("LLM capability probe", None, caps, &theme);
+
+        let paint_tier = |verdict: TierVerdict| -> String {
+            let name = tier_name(verdict);
+            let style = match verdict {
+                TierVerdict::Pass => theme.ok,
+                TierVerdict::FailDrop => theme.warn,
+                TierVerdict::FailLoud => theme.error,
+                TierVerdict::Unprobed => theme.neutral,
+            };
+            theme.paint(style, name)
+        };
+        let paint_auto = |verdict: AutoToolsVerdict| -> String {
+            let name = auto_name(verdict);
+            let style = match verdict {
+                AutoToolsVerdict::Pass => theme.ok,
+                AutoToolsVerdict::Fail => theme.error,
+                AutoToolsVerdict::Unprobed => theme.neutral,
+            };
+            theme.paint(style, name)
+        };
+
+        for model in &self.models {
+            let name = neutralize_controls(&model.model);
+            let origin = neutralize_controls(&model.origin_display);
+            out.push_str(&format!(
+                "{} {}\n",
+                theme.paint(theme.title, &name),
+                theme.paint(theme.neutral, &format!("@ {origin}"))
+            ));
+            if model.ladder_level.is_none() {
+                out.push_str(&rail_block(
+                    theme.error,
+                    &[theme.paint(
+                        theme.error,
+                        "gateway unreachable or unauthorized; no row written",
+                    )],
+                    caps,
+                    &theme,
+                ));
+                out.push('\n');
+                continue;
+            }
+            let mut kv = KvBlock::new(2);
+            kv.push(
+                "level",
+                model
+                    .ladder_level
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                None,
+            );
+            kv.push(
+                "structured",
+                format!(
+                    "strict={} non_strict={} json_object={} forced_tool={}",
+                    paint_tier(model.structured.strict),
+                    paint_tier(model.structured.non_strict),
+                    paint_tier(model.structured.json_object),
+                    paint_tier(model.structured.forced_tool),
+                ),
+                None,
+            );
+            kv.push(
+                "tools",
+                format!(
+                    "auto={} forced={} parallel={}",
+                    paint_auto(model.tools.auto),
+                    paint_tier(model.tools.forced),
+                    parallel_name(model.tools.parallel),
+                ),
+                None,
+            );
+            kv.push(
+                "effort_ok",
+                format!("[{}]", neutralize_controls(&model.effort_ok.join(", "))),
+                None,
+            );
+            kv.push("usage", usage_name(model.usage_shape), None);
+            kv.push("thinking", thinking_name(model.thinking), None);
+            kv.push(
+                "dropped_params",
+                format!(
+                    "[{}] (rejected {})",
+                    neutralize_controls(&model.dropped_params.join(", ")),
+                    model.dropped_params_dropped
+                ),
+                None,
+            );
+            kv.push(
+                "attempts",
+                format!(
+                    "{}  strikes: {} (first {}, last {})  probed_at: {}",
+                    model.attempts,
+                    model.suspect_strikes,
+                    neutralize_controls(model.suspect_first_at.as_deref().unwrap_or("-")),
+                    neutralize_controls(model.suspect_last_at.as_deref().unwrap_or("-")),
+                    neutralize_controls(model.probed_at.as_deref().unwrap_or("-")),
+                ),
+                None,
+            );
+            out.push_str(&kv.render(caps, &theme));
+            out.push('\n');
+        }
+
+        let mut summary = KvBlock::new(0);
+        summary.push(
+            "capabilities dropped rows",
+            self.capabilities_dropped_rows.to_string(),
+            None,
+        );
+        match &self.diagnostic {
+            Some(diagnostic) => {
+                let style = if diagnostic == "fail_drop" {
+                    theme.warn
+                } else {
+                    theme.error
+                };
+                summary.push("diagnostic", neutralize_controls(diagnostic), Some(style));
+            }
+            None => summary.push("diagnostic", "none", Some(theme.ok)),
+        }
+        out.push_str(&summary.render(caps, &theme));
         out
     }
 }

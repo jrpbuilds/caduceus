@@ -53,6 +53,9 @@ rusqlite = { version = "0.44", default-features = false, features = ["bundled"] 
 uuid = { version = "1", features = ["v4"] }
 tar = "0.4.46"
 terminal_size = "0.4"
+anstyle = "1"
+anstyle-parse = "1"
+unicode-width = "0.2"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 
 [features]
@@ -931,6 +934,14 @@ path = "tests/daemon/display_test.rs"
 [[test]]
 name = "display_render_test"
 path = "tests/cli/display_render_test.rs"
+
+[[test]]
+name = "ui_system_test"
+path = "tests/cli/ui_system_test.rs"
+
+[[test]]
+name = "ui_subprocess_test"
+path = "tests/cli/ui_subprocess_test.rs"
 
 [[test]]
 name = "capabilities_test"

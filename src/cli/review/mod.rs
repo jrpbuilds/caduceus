@@ -18,6 +18,7 @@ use clap::{Subcommand, ValueEnum};
 
 use caduceus::error::CaduceusResult;
 use caduceus::review::engine::capture::{BandFilter, CaptureQueryFilter, DispositionFilter};
+use caduceus::ui::TermCaps;
 
 mod handlers;
 mod matchers;
@@ -164,35 +165,35 @@ pub enum ReviewAction {
 /// Dispatch `caduceus review [<action>]` using the same env-aware
 /// config resolution the other CLI subcommands use. Bare invocation
 /// (`action == None`) defaults to list.
-pub fn run(action: Option<ReviewAction>) -> CaduceusResult<()> {
+pub fn run(action: Option<ReviewAction>, caps: TermCaps) -> CaduceusResult<()> {
     let config = super::resolve_queue_config()?;
     match action {
-        None => handlers::run_review_list(&config, None, false),
+        None => handlers::run_review_list(&config, None, false, caps.stdout),
         Some(ReviewAction::List { repo, json }) => {
-            handlers::run_review_list(&config, repo.as_deref(), json)
+            handlers::run_review_list(&config, repo.as_deref(), json, caps.stdout)
         }
         Some(ReviewAction::Show { repo, pr, json }) => {
-            handlers::run_review_show(&config, &repo, pr, json)
+            handlers::run_review_show(&config, &repo, pr, json, caps.stdout)
         }
         Some(ReviewAction::Reset {
             repo,
             pr,
             dry_run,
             json,
-        }) => handlers::run_review_reset(&config, &repo, pr, dry_run, json),
+        }) => handlers::run_review_reset(&config, &repo, pr, dry_run, json, caps.stdout),
         Some(ReviewAction::Reprocess {
             repo,
             pr,
             dry_run,
             json,
-        }) => handlers::run_review_reprocess(&config, &repo, pr, dry_run, json),
+        }) => handlers::run_review_reprocess(&config, &repo, pr, dry_run, json, caps.stdout),
         Some(ReviewAction::Remove {
             repo,
             pr,
             dry_run,
             json,
             force,
-        }) => handlers::run_review_remove(&config, &repo, pr, dry_run, force, json),
+        }) => handlers::run_review_remove(&config, &repo, pr, dry_run, force, json, caps.stdout),
         Some(ReviewAction::Captures {
             repo,
             pr,
@@ -216,6 +217,7 @@ pub fn run(action: Option<ReviewAction>) -> CaduceusResult<()> {
                 limit,
             },
             json,
+            caps.stdout,
         ),
     }
 }

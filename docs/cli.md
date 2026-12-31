@@ -6,6 +6,7 @@ codes. The daemon runs `caduceus run` (single cron tick) or
 `--loop`); everything else here is operator tooling.
 
 ```text
+caduceus [--color <auto|always|never>] <command>
 caduceus run [--loop]
 caduceus status [--json]
 caduceus doctor [--json] [--skip-canary] [--canary-image IMG]
@@ -25,19 +26,21 @@ caduceus migrate-state --to-sqlite [--dry-run]
 caduceus migrate-state --rebuild-incremental-vacuum [--dry-run]
 caduceus migrate-state --full-vacuum [--dry-run]
 caduceus setup [--dry-run]
-caduceus logs [--lines N] [-f|--follow]
+caduceus logs [--lines N] [-f|--follow] [--raw]
 ```
 
 ## Conventions
 
-- A bare `caduceus` invocation prints the help to stdout and exits 0
-  (git-style); it never runs a tick.
-- Every subcommand resolves its configuration from `$CADUCEUS_CONFIG` when set,
-  falling back to the canonical resolution chain (`Config::load`).
-- `--json` output is a versioned envelope: the review commands emit `schema:
-  "review/1.0"` with `app_version`, `state_dir`, `diagnostic`, and `payload`
-  fields; `status` emits its own `version` field.
-- Bare `caduceus review` defaults to list.
+- Bare `caduceus` prints help to stdout and exits `0`; bare `caduceus review` defaults to list.
+- Config resolves from `$CADUCEUS_CONFIG` or the canonical `Config::load` chain.
+- `--color <auto|always|never>` controls ANSI-16 styling (including `--help`, bare help, and usage
+  errors). Under `auto`, `NO_COLOR` (non-empty) or `CLICOLOR=0` disables color and OSC 8 while
+  keeping rich TTY layout; `TERM=dumb` forces plain ASCII. Piped stdout keeps plain layout under
+  `auto` even with `CLICOLOR_FORCE` (so scripts and `logs | jq` stay intact); `CLICOLOR_FORCE` only
+  colors non-layout streams such as stderr logs. Explicit `--color always` enables rich ANSI output
+  when piped, while `--json`, `--raw`, and `--generate-man` are always unstyled.
+- `--json` emits versioned envelopes: `review/1.0` (`app_version`, `state_dir`, `diagnostic`,
+  `payload`) for review commands, and `version` for `status`.
 - Exit codes:
 
 | Command | Exit codes |
@@ -336,12 +339,11 @@ under `~/.config/caduceus/config.yaml`; refuses when `$CADUCEUS_CONFIG` is
 set, and leaves an existing file untouched. `--dry-run` prints the planned
 action without writing.
 
-## logs [--lines N] [-f|--follow]
+## logs [--lines N] [-f|--follow] [--raw]
 
-Print the last `N` lines (default 100) of the configured daemon log
-(`log_path`, default `<state_dir>/processor.log`). `-f`/`--follow` keeps
-printing lines as they are appended (Ctrl-C stops). Exits `1` when the
-config cannot be resolved or the log file cannot be read. The companion
-freshness check ships as the informational `tick_freshness` field on
-`doctor --json` — last-tick age from `last_tick_started`, stale at 1800s
-or more — and never affects the readiness verdict.
+Print the last `N` lines (default 100) of `log_path` (default `<state_dir>/processor.log`).
+`-f`/`--follow` streams appended lines until Ctrl-C. On an interactive TTY without `--raw`, JSON
+log lines are pretty-printed with dim timestamps, level badges, and wrapping; `--raw` or piped
+stdout (even with `CLICOLOR_FORCE=1`, unless `--color always` is passed) emits raw NDJSON verbatim
+for `jq`. Exits `1` on config or read error. The companion `tick_freshness` check lives on
+`doctor --json` (stale at 1800s+).

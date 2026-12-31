@@ -13,19 +13,24 @@ use std::process::ExitCode;
 mod cli;
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let color_choice = caduceus::ui::caps::color_choice_from_args(&raw_args);
+    let stderr_caps = caduceus::ui::TermCaps::detect(color_choice).stderr;
+
     // Block SIGINT/SIGTERM before any CLI work when this process is a
     // daemon tick (`caduceus run`), so a signal delivered during
     // startup pends instead of hitting the default disposition and
-    // killing the process. `run_blocking` installs the
-    // tokio handlers and restores the mask after registration. Bare
-    // invocations print help and are exempt; they have no cleanup
-    // contract.
-    // Other subcommands (`status`, `queue reset`, `doctor`,...) keep
-    // their default signal behaviour.
-    let is_tick_invocation = std::env::args_os().nth(1).is_some_and(|arg| arg == "run");
-    if is_tick_invocation {
+    // killing the process. `run_blocking` installs the tokio handlers
+    // and restores the mask after registration.
+    if caduceus::ui::caps::is_tick_invocation_args(&raw_args) {
         if let Err(err) = caduceus::signals::block_idle_signals() {
-            eprintln!("caduceus: {err}");
+            let wrapped = caduceus::CaduceusError::Io(err);
+            eprintln!(
+                "{}",
+                caduceus::ui::error::render_error(&wrapped, stderr_caps)
+            );
             return ExitCode::from(1);
         }
     }
@@ -33,8 +38,7 @@ fn main() -> ExitCode {
     match cli::run() {
         Ok(()) => ExitCode::from(0),
         Err(err) => {
-            // Diagnostics to stderr; cron captures nothing on success.
-            eprintln!("caduceus: {err}");
+            eprintln!("{}", caduceus::ui::error::render_error(&err, stderr_caps));
             err.exit_code()
         }
     }

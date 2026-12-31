@@ -21,6 +21,7 @@ pub mod review;
 pub mod runtime;
 pub mod scheduler;
 pub mod state;
+pub mod ui;
 pub mod worker;
 pub mod worktree;
 

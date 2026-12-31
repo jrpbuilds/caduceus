@@ -6,6 +6,8 @@ use caduceus::config::Config;
 use caduceus::error::{CaduceusError, CaduceusResult};
 use caduceus::review::engine::capture::{query_captures, CaptureQueryFilter};
 use caduceus::state::review::{ReviewPhase, ReviewQueueEntry, ReviewStore};
+use caduceus::ui::sanitize::neutralize_controls;
+use caduceus::ui::{layout, Glyphs, LayoutMode, StreamCaps, Theme};
 
 use super::matchers::{
     acquire_daemon_lock, canonical_repo, entry_matches_repo, entry_matches_repo_pr,
@@ -44,6 +46,7 @@ pub(super) fn run_review_list(
     config: &Config,
     repo_filter: Option<&str>,
     json: bool,
+    caps: StreamCaps,
 ) -> CaduceusResult<()> {
     let store = open_store(config, json)?;
     let queue = store.review_queue_snapshot()?;
@@ -68,7 +71,10 @@ pub(super) fn run_review_list(
         )?;
         return Ok(());
     }
-    println!("{}", render_list_human(config, &counts, &entries, &rows));
+    println!(
+        "{}",
+        render_list_human(config, &counts, &entries, &rows, caps)
+    );
     Ok(())
 }
 
@@ -80,6 +86,7 @@ pub(super) fn run_review_show(
     repo_text: &str,
     pr: u64,
     json: bool,
+    caps: StreamCaps,
 ) -> CaduceusResult<()> {
     let repo = parse_repo(repo_text)?;
     let store = open_store(config, json)?;
@@ -114,7 +121,10 @@ pub(super) fn run_review_show(
         )?;
         return Ok(());
     }
-    print!("{}", render_show_human(&entry, &row, &history_summaries));
+    print!(
+        "{}",
+        render_show_human(config, &entry, &row, &history_summaries, caps)
+    );
     Ok(())
 }
 
@@ -126,9 +136,12 @@ pub(super) fn run_review_reset(
     pr: u64,
     dry_run: bool,
     json: bool,
+    caps: StreamCaps,
 ) -> CaduceusResult<()> {
     let repo = parse_repo(repo_text)?;
     let store = open_store(config, json)?;
+    let theme = Theme::for_stream(caps);
+    let glyphs = Glyphs::for_stream(caps);
     if dry_run {
         let queue = store.review_queue_snapshot()?;
         let entry = find_unique_entry(&queue, &repo, pr, "reset")?;
@@ -161,12 +174,30 @@ pub(super) fn run_review_reset(
             )?;
             return Ok(());
         }
-        println!(
-            "would reset {} (phase={}, generation={})",
-            review_queue_display_key(entry),
-            entry.phase.as_str(),
-            entry.review_generation
-        );
+        let key = neutralize_controls(&review_queue_display_key(entry));
+        if caps.layout == LayoutMode::Rich {
+            print!(
+                "{}",
+                layout::dry_run_callout(
+                    "review reset",
+                    &[format!(
+                        "{key}  {} {} queued  (generation {})",
+                        entry.phase.as_str(),
+                        glyphs.arrow,
+                        entry.review_generation
+                    )],
+                    caps,
+                    &theme,
+                )
+            );
+        } else {
+            println!(
+                "would reset {} (phase={}, generation={})",
+                key,
+                entry.phase.as_str(),
+                entry.review_generation
+            );
+        }
         return Ok(());
     }
     let _daemon = acquire_daemon_lock(&config.state_dir, "reset")?;
@@ -178,10 +209,20 @@ pub(super) fn run_review_reset(
         )?;
         return Ok(());
     }
-    println!(
-        "reset {} to Queued (generation={})",
-        outcome.key, outcome.review_generation
-    );
+    let key = neutralize_controls(&outcome.key);
+    if caps.layout == LayoutMode::Rich {
+        println!(
+            "{} reset {key} {} Queued (generation={})",
+            theme.paint(theme.ok, glyphs.ok),
+            glyphs.arrow,
+            outcome.review_generation
+        );
+    } else {
+        println!(
+            "reset {key} to Queued (generation={})",
+            outcome.review_generation
+        );
+    }
     Ok(())
 }
 
@@ -193,9 +234,12 @@ pub(super) fn run_review_reprocess(
     pr: u64,
     dry_run: bool,
     json: bool,
+    caps: StreamCaps,
 ) -> CaduceusResult<()> {
     let repo = parse_repo(repo_text)?;
     let store = open_store(config, json)?;
+    let theme = Theme::for_stream(caps);
+    let glyphs = Glyphs::for_stream(caps);
     let queue = store.review_queue_snapshot()?;
     let entry = find_unique_entry(&queue, &repo, pr, "reprocess")?;
     if entry.phase.is_active() {
@@ -234,12 +278,25 @@ pub(super) fn run_review_reprocess(
             )?;
             return Ok(());
         }
-        println!(
-            "reprocess {}: current generation={}, would set generation={}",
-            review_queue_display_key(entry),
-            previous_generation,
-            predicted_new,
-        );
+        let key = neutralize_controls(&review_queue_display_key(entry));
+        if caps.layout == LayoutMode::Rich {
+            print!(
+                "{}",
+                layout::dry_run_callout(
+                    "review reprocess",
+                    &[format!(
+                        "{key}  generation {previous_generation} {} {predicted_new}",
+                        glyphs.arrow
+                    )],
+                    caps,
+                    &theme,
+                )
+            );
+        } else {
+            println!(
+                "reprocess {key}: current generation={previous_generation}, would set generation={predicted_new}"
+            );
+        }
         return Ok(());
     }
     // Mirror queue reprocess: exclusive store lock only (no daemon.lock).
@@ -251,10 +308,19 @@ pub(super) fn run_review_reprocess(
         )?;
         return Ok(());
     }
-    println!(
-        "reprocessed {}: new generation={}",
-        outcome.key, outcome.new_generation
-    );
+    let key = neutralize_controls(&outcome.key);
+    if caps.layout == LayoutMode::Rich {
+        println!(
+            "{} reprocessed {key} (generation={})",
+            theme.paint(theme.ok, glyphs.ok),
+            outcome.new_generation
+        );
+    } else {
+        println!(
+            "reprocessed {key}: new generation={}",
+            outcome.new_generation
+        );
+    }
     Ok(())
 }
 
@@ -267,9 +333,12 @@ pub(super) fn run_review_remove(
     dry_run: bool,
     force: bool,
     json: bool,
+    caps: StreamCaps,
 ) -> CaduceusResult<()> {
     let repo = parse_repo(repo_text)?;
     let store = open_store(config, json)?;
+    let theme = Theme::for_stream(caps);
+    let glyphs = Glyphs::for_stream(caps);
     let queue = store.review_queue_snapshot()?;
     let matching: Vec<&ReviewQueueEntry> = queue
         .entries
@@ -317,9 +386,27 @@ pub(super) fn run_review_remove(
                     }),
                 )?,
             )?;
+        } else if caps.layout == LayoutMode::Rich {
+            let safe_repo = neutralize_controls(&repo_label);
+            print!(
+                "{}",
+                layout::dry_run_callout(
+                    "review remove",
+                    &[format!(
+                        "{safe_repo}#{pr}  {} {} removed  (entries={}, dropped_state={})",
+                        primary.phase.as_str(),
+                        glyphs.arrow,
+                        matching.len(),
+                        state.is_some()
+                    )],
+                    caps,
+                    &theme,
+                )
+            );
         } else {
             println!(
-                "would remove {repo_label}#{pr} (phase={}, entries={}, dropped_state={})",
+                "would remove {}#{pr} (phase={}, entries={}, dropped_state={})",
+                neutralize_controls(&repo_label),
                 primary.phase.as_str(),
                 matching.len(),
                 state.is_some()
@@ -336,10 +423,16 @@ pub(super) fn run_review_remove(
         )?;
         return Ok(());
     }
-    println!(
-        "removed {} (dropped_state={})",
-        outcome.key, outcome.dropped_state
-    );
+    let key = neutralize_controls(&outcome.key);
+    if caps.layout == LayoutMode::Rich {
+        println!(
+            "{} removed {key} (dropped_state={})",
+            theme.paint(theme.ok, glyphs.ok),
+            outcome.dropped_state
+        );
+    } else {
+        println!("removed {key} (dropped_state={})", outcome.dropped_state);
+    }
     Ok(())
 }
 
@@ -350,6 +443,7 @@ pub(super) fn run_review_captures(
     config: &Config,
     mut filter: CaptureQueryFilter,
     json: bool,
+    caps: StreamCaps,
 ) -> CaduceusResult<()> {
     if let Some(repo_text) = filter.repo.as_deref() {
         let parsed = parse_repo(repo_text)?;
@@ -360,7 +454,7 @@ pub(super) fn run_review_captures(
         print_review_json(&config.state_dir, serde_json::to_value(&result)?)?;
         return Ok(());
     }
-    println!("{}", render_captures_human(config, &result));
+    println!("{}", render_captures_human(config, &result, caps));
     Ok(())
 }
 
