@@ -598,6 +598,8 @@ fn osc8_rejects_encoded_controls_and_preserves_ghes_subpath() {
         "file:///tmp/a%1B]0;spoof%07",
         "file:///tmp/a%0Ab",
         "file:///tmp/a%7Fb",
+        "file:///tmp/a%9B31m",
+        "file:///tmp/a%9D0;spoof",
         "https://example.com/%00x",
     ] {
         assert!(sanitize_osc8_url(bad).is_none(), "should reject {bad:?}");
@@ -656,6 +658,11 @@ fn error_rendering_scrubs_secrets_and_hides_no_publish_source() {
     let rich = render_error(&err, StreamCaps::rich(100));
     assert!(!plain.contains(secret), "plain leaked secret: {plain}");
     assert!(!rich.contains(secret), "rich leaked secret: {rich}");
+
+    let hostile = CaduceusError::Config("bad\x1b]0;spoof\x07path".to_string());
+    let hostile_plain = render_error(&hostile, StreamCaps::plain(80));
+    assert!(!hostile_plain.contains('\x1b'));
+    assert!(!hostile_plain.contains('\x07'));
 
     let wrapped = CaduceusError::NoPublish {
         capture: None,

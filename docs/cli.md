@@ -343,5 +343,6 @@ action without writing.
 Print the last `N` lines (default 100) of `log_path` (default `<state_dir>/processor.log`).
 `-f`/`--follow` streams appended lines until Ctrl-C. On an interactive TTY without `--raw`, JSON
 log lines are pretty-printed with dim timestamps, level badges, and wrapping; `--raw` or piped
-stdout (even with `CLICOLOR_FORCE=1`) emits raw NDJSON verbatim for `jq`. Exits `1` on config or
-read error. The companion `tick_freshness` check lives on `doctor --json` (stale at 1800s+).
+stdout (even with `CLICOLOR_FORCE=1`, unless `--color always` is passed) emits raw NDJSON verbatim
+for `jq`. Exits `1` on config or read error. The companion `tick_freshness` check lives on
+`doctor --json` (stale at 1800s+).

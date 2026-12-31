@@ -114,9 +114,12 @@ pub(super) fn run_config_check(
             }
         }
     } else {
-        println!("config: valid ({})", path.display());
+        println!(
+            "config: valid ({})",
+            neutralize_controls(&path.display().to_string())
+        );
         for warning in &warnings {
-            println!("warning: {warning}");
+            println!("warning: {}", neutralize_controls(warning));
         }
     }
     Ok(())

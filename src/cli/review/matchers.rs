@@ -130,7 +130,7 @@ pub(super) fn acquire_daemon_lock(
         None => {
             eprintln!(
                 "caduceus: another tick holds {}/daemon.lock; refusing to {context}",
-                state_dir.display()
+                caduceus::ui::sanitize::neutralize_controls(&state_dir.display().to_string())
             );
             Err(CaduceusError::Queue {
                 context,

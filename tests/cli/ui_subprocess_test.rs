@@ -169,6 +169,13 @@ fn help_and_bare_help_honor_color_flag() {
         String::from_utf8_lossy(&always_bare.stdout).contains('\x1b'),
         "bare --color always should emit ANSI"
     );
+
+    let bogus = bin(&config, &["--color", "never", "--bogus-flag"], true);
+    assert_eq!(bogus.status.code(), Some(2));
+    assert!(
+        !String::from_utf8_lossy(&bogus.stderr).contains('\x1b'),
+        "--color never usage error leaked ESC to stderr"
+    );
 }
 
 #[test]

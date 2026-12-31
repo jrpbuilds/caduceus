@@ -10,21 +10,18 @@ use super::theme::Theme;
 
 /// Render a top-level CLI error for `stderr`.
 ///
-/// Plain mode keeps the exact `caduceus: {err}` line (with secrets scrubbed)
-/// for scripts and tests. Rich mode emits `error:`, an optional `caused by:`
-/// chain, and an actionable `hint:` without echoing credentials or secret
-/// values. `NoPublish` intentionally hides its wrapped inner source.
+/// Plain mode keeps the `caduceus: {err}` line (with secrets scrubbed and
+/// control characters neutralized) for scripts and tests. Rich mode emits
+/// `error:`, an optional `caused by:` chain, and an actionable `hint:` without
+/// echoing credentials or secret values. `NoPublish` intentionally hides its
+/// wrapped inner source.
 pub fn render_error(err: &CaduceusError, caps: StreamCaps) -> String {
-    let scrubbed_msg = scrub(&err.to_string());
+    let safe_msg = neutralize_controls(&scrub(&err.to_string()));
     if caps.layout == LayoutMode::Plain {
-        return format!("caduceus: {scrubbed_msg}");
+        return format!("caduceus: {safe_msg}");
     }
     let theme = Theme::for_stream(caps);
-    let mut out = format!(
-        "{} {}",
-        theme.paint(theme.error, "error:"),
-        neutralize_controls(&scrubbed_msg)
-    );
+    let mut out = format!("{} {safe_msg}", theme.paint(theme.error, "error:"));
 
     if !matches!(err, CaduceusError::NoPublish { .. }) {
         let mut source = err.source();

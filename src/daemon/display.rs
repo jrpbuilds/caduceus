@@ -89,8 +89,9 @@ pub const WARN_MARKER: Marker = Marker {
 /// alignment padding, and width-aware wrapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayStyle {
-    /// `true` when stdout is an interactive terminal and neither
-    /// `TERM=dumb` nor `NO_COLOR` opts out.
+    /// `true` when `StreamCaps` resolves to `LayoutMode::Rich` with color
+    /// enabled (false when piped without `CLICOLOR_FORCE`, on `TERM=dumb`, or
+    /// when non-empty `NO_COLOR` / `CLICOLOR=0` disables color).
     pub interactive: bool,
 }
 

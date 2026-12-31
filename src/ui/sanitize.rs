@@ -72,7 +72,7 @@ fn has_encoded_control(url: &str) -> bool {
         if bytes[i] == b'%' {
             if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 let decoded = (hi << 4) | lo;
-                if decoded <= 0x1F || decoded == 0x7F {
+                if decoded <= 0x1F || decoded == 0x7F || (0x80..=0x9F).contains(&decoded) {
                     return true;
                 }
                 i += 3;
