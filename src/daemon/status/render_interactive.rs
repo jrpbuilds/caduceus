@@ -1,255 +1,312 @@
-use crate::daemon::display::{self, DisplayStyle};
+use chrono::Utc;
 
-use super::render::{now_seconds_ago, tick_in_flight};
+use crate::ui::format::{
+    format_bytes_iec, format_file_link, format_hyperlink, format_relative_time,
+    format_time_with_age_sep, github_pr_url,
+};
+use crate::ui::layout::{
+    phase_chip_strip, pill, rail_block, section_header, wrap_hanging_ansi, KvBlock,
+};
+use crate::ui::measure::visible_width;
+use crate::ui::{Glyphs, StreamCaps, Theme};
+
+use super::render::tick_in_flight;
 use super::types::{StatusDiagnostic, StatusReport};
 
-/// The interactive renderer: the same labels, keys, and values as
-/// [`super::render_plain::render_human_plain`], with status colouring, glyph prefixes on the
-/// status-bearing rows, and width-aware wrapping of long values.
+/// Rule & Rail interactive renderer for `caduceus status`.
 pub(super) fn render_human_interactive(
     report: &StatusReport,
     diagnostic: Option<&StatusDiagnostic>,
-    style: DisplayStyle,
-    width: usize,
+    caps: StreamCaps,
+    api_base: Option<&str>,
 ) -> String {
-    let mut out = String::new();
-    out.push_str("caduceus status\n");
-    display::push_labelled(
-        &mut out,
-        style,
-        width,
-        2,
-        "state dir",
-        &report.state_dir.display().to_string(),
-        None,
-    );
+    let theme = Theme::for_stream(caps);
+    let glyphs = Glyphs::for_stream(caps);
+    let now = Utc::now();
+    let state_dir_str = report.state_dir.display().to_string();
+
+    let mut out = section_header("caduceus status", Some(&state_dir_str), caps, &theme);
+
     if let Some(d) = diagnostic {
         match d {
             StatusDiagnostic::NoState => {
-                out.push_str(&format!(
-                    "  {}\n",
-                    display::paint(
-                        style,
-                        display::YELLOW,
-                        "no state yet — run `caduceus run` to bootstrap"
-                    )
+                out.push_str(&rail_block(
+                    theme.warn,
+                    &[format!(
+                        "{} no state yet {} run `caduceus run` to bootstrap",
+                        theme.paint(theme.warn_bold, glyphs.warn),
+                        glyphs.dash
+                    )],
+                    caps,
+                    &theme,
                 ));
             }
             StatusDiagnostic::CorruptState { path, message } => {
-                display::push_labelled(
-                    &mut out,
-                    style,
-                    width,
-                    2,
-                    "state_meta corrupt",
-                    &path.display().to_string(),
-                    Some(display::RED),
-                );
-                display::push_row_line(
-                    &mut out,
-                    style,
-                    width,
-                    4,
-                    &format!("    {}", display::paint(style, display::RED, message)),
-                );
+                let badge = pill(caps, theme.verdict_err, "CORRUPT");
+                out.push_str(&rail_block(
+                    theme.error,
+                    &[
+                        format!(
+                            "{badge} state_meta corrupt: {}",
+                            theme.paint(theme.error, &path.display().to_string())
+                        ),
+                        theme.paint(theme.error, message),
+                    ],
+                    caps,
+                    &theme,
+                ));
             }
         }
         return out;
     }
-    if let Some(started) = report.last_tick_started {
-        display::push_labelled(
-            &mut out,
-            style,
-            width,
-            2,
+
+    if report.state_corrupt {
+        let badge = pill(caps, theme.verdict_err, "CORRUPT");
+        out.push_str(&rail_block(
+            theme.error,
+            &[format!(
+                "{badge} {}",
+                theme.paint(
+                    theme.error,
+                    "STATE META CORRUPT — refusing to tick until cleared"
+                )
+            )],
+            caps,
+            &theme,
+        ));
+        out.push('\n');
+    } else if tick_in_flight(report) {
+        let badge = pill(caps, theme.verdict_warn, "IN FLIGHT");
+        out.push_str(&rail_block(
+            theme.warn,
+            &[format!(
+                "{badge} {} workers active {} finished/outcome reflect last completed tick",
+                report.live_workers.len(),
+                glyphs.dash
+            )],
+            caps,
+            &theme,
+        ));
+        out.push('\n');
+    } else {
+        let (rail_style, badge_style, label) = match report.last_outcome {
+            Some(o) if format!("{o:?}").eq_ignore_ascii_case("Failed") => {
+                (theme.error, theme.verdict_err, "FAILED")
+            }
+            Some(_) => (theme.ok, theme.verdict_ok, "OK"),
+            None => (theme.neutral, theme.neutral, "IDLE"),
+        };
+        let badge = pill(caps, badge_style, label);
+        let summary = match report.last_tick_finished {
+            Some(ts) => format!("{badge} last completed {}", format_relative_time(ts, now)),
+            None => format!("{badge} no completed tick recorded"),
+        };
+        out.push_str(&rail_block(rail_style, &[summary], caps, &theme));
+        out.push('\n');
+    }
+
+    let mut kv = KvBlock::new(2);
+    kv.push("state dir", &state_dir_str, None);
+    match report.last_tick_started {
+        Some(ts) => kv.push(
             "last tick started",
-            &started.to_rfc3339(),
+            format_time_with_age_sep(ts, now, glyphs.dot),
             None,
-        );
-    } else {
-        out.push_str("  last tick started: -\n");
+        ),
+        None => kv.push("last tick started", "-", Some(theme.neutral)),
     }
-    if let Some(finished) = report.last_tick_finished {
-        display::push_labelled(
-            &mut out,
-            style,
-            width,
-            2,
+    match report.last_tick_finished {
+        Some(ts) => kv.push(
             "last tick finished",
-            &finished.to_rfc3339(),
+            format_time_with_age_sep(ts, now, glyphs.dot),
             None,
-        );
-    } else {
-        out.push_str("  last tick finished: -\n");
+        ),
+        None => kv.push("last tick finished", "-", Some(theme.neutral)),
     }
-    if let Some(o) = report.last_outcome {
-        display::push_labelled(
-            &mut out,
-            style,
-            width,
-            2,
-            "last outcome",
-            &format!("{o:?}"),
-            None,
-        );
-    } else {
-        out.push_str("  last outcome: -\n");
+    match report.last_outcome {
+        Some(o) => {
+            let text = format!("{o:?}");
+            let style = if text.eq_ignore_ascii_case("Failed") {
+                Some(theme.error)
+            } else {
+                Some(theme.ok)
+            };
+            kv.push("last outcome", text, style);
+        }
+        None => kv.push("last outcome", "-", Some(theme.neutral)),
     }
-    if tick_in_flight(report) {
-        display::push_labelled(
-            &mut out,
-            style,
-            width,
-            2,
-            "tick status",
-            &format!(
-                "in flight ({} workers) — finished/outcome are last completed tick",
-                report.live_workers.len()
-            ),
-            Some(display::YELLOW),
-        );
-    }
-    if let Some(s) = report.last_http_status {
-        display::push_labelled(
-            &mut out,
-            style,
-            width,
-            2,
-            "last http status",
-            &s.to_string(),
-            None,
-        );
+    if let Some(status) = report.last_http_status {
+        let style = if status >= 400 {
+            Some(theme.warn)
+        } else {
+            None
+        };
+        kv.push("last http status", status.to_string(), style);
     }
     if let Some(next) = report.next_allowed_poll_at {
-        display::push_labelled(
-            &mut out,
-            style,
-            width,
-            2,
+        kv.push(
             "next allowed poll",
-            &next.to_rfc3339(),
+            format_time_with_age_sep(next, now, glyphs.dot),
             None,
         );
     }
-    if report.state_corrupt {
-        out.push_str(&format!(
-            "  {}\n",
-            display::paint(
-                style,
-                display::BOLD_RED,
-                "STATE META CORRUPT — refusing to tick until cleared"
-            )
-        ));
-    }
     if let Some(ref pool) = report.pool_state {
-        display::push_labelled(&mut out, style, width, 2, "pool state", pool, None);
+        let style = if pool.starts_with("saturated") {
+            Some(theme.warn)
+        } else if pool.starts_with("active") {
+            Some(theme.active)
+        } else {
+            None
+        };
+        kv.push("pool state", pool, style);
     }
     if let Some(doctor) = &report.doctor {
-        display::push_labelled(
-            &mut out,
-            style,
-            width,
-            2,
+        let badge_style = if doctor.verdict.eq_ignore_ascii_case("READY") {
+            theme.ok
+        } else {
+            theme.error
+        };
+        kv.push(
             "doctor",
-            &format!(
-                "{} (informational, generated {})",
-                doctor.verdict,
-                doctor.generated_at.to_rfc3339()
+            format!(
+                "{} (informational, {})",
+                theme.paint(badge_style, &doctor.verdict),
+                format_relative_time(doctor.generated_at, now)
             ),
             None,
         );
-        if !doctor.disk_classes.is_empty() {
-            let parts: Vec<String> = doctor
-                .disk_classes
-                .iter()
-                .map(|class| format!("{}={}", class.class, class.bytes))
-                .collect();
-            display::push_labelled(
-                &mut out,
-                style,
-                width,
-                2,
-                "disk classes (bytes)",
-                &parts.join(", "),
-                None,
-            );
-        }
         if doctor.processor_log_degraded {
-            display::push_labelled(
-                &mut out,
-                style,
-                width,
-                2,
-                "processor log",
-                "rotation DEGRADED",
-                None,
-            );
+            kv.push("processor log", "rotation DEGRADED", Some(theme.warn_bold));
         }
     }
-    out.push_str("  review phases:\n");
-    for (label, count) in &report.review_phases {
-        let glyph = display::phase_glyph(style, label);
-        let marker = if glyph.is_empty() {
-            String::new()
-        } else {
-            format!("{glyph} ")
-        };
-        out.push_str(&format!(
-            "    {marker}{label}: {}\n",
-            display::paint_opt(style, display::phase_color(label), &count.to_string())
-        ));
-    }
-    if !report.diagnostics.is_empty() {
-        out.push_str("  diagnostics:\n");
-        for note in &report.diagnostics {
-            display::push_row_line(
-                &mut out,
-                style,
-                width,
-                4,
-                &format!("    - {}", display::paint(style, display::YELLOW, note)),
-            );
+    out.push_str(&kv.render(caps, &theme));
+
+    let total_reviews: u64 = report.review_phases.values().sum();
+    out.push('\n');
+    out.push_str(&theme.paint(
+        theme.title,
+        &format!("Reviews {} {total_reviews}", glyphs.dot),
+    ));
+    out.push('\n');
+    out.push_str(&format!(
+        "  {}\n",
+        phase_chip_strip(&report.review_phases, caps, &theme)
+    ));
+
+    if let Some(doctor) = &report.doctor {
+        if !doctor.disk_classes.is_empty() {
+            out.push('\n');
+            out.push_str(&theme.paint(theme.title, "Storage"));
+            out.push('\n');
+            let mut storage = KvBlock::new(2);
+            for class in &doctor.disk_classes {
+                storage.push(&class.class, format_bytes_iec(class.bytes), None);
+            }
+            out.push_str(&storage.render(caps, &theme));
         }
     }
+
+    out.push('\n');
+    out.push_str(&theme.paint(
+        theme.title,
+        &format!("Live workers {} {}", glyphs.dot, report.live_workers.len()),
+    ));
+    out.push('\n');
     if report.live_workers.is_empty() {
-        out.push_str("  live workers: (none)\n");
+        out.push_str(&format!("  {}\n", theme.paint(theme.neutral, "(none)")));
     } else {
-        out.push_str(&format!("  live workers: {}\n", report.live_workers.len()));
         for w in &report.live_workers {
-            let freshness = if w.freshness == "stale" {
-                display::paint(style, display::YELLOW, &w.freshness)
+            let freshness_style = if w.freshness == "stale" {
+                theme.warn
             } else {
-                w.freshness.clone()
+                theme.ok
             };
+            let issue_rendered = render_worker_issue(caps, &theme, api_base, &w.issue);
+            let age = format_relative_time(w.updated_at, now);
             let line = format!(
-                "    - {} issue={} pid={} freshness={} age={}s transcript={}",
-                w.run_id,
-                w.issue,
+                "  {} {}  {issue_rendered}  {} {}  {}  {}",
+                theme.paint(theme.active, glyphs.active),
+                theme.paint(theme.key, &w.run_id),
+                theme.paint(theme.key, "pid"),
                 w.pid,
-                freshness,
-                now_seconds_ago(&w.updated_at),
-                w.transcript_path.display()
+                theme.paint(freshness_style, &w.freshness),
+                theme.paint(theme.neutral, &age),
             );
-            display::push_row_line(&mut out, style, width, 6, &line);
-        }
-    }
-    if !report.recent_errors.is_empty() {
-        out.push_str("  recent errors:\n");
-        for err in &report.recent_errors {
-            let glyph = display::fail_glyph(style);
-            let marker = if glyph.is_empty() {
-                String::from("- ")
+            if visible_width(&line) <= caps.width {
+                out.push_str(&line);
             } else {
-                format!("{glyph} ")
-            };
-            display::push_row_line(
-                &mut out,
-                style,
-                width,
-                6,
-                &format!("    {marker}{}", display::paint(style, display::RED, err)),
+                out.push_str(&wrap_hanging_ansi(&line, caps.width, 4));
+            }
+            out.push('\n');
+            let transcript_str = w.transcript_path.display().to_string();
+            let transcript_link = format_file_link(caps, &w.transcript_path, &transcript_str);
+            let sub = format!(
+                "    {} {} {transcript_link}",
+                theme.paint(theme.neutral, glyphs.branch),
+                theme.paint(theme.key, "transcript"),
             );
+            if visible_width(&sub) <= caps.width {
+                out.push_str(&sub);
+            } else {
+                out.push_str(&wrap_hanging_ansi(&sub, caps.width, 6));
+            }
+            out.push('\n');
         }
     }
+
+    if !report.diagnostics.is_empty() {
+        out.push('\n');
+        out.push_str(&theme.paint(theme.title, "Diagnostics"));
+        out.push('\n');
+        let lines: Vec<String> = report
+            .diagnostics
+            .iter()
+            .map(|note| format!("{} {}", theme.paint(theme.warn, glyphs.warn), note))
+            .collect();
+        out.push_str(&rail_block(theme.warn, &lines, caps, &theme));
+    }
+
+    if !report.recent_errors.is_empty() {
+        out.push('\n');
+        out.push_str(&theme.paint(theme.title, "Recent errors"));
+        out.push('\n');
+        let lines: Vec<String> = report
+            .recent_errors
+            .iter()
+            .map(|err| {
+                format!(
+                    "{} {}",
+                    theme.paint(theme.error, glyphs.fail),
+                    theme.paint(theme.error, err)
+                )
+            })
+            .collect();
+        out.push_str(&rail_block(theme.error, &lines, caps, &theme));
+    }
+
     out
+}
+
+fn render_worker_issue(
+    caps: StreamCaps,
+    theme: &Theme,
+    api_base: Option<&str>,
+    issue: &str,
+) -> String {
+    if let Some(base) = api_base {
+        if let Some((repo, pr_part)) = issue.split_once('#') {
+            let pr_digits = pr_part
+                .strip_prefix("pr/")
+                .unwrap_or(pr_part)
+                .split('@')
+                .next()
+                .unwrap_or("");
+            if let Ok(pr) = pr_digits.parse::<u64>() {
+                if let Some(url) = github_pr_url(base, repo, pr) {
+                    return format_hyperlink(caps, &url, issue, theme.link);
+                }
+            }
+        }
+    }
+    issue.to_string()
 }

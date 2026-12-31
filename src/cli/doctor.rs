@@ -9,6 +9,10 @@ use caduceus::issue::IssueKey;
 use caduceus::llm::probe::run_probe;
 use caduceus::llm::ThinkingClass;
 use caduceus::readiness::{self, DiagnosticCanary, DiagnosticStatus, ReadinessVerdict};
+use caduceus::ui::layout::wrap_hanging_ansi;
+use caduceus::ui::measure::visible_width;
+use caduceus::ui::sanitize::neutralize_controls;
+use caduceus::ui::{Glyphs, LayoutMode, TermCaps, Theme};
 
 use super::ThinkingArg;
 
@@ -21,6 +25,7 @@ use super::ThinkingArg;
 pub(super) fn run_config_check(
     json: bool,
     config: Option<std::path::PathBuf>,
+    caps: TermCaps,
 ) -> CaduceusResult<()> {
     let env = caduceus::config::RawEnv::from_process_env();
     let (path, raw) = match config {
@@ -86,6 +91,28 @@ pub(super) fn run_config_check(
             "warnings": warnings,
         });
         println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else if caps.stdout.layout == LayoutMode::Rich {
+        let out_caps = caps.stdout;
+        let theme = Theme::for_stream(out_caps);
+        let glyphs = Glyphs::for_stream(out_caps);
+        let safe_path = neutralize_controls(&path.display().to_string());
+        println!(
+            "{}  {}",
+            theme.paint(theme.ok_bold, &format!("{} config valid", glyphs.ok)),
+            theme.paint(theme.neutral, &safe_path)
+        );
+        for warning in &warnings {
+            let line = format!(
+                "  {} {}",
+                theme.paint(theme.warn_bold, &format!("{} warning", glyphs.warn)),
+                neutralize_controls(warning)
+            );
+            if visible_width(&line) <= out_caps.width {
+                println!("{line}");
+            } else {
+                println!("{}", wrap_hanging_ansi(&line, out_caps.width, 4));
+            }
+        }
     } else {
         println!("config: valid ({})", path.display());
         for warning in &warnings {
@@ -203,6 +230,7 @@ fn verifier_model_advisory() -> Option<String> {
 pub(super) fn run_llm_probe(
     json: bool,
     record_thinking: Option<ThinkingArg>,
+    caps: TermCaps,
 ) -> CaduceusResult<()> {
     let config = Config::load_for_cli()?;
     let engine_in_process = matches!(
@@ -229,7 +257,7 @@ pub(super) fn run_llm_probe(
             serde_json::to_string_pretty(&outcome.report.to_json())?
         );
     } else {
-        print!("{}", outcome.report.render_human());
+        print!("{}", outcome.report.render_human_with_caps(caps.stdout));
     }
     if outcome.exit_code != 0 {
         std::process::exit(outcome.exit_code);
@@ -241,6 +269,7 @@ pub(super) fn run_doctor(
     json: bool,
     skip_canary: bool,
     canary_image: Option<String>,
+    caps: TermCaps,
 ) -> CaduceusResult<()> {
     let config = Config::load_for_cli()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -267,7 +296,10 @@ pub(super) fn run_doctor(
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", readiness::render_human(&report));
+        print!(
+            "{}",
+            readiness::render_human_with_caps(&report, caps.stdout)
+        );
     }
     if report.verdict == ReadinessVerdict::Unavailable {
         std::process::exit(1);

@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-use crate::daemon::display::{self, DisplayStyle};
+use crate::daemon::display::DisplayStyle;
 use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::ui::sanitize::{neutralize_controls, neutralize_path};
+use crate::ui::{ColorChoice, LayoutMode, StreamCaps, TermCaps};
 
 use super::render_interactive::render_human_interactive;
 use super::render_plain::render_human_plain;
@@ -29,86 +31,44 @@ pub(super) fn tick_in_flight(report: &StatusReport) -> bool {
 /// stable across daemon versions; integration tests
 /// pin the exact bytes.
 pub fn render_human(report: &StatusReport, diagnostic: Option<&StatusDiagnostic>) -> String {
-    render_human_styled(
+    render_human_with_caps(
         report,
         diagnostic,
-        display::detect_style(),
-        display::terminal_width(),
+        TermCaps::detect(ColorChoice::Auto).stdout,
+        None,
     )
 }
 
 /// [`render_human`] with the display policy resolved by the caller.
-///
-/// Plain mode is the legacy renderer verbatim (see [`super::render_plain::render_human_plain`]);
-/// interactive mode adds SGR colour, status glyphs, and width-aware wrapping
-/// without changing a label, a key, or a value.
 pub fn render_human_styled(
     report: &StatusReport,
     diagnostic: Option<&StatusDiagnostic>,
     style: DisplayStyle,
     width: usize,
 ) -> String {
-    // Neutralize state-derived text once, before dispatch, so
-    // every human renderer inherits the pass; the JSON
-    // path keeps raw values.
+    let caps = if style.interactive {
+        StreamCaps::rich(width)
+    } else {
+        StreamCaps::plain(width)
+    };
+    render_human_with_caps(report, diagnostic, caps, None)
+}
+
+/// Render status using full Rule & Rail [`StreamCaps`] and optional API base
+/// for clickable OSC 8 PR links.
+pub fn render_human_with_caps(
+    report: &StatusReport,
+    diagnostic: Option<&StatusDiagnostic>,
+    caps: StreamCaps,
+    api_base: Option<&str>,
+) -> String {
     let (owned_report, owned_diagnostic) = neutralized(report, diagnostic);
     let report = &owned_report;
     let diagnostic = owned_diagnostic.as_ref();
-    if !style.interactive {
+    if caps.layout == LayoutMode::Plain {
         return render_human_plain(report, diagnostic);
     }
-    render_human_interactive(report, diagnostic, style, width)
-}
-
-/// Neutralize terminal-hostile characters in state-derived
-/// text: queue/meta strings (`last_error`, diagnostics,
-/// worker fields) reach the terminal verbatim from both human
-/// renderers and can carry ANSI/OSC escape sequences. Each
-/// C0/C1/DEL control char (`char::is_control`), Unicode
-/// line/paragraph separator (U+2028/U+2029 — line-oriented
-/// consumers split on these), and Cf format/bidi control
-/// (zero-width, embedding/override/isolate, invisible-math,
-/// Arabic letter mark, BOM) becomes `?` — visible, and the
-/// value stays single-line with no visual reordering.
-fn neutralize_controls(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| if is_terminal_hostile(c) { '?' } else { c })
-        .collect()
-}
-
-/// Characters that must not reach a terminal or line-oriented
-/// output verbatim: Cc controls, Zl/Zp separators, and the Cf
-/// format ranges (Unicode general category Cf as of the
-/// pinned Unicode version, enumerated because std has no
-/// general-category query).
-fn is_terminal_hostile(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-        )
-}
-
-/// Neutralize a path-shaped field the way the renderers print
-/// it (`Path::display()`), returning a sanitized `PathBuf`.
-fn neutralize_path(path: &Path) -> PathBuf {
-    PathBuf::from(neutralize_controls(&path.display().to_string()))
+    render_human_interactive(report, diagnostic, caps, api_base)
 }
 
 fn neutralized_counts(counts: BTreeMap<String, u64>) -> BTreeMap<String, u64> {
@@ -194,12 +154,25 @@ pub fn report(
     state_backend: &str,
     json: bool,
 ) -> CaduceusResult<(String, Option<StatusDiagnostic>)> {
+    report_with_caps(
+        state_dir,
+        state_backend,
+        json,
+        TermCaps::detect(ColorChoice::Auto).stdout,
+        None,
+    )
+}
+
+/// [`report`] with caller-resolved terminal capabilities and optional API base.
+pub fn report_with_caps(
+    state_dir: &Path,
+    state_backend: &str,
+    json: bool,
+    caps: StreamCaps,
+    api_base: Option<&str>,
+) -> CaduceusResult<(String, Option<StatusDiagnostic>)> {
     let (report, diagnostic) = super::build::build_report(state_dir, state_backend)?;
     if json {
-        // The JSON output embeds the diagnostic as a
-        // top-level string so consumers can detect the
-        // "no state yet" / "corrupt" cases without
-        // parsing the human format.
         let payload = serde_json::json!({
             "app_version": env!("CARGO_PKG_VERSION"),
             "version": report.version,
@@ -215,6 +188,9 @@ pub fn report(
             .map_err(|err| CaduceusError::Other(format!("serialise status report: {err}")))?;
         Ok((output, diagnostic))
     } else {
-        Ok((render_human(&report, diagnostic.as_ref()), diagnostic))
+        Ok((
+            render_human_with_caps(&report, diagnostic.as_ref(), caps, api_base),
+            diagnostic,
+        ))
     }
 }

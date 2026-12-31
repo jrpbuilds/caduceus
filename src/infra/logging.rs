@@ -525,6 +525,22 @@ pub fn init_with_rotation(
     max_bytes: u64,
     keep_files: u32,
 ) -> CaduceusResult<LogGuard> {
+    init_with_rotation_ansi(
+        log_path,
+        max_bytes,
+        keep_files,
+        std::io::stderr().is_terminal(),
+    )
+}
+
+/// Initialise the global subscriber with explicit size-rotation bounds and
+/// caller-resolved stderr ANSI capability.
+pub fn init_with_rotation_ansi(
+    log_path: &Path,
+    max_bytes: u64,
+    keep_files: u32,
+    stderr_ansi: bool,
+) -> CaduceusResult<LogGuard> {
     if GLOBAL_INITIALISED.load(Ordering::SeqCst) {
         return Err(CaduceusError::Config(
             "logging already initialised (call init_for_test in unit tests)".to_string(),
@@ -541,7 +557,6 @@ pub fn init_with_rotation(
         // we deliberately do NOT flip GLOBAL_INITIALISED here.
     })?;
     let (file_writer, file_guard) = tracing_appender::non_blocking(file);
-    let stderr_is_terminal = std::io::stderr().is_terminal();
 
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("caduceus=info,info"));
@@ -555,7 +570,7 @@ pub fn init_with_rotation(
 
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_ansi(stderr_is_terminal)
+        .with_ansi(stderr_ansi)
         .with_target(false)
         .with_level(true);
 

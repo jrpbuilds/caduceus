@@ -143,48 +143,33 @@ fn review_list_interactive_colors_verdicts() {
 fn status_render_interactive_colors_phase_counts() {
     let report = sample_report();
     let out = render_human_styled(&report, None, TTY, 200);
-    assert!(
-        out.contains("  review phases:\n"),
-        "phase header changed: {out}"
-    );
-    // Headers stay uncoloured; only the counts are painted.
-    assert!(!out.contains("\x1b[32mreview phases"));
-    assert!(
-        out.contains("\x1b[32m1\x1b[0m"),
-        "done count not green: {out}"
-    );
-    assert!(
-        out.contains("\x1b[31m2\x1b[0m"),
-        "failed count not red: {out}"
-    );
-    assert!(
-        out.contains("\x1b[33m1\x1b[0m"),
-        "needs_attention count not yellow: {out}"
-    );
-    // Every plain label survives verbatim (glyph prefixes aside).
-    let stripped = strip_sgr(&out);
+    assert!(!out.contains("38;5"), "256-color leaked: {out:?}");
+    assert!(!out.contains("38;2"), "truecolor leaked: {out:?}");
+    assert!(out.contains('\x1b'), "expected ANSI styling in rich mode");
+
+    let stripped = caduceus::ui::measure::strip_ansi(&out);
     for label in [
         "caduceus status",
-        "  state dir: /state",
-        "  review phases:",
-        "    queued: 0",
-        "  live workers: 1",
-        "  recent errors:",
+        "state dir",
+        "/state",
+        "Reviews",
+        "queued 0",
+        "Live workers",
+        "Recent errors",
     ] {
         assert!(stripped.contains(label), "missing {label:?} in\n{stripped}");
     }
-    // Status-bearing phase rows carry a glyph prefix in interactive mode.
     assert!(
-        stripped.contains("✓ done: 1"),
-        "missing glyph row:\n{stripped}"
+        stripped.contains("✓ done 1"),
+        "missing glyph chip:\n{stripped}"
     );
     assert!(
-        stripped.contains("✗ failed: 2"),
-        "missing glyph row:\n{stripped}"
+        stripped.contains("✗ failed 2"),
+        "missing glyph chip:\n{stripped}"
     );
     assert!(
-        stripped.contains("! needs_attention: 1"),
-        "missing glyph row:\n{stripped}"
+        stripped.contains("! needs_attention 1"),
+        "missing glyph chip:\n{stripped}"
     );
 }
 
@@ -199,17 +184,21 @@ fn status_render_interactive_wraps_long_error() {
             "line over the 60-column budget ({}): {line:?}",
             display::visible_len(line)
         );
-        if line.trim_start().starts_with('/') || line.contains("requeued") {
+        if line.contains("requeued") || line.contains("discarded") {
             wrapped_lines += 1;
         }
     }
     assert!(wrapped_lines > 0, "nothing wrapped at width 60:\n{out}");
-    // Nothing was truncated: the error text survives in full.
-    let stripped = strip_sgr(&out)
-        .split_whitespace()
+    // Nothing was truncated: the error text survives in full across rail lines.
+    let stripped = caduceus::ui::measure::strip_ansi(&out)
+        .lines()
+        .map(|line| line.trim_start().trim_start_matches('▎').trim())
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(stripped.contains("the run was discarded and the entry requeued"));
+    assert!(
+        stripped.contains("the run was discarded and the entry requeued"),
+        "error text lost in:\n{stripped}"
+    );
 }
 
 #[test]
@@ -250,36 +239,15 @@ fn status_plain_styled_matches_render_human() {
 
 #[test]
 fn status_interactive_keeps_ops_skill_labels() {
-    // The caduceus-daemon-ops skill greps these labels from the human
-    // output; interactive mode must not rename or re-shape any of them.
-    let report = sample_report();
-    let stripped = strip_sgr(&render_human_styled(&report, None, TTY, 120));
-    for label in ["review phases:", "queued:", "live workers:"] {
-        assert!(stripped.contains(label), "missing {label:?} in\n{stripped}");
-    }
-    // And the plain rendering (what the ops skill actually greps) is
-    // unaffected by the new code path.
-    let plain = render_human_styled(&report, None, PLAIN, 80);
+    // Plain mode keeps the exact legacy labels that scripts and ops skills grep.
+    let plain = render_human_styled(&sample_report(), None, PLAIN, 80);
     for label in ["review phases:", "queued:", "live workers:"] {
         assert!(plain.contains(label), "missing {label:?} in\n{plain}");
     }
-}
-
-/// Drop SGR sequences so a coloured line can be compared with its plain
-/// text.
-fn strip_sgr(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut iter = text.chars().peekable();
-    while let Some(ch) = iter.next() {
-        if ch == '\x1b' && iter.peek() == Some(&'[') {
-            for next in iter.by_ref() {
-                if next == 'm' {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
+    // Interactive Rule & Rail preserves every underlying section and count.
+    let stripped =
+        caduceus::ui::measure::strip_ansi(&render_human_styled(&sample_report(), None, TTY, 120));
+    for label in ["Reviews", "queued 0", "Live workers"] {
+        assert!(stripped.contains(label), "missing {label:?} in\n{stripped}");
     }
-    out
 }

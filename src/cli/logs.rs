@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use caduceus::config::Config;
 use caduceus::error::{CaduceusError, CaduceusResult};
+use caduceus::ui::logs::{format_log_line, is_multi_day, render_log_footer, render_log_header};
+use caduceus::ui::{ColorChoice, LayoutMode, StreamCaps};
 
 /// How often `--follow` re-reads the log file for appended bytes.
 const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -29,7 +31,13 @@ fn file_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-pub(super) fn run_logs(lines: usize, follow: bool) -> CaduceusResult<()> {
+pub(super) fn run_logs(
+    lines: usize,
+    follow: bool,
+    raw: bool,
+    color_choice: ColorChoice,
+    caps: StreamCaps,
+) -> CaduceusResult<()> {
     if lines == 0 {
         return Err(CaduceusError::Config(
             "caduceus logs: --lines must be >= 1".to_string(),
@@ -40,13 +48,37 @@ pub(super) fn run_logs(lines: usize, follow: bool) -> CaduceusResult<()> {
     let mut file = fs::File::open(&path).map_err(|err| read_error(&path, err))?;
     let initial_id = file.metadata().ok().and_then(|m| file_identity(&m));
     let (tail, offset) = read_tail_lines(&path, &mut file, lines)?;
+    // Keep piped stdout raw NDJSON even when CLICOLOR_FORCE=1 so `logs | jq`
+    // stays unbroken; only explicit `--color always` overrides a pipe.
+    let pretty = !raw
+        && ((caps.is_tty && caps.layout == LayoutMode::Rich)
+            || color_choice == ColorChoice::Always);
+    let multi_day = pretty && is_multi_day(&tail);
     let mut stdout = std::io::stdout().lock();
+    if pretty && !follow {
+        write!(stdout, "{}", render_log_header(&path, tail.len(), caps))?;
+    }
     for line in &tail {
-        writeln!(stdout, "{line}")?;
+        if pretty {
+            writeln!(stdout, "{}", format_log_line(line, caps, multi_day))?;
+        } else {
+            writeln!(stdout, "{line}")?;
+        }
+    }
+    if pretty && !follow {
+        write!(stdout, "{}", render_log_footer(caps))?;
     }
     stdout.flush()?;
     if follow {
-        follow_log(&path, offset, initial_id, &mut stdout)?;
+        follow_log(
+            &path,
+            offset,
+            initial_id,
+            &mut stdout,
+            pretty,
+            caps,
+            multi_day,
+        )?;
     }
     Ok(())
 }
@@ -122,6 +154,9 @@ fn follow_log(
     mut offset: u64,
     mut last_identity: Option<(u64, u64)>,
     stdout: &mut impl Write,
+    pretty: bool,
+    caps: StreamCaps,
+    multi_day: bool,
 ) -> CaduceusResult<()> {
     let mut partial: Vec<u8> = Vec::new();
     loop {
@@ -163,7 +198,11 @@ fn follow_log(
             let complete: Vec<u8> = partial.drain(..=last_newline).collect();
             let text = String::from_utf8_lossy(&complete);
             for line in text.lines() {
-                writeln!(stdout, "{line}")?;
+                if pretty {
+                    writeln!(stdout, "{}", format_log_line(line, caps, multi_day))?;
+                } else {
+                    writeln!(stdout, "{line}")?;
+                }
             }
         }
         stdout.flush()?;

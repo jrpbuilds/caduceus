@@ -10,6 +10,7 @@ use clap::{CommandFactory, Parser};
 
 use caduceus::config::{Config, SetupAction, GH_RUNG_DEPRECATION_WARNING};
 use caduceus::error::{CaduceusError, CaduceusResult};
+use caduceus::ui::{layout, sanitize, LayoutMode, TermCaps, Theme};
 
 mod doctor;
 mod gc;
@@ -35,6 +36,8 @@ pub(crate) fn resolve_queue_config() -> CaduceusResult<Config> {
 /// never reach the `None` arm.
 pub fn run() -> CaduceusResult<()> {
     let cli = Cli::parse();
+    let color_choice = cli.color;
+    let caps = TermCaps::detect(color_choice);
     if cli.generate_man {
         // Packaging helper: render the man page from the same clap
         // definition that serves `--help`, so the shipped
@@ -53,11 +56,11 @@ pub fn run() -> CaduceusResult<()> {
             help.print_help()?;
             Ok(())
         }
-        Some(Command::Review { action }) => review::run(action),
+        Some(Command::Review { action }) => review::run(action, caps),
         Some(Command::WorktreeGc {
             older_than_days,
             dry_run,
-        }) => gc::run_worktree_gc(older_than_days, dry_run),
+        }) => gc::run_worktree_gc(older_than_days, dry_run, caps),
         Some(Command::WorkerRun) => {
             // Container-side engine entry (OCI worker mode):
             // deliberately no Config load — the stanza env
@@ -86,10 +89,11 @@ pub fn run() -> CaduceusResult<()> {
             // so every subsequent event lands in
             // `<state_dir>/processor.log`. Mirrors the documented order
             // of the cron entry point `tick::run`.
-            let _log_guard = caduceus::logging::init_with_rotation(
+            let _log_guard = caduceus::logging::init_with_rotation_ansi(
                 &cfg.log_path,
                 cfg.log_max_bytes,
                 cfg.log_keep_files,
+                caps.stderr.color,
             )?;
             // The load-time gh-rung warning fired
             // before the subscriber existed (config loads
@@ -113,8 +117,13 @@ pub fn run() -> CaduceusResult<()> {
             // Load the same config the canonical tick
             // would use, then render the report.
             let config = Config::load_for_cli()?;
-            let (output, diagnostic) =
-                caduceus::status::report(&config.state_dir, &config.state_backend, json)?;
+            let (output, diagnostic) = caduceus::status::report_with_caps(
+                &config.state_dir,
+                &config.state_backend,
+                json,
+                caps.stdout,
+                Some(&config.api_base),
+            )?;
             if json {
                 println!("{output}");
             } else {
@@ -146,11 +155,11 @@ pub fn run() -> CaduceusResult<()> {
             canary_image,
         }) => {
             if llm_probe {
-                doctor::run_llm_probe(json, record_thinking)
+                doctor::run_llm_probe(json, record_thinking, caps)
             } else if config_check {
-                doctor::run_config_check(json, config)
+                doctor::run_config_check(json, config, caps)
             } else {
-                doctor::run_doctor(json, skip_canary, canary_image)
+                doctor::run_doctor(json, skip_canary, canary_image, caps)
             }
         }
         Some(Command::MigrateState {
@@ -160,11 +169,11 @@ pub fn run() -> CaduceusResult<()> {
             full_vacuum,
         }) => {
             if rebuild_incremental_vacuum {
-                migrate::run_migrate_state_rebuild_vacuum(dry_run)
+                migrate::run_migrate_state_rebuild_vacuum(dry_run, caps)
             } else if full_vacuum {
-                migrate::run_migrate_state_full_vacuum(dry_run)
+                migrate::run_migrate_state_full_vacuum(dry_run, caps)
             } else if to_sqlite {
-                migrate::run_migrate_state_to_sqlite(dry_run)
+                migrate::run_migrate_state_to_sqlite(dry_run, caps)
             } else {
                 Err(CaduceusError::Config(
                     "--to-sqlite or a vacuum flag is required".to_string(),
@@ -178,15 +187,45 @@ pub fn run() -> CaduceusResult<()> {
                 })?;
                 std::path::PathBuf::from(expanded.as_ref())
             };
-            let report = caduceus::config::setup_config(&config_dir, dry_run)?;
-            match report.action {
-                SetupAction::Created => {
-                    println!("caduceus setup: created {}", report.path.display());
+            let report = caduceus::config::setup_config_silent(&config_dir, dry_run)?;
+            let out_caps = caps.stdout;
+            let theme = Theme::for_stream(out_caps);
+            let glyphs = caduceus::ui::Glyphs::for_stream(out_caps);
+            let safe_path = sanitize::neutralize_controls(&report.path.display().to_string());
+            if dry_run {
+                let action = if report.path.is_file() {
+                    "leave existing"
+                } else {
+                    "create"
+                };
+                if out_caps.layout == LayoutMode::Rich {
+                    print!(
+                        "{}",
+                        layout::dry_run_callout(
+                            "caduceus setup",
+                            &[format!("would {action} {safe_path}")],
+                            out_caps,
+                            &theme,
+                        )
+                    );
+                } else {
+                    println!("caduceus setup: dry-run, would {action} {safe_path}");
                 }
-                SetupAction::Skipped => {} // dry-run already printed, or file exists
+            } else if report.action == SetupAction::Created {
+                if out_caps.layout == LayoutMode::Rich {
+                    println!(
+                        "{} {}",
+                        theme.paint(theme.ok, &format!("{} created", glyphs.ok)),
+                        safe_path
+                    );
+                } else {
+                    println!("caduceus setup: created {safe_path}");
+                }
             }
             Ok(())
         }
-        Some(Command::Logs { lines, follow }) => logs::run_logs(lines, follow),
+        Some(Command::Logs { lines, follow, raw }) => {
+            logs::run_logs(lines, follow, raw, color_choice, caps.stdout)
+        }
     }
 }

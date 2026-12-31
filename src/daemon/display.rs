@@ -21,12 +21,10 @@
 //! integration tests under `tests/`; the review renderers stay in
 //! `src/cli/review.rs` because their row view types are binary-local.
 
-use std::io::IsTerminal;
-
-use terminal_size::{terminal_size, Width};
+use crate::ui::{self, ColorChoice, LayoutMode, StreamCaps, TermCaps};
 
 /// Terminal width used when the probe fails (no TTY, degenerate 0).
-pub const FALLBACK_WIDTH: usize = 80;
+pub const FALLBACK_WIDTH: usize = ui::caps::FALLBACK_WIDTH;
 
 /// Below this much room for text after the hanging indent, wrapping
 /// cannot improve anything, so the line is emitted unwrapped. Mirrors
@@ -123,56 +121,35 @@ impl DisplayStyle {
 /// set, so "unset" is literal. Split out from [`detect_style`] so the
 /// TTY-true branches are unit-testable without a pseudo-terminal.
 pub fn style_from(tty: bool, term: Option<&str>, no_color: bool) -> DisplayStyle {
-    let dumb = term.is_some_and(|value| value.eq_ignore_ascii_case("dumb"));
+    let env = ui::EnvSnapshot {
+        term,
+        no_color: no_color.then_some("1"),
+        ..ui::EnvSnapshot::default()
+    };
+    let caps = StreamCaps::resolve(tty, ColorChoice::Auto, FALLBACK_WIDTH, env);
     DisplayStyle {
-        interactive: tty && !dumb && !no_color,
+        interactive: caps.layout == LayoutMode::Rich && caps.color,
     }
 }
 
 /// Resolve the display style for stdout.
 pub fn detect_style() -> DisplayStyle {
-    let term = std::env::var("TERM").ok();
-    style_from(
-        std::io::stdout().is_terminal(),
-        term.as_deref(),
-        std::env::var_os("NO_COLOR").is_some(),
-    )
+    let caps = TermCaps::detect(ColorChoice::Auto).stdout;
+    DisplayStyle {
+        interactive: caps.layout == LayoutMode::Rich && caps.color,
+    }
 }
 
 /// Terminal width in columns, falling back to [`FALLBACK_WIDTH`] when the
-/// probe fails (`terminal_size` returns `None` off a TTY) or reports a
-/// degenerate zero.
-///
-/// `libc`'s `ioctl` would need `unsafe`, which the crate forbids; the
-/// `terminal_size` probe is the safe equivalent and is already in the clap
-/// dependency tree, so naming it as a direct dependency adds no crate to
-/// the build.
+/// probe fails or reports a degenerate zero.
 pub fn terminal_width() -> usize {
-    match terminal_size() {
-        Some((Width(columns), _)) if columns > 0 => usize::from(columns),
-        _ => FALLBACK_WIDTH,
-    }
+    TermCaps::detect(ColorChoice::Auto).stdout.width
 }
 
-/// Visible width of `text`: its character count minus SGR escape
-/// sequences, so a coloured fragment measures the same as its plain text.
+/// Visible width of `text`, ignoring CSI/OSC escape sequences and counting
+/// wide Unicode characters via `unicode-width`.
 pub fn visible_len(text: &str) -> usize {
-    let mut visible = 0;
-    let mut iter = text.chars().peekable();
-    while let Some(ch) = iter.next() {
-        if ch == '\x1b' && iter.peek() == Some(&'[') {
-            // Consume the CSI introducer and the sequence body; our own
-            // sequences always end in `m` (SGR).
-            for next in iter.by_ref() {
-                if next == 'm' {
-                    break;
-                }
-            }
-            continue;
-        }
-        visible += 1;
-    }
-    visible
+    ui::measure::visible_width(text)
 }
 
 /// Wrap `text` in `color` iff interactive; plain mode returns `text`
@@ -293,47 +270,7 @@ pub fn pad_cell(text: &str, width: usize) -> String {
 /// indent) also returns the input unchanged. SGR sequences do not count
 /// towards the budget.
 pub fn wrap_hanging(text: &str, width: usize, hang: usize) -> String {
-    if width < hang + MIN_WRAP_TEXT_WIDTH {
-        return text.to_string();
-    }
-    // Preserve the caller's own indentation on the first line: wrapping
-    // only collapses inter-word runs, never the leading indent.
-    let trimmed = text.trim_start_matches(' ');
-    let lead = &text[..text.len() - trimmed.len()];
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.is_empty() {
-        return text.to_string();
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::from(lead);
-    let mut has_word = false;
-    let mut budget = width;
-    for word in words {
-        let candidate = if has_word {
-            visible_len(&current) + 1 + visible_len(word)
-        } else {
-            visible_len(&current) + visible_len(word)
-        };
-        if has_word && candidate > budget {
-            lines.push(current);
-            current = String::new();
-            budget = width.saturating_sub(hang);
-            has_word = false;
-        }
-        if has_word {
-            current.push(' ');
-        }
-        current.push_str(word);
-        has_word = true;
-    }
-    if has_word {
-        lines.push(current);
-    }
-    if lines.len() <= 1 {
-        return text.to_string();
-    }
-    let indent = " ".repeat(hang);
-    lines.join(&format!("\n{indent}"))
+    ui::layout::wrap_hanging_ansi(text, width, hang)
 }
 
 /// Emit one logical line.

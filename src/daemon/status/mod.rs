@@ -19,7 +19,10 @@ pub mod render_plain;
 pub mod types;
 
 pub use self::build::{build_report, build_report_from_state};
-pub use self::render::{render_human, render_human_styled, render_json, report};
+pub use self::render::{
+    render_human, render_human_styled, render_human_with_caps, render_json, report,
+    report_with_caps,
+};
 pub use self::types::{
     DoctorStatus, LiveWorker, StatusDiagnostic, StatusReport, HEARTBEAT_STALE_SECONDS,
     STATUS_SCHEMA_VERSION,
