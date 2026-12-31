@@ -249,7 +249,10 @@ pub(super) fn run_llm_probe(
         caduceus::llm::client::DEFAULT_BASE_DELAY,
     ));
     for warning in &outcome.report.warnings {
-        eprintln!("caduceus doctor --llm-probe: {warning}");
+        eprintln!(
+            "caduceus doctor --llm-probe: {}",
+            neutralize_controls(warning)
+        );
     }
     if json {
         println!(

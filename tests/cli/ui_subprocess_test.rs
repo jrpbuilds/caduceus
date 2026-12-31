@@ -37,10 +37,38 @@ fn bin(config: &Path, args: &[&str], force_color: bool) -> std::process::Output 
     cmd.output().expect("spawn caduceus")
 }
 
+fn seed_failed_review(dir: &Path) {
+    use caduceus::review::{RepositoryId, ReviewTarget};
+    use caduceus::state::review::{ReviewPhase, ReviewStore};
+
+    let store = ReviewStore::open(dir).expect("open review store");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+        },
+        pull_request: 7,
+        head_sha: "a".repeat(40),
+        base_sha: "b".repeat(40),
+        base_ref: "main".to_string(),
+        merge_base: "c".repeat(40),
+    };
+    store.enqueue_review(&target).expect("enqueue review");
+    let claimed = store
+        .acquire_next_review("RUN-UI", std::process::id(), chrono::Utc::now())
+        .expect("acquire")
+        .expect("claimed");
+    let phase = store
+        .retry_or_fail_review(claimed.claim, "boom", 1)
+        .expect("fail review");
+    assert_eq!(phase, ReviewPhase::Failed);
+}
+
 #[test]
 fn json_surfaces_stay_clean_under_force_color() {
     let dir = tempdir("ui-json-clean");
     let config = write_config(&dir);
+    seed_failed_review(&dir);
 
     for (args, force_color) in [
         (&["status", "--json"][..], true),
@@ -50,9 +78,49 @@ fn json_surfaces_stay_clean_under_force_color() {
             &["--color", "always", "doctor", "--config-check", "--json"][..],
             false,
         ),
+        (&["doctor", "--skip-canary", "--json"][..], true),
+        (
+            &["--color", "always", "doctor", "--skip-canary", "--json"][..],
+            false,
+        ),
         (&["review", "list", "--json"][..], true),
         (
             &["--color", "always", "review", "list", "--json"][..],
+            false,
+        ),
+        (&["review", "captures", "--json"][..], true),
+        (
+            &["--color", "always", "review", "captures", "--json"][..],
+            false,
+        ),
+        (&["review", "show", "owner/repo", "7", "--json"][..], true),
+        (
+            &[
+                "--color",
+                "always",
+                "review",
+                "show",
+                "owner/repo",
+                "7",
+                "--json",
+            ][..],
+            false,
+        ),
+        (
+            &["review", "reset", "owner/repo", "7", "--dry-run", "--json"][..],
+            true,
+        ),
+        (
+            &[
+                "--color",
+                "always",
+                "review",
+                "reset",
+                "owner/repo",
+                "7",
+                "--dry-run",
+                "--json",
+            ][..],
             false,
         ),
     ] {
@@ -67,6 +135,40 @@ fn json_surfaces_stay_clean_under_force_color() {
         });
         assert!(parsed.is_object(), "expected JSON object on {args:?}");
     }
+}
+
+#[test]
+fn help_and_bare_help_honor_color_flag() {
+    let dir = tempdir("ui-help-color");
+    let config = write_config(&dir);
+
+    let never_help = bin(&config, &["--color", "never", "--help"], true);
+    assert!(never_help.status.success());
+    assert!(
+        !String::from_utf8_lossy(&never_help.stdout).contains('\x1b'),
+        "--color never --help leaked ESC"
+    );
+
+    let never_bare = bin(&config, &["--color", "never"], true);
+    assert!(never_bare.status.success());
+    assert!(
+        !String::from_utf8_lossy(&never_bare.stdout).contains('\x1b'),
+        "bare --color never leaked ESC"
+    );
+
+    let always_help = bin(&config, &["--color", "always", "--help"], false);
+    assert!(always_help.status.success());
+    assert!(
+        String::from_utf8_lossy(&always_help.stdout).contains('\x1b'),
+        "--color always --help should emit ANSI"
+    );
+
+    let always_bare = bin(&config, &["--color", "always"], false);
+    assert!(always_bare.status.success());
+    assert!(
+        String::from_utf8_lossy(&always_bare.stdout).contains('\x1b'),
+        "bare --color always should emit ANSI"
+    );
 }
 
 #[test]

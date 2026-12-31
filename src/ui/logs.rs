@@ -17,10 +17,12 @@ pub fn is_multi_day(lines: &[String]) -> bool {
     for line in lines {
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) {
             if let Some(ts) = map.get("timestamp").and_then(Value::as_str) {
-                if ts.len() >= 10 {
-                    dates.insert(ts[..10].to_string());
-                    if dates.len() >= 2 {
-                        return true;
+                if let Some(day) = ts.get(..10) {
+                    if day.is_ascii() {
+                        dates.insert(day.to_string());
+                        if dates.len() >= 2 {
+                            return true;
+                        }
                     }
                 }
             }
@@ -144,15 +146,21 @@ pub fn format_log_line(raw: &str, caps: StreamCaps, multi_day: bool) -> String {
 
 fn format_log_timestamp(ts: &str, multi_day: bool) -> String {
     let safe = neutralize_controls(ts);
-    if safe.len() >= 19 && safe.as_bytes()[4] == b'-' && safe.as_bytes()[10] == b'T' {
-        if multi_day {
-            format!("{} {}", &safe[5..10], &safe[11..19])
-        } else {
-            safe[11..19].to_string()
+    let bytes = safe.as_bytes();
+    if let (Some(date), Some(time), Some(b'-'), Some(b'T')) = (
+        safe.get(5..10),
+        safe.get(11..19),
+        bytes.get(4),
+        bytes.get(10),
+    ) {
+        if date.is_ascii() && time.is_ascii() {
+            if multi_day {
+                return format!("{date} {time}");
+            }
+            return time.to_string();
         }
-    } else {
-        safe
     }
+    safe
 }
 
 fn short_target_name(target: &str) -> String {

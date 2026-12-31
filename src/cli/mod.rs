@@ -6,7 +6,7 @@
 //! subcommand handler in its own submodule (`doctor`, `gc`, `migrate`, `review`). `caduceus run` ultimately delegates to
 //! `caduceus::tick::run_blocking`.
 
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches};
 
 use caduceus::config::{Config, SetupAction, GH_RUNG_DEPRECATION_WARNING};
 use caduceus::error::{CaduceusError, CaduceusResult};
@@ -35,8 +35,20 @@ pub(crate) fn resolve_queue_config() -> CaduceusResult<Config> {
 /// run a tick. `--version` / `--help` are dispatched by clap itself and
 /// never reach the `None` arm.
 pub fn run() -> CaduceusResult<()> {
-    let cli = Cli::parse();
-    let color_choice = cli.color;
+    let raw_os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let raw_lossy: Vec<String> = raw_os_args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let color_choice = caduceus::ui::caps::color_choice_from_args(&raw_lossy);
+    let clap_color = match color_choice {
+        caduceus::ui::ColorChoice::Auto => clap::ColorChoice::Auto,
+        caduceus::ui::ColorChoice::Always => clap::ColorChoice::Always,
+        caduceus::ui::ColorChoice::Never => clap::ColorChoice::Never,
+    };
+    let mut cmd = Cli::command().color(clap_color);
+    let matches = cmd.clone().get_matches_from(raw_os_args);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     let caps = TermCaps::detect(color_choice);
     if cli.generate_man {
         // Packaging helper: render the man page from the same clap
@@ -52,8 +64,7 @@ pub fn run() -> CaduceusResult<()> {
         // maps the returned `Ok(())` to exit code 0, so this stays
         // on the single exit path.
         None => {
-            let mut help = Cli::command();
-            help.print_help()?;
+            cmd.print_help()?;
             Ok(())
         }
         Some(Command::Review { action }) => review::run(action, caps),

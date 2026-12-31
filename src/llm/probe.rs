@@ -172,11 +172,14 @@ impl ProbeReport {
     }
 
     fn render_human_plain(&self) -> String {
+        use crate::ui::sanitize::neutralize_controls;
+
         let mut out = String::from("LLM capability probe\n");
         for model in &self.models {
             out.push_str(&format!(
                 "- model {} @ {}\n",
-                model.model, model.origin_display
+                neutralize_controls(&model.model),
+                neutralize_controls(&model.origin_display)
             ));
             if model.ladder_level.is_none() {
                 out.push_str("  gateway unreachable or unauthorized; no row written\n");
@@ -204,22 +207,22 @@ impl ProbeReport {
             ));
             out.push_str(&format!(
                 "  effort_ok: [{}] usage: {} thinking: {}\n",
-                model.effort_ok.join(", "),
+                neutralize_controls(&model.effort_ok.join(", ")),
                 usage_name(model.usage_shape),
                 thinking_name(model.thinking)
             ));
             out.push_str(&format!(
                 "  dropped_params: [{}] (rejected {})\n",
-                model.dropped_params.join(", "),
+                neutralize_controls(&model.dropped_params.join(", ")),
                 model.dropped_params_dropped
             ));
             out.push_str(&format!(
                 "  attempts: {} strikes: {} (first {}, last {}) probed_at: {}\n",
                 model.attempts,
                 model.suspect_strikes,
-                model.suspect_first_at.as_deref().unwrap_or("-"),
-                model.suspect_last_at.as_deref().unwrap_or("-"),
-                model.probed_at.as_deref().unwrap_or("-")
+                neutralize_controls(model.suspect_first_at.as_deref().unwrap_or("-")),
+                neutralize_controls(model.suspect_last_at.as_deref().unwrap_or("-")),
+                neutralize_controls(model.probed_at.as_deref().unwrap_or("-"))
             ));
         }
         out.push_str(&format!(
@@ -227,7 +230,10 @@ impl ProbeReport {
             self.capabilities_dropped_rows
         ));
         match &self.diagnostic {
-            Some(diagnostic) => out.push_str(&format!("diagnostic: {diagnostic}\n")),
+            Some(diagnostic) => out.push_str(&format!(
+                "diagnostic: {}\n",
+                neutralize_controls(diagnostic)
+            )),
             None => out.push_str("diagnostic: none\n"),
         }
         out

@@ -51,9 +51,16 @@ fn render_human_plain(report: &ReadinessReport) -> String {
             CheckStatus::Pass => "PASS",
             CheckStatus::Fail => "FAIL",
         };
-        output.push_str(&format!("  [{label}] {}: {}\n", check.id, check.detail));
+        output.push_str(&format!(
+            "  [{label}] {}: {}\n",
+            check.id,
+            neutralize_controls(&check.detail)
+        ));
         if let Some(remediation) = &check.remediation {
-            output.push_str(&format!("         remediation: {remediation}\n"));
+            output.push_str(&format!(
+                "         remediation: {}\n",
+                neutralize_controls(remediation)
+            ));
         }
     }
     output.push_str(&format!(
@@ -64,7 +71,10 @@ fn render_human_plain(report: &ReadinessReport) -> String {
         }
     ));
     if let Some(engine) = &report.resolved_engine {
-        output.push_str(&format!("  engine: {engine} (derived)\n"));
+        output.push_str(&format!(
+            "  engine: {} (derived)\n",
+            neutralize_controls(engine)
+        ));
     }
     if let Some(canary) = &report.diagnostic_canary {
         output.push_str(&format!(
@@ -74,7 +84,7 @@ fn render_human_plain(report: &ReadinessReport) -> String {
                 DiagnosticStatus::Skip => "SKIP",
                 DiagnosticStatus::Failure => "FAILURE",
             },
-            canary.detail,
+            neutralize_controls(&canary.detail),
         ));
     }
     if let Some(store) = &report.sqlite_store {
@@ -86,7 +96,7 @@ fn render_human_plain(report: &ReadinessReport) -> String {
                 store.wal_bytes,
                 store.freelist_pages,
                 store.page_count,
-                store.auto_vacuum_mode,
+                neutralize_controls(&store.auto_vacuum_mode),
                 if store.quick_check_ok { "ok" } else { "FAILED" },
             ));
         } else {
@@ -97,7 +107,7 @@ fn render_human_plain(report: &ReadinessReport) -> String {
         let parts: Vec<String> = report
             .disk_classes
             .iter()
-            .map(|class| format!("{}={}", class.class, class.bytes))
+            .map(|class| format!("{}={}", neutralize_controls(&class.class), class.bytes))
             .collect();
         output.push_str(&format!("  disk classes (bytes): {}\n", parts.join(", ")));
     }
@@ -110,16 +120,25 @@ fn render_human_plain(report: &ReadinessReport) -> String {
         }
     }
     if let Some(freshness) = &report.tick_freshness {
-        output.push_str(&format!("  tick freshness: {}\n", freshness.describe()));
+        output.push_str(&format!(
+            "  tick freshness: {}\n",
+            neutralize_controls(&freshness.describe())
+        ));
     }
     if let Some(pricing) = &report.usd_pricing {
         for row in &pricing.models {
             match &row.model {
                 Some(model) => output.push_str(&format!(
-                    "  usd pricing {} '{model}': {}\n",
-                    row.label, row.source
+                    "  usd pricing {} '{}': {}\n",
+                    neutralize_controls(&row.label),
+                    neutralize_controls(model),
+                    neutralize_controls(&row.source)
                 )),
-                None => output.push_str(&format!("  usd pricing {}: {}\n", row.label, row.source)),
+                None => output.push_str(&format!(
+                    "  usd pricing {}: {}\n",
+                    neutralize_controls(&row.label),
+                    neutralize_controls(&row.source)
+                )),
             }
         }
     }
@@ -131,7 +150,7 @@ fn render_human_plain(report: &ReadinessReport) -> String {
                 DiagnosticStatus::Skip => "SKIP",
                 DiagnosticStatus::Failure => "FAILURE",
             },
-            app.detail,
+            neutralize_controls(&app.detail),
         ));
     }
     output

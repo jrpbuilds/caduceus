@@ -44,7 +44,7 @@ pub fn neutralize_path(path: &Path) -> PathBuf {
 /// Validate a URL for embedding inside an OSC 8 hyperlink sequence.
 ///
 /// Allows only `http://`, `https://`, and `file://` schemes and rejects any
-/// control character, whitespace, or bidi format code point.
+/// control character, percent-encoded control byte, whitespace, or bidi code point.
 pub fn sanitize_osc8_url(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://")
@@ -59,5 +59,36 @@ pub fn sanitize_osc8_url(url: &str) -> Option<String> {
     {
         return None;
     }
+    if has_encoded_control(url) {
+        return None;
+    }
     Some(url.to_string())
+}
+
+fn has_encoded_control(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if decoded <= 0x1F || decoded == 0x7F {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }

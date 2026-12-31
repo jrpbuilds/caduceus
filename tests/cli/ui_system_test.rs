@@ -378,6 +378,7 @@ fn log_formatting_and_non_json_passthrough() {
 }
 
 #[test]
+#[serial_test::serial]
 fn doctor_and_probe_rich_vs_plain() {
     let mut report = assemble_report(vec![
         CheckResult {
@@ -395,7 +396,14 @@ fn doctor_and_probe_rich_vs_plain() {
     ]);
     report.verdict = ReadinessVerdict::Unavailable;
 
-    let plain = render_human(&report);
+    let plain = temp_env::with_vars(
+        [
+            ("CLICOLOR_FORCE", None::<&str>),
+            ("NO_COLOR", None::<&str>),
+            ("TERM", Some("xterm-256color")),
+        ],
+        || render_human(&report),
+    );
     assert!(!plain.contains('\x1b'));
     assert!(plain.contains("[PASS] platform: linux"));
     assert!(plain.contains("[FAIL] engine: missing podman"));
@@ -451,7 +459,14 @@ fn doctor_and_probe_rich_vs_plain() {
         }],
         warnings: Vec::new(),
     };
-    let probe_plain = probe.render_human();
+    let probe_plain = temp_env::with_vars(
+        [
+            ("CLICOLOR_FORCE", None::<&str>),
+            ("NO_COLOR", None::<&str>),
+            ("TERM", Some("xterm-256color")),
+        ],
+        || probe.render_human(),
+    );
     assert!(!probe_plain.contains('\x1b'));
     assert!(probe_plain.contains("LLM capability probe\n- model test-model"));
 
@@ -493,4 +508,246 @@ fn tick_invocation_and_color_arg_parsing() {
         color_choice_from_args(["caduceus", "--", "--color=always"]),
         ColorChoice::Auto
     );
+    assert_eq!(
+        color_choice_from_args(["caduceus", "--color"]),
+        ColorChoice::Auto
+    );
+    assert_eq!(
+        color_choice_from_args(["caduceus", "--color", "never", "--help"]),
+        ColorChoice::Never
+    );
+    assert_eq!(
+        color_choice_from_args(["caduceus", "--color=always", "-h"]),
+        ColorChoice::Always
+    );
+    assert_eq!(
+        color_choice_from_args(["caduceus", "--color", "never", "--version"]),
+        ColorChoice::Never
+    );
+    assert_eq!(
+        color_choice_from_args(["caduceus", "--color=always", "-V"]),
+        ColorChoice::Always
+    );
+    assert!(!is_tick_invocation_args(["caduceus", "--help"]));
+    assert!(!is_tick_invocation_args(["caduceus", "-h"]));
+    assert!(!is_tick_invocation_args(["caduceus", "--version"]));
+    assert!(!is_tick_invocation_args(["caduceus", "-V"]));
+    assert!(!is_tick_invocation_args(["caduceus", "--", "run"]));
+    assert!(!is_tick_invocation_args(["caduceus", "--color"]));
+}
+
+#[test]
+fn non_ascii_log_timestamps_never_panic() {
+    let jp = r#"{"timestamp":"日本語です日本語です","level":"INFO","target":"caduceus::tick","fields":{"message":"ok"}}"#;
+    let partial = r#"{"timestamp":"2026-01-01T12:34:5é","level":"WARN","target":"caduceus::tick","fields":{"message":"warn"}}"#;
+
+    assert!(!is_multi_day(&[jp.to_string(), partial.to_string()]));
+
+    let caps = StreamCaps::rich(100);
+    let out_jp = format_log_line(jp, caps, true);
+    assert!(strip_ansi(&out_jp).contains("日本語です日本語です"));
+    let out_partial = format_log_line(partial, caps, false);
+    assert!(strip_ansi(&out_partial).contains("2026-01-01T12:34:5é"));
+}
+
+#[test]
+fn force_hyperlink_cannot_emit_esc_when_color_disabled() {
+    let no_color = StreamCaps::resolve(
+        true,
+        ColorChoice::Auto,
+        80,
+        EnvSnapshot {
+            no_color: Some("1"),
+            force_hyperlink: Some("1"),
+            ..utf8_env()
+        },
+    );
+    assert!(!no_color.color);
+    assert!(!no_color.hyperlinks);
+    assert!(!no_color.file_links);
+
+    let never = StreamCaps::resolve(
+        true,
+        ColorChoice::Never,
+        80,
+        EnvSnapshot {
+            force_hyperlink: Some("1"),
+            ..utf8_env()
+        },
+    );
+    assert!(!never.color);
+    assert!(!never.hyperlinks);
+    assert!(!never.file_links);
+
+    let opt_out = StreamCaps::resolve(
+        true,
+        ColorChoice::Auto,
+        80,
+        EnvSnapshot {
+            force_hyperlink: Some("0"),
+            ..utf8_env()
+        },
+    );
+    assert!(opt_out.color);
+    assert!(!opt_out.hyperlinks);
+}
+
+#[test]
+fn osc8_rejects_encoded_controls_and_preserves_ghes_subpath() {
+    for bad in [
+        "file:///tmp/a%1B]0;spoof%07",
+        "file:///tmp/a%0Ab",
+        "file:///tmp/a%7Fb",
+        "https://example.com/%00x",
+    ] {
+        assert!(sanitize_osc8_url(bad).is_none(), "should reject {bad:?}");
+    }
+
+    let caps = StreamCaps {
+        hyperlinks: true,
+        file_links: true,
+        ..StreamCaps::rich(80)
+    };
+    let bad_path = Path::new("/tmp/bad\x1bpath.log");
+    assert!(!format_file_link(caps, bad_path, "bad").contains('\x1b'));
+
+    assert_eq!(
+        github_pr_url("https://ghes.example/github/api/v3", "org/repo", 12).as_deref(),
+        Some("https://ghes.example/github/org/repo/pull/12")
+    );
+    assert_eq!(
+        github_pr_url("https://ghes.example:8443/sub/api/v3/", "org/repo", 12).as_deref(),
+        Some("https://ghes.example:8443/sub/org/repo/pull/12")
+    );
+}
+
+#[test]
+fn wrap_hanging_ansi_balances_sgr_and_osc8_across_lines() {
+    let input = "\x1b[31m\x1b]8;;https://github.com/o/r/pull/1\x1b\\alpha beta gamma delta epsilon zeta eta\x1b]8;;\x1b\\\x1b[0m";
+    let wrapped = caduceus::ui::layout::wrap_hanging_ansi(input, 22, 4);
+    let lines: Vec<&str> = wrapped.split('\n').collect();
+    assert!(lines.len() >= 2, "expected wrapped lines: {wrapped:?}");
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            assert!(
+                line.starts_with("    "),
+                "indent should stay unstyled: {line:?}"
+            );
+        }
+        let osc_opens = line
+            .matches("\x1b]8;;https://github.com/o/r/pull/1\x1b\\")
+            .count();
+        let osc_closes = line.matches("\x1b]8;;\x1b\\").count();
+        assert_eq!(osc_opens, osc_closes, "unbalanced OSC 8 on line: {line:?}");
+        assert!(
+            line.contains("\x1b[0m"),
+            "missing SGR reset on line: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn error_rendering_scrubs_secrets_and_hides_no_publish_source() {
+    let secret = "ghp_TEST_SECRET_VALUE_9876543210";
+    caduceus::error::register_secret_value(secret);
+
+    let err = CaduceusError::Config(format!("failed with {secret}"));
+    let plain = render_error(&err, StreamCaps::plain(80));
+    let rich = render_error(&err, StreamCaps::rich(100));
+    assert!(!plain.contains(secret), "plain leaked secret: {plain}");
+    assert!(!rich.contains(secret), "rich leaked secret: {rich}");
+
+    let wrapped = CaduceusError::NoPublish {
+        capture: None,
+        source: Box::new(CaduceusError::Config(format!(
+            "hidden inner cause {secret}"
+        ))),
+    };
+    let wrapped_rich = strip_ansi(&render_error(&wrapped, StreamCaps::rich(100)));
+    assert!(wrapped_rich.contains("review did not publish"));
+    assert!(!wrapped_rich.contains("caused by:"));
+    assert!(!wrapped_rich.contains("hidden inner cause"));
+    assert!(!wrapped_rich.contains(secret));
+}
+
+#[test]
+fn rich_table_handles_narrow_and_wide_widths() {
+    use caduceus::ui::layout::{Align, ColumnSpec, RichCell, RichTable};
+
+    let mut table = RichTable::new(vec![
+        ColumnSpec::new("key", Align::Left, 0),
+        ColumnSpec::new("phase", Align::Left, 0),
+        ColumnSpec::new("attempts", Align::Right, 1),
+        ColumnSpec::new("reason", Align::Left, 2),
+        ColumnSpec::new("title", Align::Left, 3),
+    ]);
+    table.push_row(vec![
+        RichCell::new("very-long-owner/very-long-repo#123456"),
+        RichCell::new("failed"),
+        RichCell::with_label("3", "attempts"),
+        RichCell::with_label("timeout_exceeded", "reason"),
+        RichCell::with_label("fix race condition in worker supervision", "title"),
+    ]);
+
+    for width in [60, 80, 100, 120] {
+        let caps = StreamCaps::rich(width);
+        let theme = Theme::for_stream(caps);
+        let rendered = table.render(caps, &theme);
+        let stripped = strip_ansi(&rendered);
+        let flattened = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flattened.contains("very-long-owner/very-long-repo#123456"));
+        assert!(flattened.contains("failed"));
+        assert!(flattened.contains("timeout_exceeded"));
+        assert!(flattened.contains("fix race condition in worker supervision"));
+    }
+}
+
+#[test]
+fn plain_doctor_and_probe_neutralize_controls() {
+    let mut report = assemble_report(vec![CheckResult {
+        id: CheckId::Platform,
+        status: CheckStatus::Fail,
+        detail: "bad\x1b]0;spoof\x07\ndetail".to_string(),
+        remediation: Some("fix\x1b[31mnow\nline".to_string()),
+    }]);
+    report.verdict = ReadinessVerdict::Unavailable;
+    let plain = render_human_with_caps(&report, StreamCaps::plain(80));
+    assert!(!plain.contains('\x1b'));
+    assert!(!plain.contains('\x07'));
+    assert!(!plain.contains("\ndetail"));
+
+    let probe = ProbeReport {
+        diagnostic: Some("bad\x1b]0;x\x07".to_string()),
+        capabilities_dropped_rows: 0,
+        models: vec![ModelProbeReport {
+            model: "m\x1b[31m".to_string(),
+            origin_display: "https://example.com\x07".to_string(),
+            ladder_level: Some(1),
+            structured: StructuredVerdicts {
+                strict: TierVerdict::Pass,
+                non_strict: TierVerdict::Pass,
+                json_object: TierVerdict::Pass,
+                forced_tool: TierVerdict::Pass,
+            },
+            dropped_params: vec!["p\x1b".to_string()],
+            dropped_params_dropped: 0,
+            tools: ToolsVerdicts {
+                auto: AutoToolsVerdict::Pass,
+                forced: TierVerdict::Pass,
+                parallel: ParallelToolsVerdict::OmittedOk,
+            },
+            effort_ok: vec!["high\x07".to_string()],
+            usage_shape: UsageShape::Reported,
+            thinking: ThinkingClass::Safe,
+            attempts: 1,
+            suspect_strikes: 0,
+            suspect_first_at: None,
+            suspect_last_at: None,
+            probed_at: None,
+        }],
+        warnings: Vec::new(),
+    };
+    let probe_plain = probe.render_human_with_caps(StreamCaps::plain(80));
+    assert!(!probe_plain.contains('\x1b'));
+    assert!(!probe_plain.contains('\x07'));
 }

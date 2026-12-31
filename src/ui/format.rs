@@ -6,7 +6,7 @@ use anstyle::Style;
 use chrono::{DateTime, Utc};
 
 use super::caps::StreamCaps;
-use super::sanitize::{neutralize_controls, sanitize_osc8_url};
+use super::sanitize::{is_terminal_hostile, neutralize_controls, sanitize_osc8_url};
 use super::theme::{Glyphs, Theme};
 
 /// Format a byte count using binary IEC units (`0 B`, `96.4 KiB`, `14.2 MiB`).
@@ -90,7 +90,7 @@ pub fn format_file_link(caps: StreamCaps, path: &Path, label: &str) -> String {
         return safe_label;
     }
     let raw = path.display().to_string();
-    if !raw.starts_with('/') {
+    if !raw.starts_with('/') || raw.chars().any(is_terminal_hostile) {
         return safe_label;
     }
     let encoded = percent_encode_path(&raw);
@@ -100,8 +100,8 @@ pub fn format_file_link(caps: StreamCaps, path: &Path, label: &str) -> String {
 
 /// Derive a browser PR URL from `api_base`, `owner/repo`, and PR number.
 ///
-/// Maps `api.github.com` to `https://github.com` and GHES `https://host/api/v3`
-/// to `https://host`.
+/// Maps `api.github.com` to `https://github.com` and GHES
+/// `https://host[/subpath]/api/v3` to `https://host[/subpath]`.
 pub fn github_pr_url(api_base: &str, repo: &str, pr: u64) -> Option<String> {
     if pr == 0 {
         return None;
@@ -130,6 +130,14 @@ pub fn github_pr_url(api_base: &str, repo: &str, pr: u64) -> Option<String> {
         let mut origin = format!("{}://{host}", parsed.scheme());
         if let Some(port) = parsed.port() {
             origin.push_str(&format!(":{port}"));
+        }
+        let path = parsed.path().trim_end_matches('/');
+        let prefix = path
+            .strip_suffix("/api/v3")
+            .unwrap_or(path)
+            .trim_end_matches('/');
+        if !prefix.is_empty() {
+            origin.push_str(prefix);
         }
         origin
     };

@@ -121,15 +121,16 @@ impl StreamCaps {
 
         let unicode = detect_unicode(term_dumb, env);
 
-        // Suppress OSC 8 when color is disabled (unless FORCE_HYPERLINK=1 on a
-        // real non-dumb TTY) so NO_COLOR=1 emits strictly zero ESC bytes.
-        let hyperlinks = if term_dumb || !is_tty {
+        // Never emit OSC 8 when color is disabled (NO_COLOR, CLICOLOR=0, or
+        // --color never), even if FORCE_HYPERLINK=1 is set, so zero ESC bytes
+        // are strictly guaranteed.
+        let hyperlinks = if !color || term_dumb || !is_tty {
             false
         } else {
             match env.force_hyperlink {
                 Some("0") => false,
                 Some("1") => true,
-                _ => color,
+                _ => true,
             }
         };
         let file_links = hyperlinks && !env.is_ssh;

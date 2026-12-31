@@ -1,25 +1,13 @@
-//! Shared display policy for the CLI's human-facing renderers.
+//! Backward-compatible display facade delegating capability detection,
+//! ANSI/Unicode width measurement, and wrapping to [`crate::ui`].
 //!
-//! Two rendering modes, chosen by one gate ([`detect_style`]):
-//!
-//! * **plain** — the legacy byte-for-byte text. No SGR sequences, no
-//!   Unicode glyphs, no wrapping, and table rows stay tab-separated.
-//!   This is what piped, CI, and `NO_COLOR` runs see, so the
-//!   `caduceus-daemon-ops` greps (`phases:`, `queued:`, `live workers:`,
-//!   `blocked issues:`, `next head:`) and every `--json` envelope keep
-//!   working unchanged.
-//! * **interactive** — 16-colour ANSI on the status-bearing words,
-//!   Unicode verdict glyphs, aligned two-space-gutter tables, and
-//!   width-aware wrapping that never truncates.
-//!
-//! Labels, keys, values, and line shapes are identical in BOTH modes:
-//! interactive mode only adds SGR wrappers, a leading glyph, alignment
-//! padding, and line breaks.
-//!
-//! The two queue-surface renderers live here (not in the binary crate's
-//! `src/cli/`) so their interactive branches are reachable from the
-//! integration tests under `tests/`; the review renderers stay in
-//! `src/cli/review.rs` because their row view types are binary-local.
+//! * **plain** — legacy byte-for-byte text with zero SGR sequences, no Unicode
+//!   glyphs, no wrapping, and tab-separated table rows (piped `Auto` and
+//!   `TERM=dumb`).
+//! * **interactive / rich** — Rule & Rail layout with strict ANSI-16 styling,
+//!   Unicode/ASCII glyphs, aligned columns, and balanced wrapping. On a real
+//!   TTY, `NO_COLOR=1` keeps the Rich layout without ANSI escapes; `NO_COLOR=""`
+//!   is treated as unset per no-color.org.
 
 use crate::ui::{self, ColorChoice, LayoutMode, StreamCaps, TermCaps};
 
@@ -115,11 +103,11 @@ impl DisplayStyle {
 
 /// The gate itself, with the environment passed in.
 ///
-/// Interactive only when every one of these holds: stdout is a TTY,
-/// `TERM` is not the literal `dumb` (an unset `TERM` on a real TTY is
-/// treated as capable), and `NO_COLOR` is absent — `NO_COLOR=""` counts as
-/// set, so "unset" is literal. Split out from [`detect_style`] so the
-/// TTY-true branches are unit-testable without a pseudo-terminal.
+/// Interactive only when stdout is a TTY, `TERM` is not `dumb`
+/// (case-insensitive), and `no_color` is false. Split out from [`detect_style`]
+/// so the TTY-true branches are unit-testable without a pseudo-terminal.
+/// Full `NO_COLOR=""` / `CLICOLOR_FORCE` / `TERM=dumb` semantics live in
+/// [`crate::ui::StreamCaps::resolve`].
 pub fn style_from(tty: bool, term: Option<&str>, no_color: bool) -> DisplayStyle {
     let env = ui::EnvSnapshot {
         term,

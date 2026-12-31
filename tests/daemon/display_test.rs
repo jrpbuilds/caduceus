@@ -21,22 +21,35 @@ const PLAIN: DisplayStyle = DisplayStyle::PLAIN;
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn detect_style_plain_when_not_tty() {
-    // The harness pipes stdout, so the TTY condition fails regardless of
-    // the host environment (AC-2 baseline).
-    assert!(
-        !display::detect_style().interactive,
-        "piped stdout must resolve to plain mode"
+    // Isolate from any host CLICOLOR_FORCE/NO_COLOR so piped stdout always
+    // resolves to plain mode under the default Auto policy.
+    temp_env::with_vars(
+        [
+            ("CLICOLOR_FORCE", None::<&str>),
+            ("NO_COLOR", None::<&str>),
+            ("TERM", Some("xterm-256color")),
+        ],
+        || {
+            assert!(
+                !display::detect_style().interactive,
+                "piped stdout must resolve to plain mode"
+            );
+        },
     );
 }
 
 #[test]
 #[serial_test::serial]
 fn detect_style_requires_tty_env_term_and_no_color() {
-    // Capable TERM, no NO_COLOR — but stdout is still a pipe, so the TTY
-    // check is real and not an environment-only test.
+    // Capable TERM, no NO_COLOR, no CLICOLOR_FORCE — stdout is still a pipe.
     temp_env::with_vars(
-        [("TERM", Some("xterm-256color")), ("NO_COLOR", None::<&str>)],
+        [
+            ("TERM", Some("xterm-256color")),
+            ("NO_COLOR", None::<&str>),
+            ("CLICOLOR_FORCE", None::<&str>),
+        ],
         || {
             assert!(!display::detect_style().interactive);
         },

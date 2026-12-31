@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use crate::infra::error::CaduceusError;
+use crate::infra::error::{scrub, CaduceusError};
 
 use super::caps::{LayoutMode, StreamCaps};
 use super::sanitize::neutralize_controls;
@@ -10,28 +10,32 @@ use super::theme::Theme;
 
 /// Render a top-level CLI error for `stderr`.
 ///
-/// Plain mode keeps the exact `caduceus: {err}` line for scripts and tests.
-/// Rich mode emits `error:`, an optional `caused by:` chain, and an actionable
-/// `hint:` without echoing credentials or secret values.
+/// Plain mode keeps the exact `caduceus: {err}` line (with secrets scrubbed)
+/// for scripts and tests. Rich mode emits `error:`, an optional `caused by:`
+/// chain, and an actionable `hint:` without echoing credentials or secret
+/// values. `NoPublish` intentionally hides its wrapped inner source.
 pub fn render_error(err: &CaduceusError, caps: StreamCaps) -> String {
+    let scrubbed_msg = scrub(&err.to_string());
     if caps.layout == LayoutMode::Plain {
-        return format!("caduceus: {err}");
+        return format!("caduceus: {scrubbed_msg}");
     }
     let theme = Theme::for_stream(caps);
     let mut out = format!(
         "{} {}",
         theme.paint(theme.error, "error:"),
-        neutralize_controls(&err.to_string())
+        neutralize_controls(&scrubbed_msg)
     );
 
-    let mut source = err.source();
-    while let Some(cause) = source {
-        out.push_str(&format!(
-            "\n  {} {}",
-            theme.paint(theme.key, "caused by:"),
-            neutralize_controls(&cause.to_string())
-        ));
-        source = cause.source();
+    if !matches!(err, CaduceusError::NoPublish { .. }) {
+        let mut source = err.source();
+        while let Some(cause) = source {
+            out.push_str(&format!(
+                "\n  {} {}",
+                theme.paint(theme.key, "caused by:"),
+                neutralize_controls(&scrub(&cause.to_string()))
+            ));
+            source = cause.source();
+        }
     }
 
     if let Some(hint) = hint_for(err) {

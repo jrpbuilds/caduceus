@@ -2,6 +2,7 @@
 
 use caduceus::config::Config;
 use caduceus::error::{CaduceusError, CaduceusResult};
+use caduceus::ui::sanitize::neutralize_controls;
 use caduceus::ui::{layout, Glyphs, LayoutMode, TermCaps, Theme};
 use caduceus::DaemonLock;
 
@@ -58,7 +59,7 @@ pub(super) fn run_worktree_gc(
         None => {
             eprintln!(
                 "caduceus: another tick holds {}/daemon.lock; refusing to GC",
-                state_dir.display()
+                neutralize_controls(&state_dir.display().to_string())
             );
             return Err(CaduceusError::Worktree {
                 context: "gc",

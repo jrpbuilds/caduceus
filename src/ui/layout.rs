@@ -79,8 +79,103 @@ pub fn pill(caps: StreamCaps, style: Style, text: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct AnsiState {
+    active_sgr: Vec<String>,
+    active_osc8: Option<String>,
+}
+
+impl AnsiState {
+    fn feed(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'[' => {
+                        let start = i;
+                        i += 2;
+                        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            let final_byte = bytes[i];
+                            let seq = &text[start..=i];
+                            i += 1;
+                            if final_byte == b'm' {
+                                let params = &seq[2..seq.len() - 1];
+                                if params.is_empty() || params == "0" {
+                                    self.active_sgr.clear();
+                                } else {
+                                    self.active_sgr.push(seq.to_string());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    b']' => {
+                        let payload_start = i + 2;
+                        i += 2;
+                        let mut payload_end = None;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                payload_end = Some(i);
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                payload_end = Some(i);
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if let Some(end) = payload_end {
+                            if let Some(rest) = text[payload_start..end].strip_prefix("8;") {
+                                let has_url =
+                                    rest.split_once(';').is_some_and(|(_, url)| !url.is_empty());
+                                if has_url {
+                                    self.active_osc8 = Some(format!("8;{rest}"));
+                                } else {
+                                    self.active_osc8 = None;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn close_suffix(&self) -> String {
+        let mut out = String::new();
+        if self.active_osc8.is_some() {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
+        if !self.active_sgr.is_empty() {
+            out.push_str("\x1b[0m");
+        }
+        out
+    }
+
+    fn open_prefix(&self) -> String {
+        let mut out = String::new();
+        for seq in &self.active_sgr {
+            out.push_str(seq);
+        }
+        if let Some(ref payload) = self.active_osc8 {
+            out.push_str(&format!("\x1b]{payload}\x1b\\"));
+        }
+        out
+    }
+}
+
 /// Word-wrap `text` to `width` columns with continuation indent `hang`,
-/// ignoring ANSI/OSC escape widths and never splitting unbreakable tokens.
+/// ignoring ANSI/OSC escape widths, never splitting unbreakable tokens, and
+/// closing/reopening active SGR and OSC 8 sequences across line breaks.
 pub fn wrap_hanging_ansi(text: &str, width: usize, hang: usize) -> String {
     if width < hang + MIN_WRAP_TEXT_WIDTH {
         return text.to_string();
@@ -91,8 +186,10 @@ pub fn wrap_hanging_ansi(text: &str, width: usize, hang: usize) -> String {
     if words.is_empty() {
         return text.to_string();
     }
+    let mut state = AnsiState::default();
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::from(lead);
+    state.feed(lead);
     let mut current_w = visible_width(&current);
     let mut has_word = false;
     let mut budget = width;
@@ -104,8 +201,9 @@ pub fn wrap_hanging_ansi(text: &str, width: usize, hang: usize) -> String {
             current_w + word_w
         };
         if has_word && candidate > budget {
+            current.push_str(&state.close_suffix());
             lines.push(current);
-            current = String::new();
+            current = state.open_prefix();
             current_w = 0;
             budget = width.saturating_sub(hang);
             has_word = false;
@@ -115,6 +213,7 @@ pub fn wrap_hanging_ansi(text: &str, width: usize, hang: usize) -> String {
             current_w += 1;
         }
         current.push_str(word);
+        state.feed(word);
         current_w += word_w;
         has_word = true;
     }

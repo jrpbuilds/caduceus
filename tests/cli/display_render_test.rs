@@ -202,38 +202,56 @@ fn status_render_interactive_wraps_long_error() {
 }
 
 #[test]
+#[serial_test::serial]
 fn plain_mode_zero_esc_bytes_every_surface() {
-    let report = sample_report();
-    let surfaces = [
-        render_human_styled(&report, None, PLAIN, 80),
-        render_human(&report, None),
-        display::render_table(PLAIN, 80, &REVIEW_HEADERS, &review_rows()),
-    ];
-    for surface in surfaces {
-        assert!(
-            !surface.contains('\x1b'),
-            "plain surface emitted SGR: {surface}"
-        );
-        for glyph in ["✓", "✗"] {
-            assert!(
-                !surface.contains(glyph),
-                "plain surface emitted the {glyph} glyph: {surface}"
-            );
-        }
-        // ... and no plain surface wraps: every line is the logical line.
-        assert!(surface.contains('\n'));
-    }
+    temp_env::with_vars(
+        [
+            ("CLICOLOR_FORCE", None::<&str>),
+            ("NO_COLOR", None::<&str>),
+            ("TERM", Some("xterm-256color")),
+        ],
+        || {
+            let report = sample_report();
+            let surfaces = [
+                render_human_styled(&report, None, PLAIN, 80),
+                render_human(&report, None),
+                display::render_table(PLAIN, 80, &REVIEW_HEADERS, &review_rows()),
+            ];
+            for surface in surfaces {
+                assert!(
+                    !surface.contains('\x1b'),
+                    "plain surface emitted SGR: {surface}"
+                );
+                for glyph in ["✓", "✗"] {
+                    assert!(
+                        !surface.contains(glyph),
+                        "plain surface emitted the {glyph} glyph: {surface}"
+                    );
+                }
+                assert!(surface.contains('\n'));
+            }
+        },
+    );
 }
 
 #[test]
+#[serial_test::serial]
 fn status_plain_styled_matches_render_human() {
     // `render_human` resolves the style from stdout (a pipe under the
-    // harness), so it must equal the explicit plain rendering byte for
-    // byte — the plain-mode contract for the status surface.
-    let report = sample_report();
-    assert_eq!(
-        render_human(&report, None),
-        render_human_styled(&report, None, PLAIN, 80)
+    // harness), so with CLICOLOR_FORCE unset it equals the plain rendering.
+    temp_env::with_vars(
+        [
+            ("CLICOLOR_FORCE", None::<&str>),
+            ("NO_COLOR", None::<&str>),
+            ("TERM", Some("xterm-256color")),
+        ],
+        || {
+            let report = sample_report();
+            assert_eq!(
+                render_human(&report, None),
+                render_human_styled(&report, None, PLAIN, 80)
+            );
+        },
     );
 }
 
