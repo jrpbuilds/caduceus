@@ -179,6 +179,62 @@ fn help_and_bare_help_honor_color_flag() {
 }
 
 #[test]
+fn piped_status_stays_plain_under_clicolor_force_and_rich_under_color_always() {
+    let dir = tempdir("ui-status-pipe");
+    let config = write_config(&dir);
+    let meta = caduceus::meta::MetaStore::open(&dir).expect("open meta store");
+    meta.update(|state| state.last_tick_started = Some(chrono::Utc::now()))
+        .expect("record tick start");
+
+    let forced = Command::new(env!("CARGO_BIN_EXE_caduceus"))
+        .env("CADUCEUS_CONFIG", &config)
+        .env("TERM", "xterm-256color")
+        .env("CLICOLOR_FORCE", "1")
+        .env_remove("RUST_LOG")
+        .env_remove("NO_COLOR")
+        .arg("status")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn caduceus status with CLICOLOR_FORCE=1");
+    assert!(
+        forced.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let forced_stdout = String::from_utf8_lossy(&forced.stdout);
+    assert!(
+        !forced_stdout.contains('\x1b'),
+        "CLICOLOR_FORCE=1 leaked ESC on piped status:\n{forced_stdout:?}"
+    );
+    for anchor in [
+        "caduceus status",
+        "  state dir:",
+        "  review phases:",
+        "  live workers:",
+    ] {
+        assert!(
+            forced_stdout.contains(anchor),
+            "missing plain anchor {anchor:?} in:\n{forced_stdout}"
+        );
+    }
+
+    let always = bin(&config, &["--color", "always", "status"], false);
+    assert!(
+        always.status.success(),
+        "--color always status failed: {}",
+        String::from_utf8_lossy(&always.stderr)
+    );
+    let always_stdout = String::from_utf8_lossy(&always.stdout);
+    assert!(
+        always_stdout.contains('\x1b'),
+        "explicit --color always should emit ANSI on piped status:\n{always_stdout:?}"
+    );
+    assert!(always_stdout.contains("Reviews"));
+}
+
+#[test]
 fn generate_man_stays_clean_under_force_color() {
     let dir = tempdir("ui-man-clean");
     let config = write_config(&dir);

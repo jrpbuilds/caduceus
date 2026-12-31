@@ -90,8 +90,8 @@ pub const WARN_MARKER: Marker = Marker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayStyle {
     /// `true` when `StreamCaps` resolves to `LayoutMode::Rich` with color
-    /// enabled (false when piped without `CLICOLOR_FORCE`, on `TERM=dumb`, or
-    /// when non-empty `NO_COLOR` / `CLICOLOR=0` disables color).
+    /// enabled (false when piped, on `TERM=dumb`, or when non-empty
+    /// `NO_COLOR` / `CLICOLOR=0` disables color).
     pub interactive: bool,
 }
 

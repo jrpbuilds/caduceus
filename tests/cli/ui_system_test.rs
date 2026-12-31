@@ -79,7 +79,8 @@ fn caps_precedence_matrix() {
     assert!(empty_no_color.color);
     assert!(empty_no_color.hyperlinks);
 
-    // CLICOLOR_FORCE=1 enables color on piped Auto; NO_COLOR still wins.
+    // CLICOLOR_FORCE=1 sets color on piped Auto, but never flips layout to Rich
+    // so piped stdout preserves legacy anchors, TSV tables, and `logs | jq`.
     let forced_pipe = StreamCaps::resolve(
         false,
         ColorChoice::Auto,
@@ -91,7 +92,12 @@ fn caps_precedence_matrix() {
     );
     assert!(forced_pipe.color);
     assert!(!forced_pipe.hyperlinks);
-    assert_eq!(forced_pipe.layout, LayoutMode::Rich);
+    assert_eq!(forced_pipe.layout, LayoutMode::Plain);
+
+    // Explicit --color always enables both color and Rich layout when piped.
+    let always_pipe = StreamCaps::resolve(false, ColorChoice::Always, 80, utf8_env());
+    assert!(always_pipe.color);
+    assert_eq!(always_pipe.layout, LayoutMode::Rich);
 
     let forced_zero = StreamCaps::resolve(
         true,
@@ -757,4 +763,72 @@ fn plain_doctor_and_probe_neutralize_controls() {
     let probe_plain = probe.render_human_with_caps(StreamCaps::plain(80));
     assert!(!probe_plain.contains('\x1b'));
     assert!(!probe_plain.contains('\x07'));
+}
+
+#[test]
+#[serial_test::serial]
+fn library_render_human_stays_plain_under_clicolor_force() {
+    temp_env::with_vars(
+        [
+            ("CLICOLOR_FORCE", Some("1")),
+            ("NO_COLOR", None::<&str>),
+            ("TERM", Some("xterm-256color")),
+        ],
+        || {
+            let mut report = assemble_report(vec![CheckResult {
+                id: CheckId::Platform,
+                status: CheckStatus::Pass,
+                detail: "linux".to_string(),
+                remediation: None,
+            }]);
+            report.sqlite_store = Some(caduceus::store::SqliteStoreReport {
+                present: true,
+                db_bytes: 4096,
+                wal_bytes: 0,
+                page_count: 1,
+                freelist_pages: 0,
+                auto_vacuum_mode: "INCREMENTAL".to_string(),
+                quick_check_ok: true,
+            });
+            let doc_plain = render_human(&report);
+            assert!(!doc_plain.contains('\x1b'));
+            assert!(doc_plain.contains("[PASS] platform: linux"));
+            assert!(doc_plain.contains("sqlite store: state.db 4096 bytes"));
+
+            let probe = ProbeReport {
+                diagnostic: None,
+                capabilities_dropped_rows: 0,
+                models: vec![ModelProbeReport {
+                    model: "m".to_string(),
+                    origin_display: "https://llm.example".to_string(),
+                    ladder_level: Some(1),
+                    structured: StructuredVerdicts {
+                        strict: TierVerdict::Pass,
+                        non_strict: TierVerdict::Pass,
+                        json_object: TierVerdict::Pass,
+                        forced_tool: TierVerdict::Pass,
+                    },
+                    dropped_params: Vec::new(),
+                    dropped_params_dropped: 0,
+                    tools: ToolsVerdicts {
+                        auto: AutoToolsVerdict::Pass,
+                        forced: TierVerdict::Pass,
+                        parallel: ParallelToolsVerdict::OmittedOk,
+                    },
+                    effort_ok: Vec::new(),
+                    usage_shape: UsageShape::Reported,
+                    thinking: ThinkingClass::Safe,
+                    attempts: 1,
+                    suspect_strikes: 0,
+                    suspect_first_at: None,
+                    suspect_last_at: None,
+                    probed_at: None,
+                }],
+                warnings: Vec::new(),
+            };
+            let probe_plain = probe.render_human();
+            assert!(!probe_plain.contains('\x1b'));
+            assert!(probe_plain.contains("LLM capability probe\n- model m @ https://llm.example"));
+        },
+    );
 }

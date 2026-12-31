@@ -35,9 +35,10 @@ caduceus logs [--lines N] [-f|--follow] [--raw]
 - Config resolves from `$CADUCEUS_CONFIG` or the canonical `Config::load` chain.
 - `--color <auto|always|never>` controls ANSI-16 styling (including `--help`, bare help, and usage
   errors). Under `auto`, `NO_COLOR` (non-empty) or `CLICOLOR=0` disables color and OSC 8 while
-  keeping rich TTY layout; `TERM=dumb` forces plain ASCII. Piped human stdout defaults to plain;
-  `CLICOLOR_FORCE` enables color on piped non-`logs` commands, while piped `logs` stays raw NDJSON
-  unless `--color always` is passed. `--json`, `--raw`, and `--generate-man` are always unstyled.
+  keeping rich TTY layout; `TERM=dumb` forces plain ASCII. Piped stdout keeps plain layout under
+  `auto` even with `CLICOLOR_FORCE` (so scripts and `logs | jq` stay intact); `CLICOLOR_FORCE` only
+  colors non-layout streams such as stderr logs. Explicit `--color always` enables rich ANSI output
+  when piped, while `--json`, `--raw`, and `--generate-man` are always unstyled.
 - `--json` emits versioned envelopes: `review/1.0` (`app_version`, `state_dir`, `diagnostic`,
   `payload`) for review commands, and `version` for `status`.
 - Exit codes:

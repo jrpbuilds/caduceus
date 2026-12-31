@@ -5,7 +5,7 @@ use crate::ui::format::format_bytes_iec;
 use crate::ui::layout::{pill, rail_block, section_header, wrap_hanging_ansi, KvBlock};
 use crate::ui::measure::visible_width;
 use crate::ui::sanitize::neutralize_controls;
-use crate::ui::{ColorChoice, Glyphs, LayoutMode, StreamCaps, TermCaps, Theme};
+use crate::ui::{Glyphs, LayoutMode, StreamCaps, Theme};
 
 use super::types::{CheckStatus, DiagnosticStatus, ReadinessReport, ReadinessVerdict};
 
@@ -27,10 +27,11 @@ pub fn write_informational_report(
     Ok(())
 }
 
-/// Render the report for operators without conflating diagnostic output with
-/// the mandatory verdict.
+/// Render the readiness report in deterministic plain format for library
+/// callers and tests. CLI handlers call [`render_human_with_caps`] for
+/// TTY-styled output.
 pub fn render_human(report: &ReadinessReport) -> String {
-    render_human_with_caps(report, TermCaps::detect(ColorChoice::Auto).stdout)
+    render_human_with_caps(report, StreamCaps::plain(crate::ui::caps::FALLBACK_WIDTH))
 }
 
 /// Render the readiness report using explicit [`StreamCaps`].

@@ -108,12 +108,13 @@ impl StreamCaps {
         };
 
         // NO_COLOR / CLICOLOR=0 / --color never keep Rich layout on a real TTY
-        // with zero ESC bytes. TERM=dumb forces Plain layout.
-        let forced_rich = choice == ColorChoice::Always
-            || (choice == ColorChoice::Auto && !no_color_set && clicolor_force);
-        let layout = if term_dumb {
+        // with zero ESC bytes. Ambient CLICOLOR_FORCE never promotes piped
+        // stdout to Rich layout; explicit --color always overrides env vars.
+        let layout = if choice == ColorChoice::Always {
+            LayoutMode::Rich
+        } else if term_dumb {
             LayoutMode::Plain
-        } else if is_tty || forced_rich {
+        } else if is_tty {
             LayoutMode::Rich
         } else {
             LayoutMode::Plain

@@ -153,11 +153,12 @@ impl ProbeReport {
         })
     }
 
-    /// Human table: scheme+host+port origins, enums, counts.
+    /// Deterministic plain human table for library callers and tests.
+    /// CLI handlers call [`Self::render_human_with_caps`] for TTY-styled output.
     pub fn render_human(&self) -> String {
-        self.render_human_with_caps(
-            crate::ui::TermCaps::detect(crate::ui::ColorChoice::Auto).stdout,
-        )
+        self.render_human_with_caps(crate::ui::StreamCaps::plain(
+            crate::ui::caps::FALLBACK_WIDTH,
+        ))
     }
 
     /// Render the probe report using explicit [`crate::ui::StreamCaps`].
