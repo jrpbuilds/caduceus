@@ -6,12 +6,9 @@
 use crate::github::client::Client;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
-/// Default Accept header for finalizer / admission merge polls.
-pub const MERGE_DETECT_ACCEPT: &str = "application/vnd.github+json";
-/// Distinct Accept header for the in-flight merge watcher so its
-/// polls never share an ETag cache entry with the finalizer's poll
-/// (`cache_key` includes Accept).
-pub const MERGE_WATCH_ACCEPT: &str = "application/vnd.github+json; caduceus-merge-watch=1";
+// Accept participates in the cache key. All PR detail readers share one representation.
+pub const MERGE_DETECT_ACCEPT: &str = crate::github::ACCEPT_VALUE;
+pub const MERGE_WATCH_ACCEPT: &str = crate::github::ACCEPT_VALUE;
 
 /// Outcome of polling a PR's merge status.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,10 +37,6 @@ pub async fn poll_pr_merge_status(
     poll_pr_merge_status_with_accept(client, owner, repo, pr_number, MERGE_DETECT_ACCEPT).await
 }
 
-/// [`poll_pr_merge_status`] with a caller-chosen `Accept` header.
-///
-/// The in-flight merge watcher uses [`MERGE_WATCH_ACCEPT`] so its
-/// polls never share an ETag cache entry with the finalizer's poll.
 pub async fn poll_pr_merge_status_with_accept(
     client: &Client,
     owner: &str,

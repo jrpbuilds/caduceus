@@ -111,7 +111,7 @@ fn rate_limited_outcome_keeps_the_daemon_under_cadence() {
     let state_dir = tempdir("rate-limited");
     let gate = CadenceGate::open(&state_dir).expect("gate opens");
     let now = Utc::now();
-    let reset = now + Duration::seconds(900);
+    let reset = chrono::DateTime::from_timestamp(now.timestamp() + 900, 0).unwrap();
     let info = caduceus::github::RateLimitInfo {
         limit: Some(5000),
         remaining: 0,
@@ -235,4 +235,31 @@ fn cadence_skip_does_not_advance_the_gate_window() {
     // not from the skip.
     let decision = gate.precheck(now + Duration::seconds(61), 60);
     assert_eq!(decision, CadenceDecision::Proceed);
+}
+
+#[test]
+fn only_clean_working_ticks_clear_last_error() {
+    let gate = CadenceGate::open(&tempdir("last-error")).unwrap();
+    let now = Utc::now();
+    for clean in [TickOutcome::Processed, TickOutcome::IdleEmpty] {
+        gate.record_tick_finished(now, clean, None, 60, None, Some("prior error".into()))
+            .unwrap();
+        for outcome in [
+            TickOutcome::SkippedCadence,
+            TickOutcome::SkippedConcurrent,
+            TickOutcome::Failed,
+            TickOutcome::RateLimited,
+            TickOutcome::Cancelled,
+        ] {
+            gate.record_tick_finished(now, outcome, None, 60, None, None)
+                .unwrap();
+            assert_eq!(
+                gate.store().snapshot().last_error.as_deref(),
+                Some("prior error")
+            );
+        }
+        gate.record_tick_finished(now, clean, None, 60, None, None)
+            .unwrap();
+        assert_eq!(gate.store().snapshot().last_error, None);
+    }
 }

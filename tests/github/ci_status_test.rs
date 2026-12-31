@@ -419,6 +419,26 @@ async fn total_count_larger_than_latest_array_is_not_retryable() {
 }
 
 #[tokio::test]
+async fn hard_check_failure_skips_combined_status() {
+    let server = MockServer::start().await;
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/r/commits/{sha}/check-runs")))
+        .and(query_param("filter", "latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1, "check_runs": [failure_run()]
+        })))
+        .mount(&server)
+        .await;
+    let client = client_for(&server, &tempdir("ci-hard-failure"));
+    assert_eq!(
+        fetch_ci_rollup(&client, "owner", "r", sha).await.unwrap(),
+        CiRollup::Failure
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn link_header_two_page_rollup() {
     let server = MockServer::start().await;
     let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1596,8 +1616,9 @@ async fn fetch_latest_unrecognized_conclusion_is_retryable() {
     Mock::given(method("GET"))
         .and(path(format!("/repos/owner/r/commits/{sha}/check-runs")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "total_count": 2,
+            "total_count": 3,
             "check_runs": [
+                failure_run(),
                 {
                     "id": 1,
                     "name": "ci",

@@ -153,11 +153,12 @@ pub struct RateLimitObservation {
 }
 
 impl RateLimitObservation {
-    /// True if this observation's `reset_at` is strictly newer than
-    /// *other*'s. Used by [`RateLimitObserver::observe`] to refuse
-    /// older observations from overwriting newer ones.
+    /// Within one reset window, out-of-order responses cannot replenish the budget.
     pub fn is_newer_than(&self, other: &RateLimitObservation) -> bool {
         self.reset_at > other.reset_at
+            || (self.reset_at == other.reset_at
+                && (self.remaining < other.remaining
+                    || (self.remaining == other.remaining && self.observed_at > other.observed_at)))
     }
 }
 
@@ -463,8 +464,6 @@ impl<'a> RateLimitObserver<'a> {
         Self { store }
     }
 
-    /// Merge *obs* into the persisted metadata. When the stored
-    /// observation is newer (by `reset_at`), this call is a no-op.
     pub fn observe(&self, obs: RateLimitObservation) -> CaduceusResult<()> {
         self.store.update(|meta| {
             let dominated = meta
@@ -581,10 +580,8 @@ impl CadenceGate {
     /// Record the outcome of a finished tick. Persists
     /// `last_tick_finished`, `last_outcome`, `last_http_status`,
     /// and `next_allowed_poll_at` (computed from the outcome).
-    /// When *rate_limit* is `Some`, the observation is persisted
-    /// atomically and `next_allowed_poll_at` is set to the
-    /// observation's `reset_at`; otherwise the next-allowed time
-    /// is `now + poll_interval_seconds`.
+    /// Only a rate-limited outcome uses the reset time as the next poll time.
+    /// A clean processed or empty tick clears the previous error.
     ///
     /// `SkippedCadence` is the one outcome that did no work, so it
     /// must not re-arm the cadence window: it persists only
@@ -639,14 +636,12 @@ impl CadenceGate {
             }
             if let Some(err) = last_error {
                 meta.last_error = Some(err);
+            } else if matches!(outcome, TickOutcome::Processed | TickOutcome::IdleEmpty) {
+                meta.last_error = None;
             }
         })
     }
 
-    /// Persist a [`RateLimitInfo`] from a GitHub response. The
-    /// observation is only accepted when the new `reset_at` is
-    /// strictly newer than the previously persisted one, per
-    /// the meta-layer stale-observation rule.
     pub fn record_rate_limit(
         &self,
         info: &crate::github::RateLimitInfo,

@@ -1557,6 +1557,49 @@ impl caduceus::Clock for StepClock {
 }
 
 #[tokio::test]
+async fn long_lived_loop_flushes_dirty_cache_before_shutdown() {
+    let base = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let mut cfg = tick_config(base.path(), vec![], None, None);
+    cfg.poll_interval_seconds = 1;
+    cfg.api_base = server.uri();
+    let cache = cfg.state_dir.join("cache/http.json");
+    Mock::given(method("GET"))
+        .and(path("/user/repos"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"repos\"")
+                .set_body_json(serde_json::json!([])),
+        )
+        .mount(&server)
+        .await;
+    let pool = caduceus::tick::build_worker_pool(&cfg);
+    let time = Arc::new(std::sync::Mutex::new(Utc::now()));
+    let clock = Arc::new(StepClock(Arc::clone(&time)));
+    let cancel = CancellationToken::new();
+    let inspect = async {
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!cache.exists());
+        *time.lock().unwrap() += chrono::Duration::seconds(300);
+        while !cache.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(std::fs::read_to_string(cache)
+            .unwrap()
+            .contains("/user/repos"));
+        cancel.cancel();
+    };
+    let run = caduceus::tick::run_with_config_and_clock(cfg, pool, cancel.clone(), true, clock);
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(run, inspect) })
+            .await
+            .unwrap();
+    assert_eq!(outcome.unwrap(), TickOutcome::Cancelled);
+}
+
+#[tokio::test]
 async fn run_with_config_long_lived_exits_after_error_window() {
     // The long-lived loop's continuous-error bound is
     // wall-clock (60min on `services.clock`), not a tick

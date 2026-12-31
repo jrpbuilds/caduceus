@@ -194,6 +194,15 @@ impl GitHubAppProvider {
         let Some(installation_id) = self.installation_for(repo).await? else {
             return Ok(None);
         };
+        self.refresh_installation_token(installation_id, rejected)
+            .await
+    }
+
+    async fn refresh_installation_token(
+        &self,
+        installation_id: u64,
+        rejected: &str,
+    ) -> CaduceusResult<Option<String>> {
         {
             let mut tokens = lock(&self.tokens);
             match tokens.get(&installation_id) {
@@ -557,9 +566,6 @@ impl GitHubAppProvider {
     /// App-native repo discovery: every non-archived (and not
     /// disabled) repository visible to this App's installations —
     /// or only the pinned installation's when one is configured.
-    /// Uses the JWT-scoped listing endpoints; `/user/repos` is a
-    /// user-scoped endpoint that rejects App credentials, so it
-    /// can never answer discovery under App auth.
     async fn list_accessible_repos(&self, max_pages: usize) -> CaduceusResult<Option<Vec<String>>> {
         let mut remaining = max_pages;
         let installation_ids = match self.pinned_installation {
@@ -601,7 +607,7 @@ impl GitHubAppProvider {
                 )));
             }
             *remaining -= 1;
-            let (body, following) = self.jwt_get_page(&url).await?;
+            let (body, following) = self.discovery_page(&url, None).await?;
             let installations = body.as_array().ok_or_else(|| {
                 CaduceusError::Other(
                     "github app installations listing malformed: expected an array".to_string(),
@@ -617,6 +623,19 @@ impl GitHubAppProvider {
                                 .to_string(),
                         )
                     })?;
+                if let Some(owner) = installation
+                    .pointer("/account/login")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|owner| !owner.is_empty())
+                {
+                    lock(&self.installations).insert(
+                        owner.to_lowercase(),
+                        CachedInstallation {
+                            id,
+                            cached_at_unix: unix_now(),
+                        },
+                    );
+                }
                 ids.push(id);
             }
             next = following;
@@ -624,18 +643,13 @@ impl GitHubAppProvider {
         Ok(ids)
     }
 
-    /// Every non-archived, non-disabled repository full name in
-    /// one installation, via
-    /// `GET /app/installations/{id}/repositories` under a fresh
-    /// JWT (paginated).
     async fn list_installation_repositories(
         &self,
         installation_id: u64,
         remaining: &mut usize,
         max_pages: usize,
     ) -> CaduceusResult<Vec<String>> {
-        let start = format!("/app/installations/{installation_id}/repositories");
-        let mut next = Some(self.discovery_url(&start)?);
+        let mut next = Some(self.discovery_url("/installation/repositories")?);
         let mut full_names = Vec::new();
         let mut visited = std::collections::HashSet::new();
         while let Some(url) = next.take() {
@@ -651,7 +665,7 @@ impl GitHubAppProvider {
                 )));
             }
             *remaining -= 1;
-            let (body, following) = self.jwt_get_page(&url).await?;
+            let (body, following) = self.discovery_page(&url, Some(installation_id)).await?;
             let repositories = body
                 .get("repositories")
                 .and_then(serde_json::Value::as_array)
@@ -702,15 +716,10 @@ impl GitHubAppProvider {
         })
     }
 
-    /// Fetch one JWT-authenticated JSON page. Returns the parsed
-    /// body plus the `rel="next"` URL when the server paginates.
-    /// Errors name only the path and status — never the JWT.
-    async fn jwt_get_page(&self, url: &Url) -> CaduceusResult<(serde_json::Value, Option<Url>)> {
-        let jwt = self.mint_jwt()?;
-        let response = self
-            .http
+    async fn bearer_get(&self, url: &Url, token: &str) -> CaduceusResult<reqwest::Response> {
+        self.http
             .get(url.clone())
-            .bearer_auth(&jwt)
+            .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", GITHUB_API_VERSION_VALUE)
             .send()
@@ -720,7 +729,38 @@ impl GitHubAppProvider {
                     "github app discovery request to {} failed: {err}",
                     url.path()
                 ))
-            })?;
+            })
+    }
+
+    async fn discovery_page(
+        &self,
+        url: &Url,
+        installation_id: Option<u64>,
+    ) -> CaduceusResult<(serde_json::Value, Option<Url>)> {
+        let response = match installation_id {
+            None => self.bearer_get(url, &self.mint_jwt()?).await?,
+            Some(id) => {
+                let missing_token = || {
+                    CaduceusError::TokenResolution(format!(
+                        "no discovery credential for installation {id}"
+                    ))
+                };
+                let token = self
+                    .installation_token(id)
+                    .await?
+                    .ok_or_else(missing_token)?;
+                let response = self.bearer_get(url, &token).await?;
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    let fresh = self
+                        .refresh_installation_token(id, &token)
+                        .await?
+                        .ok_or_else(missing_token)?;
+                    self.bearer_get(url, &fresh).await?
+                } else {
+                    response
+                }
+            }
+        };
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(provider_rejection(
@@ -745,9 +785,7 @@ impl GitHubAppProvider {
             })?),
             None => None,
         };
-        // The next-page URL is server-supplied: never carry the
-        // App JWT off-origin (same credential-scoping rule the
-        // transport enforces on redirects and pagination).
+        // A server-supplied Link must never send either credential off-origin.
         if let Some(candidate) = &next {
             let api_base = Url::parse(&self.api_base).map_err(|err| {
                 CaduceusError::Other(format!(

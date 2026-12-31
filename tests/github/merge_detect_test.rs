@@ -183,10 +183,7 @@ async fn missing_merge_fields_fail_closed() {
 }
 
 #[tokio::test]
-async fn watcher_accept_does_not_poison_finalizer_etag_cache() {
-    // Two Accept headers → two cache keys on the same Client cache.
-    // A watcher poll that caches an open body must not make the
-    // finalizer's later poll 304-replay that stale open body.
+async fn watcher_and_finalizer_share_etag_and_revalidate_changes() {
     let gh = MockGitHub::start().await;
     let client = mock_client(&gh);
 
@@ -198,6 +195,7 @@ async fn watcher_accept_does_not_poison_finalizer_etag_cache() {
                 .insert_header("etag", "\"watch-open\"")
                 .set_body_string(r#"{"merged": false, "state": "open"}"#),
         )
+        .up_to_n_times(1)
         .expect(1)
         .mount(gh.server())
         .await;
@@ -207,10 +205,25 @@ async fn watcher_accept_does_not_poison_finalizer_etag_cache() {
             .await
             .expect("watcher poll");
     assert_eq!(watch, MergeStatus::StillOpen);
+    Mock::given(method("GET"))
+        .and(path(PR_PATH))
+        .and(header("if-none-match", "\"watch-open\""))
+        .respond_with(ResponseTemplate::new(304))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(gh.server())
+        .await;
+    assert_eq!(
+        poll_pr_merge_status(&client, OWNER, REPO, PR_NUMBER)
+            .await
+            .unwrap(),
+        MergeStatus::StillOpen
+    );
 
     Mock::given(method("GET"))
         .and(path(PR_PATH))
         .and(header("accept", "application/vnd.github+json"))
+        .and(header("if-none-match", "\"watch-open\""))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("etag", "\"fin-merged\"")

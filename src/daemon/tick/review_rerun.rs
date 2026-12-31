@@ -430,8 +430,8 @@ fn row_ineligible_for_rerun(row: &PullRequestDetail, draft_pull_requests: bool) 
 
 /// Trusted-comment re-review listener.
 ///
-/// For each watched repo's open PRs (re-listed here — step 5.5 does
-/// not expose its list), scan the PR's issue comments for the
+/// An empty allowlist disables polling. Otherwise, reuse discovery's
+/// PR list and scan each open PR's issue comments for the
 /// configured `rerun_command`. A matching line from an allowlisted
 /// author enqueues an explicit re-review of the CURRENT head SHA
 /// (fetched via the single-PR endpoint at trigger time — the
@@ -480,6 +480,10 @@ pub(crate) async fn poll_rerun_step(
         // review engine running.
         None => return Ok(ReviewRerunStats::default()),
     };
+
+    if cfg.feedback_author_allowlist.is_empty() {
+        return Ok(ReviewRerunStats::default());
+    }
 
     // Consumed-trigger watermark: only a successful rerun enqueue
     // records a comment. A store/file read failure is step-level.

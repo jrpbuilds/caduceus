@@ -29,6 +29,10 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::scheduler::Pool;
 use crate::state::meta::{CadenceGate, MetaStore, TickOutcome};
 
+fn is_rate_limited(err: &CaduceusError) -> bool {
+    matches!(err.source_error(), CaduceusError::RateLimited { .. })
+}
+
 /// One tick iteration over a caller-owned dispatch JoinSet. With
 /// `drain_all`, remaining in-flight tasks are awaited to empty
 /// (one-shot semantics). Without it, only already-finished tasks
@@ -107,22 +111,26 @@ pub async fn tick_inner(
     let worker_parallelism = cfg.worker_parallelism.max(1) as usize;
 
     let mut folded_outcome = TickOutcome::IdleEmpty;
-    let (http_status, last_error) = review_dispatch::dispatch_reviews(
-        &cfg,
-        Arc::clone(&services),
-        Arc::clone(&pool),
-        cancellation,
-        Arc::clone(&client),
-        Arc::clone(&circuit_store),
-        &state_dir,
-        set,
-        review_store,
-        http_status,
-        last_error,
-        worker_parallelism,
-        &mut folded_outcome,
-    )
-    .await?;
+    let (http_status, last_error) = if last_error.as_ref().is_some_and(is_rate_limited) {
+        (http_status, last_error)
+    } else {
+        review_dispatch::dispatch_reviews(
+            &cfg,
+            Arc::clone(&services),
+            Arc::clone(&pool),
+            cancellation,
+            Arc::clone(&client),
+            Arc::clone(&circuit_store),
+            &state_dir,
+            set,
+            review_store,
+            http_status,
+            last_error,
+            worker_parallelism,
+            &mut folded_outcome,
+        )
+        .await?
+    };
 
     let (http_status, last_error) =
         dispatch::fold_finished(set, drain_all, http_status, last_error, &mut folded_outcome).await;

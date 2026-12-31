@@ -86,13 +86,7 @@ pub(crate) fn finish_tick_outcome(
     success_observation: Option<&RateLimitInfo>,
 ) -> CaduceusResult<()> {
     let _ = _meta;
-    // The rate-limit observation is the input to the next tick's
-    // `CadenceGate::precheck` and must be persisted *before* the tick
-    // returns. The PR step folds its step-level rate limit into
-    // exactly this `last_error` slot, so extract the observation here
-    // exactly as `finish_tick_failure` does — the behavior change is
-    // strictly "observation now persisted instead of dropped".
-    // Successful 200s that report remaining:0 also feed the gate.
+    // A step-level limit takes precedence over earlier successful responses.
     let rate_limit_info: Option<RateLimitInfo> = match last_error.map(CaduceusError::source_error) {
         Some(CaduceusError::RateLimited {
             reset_at,
@@ -104,9 +98,7 @@ pub(crate) fn finish_tick_outcome(
             observed_at: now,
             reset_at_unix: now.timestamp().saturating_add(*reset_at as i64),
         }),
-        _ => success_observation
-            .filter(|info| info.remaining == 0)
-            .cloned(),
+        _ => success_observation.cloned(),
     };
     gate.record_tick_finished(
         now,

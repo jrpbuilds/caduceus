@@ -39,6 +39,7 @@ fn discovery_config(root: &Path, api_base: &str) -> Config {
     cfg.api_base = api_base.to_string();
     cfg.watched_repos = vec!["owner/r".to_string()];
     cfg.review = Some(review_support::oci_without_ci());
+    cfg.feedback_author_allowlist = vec!["alice".into()];
     cfg
 }
 

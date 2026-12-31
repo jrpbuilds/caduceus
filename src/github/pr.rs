@@ -86,11 +86,8 @@ where
     Ok(Option::<UserWire>::deserialize(deserializer)?.and_then(|u| u.login))
 }
 
-/// List pull requests for *owner/repo*.
-///
-/// `state=all` is deliberate: the auto-review discovery step needs
-/// closed/merged rows as discrimination inputs too. The
-/// loop follows `Link: rel="next"` headers, caps at
+/// List open pull requests oldest first so updates leave page boundaries stable.
+/// Pagination follows `Link: rel="next"` and caps at
 /// [`MAX_PAGES_PER_ENDPOINT`] with a hard error (never silent
 /// truncation). Successful pages parse even when they report
 /// `x-ratelimit-remaining: 0` (GitHub sends that on the final
@@ -106,8 +103,9 @@ pub async fn list_pull_requests(
     // no owner/repo. The hint only fills in where the URL
     // itself parses to no identity; page 1 always uses its own.
     let hint = crate::review::RepositoryId::pagination_hint(owner, repo);
-    let initial_path =
-        format!("/repos/{owner}/{repo}/pulls?state=all&per_page={PRS_PER_PAGE}&sort=updated");
+    let initial_path = format!(
+        "/repos/{owner}/{repo}/pulls?state=open&per_page={PRS_PER_PAGE}&sort=created&direction=asc"
+    );
     let mut next: Option<Url> = Some(client.base_url().clone().join(&initial_path).map_err(
         |err| CaduceusError::Config(format!("cannot join {initial_path} onto api_base: {err}")),
     )?);

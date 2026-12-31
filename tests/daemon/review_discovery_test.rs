@@ -19,7 +19,6 @@ use caduceus::meta::TickOutcome;
 use caduceus::orchestration::SystemClock;
 use caduceus::repo::BareMirror;
 use caduceus::review::{RepositoryId, ReviewState, ReviewTarget};
-use caduceus::scheduler::{DrainConfig, Pool};
 use caduceus::state::meta::MetaStore;
 use caduceus::state::review::{ReviewPhase, ReviewStore};
 use caduceus::worktree::GitRunner;
@@ -1098,9 +1097,8 @@ async fn admission_follows_wire_order() {
     let h = StepHarness::start("wire-order").await;
     let mut cfg = h.cfg.clone();
     cfg.max_reviews_per_tick = 2;
-    // Wire order (GitHub sort=updated desc): PR 9 (tip C), PR 8 (mid
-    // B), PR 7 (base A). All three SHAs exist on the local remote, so
-    // fetchability never decides — wire order + budget do.
+    // All three SHAs exist locally. The budget must follow the response order
+    // even when the server returns PR numbers in descending order.
     Mock::given(method("GET"))
         .and(path("/repos/owner/r/pulls"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
@@ -1292,29 +1290,22 @@ async fn run_tick(
         .await;
     let mut cfg = cfg;
     cfg.api_base = server.uri();
-    let cache = HttpCache::open(&cfg.state_dir).expect("cache opens");
-    let client = Client::with_cache(&cfg, cache).expect("client builds");
-    let clock: Arc<dyn caduceus::orchestration::Clock> = Arc::new(SystemClock);
-    let git = GitRunner::new(&cfg);
-    let pool = Arc::new(
-        Pool::new(
-            cfg.worker_parallelism,
-            DrainConfig::from_seconds_and_ms(cfg.drain_timeout_seconds, cfg.backpressure_budget_ms),
-        )
-        .with_lease_store_dir(
-            cfg.state_dir.clone(),
-            std::time::Duration::from_secs(cfg.worker_lease_ttl_seconds),
-        ),
-    );
-    let services = caduceus::orchestration::Services::production(
-        &cfg,
-        clock,
+    let services = tick_services(&cfg);
+    let pool = Arc::clone(&services.pool);
+    caduceus::tick::tick(cfg, services, pool, CancellationToken::new()).await
+}
+
+fn tick_services(cfg: &Config) -> caduceus::orchestration::Services {
+    let client = Client::with_config(cfg).expect("client builds");
+    let git = GitRunner::with_client(cfg, &client);
+    caduceus::orchestration::Services::production(
+        cfg,
+        Arc::new(SystemClock),
         Arc::new(client),
         git,
-        Arc::clone(&pool),
+        caduceus::tick::build_worker_pool(cfg),
         Arc::new(caduceus::infra::disk::DiskPressureGuard::disabled()),
-    );
-    caduceus::tick::tick(cfg, services, pool, CancellationToken::new()).await
+    )
 }
 
 async fn request_paths(server: &MockServer) -> Vec<String> {
@@ -1417,49 +1408,121 @@ async fn corrupt_review_store_does_not_break_tick() {
 
 #[tokio::test]
 async fn pr_step_rate_limit_is_persisted_and_drain_runs() {
+    for limited_path in ["/repos/owner/r/pulls", "/repos/owner/r/issues/7/comments"] {
+        assert_rate_limited_tick(limited_path).await;
+    }
+}
+
+async fn assert_rate_limited_tick(limited_path: &str) {
     let base = tempdir("tick-pr-rate-limit");
     let server = MockServer::start().await;
     let mut cfg = tick_cfg(&base, &server.uri(), Some(ar_config()));
     cfg.repo_storage_root = base.join("repos");
     cfg.git_timeout_seconds = 30;
 
+    cfg.feedback_author_allowlist = vec!["alice".into()];
+    let head = "b".repeat(40);
+    let pulls = "/repos/owner/r/pulls";
+    let mut expected = vec![pulls];
+    if limited_path != pulls {
+        let row = with_head_sha(pr_row(Some("owner/r"), Some("owner/r")), &head);
+        Mock::given(method("GET"))
+            .and(path(pulls))
+            .respond_with(ResponseTemplate::new(200).set_body_json([row]))
+            .mount(&server)
+            .await;
+        expected.push(limited_path);
+    }
     Mock::given(method("GET"))
-        .and(path("/repos/owner/r/issues"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-        .mount(&server)
-        .await;
-    let reset_at_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 600;
-    Mock::given(method("GET"))
-        .and(path("/repos/owner/r/pulls"))
+        .and(path(limited_path))
         .respond_with(
             ResponseTemplate::new(403)
                 .insert_header("X-RateLimit-Remaining", "0")
-                .insert_header("X-RateLimit-Reset", reset_at_unix.to_string())
+                .insert_header(
+                    "X-RateLimit-Reset",
+                    (Utc::now().timestamp() + 600).to_string(),
+                )
                 .insert_header("X-RateLimit-Limit", "5000")
                 .set_body_string("[]"),
         )
         .mount(&server)
         .await;
 
-    let outcome = run_tick(cfg, &server).await.expect("tick returns Ok (AC3)");
+    let store = review_store(&cfg.state_dir);
+    store
+        .enqueue_review(&target(&head, &"a".repeat(40), &"a".repeat(40)))
+        .unwrap();
+    store
+        .save_review_state(&ReviewState::new(repo_id(), 8, 1))
+        .unwrap();
+    store
+        .append_history(caduceus::state::review::ReviewHistoryRow {
+            review_run_id: "ready".into(),
+            repository: repo_id(),
+            pull_request: 8,
+            head_sha: "c".repeat(40),
+            review_generation: 1,
+            completed_at: Utc::now(),
+            result_json: serde_json::json!({
+                "schema_version": caduceus::review::REVIEW_SCHEMA_VERSION_V1,
+                "status": "success",
+                "review": {"verdict": "pass", "summary": "ok", "findings": []}
+            })
+            .to_string(),
+        })
+        .unwrap();
+    assert_eq!(store.due_finalizations().unwrap().len(), 1);
+    let services = tick_services(&cfg);
+    let pool = Arc::clone(&services.pool);
+    let mut set = tokio::task::JoinSet::new();
+    set.spawn(async { (Ok(TickOutcome::Processed), Some(201)) });
+    let outcome = caduceus::tick::tick_inner(
+        cfg,
+        services,
+        pool,
+        CancellationToken::new(),
+        &mut set,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(set.is_empty());
+    assert_eq!(request_paths(&server).await, expected);
+    assert_eq!(
+        store
+            .review_queue_snapshot()
+            .unwrap()
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .phase,
+        ReviewPhase::Queued
+    );
+    assert_eq!(
+        store
+            .review_state(&repo_id(), 8)
+            .unwrap()
+            .unwrap()
+            .publication_attempt_count,
+        0
+    );
     assert_eq!(
         outcome,
         TickOutcome::RateLimited,
         "PR-step rate limit surfaces as RateLimited while tick completes cleanly"
     );
 
-    // D14: the PR step's rate-limit observation is persisted for the
-    // next tick's cadence gate. The gate reads the same state_dir the
-    // tick used (cfg.state_dir == base/state).
     let gate = caduceus::state::meta::CadenceGate::open(&base.join("state")).expect("gate opens");
     let snap = gate.store().snapshot();
-    let obs = snap
-        .rate_limit
-        .expect("D14: PR-step rate limit persisted via last_error");
+    assert_eq!(
+        snap.last_http_status,
+        Some(201),
+        "the carried worker was folded"
+    );
+    assert_eq!(snap.last_outcome, Some(TickOutcome::RateLimited));
+    let obs = snap.rate_limit.expect("PR-step rate limit persisted");
     assert_eq!(obs.remaining, 0);
     assert_eq!(snap.next_allowed_poll_at, Some(obs.reset_at));
 }
@@ -1506,7 +1569,7 @@ fn finish_tick_outcome_persists_success_path_remaining_zero_and_blocks_precheck(
     let state_dir = base.join("state").join("state");
     let gate = caduceus::state::meta::CadenceGate::open(&state_dir).expect("gate opens");
     let meta = MetaStore::open(&state_dir).expect("meta opens");
-    let now = Utc::now();
+    let now = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
     let observation = caduceus::github::RateLimitInfo {
         remaining: 0,
         limit: Some(5000),
@@ -1514,6 +1577,12 @@ fn finish_tick_outcome_persists_success_path_remaining_zero_and_blocks_precheck(
         observed_at: now,
     };
 
+    gate.record_rate_limit(&caduceus::github::RateLimitInfo {
+        remaining: 4990,
+        observed_at: now - chrono::Duration::milliseconds(100),
+        ..observation.clone()
+    })
+    .unwrap();
     caduceus::daemon::tick::awaiting_review::finish_tick_outcome_with_observation_for_tests(
         &gate,
         &meta,
@@ -1538,6 +1607,24 @@ fn finish_tick_outcome_persists_success_path_remaining_zero_and_blocks_precheck(
         }
         other => panic!("next precheck must block on remaining:0, got {other:?}"),
     }
+    let recovered = caduceus::github::RateLimitInfo {
+        remaining: 4995,
+        reset_at_unix: observation.reset_at_unix + 3600,
+        observed_at: now + chrono::Duration::seconds(601),
+        ..observation
+    };
+    caduceus::daemon::tick::awaiting_review::finish_tick_outcome_with_observation_for_tests(
+        &gate,
+        &meta,
+        recovered.observed_at,
+        TickOutcome::Processed,
+        Some(200),
+        120,
+        None,
+        Some(&recovered),
+    )
+    .unwrap();
+    assert_eq!(gate.store().snapshot().rate_limit.unwrap().remaining, 4995);
 }
 
 // ---------------------------------------------------------------------------

@@ -52,10 +52,11 @@ pub struct RateLimitInfo {
 }
 
 impl RateLimitInfo {
-    /// Translate the seconds-until-reset relative to *now*.
+    /// Keep GitHub's whole-second window boundary independent of observation jitter.
     pub fn reset_at(&self, now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
-        let seconds = (self.reset_at_unix - now.timestamp()).max(0);
-        now + chrono::Duration::seconds(seconds)
+        chrono::DateTime::from_timestamp(self.reset_at_unix, 0)
+            .unwrap_or(now)
+            .max(now)
     }
 }
 

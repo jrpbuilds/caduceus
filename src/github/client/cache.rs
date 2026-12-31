@@ -3,7 +3,7 @@
 //! The on-disk file is bounded by entry count and estimated JSON
 //! byte weight. Mutations update an in-memory map and mark the cache
 //! dirty; a single atomic rewrite happens on [`HttpCache::flush`]
-//! (called at tick end and from [`Drop`]). LRU hit stamps stay
+//! (periodically in loop mode, at shutdown and on [`Drop`]). LRU hit stamps stay
 //! in-memory only until the next mutation-triggered flush. Oversized
 //! caches from older installs are trimmed on open so upgrades are
 //! self-healing.
