@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
@@ -37,10 +37,13 @@ use crate::infra::error::{register_secret_value, CaduceusError, CaduceusResult};
 use crate::review::RepositoryId;
 
 use super::auth::{AccessibleReposFuture, AuthProvider, BotLoginFuture};
+use super::cache::{cache_key, is_valid_etag, CacheEntry, HttpCache};
 use super::http_helpers::{
-    map_status_with_headers, read_bounded_body, same_origin, BODY_TOO_LARGE_SENTINEL,
+    map_status_with_headers, read_bounded_body, same_origin, ACCEPT_VALUE, BODY_TOO_LARGE_SENTINEL,
     CONNECT_TIMEOUT_SECONDS, GITHUB_API_VERSION_VALUE, MAX_BODY_BYTES, USER_AGENT_PREFIX,
 };
+use super::rate_limit::RateLimitTracker;
+use super::response::rate_limit_from_headers;
 
 /// Re-mint when the cached token expires within this window.
 const EXPIRY_MARGIN_SECONDS: i64 = 300;
@@ -94,6 +97,8 @@ pub struct GitHubAppProvider {
     installations: Mutex<HashMap<String, CachedInstallation>>,
     discriminant: String,
     bot_login_cache: Mutex<Option<String>>,
+    cache: Arc<HttpCache>,
+    rate_limits: Option<Arc<RateLimitTracker>>,
 }
 
 impl GitHubAppProvider {
@@ -102,6 +107,23 @@ impl GitHubAppProvider {
     /// client's configured `api_base`); trailing slashes are
     /// trimmed. The PEM is parsed here and not retained.
     pub fn new(config: &GitHubAppConfig, pem: &str, api_base: &str) -> CaduceusResult<Self> {
+        Self::with_shared_cache(
+            config,
+            pem,
+            api_base,
+            Arc::new(HttpCache::in_memory()),
+            None,
+        )
+    }
+
+    /// Provider sharing `Client`'s ETag cache and rate-limit tracker.
+    pub fn with_shared_cache(
+        config: &GitHubAppConfig,
+        pem: &str,
+        api_base: &str,
+        cache: Arc<HttpCache>,
+        rate_limits: Option<Arc<RateLimitTracker>>,
+    ) -> CaduceusResult<Self> {
         let key = EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|err| {
             CaduceusError::TokenResolution(format!(
                 "github_app private key is not a valid RSA PEM: {err}"
@@ -123,7 +145,50 @@ impl GitHubAppProvider {
             installations: Mutex::new(HashMap::new()),
             discriminant: format!("app:{}", config.app_id),
             bot_login_cache: Mutex::new(None),
+            cache,
+            rate_limits,
         })
+    }
+
+    fn jwt_cache_discriminant(&self) -> String {
+        format!("{}:jwt", self.discriminant)
+    }
+
+    fn installation_cache_discriminant(&self, installation_id: u64) -> String {
+        format!("{}:inst:{installation_id}", self.discriminant)
+    }
+
+    fn observe_discovery_rate_limit(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        status: u16,
+        installation_id: Option<u64>,
+    ) {
+        let Some(tracker) = self.rate_limits.as_ref() else {
+            return;
+        };
+        let Some(info) = rate_limit_from_headers(headers, status) else {
+            return;
+        };
+        // JWT `/app/installations` uses a separate quota. Recording
+        // it under `app:<id>` would mask an exhausted installation
+        // in `last_tick_observation`. JWT 403/429 already surfaces
+        // as `CaduceusError::RateLimited` via `provider_rejection`.
+        let Some(id) = installation_id else {
+            return;
+        };
+        tracker.observe(&format!("inst:{id}"), info);
+    }
+
+    /// Cached installation for `owner`, ignoring TTL so rate-limit
+    /// bucketing can use a still-warm map after the resolve TTL.
+    fn cached_installation_id(&self, owner: &str) -> Option<u64> {
+        if owner.is_empty() {
+            return None;
+        }
+        lock(&self.installations)
+            .get(&owner.to_lowercase())
+            .map(|cached| cached.id)
     }
 
     /// Resolve (minting/exchanging as needed) the installation
@@ -716,20 +781,27 @@ impl GitHubAppProvider {
         })
     }
 
-    async fn bearer_get(&self, url: &Url, token: &str) -> CaduceusResult<reqwest::Response> {
-        self.http
+    async fn bearer_get(
+        &self,
+        url: &Url,
+        token: &str,
+        etag: Option<&str>,
+    ) -> CaduceusResult<reqwest::Response> {
+        let mut request = self
+            .http
             .get(url.clone())
             .bearer_auth(token)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", GITHUB_API_VERSION_VALUE)
-            .send()
-            .await
-            .map_err(|err| {
-                CaduceusError::Other(format!(
-                    "github app discovery request to {} failed: {err}",
-                    url.path()
-                ))
-            })
+            .header("Accept", ACCEPT_VALUE)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION_VALUE);
+        if let Some(etag) = etag {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        request.send().await.map_err(|err| {
+            CaduceusError::Other(format!(
+                "github app discovery request to {} failed: {err}",
+                url.path()
+            ))
+        })
     }
 
     async fn discovery_page(
@@ -737,8 +809,19 @@ impl GitHubAppProvider {
         url: &Url,
         installation_id: Option<u64>,
     ) -> CaduceusResult<(serde_json::Value, Option<Url>)> {
+        let discriminant = match installation_id {
+            Some(id) => self.installation_cache_discriminant(id),
+            None => self.jwt_cache_discriminant(),
+        };
+        let key = cache_key(url.as_str(), ACCEPT_VALUE, &discriminant);
+        let mut cached = self.cache.get(&key);
+        let etag = cached.as_ref().map(|entry| entry.etag.clone());
+
         let response = match installation_id {
-            None => self.bearer_get(url, &self.mint_jwt()?).await?,
+            None => {
+                self.bearer_get(url, &self.mint_jwt()?, etag.as_deref())
+                    .await?
+            }
             Some(id) => {
                 let missing_token = || {
                     CaduceusError::TokenResolution(format!(
@@ -749,20 +832,73 @@ impl GitHubAppProvider {
                     .installation_token(id)
                     .await?
                     .ok_or_else(missing_token)?;
-                let response = self.bearer_get(url, &token).await?;
+                let response = self.bearer_get(url, &token, etag.as_deref()).await?;
                 if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    self.cache.invalidate(&key);
+                    cached = None;
                     let fresh = self
                         .refresh_installation_token(id, &token)
                         .await?
                         .ok_or_else(missing_token)?;
-                    self.bearer_get(url, &fresh).await?
+                    self.bearer_get(url, &fresh, None).await?
                 } else {
                     response
                 }
             }
         };
         let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
+        let headers = response.headers().clone();
+        self.observe_discovery_rate_limit(&headers, status, installation_id);
+
+        let (body_bytes, link) = if status == 304 {
+            let Some(entry) = cached else {
+                return Err(CaduceusError::GitHubApi {
+                    status: 304,
+                    message: "304 Not Modified with no cached body".to_string(),
+                });
+            };
+            // Prefer a fresh Link on the 304; GitHub usually omits
+            // it, in which case the cached value keeps pagination.
+            let link = headers
+                .get(reqwest::header::LINK)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+                .or(entry.link);
+            (entry.body, link)
+        } else if (200..300).contains(&status) {
+            let link = headers
+                .get(reqwest::header::LINK)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let body = read_bounded_body(response).await.map_err(|err| match err {
+                CaduceusError::Other(message) if message == BODY_TOO_LARGE_SENTINEL => {
+                    CaduceusError::Other(format!(
+                        "github app discovery response from {} exceeds {MAX_BODY_BYTES} bytes",
+                        url.path()
+                    ))
+                }
+                other => other,
+            })?;
+            let etag = headers
+                .get(reqwest::header::ETAG)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            if is_valid_etag(&etag) {
+                self.cache.put(
+                    key,
+                    CacheEntry {
+                        etag,
+                        status,
+                        body: body.clone(),
+                        final_url: url.to_string(),
+                        link: link.clone(),
+                        accessed_at: 0,
+                    },
+                )?;
+            }
+            (body, link)
+        } else {
             return Err(provider_rejection(
                 response,
                 CaduceusError::Other(format!(
@@ -771,11 +907,10 @@ impl GitHubAppProvider {
                 )),
             )
             .await);
-        }
-        let next = match response
-            .headers()
-            .get(reqwest::header::LINK)
-            .and_then(|value| value.to_str().ok())
+        };
+
+        let next = match link
+            .as_deref()
             .and_then(crate::github::link_header::next_url_from_link_header)
         {
             Some(raw) => Some(Url::parse(&raw).map_err(|err| {
@@ -800,7 +935,7 @@ impl GitHubAppProvider {
                 )));
             }
         }
-        let body = read_bounded_json_value(response).await.map_err(|err| {
+        let body = serde_json::from_slice(&body_bytes).map_err(|err| {
             CaduceusError::Other(format!(
                 "github app discovery response from {} unreadable: {err}",
                 url.path()
@@ -876,6 +1011,16 @@ impl AuthProvider for GitHubAppProvider {
 
     fn cache_discriminant(&self) -> &str {
         &self.discriminant
+    }
+
+    fn rate_limit_bucket(&self, repo: &RepositoryId) -> String {
+        if let Some(id) = self.pinned_installation {
+            return format!("inst:{id}");
+        }
+        if let Some(id) = self.cached_installation_id(&repo.owner) {
+            return format!("inst:{id}");
+        }
+        format!("app:{}", self.app_id)
     }
 }
 

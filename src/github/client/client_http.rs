@@ -150,7 +150,7 @@ impl Client {
                         };
                         self.cache.put(key.clone(), entry)?;
                     }
-                    self.observe_rate_limit_headers(&headers_snapshot, status);
+                    self.observe_rate_limit_headers(&headers_snapshot, status, &current, hint);
                     return Ok(Response {
                         status,
                         final_url: current.to_string(),
@@ -171,7 +171,7 @@ impl Client {
                                 }
                             }
                         }
-                        self.observe_rate_limit_headers(&headers, 304);
+                        self.observe_rate_limit_headers(&headers, 304, &current, hint);
                         return Ok(Response {
                             status: 304,
                             final_url: entry.final_url.clone(),
@@ -216,6 +216,7 @@ impl Client {
                     // `X-RateLimit-Remaining`) and secondary-limit
                     // 403s both map to `RateLimited` so the tick
                     // wrapper can record the observation.
+                    self.observe_rate_limit_headers(&headers_snapshot, status, &current, hint);
                     let text = String::from_utf8_lossy(&body).into_owned();
                     return Err(map_status_with_headers(status, text, &headers_snapshot));
                 }

@@ -71,7 +71,7 @@ use crate::github::fork_gate::classify_fork;
 use crate::github::issue::COMMENTS_PER_PAGE;
 use crate::github::link_header::{next_url_from_link_header, synthesize_next_page_query};
 use crate::github::pr::{fetch_pull_request, PullRequestDetail};
-use crate::github::{Client, Response, ACCEPT_VALUE};
+use crate::github::{Client, RateLimitBudgetTier, Response, ACCEPT_VALUE};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::BareMirror;
@@ -490,6 +490,9 @@ pub(crate) async fn poll_rerun_step(
     let mut consumed = load_rerun_consumed(&review_store.state_dir())?;
 
     let mut stats = ReviewRerunStats::default();
+    let mut exhausted_repos = 0u32;
+    let mut last_rate_limited: Option<CaduceusError> = None;
+    let mut exhausted_buckets: HashSet<String> = HashSet::new();
     // Lazy per-repo mirror cache (pattern, same as discovery).
     let mut mirrors: BTreeMap<String, BareMirror> = BTreeMap::new();
     // Per-tick dedup: one enqueue per `(repo, pr)` per tick.
@@ -512,6 +515,36 @@ pub(crate) async fn poll_rerun_step(
             continue;
         };
 
+        let now = clock.now();
+        let bucket = client.rate_limit_bucket(&RepositoryId {
+            owner: owner.to_string(),
+            repo: name.to_string(),
+        });
+        if exhausted_buckets.contains(&bucket) {
+            exhausted_repos += 1;
+            continue;
+        }
+        let tier = client.rate_limit_budget_tier(owner, name, now);
+        if matches!(
+            tier,
+            RateLimitBudgetTier::Conserve
+                | RateLimitBudgetTier::ReserveForPublish
+                | RateLimitBudgetTier::Exhausted
+        ) {
+            client.warn_rate_limit_shed(
+                owner,
+                name,
+                now,
+                tier,
+                "skipping rerun comment scan for this repository",
+            );
+            if tier == RateLimitBudgetTier::Exhausted {
+                exhausted_repos += 1;
+                exhausted_buckets.insert(bucket.clone());
+            }
+            continue;
+        }
+
         let pulls = match pr_surface::list_or_skip(
             repo,
             owner,
@@ -522,20 +555,30 @@ pub(crate) async fn poll_rerun_step(
             cache,
             "review rerun",
         )
-        .await?
+        .await
         {
-            RepoList::Pulls(pulls) => {
+            Ok(RepoList::Pulls(pulls)) => {
                 stats.repos_scanned += 1;
                 pulls
             }
-            RepoList::SkippedOpen => {
+            Ok(RepoList::SkippedOpen) => {
                 stats.repos_circuit_open += 1;
                 continue;
             }
-            RepoList::FailedTransient => {
+            Ok(RepoList::FailedTransient) => {
                 stats.failed_repos += 1;
                 continue;
             }
+            Err(err @ CaduceusError::RateLimited { .. }) => {
+                last_rate_limited = Some(err);
+                exhausted_repos += 1;
+                exhausted_buckets.insert(client.rate_limit_bucket(&RepositoryId {
+                    owner: owner.to_string(),
+                    repo: name.to_string(),
+                }));
+                continue;
+            }
+            Err(err) => return Err(err),
         };
 
         for row in &pulls {
@@ -560,7 +603,15 @@ pub(crate) async fn poll_rerun_step(
             //    HTTP errors log + count + continue.
             let comments = match list_pr_comments(client, owner, name, pr_number).await {
                 Ok(comments) => comments,
-                Err(err @ CaduceusError::RateLimited { .. }) => return Err(err),
+                Err(err @ CaduceusError::RateLimited { .. }) => {
+                    last_rate_limited = Some(err);
+                    exhausted_repos += 1;
+                    exhausted_buckets.insert(client.rate_limit_bucket(&RepositoryId {
+                        owner: owner.to_string(),
+                        repo: name.to_string(),
+                    }));
+                    break;
+                }
                 Err(err) => {
                     warn!(
                         target: "caduceus",
@@ -639,7 +690,20 @@ pub(crate) async fn poll_rerun_step(
 
             // 4. Resolve the CURRENT head/base at trigger time.
             //    A 404 (gone PR) surfaces as `Ok(None)` — log and skip.
-            let Some(current) = fetch_pull_request(client, owner, name, pr_number).await? else {
+            let current = match fetch_pull_request(client, owner, name, pr_number).await {
+                Ok(current) => current,
+                Err(err @ CaduceusError::RateLimited { .. }) => {
+                    last_rate_limited = Some(err);
+                    exhausted_repos += 1;
+                    exhausted_buckets.insert(client.rate_limit_bucket(&RepositoryId {
+                        owner: owner.to_string(),
+                        repo: name.to_string(),
+                    }));
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(current) = current else {
                 warn!(
                     target: "caduceus",
                     repo = repo,
@@ -865,7 +929,71 @@ pub(crate) async fn poll_rerun_step(
             }
         }
     }
+    if let Some(err) =
+        rerun_rate_limited_if_spent(repos, client, clock, exhausted_repos, last_rate_limited)
+    {
+        return Err(err);
+    }
     Ok(stats)
+}
+
+fn rerun_rate_limited_if_spent(
+    repos: &[String],
+    client: &Client,
+    clock: &dyn Clock,
+    exhausted_repos: u32,
+    last_rate_limited: Option<CaduceusError>,
+) -> Option<CaduceusError> {
+    if exhausted_repos == 0 {
+        return None;
+    }
+    let now = clock.now();
+    let valid: Vec<(&str, &str)> = repos
+        .iter()
+        .filter_map(|repo| repo.split_once('/'))
+        .collect();
+    if valid.is_empty() {
+        return last_rate_limited;
+    }
+    let any_open = valid.iter().any(|(owner, name)| {
+        client.rate_limit_budget_tier(owner, name, now) != RateLimitBudgetTier::Exhausted
+    });
+    if any_open && (exhausted_repos as usize) < valid.len() {
+        return None;
+    }
+    let mut reset_at = u64::MAX;
+    let mut limit = None;
+    for (owner, name) in &valid {
+        if client.rate_limit_budget_tier(owner, name, now) != RateLimitBudgetTier::Exhausted {
+            continue;
+        }
+        reset_at = reset_at.min(client.rate_limit_reset_after(owner, name, now));
+        if limit.is_none() {
+            limit = client
+                .rate_limit_for_repo_at(owner, name, now)
+                .and_then(|info| info.limit);
+        }
+    }
+    if reset_at == u64::MAX {
+        if let Some(CaduceusError::RateLimited {
+            reset_at: live_reset,
+            limit: live_limit,
+            ..
+        }) = last_rate_limited
+        {
+            return Some(CaduceusError::RateLimited {
+                reset_at: live_reset,
+                remaining: 0,
+                limit: live_limit,
+            });
+        }
+        reset_at = 60;
+    }
+    Some(CaduceusError::RateLimited {
+        reset_at,
+        remaining: 0,
+        limit,
+    })
 }
 
 /// Public test seam: the listener step. Same body as

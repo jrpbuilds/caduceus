@@ -11,8 +11,10 @@ use crate::infra::error::{CaduceusError, CaduceusResult};
 
 use super::app_provider::GitHubAppProvider;
 use super::auth::{AuthProvider, StaticTokenProvider};
+use super::cache::HttpCache;
 use super::client_core::Client;
 use super::http_helpers::{header_value, same_origin};
+use super::rate_limit::RateLimitTracker;
 
 /// Auth provider for a config: `github_app` yields a
 /// [`GitHubAppProvider`]; otherwise the static token chain
@@ -27,13 +29,21 @@ use super::http_helpers::{header_value, same_origin};
 pub(super) fn auth_from_config(
     cfg: &Config,
     base_url: &Url,
+    cache: Arc<HttpCache>,
+    rate_limits: Arc<RateLimitTracker>,
 ) -> CaduceusResult<Option<Arc<dyn AuthProvider>>> {
     match cfg.resolve_auth_plan(&OsEnv) {
         Ok(AuthResolution::App {
             config,
             private_key_pem,
         }) => {
-            let provider = GitHubAppProvider::new(&config, &private_key_pem, base_url.as_str())?;
+            let provider = GitHubAppProvider::with_shared_cache(
+                &config,
+                &private_key_pem,
+                base_url.as_str(),
+                cache,
+                Some(rate_limits),
+            )?;
             Ok(Some(Arc::new(provider) as Arc<dyn AuthProvider>))
         }
         Ok(AuthResolution::Static(resolved)) => {
@@ -63,7 +73,8 @@ pub(crate) fn app_provider_from_config(cfg: &Config) -> Option<Arc<dyn AuthProvi
     let base_url = Url::parse(&cfg.api_base).ok()?;
     // Log here: callers swallow the result, so this is the only
     // place the construction cause reaches the logs.
-    match auth_from_config(cfg, &base_url) {
+    let cache = Arc::new(super::cache::inert_cache());
+    match auth_from_config(cfg, &base_url, cache, Arc::new(RateLimitTracker::new())) {
         Ok(provider) => provider,
         Err(err) => {
             tracing::warn!(error = %err, "github_app provider construction failed; git credential pipe failing closed");
@@ -86,7 +97,7 @@ pub fn repo_from_url(url: &Url) -> Option<crate::review::RepositoryId> {
 /// pair. A partially-empty parsed identity is not masked.
 /// Credential and 401-refresh resolution share this so both
 /// resolve the identical repo.
-fn repo_identity_for_url(
+pub(super) fn repo_identity_for_url(
     url: &Url,
     hint: Option<&crate::review::RepositoryId>,
 ) -> crate::review::RepositoryId {

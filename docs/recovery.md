@@ -64,9 +64,9 @@ Notes that decide real recoveries:
 - A mutation violation is terminal in `NeedsAttention`; retry cannot fix a
   contract violation. Inspect the preserved worktree through `review show`.
 - A red-CI head under the default CI gate is recorded and skipped, but
-  the rejection is re-checked on later polls: once the same SHA's CI is
-  no longer failing it is admitted automatically — a new head or
-  `/caduceus review` comment is not needed.
+  the rejection is re-checked after a failure backoff: once the same
+  SHA's CI is no longer failing it is admitted automatically — a new
+  head or `/caduceus review` comment is not needed.
 
 ## Migrate to SQLite and vacuum
 

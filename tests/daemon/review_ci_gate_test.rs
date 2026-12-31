@@ -4,8 +4,10 @@
 //! cases opt in and mount combined-status + check-runs responses.
 
 use caduceus::config::{Config, ForkPolicy, ReviewConfig};
+use caduceus::daemon::tick::pr_surface::PrListCache;
 use caduceus::daemon::tick::review_discovery::{
-    emit_skipped_ci_failed_for_tests, poll_review_step_for_tests, ADMITTED_EVENT, DISCOVERED_EVENT,
+    emit_skipped_ci_failed_for_tests, poll_review_step_for_tests,
+    poll_review_step_for_tests_with_surface, ADMITTED_EVENT, DISCOVERED_EVENT,
     SKIPPED_CI_FAILED_EVENT,
 };
 use caduceus::error::CaduceusError;
@@ -15,6 +17,7 @@ use caduceus::repo::fork_quarantine::fork_quarantine_root;
 use caduceus::review::RepositoryId;
 use caduceus::state::review::ReviewStore;
 use caduceus::worktree::GitRunner;
+use caduceus::Clock;
 use serial_test::serial;
 use std::future::Future;
 use std::path::Path;
@@ -30,7 +33,7 @@ mod fixtures;
 #[path = "../fixtures/review_support.rs"]
 pub mod review_support;
 
-use fixtures::tempdir;
+use fixtures::{tempdir, FakeClock};
 
 fn discovery_config(root: &Path, api_base: &str) -> Config {
     let mut cfg = Config::test_defaults(root);
@@ -233,6 +236,41 @@ impl GateHarness {
         .await
         .expect("step ok")
     }
+
+    async fn poll_at(
+        &self,
+        clock: &dyn Clock,
+    ) -> caduceus::daemon::tick::review_discovery::ReviewDiscoveryStats {
+        let remote = self.remote_url();
+        let mut cache = PrListCache::new();
+        poll_review_step_for_tests_with_surface(
+            &["owner/r".to_string()],
+            &self.client(),
+            &self.cfg,
+            &self.store,
+            &GitRunner::new(&self.cfg),
+            &move |_o, _r| Ok(remote.clone()),
+            &|_repository: &RepositoryId, _head_repo: &str| {
+                Box::pin(async { None })
+                    as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+            },
+            None,
+            clock,
+            &mut cache,
+        )
+        .await
+        .expect("step ok")
+    }
+
+    async fn ci_gets(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .iter()
+            .filter(|r| r.url.path().contains("/commits/"))
+            .count()
+    }
 }
 
 #[tokio::test]
@@ -299,16 +337,18 @@ fn ci_failed_event_emits_structured_line() {
 
 #[tokio::test]
 async fn failure_persists_then_rechecks_and_retains() {
-    // A durable rejection no longer short-circuits later
-    // polls before the CI gate — check runs mutate on rerun, so
-    // each poll re-fetches. Still red: skipped as CI-failed again
-    // (not already-complete) and the record is retained.
+    // First Failure records a 5-minute backoff. A poll before
+    // `next_recheck_at` skips without CI HTTP. After the clock
+    // passes that instant the gate re-fetches; still red retains
+    // the record and bumps the schedule.
     let h = GateHarness::start("ci-fail").await;
     h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
         .await;
     let (st, ck) = failed_ci();
     h.mount_ci(&h.tip_sha, st, ck).await;
-    let stats = h.poll().await;
+    let start = chrono::Utc::now().timestamp();
+    let clock = FakeClock::at(start);
+    let stats = h.poll_at(&clock).await;
     assert_eq!(stats.skipped_ci_failed, 1);
     assert_eq!(stats.discovered, 0);
     assert_eq!(stats.admitted, 0);
@@ -318,16 +358,52 @@ async fn failure_persists_then_rechecks_and_retains() {
     };
     let rejected = h.store.ci_rejected_head_shas(&repo, 7).unwrap();
     assert_eq!(rejected, vec![h.tip_sha.clone()]);
+    let first = h
+        .store
+        .ci_rejection(&repo, 7, &h.tip_sha)
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(first.recheck_count, 0);
+    let ci_after_first = h.ci_gets().await;
+    assert!(ci_after_first > 0, "first Failure fetches CI");
 
-    let stats2 = h.poll().await;
+    let stats2 = h.poll_at(&clock).await;
     assert_eq!(
         stats2.skipped_ci_failed, 1,
+        "backoff suppresses recheck before next_recheck_at"
+    );
+    assert_eq!(
+        h.ci_gets().await,
+        ci_after_first,
+        "no CI HTTP while backoff is active"
+    );
+    let held = h
+        .store
+        .ci_rejection(&repo, 7, &h.tip_sha)
+        .unwrap()
+        .expect("retained");
+    assert_eq!(held.recheck_count, 0, "suppressed poll must not bump");
+
+    clock.advance(5 * 60 + 1);
+    let stats3 = h.poll_at(&clock).await;
+    assert_eq!(
+        stats3.skipped_ci_failed, 1,
         "recheck still red -> CI-failed skip"
     );
-    assert_eq!(stats2.skipped_already_complete, 0);
-    assert_eq!(stats2.discovered, 0);
-    assert_eq!(stats2.admitted, 0);
-    assert_eq!(stats2.ci_lookup_failed, 0);
+    assert_eq!(stats3.skipped_already_complete, 0);
+    assert_eq!(stats3.discovered, 0);
+    assert_eq!(stats3.admitted, 0);
+    assert_eq!(stats3.ci_lookup_failed, 0);
+    assert!(
+        h.ci_gets().await > ci_after_first,
+        "recheck after next_recheck_at fetches CI"
+    );
+    let bumped = h
+        .store
+        .ci_rejection(&repo, 7, &h.tip_sha)
+        .unwrap()
+        .expect("retained");
+    assert_eq!(bumped.recheck_count, 1);
     let rejected2 = h.store.ci_rejected_head_shas(&repo, 7).unwrap();
     assert_eq!(
         rejected2,
@@ -353,7 +429,8 @@ async fn rejected_head_rerun_green_clears_and_admits() {
         .await;
     let (st, ck) = green_ci();
     h.mount_ci(&h.tip_sha, st, ck).await;
-    let stats = h.poll().await;
+    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 5 * 60 + 1);
+    let stats = h.poll_at(&clock).await;
     assert_eq!(stats.admitted, 1, "green rerun of rejected SHA admits");
     assert_eq!(stats.skipped_ci_failed, 0);
     assert!(
@@ -801,7 +878,9 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
     let remote = h.remote_url();
     let fork_remote = h.remote_url();
     let log = event_capture::Capture::start();
-    let stats = poll_review_step_for_tests(
+    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 5 * 60 + 1);
+    let mut cache = PrListCache::new();
+    let stats = poll_review_step_for_tests_with_surface(
         &["owner/r".to_string()],
         &h.client(),
         &cfg,
@@ -813,6 +892,9 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
             Box::pin(async move { Some(url) })
                 as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
         },
+        None,
+        &clock,
+        &mut cache,
     )
     .await
     .expect("ok");
@@ -839,4 +921,153 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
         assert_eq!(fields["pr"], 7);
         assert_eq!(fields["head_sha"], h.tip_sha);
     }
+}
+
+#[tokio::test]
+async fn unknown_and_retryable_do_not_bump_backoff() {
+    let h = GateHarness::start("ci-nobump").await;
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    h.store
+        .record_ci_rejection(&repo, 7, &h.tip_sha)
+        .expect("seed");
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let st = serde_json::json!({"state": "pending", "total_count": 0, "statuses": []});
+    let ck = serde_json::json!({"total_count": 2, "check_runs": []});
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 5 * 60 + 1);
+    let stats = h.poll_at(&clock).await;
+    assert_eq!(stats.ci_lookup_failed, 1);
+    let row = h
+        .store
+        .ci_rejection(&repo, 7, &h.tip_sha)
+        .unwrap()
+        .expect("retained");
+    assert_eq!(row.recheck_count, 0, "Unknown must not bump backoff");
+
+    h.server.reset().await;
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/r/commits/{}/status", h.tip_sha)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "state": "pending",
+            "total_count": 0,
+            "statuses": []
+        })))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            r"^/repos/owner/r/commits/{}/check-runs",
+            h.tip_sha
+        )))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&h.server)
+        .await;
+    clock.advance(15 * 60 + 1);
+    let stats2 = h.poll_at(&clock).await;
+    assert_eq!(stats2.ci_lookup_failed, 1);
+    let row2 = h
+        .store
+        .ci_rejection(&repo, 7, &h.tip_sha)
+        .unwrap()
+        .expect("retained");
+    assert_eq!(row2.recheck_count, 0, "Retryable must not bump backoff");
+}
+
+#[tokio::test]
+async fn force_push_new_sha_bypasses_backoff() {
+    let h = GateHarness::start("ci-force-push").await;
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let (st, ck) = failed_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let clock = FakeClock::at(chrono::Utc::now().timestamp());
+    let stats = h.poll_at(&clock).await;
+    assert_eq!(stats.skipped_ci_failed, 1);
+
+    h.server.reset().await;
+    h.mount_pulls(vec![pr_row(7, &h.tip2_sha, &h.base_sha)])
+        .await;
+    let (st2, ck2) = green_ci();
+    h.mount_ci(&h.tip2_sha, st2, ck2).await;
+    let stats2 = h.poll_at(&clock).await;
+    assert_eq!(
+        stats2.admitted, 1,
+        "a new head SHA is not gated by the previous SHA's backoff"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn admit_fork_honours_ci_backoff() {
+    let h = GateHarness::start("ci-fork-backoff").await;
+    let mut cfg = h.cfg.clone();
+    cfg.review = Some(ReviewConfig {
+        fork_policy: Some(ForkPolicy {
+            allow_fork_prs: vec!["owner/r".to_string()],
+        }),
+        ..review_support::oci_with_ci()
+    });
+    h.mount_pulls(vec![fork_pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    let (st, ck) = failed_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let clock = FakeClock::at(chrono::Utc::now().timestamp());
+    let remote = h.remote_url();
+    let fork_remote = h.remote_url();
+    let mut cache = PrListCache::new();
+    let stats = poll_review_step_for_tests_with_surface(
+        &["owner/r".to_string()],
+        &h.client(),
+        &cfg,
+        &h.store,
+        &GitRunner::new(&cfg),
+        &move |_o, _r| Ok(remote.clone()),
+        &{
+            let url = fork_remote.clone();
+            move |_repository: &RepositoryId, _head_repo: &str| {
+                let url = url.clone();
+                Box::pin(async move { Some(url) })
+                    as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+            }
+        },
+        None,
+        &clock,
+        &mut cache,
+    )
+    .await
+    .expect("ok");
+    assert_eq!(stats.skipped_ci_failed, 1);
+    let ci_after_first = h.ci_gets().await;
+
+    let remote = h.remote_url();
+    let stats2 = poll_review_step_for_tests_with_surface(
+        &["owner/r".to_string()],
+        &h.client(),
+        &cfg,
+        &h.store,
+        &GitRunner::new(&cfg),
+        &move |_o, _r| Ok(remote.clone()),
+        &move |_repository: &RepositoryId, _head_repo: &str| {
+            let url = fork_remote.clone();
+            Box::pin(async move { Some(url) })
+                as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+        },
+        None,
+        &clock,
+        &mut cache,
+    )
+    .await
+    .expect("ok");
+    assert_eq!(stats2.skipped_ci_failed, 1);
+    assert_eq!(
+        h.ci_gets().await,
+        ci_after_first,
+        "AdmitFork recheck is suppressed while backoff is active"
+    );
 }

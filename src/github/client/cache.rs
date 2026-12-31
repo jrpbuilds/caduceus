@@ -102,7 +102,7 @@ where
 /// many responses it cached.
 #[derive(Debug)]
 pub struct HttpCache {
-    path: PathBuf,
+    path: Option<PathBuf>,
     state: Mutex<CacheState>,
     max_entries: usize,
     max_bytes: usize,
@@ -170,16 +170,29 @@ impl HttpCache {
             }
         }
         Ok(Self {
-            path,
+            path: Some(path),
             state: Mutex::new(state),
             max_entries,
             max_bytes,
         })
     }
 
-    /// Path to the cache file (test seam).
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Process-local cache with no filesystem path. `flush` and
+    /// `Drop` are no-ops, so callers that must not touch disk
+    /// (inert clients, direct `GitHubAppProvider::new`) stay
+    /// zero-I/O.
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            state: Mutex::new(CacheState::default()),
+            max_entries: HTTP_CACHE_MAX_ENTRIES,
+            max_bytes: HTTP_CACHE_MAX_BYTES,
+        }
+    }
+
+    /// Path to the cache file (test seam). `None` for an in-memory cache.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Configured entry ceiling (test seam).
@@ -282,7 +295,7 @@ impl HttpCache {
     /// Safe to call repeatedly; the tick path flushes once at the end.
     pub fn flush(&self) -> CaduceusResult<()> {
         let mut guard = self.state.lock().expect("http cache lock poisoned");
-        flush_locked(&self.path, &mut guard)
+        flush_locked(self.path.as_deref(), &mut guard)
     }
 }
 
@@ -296,13 +309,19 @@ impl Drop for HttpCache {
         if !guard.dirty {
             return;
         }
-        if write_cache_file(&self.path, &guard).is_ok() {
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        if write_cache_file(path, &guard).is_ok() {
             guard.dirty = false;
         }
     }
 }
 
-fn flush_locked(path: &Path, state: &mut CacheState) -> CaduceusResult<()> {
+fn flush_locked(path: Option<&Path>, state: &mut CacheState) -> CaduceusResult<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
     if !state.dirty {
         return Ok(());
     }
@@ -522,11 +541,5 @@ pub fn cache_key(url: &str, accept: &str, auth_discriminant: &str) -> String {
 /// caching should construct via [`Client::with_cache`].
 pub(crate) fn inert_cache() -> HttpCache {
     static CACHE: OnceLock<HttpCache> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let dir =
-                std::env::temp_dir().join(format!("caduceus-inert-{}", ulid::Ulid::generate()));
-            HttpCache::open(&dir).expect("inert cache builds")
-        })
-        .clone_state()
+    CACHE.get_or_init(HttpCache::in_memory).clone_state()
 }

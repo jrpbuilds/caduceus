@@ -34,7 +34,7 @@ use tracing::info;
 
 use crate::daemon::orchestration::{classify_error, FailureClass, ReviewRunGuard, Services};
 use crate::github::pr::fetch_pull_request;
-use crate::github::Client;
+use crate::github::{Client, RateLimitInfo};
 use crate::infra::config::{BudgetPreset, Config, ExpertLimits};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::fork_quarantine::ForkQuarantine;
@@ -325,7 +325,13 @@ fn observe_worker_rate_limit(
     let obs = RateLimitObservation {
         limit,
         remaining,
-        reset_at: now + chrono::Duration::seconds(reset_at as i64),
+        reset_at: RateLimitInfo {
+            limit,
+            remaining,
+            reset_at_unix: now.timestamp().saturating_add(reset_at as i64),
+            observed_at: now,
+        }
+        .reset_at(now),
         observed_at: now,
     };
     if let Err(err) = RateLimitObserver::new(&meta).observe(obs) {

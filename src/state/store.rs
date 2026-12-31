@@ -151,6 +151,10 @@ CREATE TABLE IF NOT EXISTS review_ci_rejections (
     repo         TEXT NOT NULL,
     pull_request INTEGER NOT NULL,
     head_sha     TEXT NOT NULL,
+    first_rejected_at TEXT,
+    last_checked_at TEXT,
+    recheck_count INTEGER NOT NULL DEFAULT 0,
+    next_recheck_at TEXT,
     PRIMARY KEY (owner, repo, pull_request, head_sha)
 );
 CREATE INDEX IF NOT EXISTS idx_review_ci_rejections_pr
@@ -318,7 +322,8 @@ fn apply_schema(conn: &Connection, db_path: &Path) -> CaduceusResult<()> {
         .map_err(|e| CaduceusError::StateCorrupt {
             path: db_path.to_path_buf(),
             message: format!("cannot apply schema: {e}"),
-        })
+        })?;
+    ensure_review_ci_rejection_columns(conn, db_path)
 }
 
 fn apply_schema_in_tx(tx: &Transaction, db_path: &Path) -> CaduceusResult<()> {
@@ -326,7 +331,53 @@ fn apply_schema_in_tx(tx: &Transaction, db_path: &Path) -> CaduceusResult<()> {
         .map_err(|e| CaduceusError::StateCorrupt {
             path: db_path.to_path_buf(),
             message: format!("cannot apply schema in tx: {e}"),
-        })
+        })?;
+    ensure_review_ci_rejection_columns(tx, db_path)
+}
+
+/// Additive v1 upgrade: existing 4-column `review_ci_rejections`
+/// tables keep `SCHEMA_VERSION == 1` and gain the backoff columns.
+fn ensure_review_ci_rejection_columns(conn: &Connection, db_path: &Path) -> CaduceusResult<()> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(review_ci_rejections)")
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.to_path_buf(),
+            message: format!("cannot inspect review_ci_rejections columns: {e}"),
+        })?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.to_path_buf(),
+            message: format!("cannot read review_ci_rejections columns: {e}"),
+        })?;
+    let mut present = std::collections::BTreeSet::new();
+    for name in names {
+        present.insert(name.map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.to_path_buf(),
+            message: format!("cannot read review_ci_rejections column name: {e}"),
+        })?);
+    }
+    drop(stmt);
+    const COLUMNS: &[(&str, &str)] = &[
+        ("first_rejected_at", "TEXT"),
+        ("last_checked_at", "TEXT"),
+        ("recheck_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("next_recheck_at", "TEXT"),
+    ];
+    for (name, decl) in COLUMNS {
+        if present.contains(*name) {
+            continue;
+        }
+        conn.execute(
+            &format!("ALTER TABLE review_ci_rejections ADD COLUMN {name} {decl}"),
+            [],
+        )
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.to_path_buf(),
+            message: format!("cannot add review_ci_rejections.{name}: {e}"),
+        })?;
+    }
+    Ok(())
 }
 
 fn record_version_in_tx(tx: &Transaction, db_path: &Path) -> CaduceusResult<()> {

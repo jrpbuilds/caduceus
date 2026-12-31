@@ -144,9 +144,9 @@ runs on the **watched base repo**:
 
 - **Known-red CI:** recorded as a durable CI rejection and skipped (`review_skipped_ci_failed`).
   Optional check failures also count as failures.
-- **Auto-readmission on rerun:** later polls automatically re-check recorded CI rejections. Once
-  the same head SHA's CI is no longer failing (green, pending, or absent), the rejection is cleared
-  and the SHA is admitted automatically — no new commit or `/caduceus review` comment is needed.
+- **Auto-readmission on rerun:** later polls re-check recorded CI rejections after a failure-only
+  backoff (5 / 15 / 30 / 60 minutes). Once the same head SHA's CI is no longer failing, the
+  rejection is cleared and the SHA is admitted — no new commit or `/caduceus review` is needed.
 - **Pending or absent CI:** admitted immediately so fast-merged PRs are not missed. Fork CI that
   exists only on the fork repo appears absent on the base repo and admits immediately.
 - **Ambiguous CI payloads:** unrecognized states or incomplete rollups defer fail-closed and
@@ -340,7 +340,7 @@ verdicts, and `last_publish_error`. See [operations.md](operations.md) for daemo
 | Symptom | First check |
 |---|---|
 | No reviews appearing | Check `review:` block, PR eligibility, and `doctor --config-check` / `--llm-probe`. |
-| Red-CI PR skipped | Expected (`review_skipped_ci_failed`); green reruns auto-admit on later polls. |
+| Red-CI PR skipped | Expected (`review_skipped_ci_failed`); reruns auto-admit after backoff. |
 | CI check `401` / `403` | Token lacks Checks or Commit-status read permission. |
 | Oversized PR skipped | Escaped diff exceeds 1 MiB (`review_skipped_oversized_pr`); deterministic, no retry. |
 | Stuck (`NeedsAttention`) | Run `review show`; `review_mutation_violation` is terminal and not retryable. |

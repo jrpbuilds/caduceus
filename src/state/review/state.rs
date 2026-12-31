@@ -440,14 +440,27 @@ impl ReviewStore {
         })
     }
 
-    /// Record a CI-failed head SHA (idempotent). Persist happens
-    /// inside the exclusive section before the caller emits the skip
-    /// event.
+    /// Record a CI-failed head SHA. First Failure stamps a 5-minute
+    /// backoff; a later Failure on the same key bumps the schedule.
+    /// Persist happens inside the exclusive section before the
+    /// caller emits the skip event.
     pub fn record_ci_rejection(
         &self,
         repo: &RepositoryId,
         pr: u64,
         head_sha: &str,
+    ) -> CaduceusResult<()> {
+        self.record_ci_rejection_at(repo, pr, head_sha, Utc::now())
+    }
+
+    /// [`Self::record_ci_rejection`] at a caller-supplied instant so
+    /// discovery backoff uses the same clock as the poll.
+    pub fn record_ci_rejection_at(
+        &self,
+        repo: &RepositoryId,
+        pr: u64,
+        head_sha: &str,
+        now: DateTime<Utc>,
     ) -> CaduceusResult<()> {
         // Persist owner/repo in the same lowercase form as
         // `review_state_key` so JSON and SQLite agree.
@@ -458,12 +471,29 @@ impl ReviewStore {
             },
             pull_request: pr,
             head_sha: head_sha.to_string(),
+            first_rejected_at: None,
+            last_checked_at: None,
+            recheck_count: 0,
+            next_recheck_at: None,
         };
         validate_ci_rejection(&rejection)?;
         self.with_exclusive(|store, conn| {
             let mut file = store.load_ci_rejections(conn)?;
-            file.insert(rejection);
+            file.record_failure(rejection, now);
             store.persist_ci_rejections(conn, &file)
+        })
+    }
+
+    /// One durable CI-rejection record, if present.
+    pub fn ci_rejection(
+        &self,
+        repo: &RepositoryId,
+        pr: u64,
+        head_sha: &str,
+    ) -> CaduceusResult<Option<CiRejection>> {
+        self.with_shared(|store, conn| {
+            let file = store.load_ci_rejections(conn)?;
+            Ok(file.get(repo, pr, head_sha).cloned())
         })
     }
 
@@ -2843,7 +2873,8 @@ fn load_ci_rejections_sqlite(
     let db_path = state_dir.join(crate::state::store::DB_FILENAME);
     let mut stmt = conn
         .prepare(
-            "SELECT owner, repo, pull_request, head_sha
+            "SELECT owner, repo, pull_request, head_sha,
+                    first_rejected_at, last_checked_at, recheck_count, next_recheck_at
              FROM review_ci_rejections
              ORDER BY owner, repo, pull_request, head_sha",
         )
@@ -2860,17 +2891,45 @@ fn load_ci_rejections_sqlite(
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })
         .map_err(|e| corrupt(&db_path, format!("cannot read review_ci_rejections: {e}")))?;
     let mut out = Vec::new();
     for row in rows {
-        let (owner, repo, pull_request, head_sha) =
-            row.map_err(|e| corrupt(&db_path, format!("cannot read rejection row: {e}")))?;
+        let (
+            owner,
+            repo,
+            pull_request,
+            head_sha,
+            first_rejected_at,
+            last_checked_at,
+            recheck_count,
+            next_recheck_at,
+        ) = row.map_err(|e| corrupt(&db_path, format!("cannot read rejection row: {e}")))?;
         let rejection = CiRejection {
             repository: repository_from_columns(&owner, &repo),
             pull_request: parse_pr_u64(pull_request)?,
             head_sha,
+            first_rejected_at: parse_optional_timestamp(
+                first_rejected_at,
+                "first_rejected_at",
+                &db_path,
+            )?,
+            last_checked_at: parse_optional_timestamp(
+                last_checked_at,
+                "last_checked_at",
+                &db_path,
+            )?,
+            recheck_count: parse_attempt_count(recheck_count, "recheck_count")?,
+            next_recheck_at: parse_optional_timestamp(
+                next_recheck_at,
+                "next_recheck_at",
+                &db_path,
+            )?,
         };
         validate_ci_rejection(&rejection).map_err(|e| corrupt(&db_path, e.to_string()))?;
         out.push(rejection);
@@ -2931,13 +2990,19 @@ pub(crate) fn persist_ci_rejections_sqlite(
         .map_err(|e| corrupt_store(format!("cannot clear review_ci_rejections: {e}")))?;
     for row in &file.rejections {
         conn.execute(
-            "INSERT INTO review_ci_rejections (owner, repo, pull_request, head_sha)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO review_ci_rejections (
+                owner, repo, pull_request, head_sha,
+                first_rejected_at, last_checked_at, recheck_count, next_recheck_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 row.repository.owner.to_lowercase(),
                 row.repository.repo.to_lowercase(),
                 row.pull_request as i64,
                 row.head_sha,
+                row.first_rejected_at.map(|dt| dt.to_rfc3339()),
+                row.last_checked_at.map(|dt| dt.to_rfc3339()),
+                row.recheck_count as i64,
+                row.next_recheck_at.map(|dt| dt.to_rfc3339()),
             ],
         )
         .map_err(|e| {

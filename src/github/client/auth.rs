@@ -112,6 +112,12 @@ pub trait AuthProvider: Send + Sync + fmt::Debug {
     /// Required stable across restarts for the same credential so
     /// the ETag cache stays usable; must never contain the token.
     fn cache_discriminant(&self) -> &str;
+
+    /// Rate-limit isolation key for `repo`. PAT credentials share
+    /// `"pat"`; App credentials use the installation when known.
+    fn rate_limit_bucket(&self, _repo: &RepositoryId) -> String {
+        "anon".to_string()
+    }
 }
 
 /// Today's PAT chain as a provider: one static token, repo-agnostic.
@@ -160,5 +166,9 @@ impl AuthProvider for StaticTokenProvider {
 
     fn cache_discriminant(&self) -> &str {
         &self.discriminant
+    }
+
+    fn rate_limit_bucket(&self, _repo: &RepositoryId) -> String {
+        "pat".to_string()
     }
 }

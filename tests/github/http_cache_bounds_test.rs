@@ -77,7 +77,7 @@ fn byte_cap_evicts_until_under_ceiling() {
 fn put_defers_disk_write_until_flush() {
     let state_dir = tempdir("cache-coalesce");
     let cache = HttpCache::open_with_limits(&state_dir, 8, 1024 * 1024).expect("open");
-    let path = cache.path().to_path_buf();
+    let path = cache.path().expect("disk cache path").to_path_buf();
 
     cache
         .put("deferred".into(), entry("\"d\"", b"body"))
@@ -188,7 +188,7 @@ fn flushed_bodies_are_base64_on_disk() {
     cache.put("k".into(), entry("\"e\"", b"hi")).expect("put");
     cache.flush().expect("flush");
 
-    let raw = std::fs::read_to_string(cache.path()).expect("read");
+    let raw = std::fs::read_to_string(cache.path().expect("disk cache path")).expect("read");
     assert!(
         raw.contains("\"body\":\"aGk=\""),
         "body must serialize as base64, got {raw}"
@@ -216,4 +216,14 @@ fn conditional_round_trip_still_reuses_body_on_304_key() {
     let hit = cache.get(&key).expect("hit");
     assert_eq!(hit.etag, "\"abc\"");
     assert_eq!(hit.body, body);
+}
+
+#[test]
+fn in_memory_cache_never_touches_disk() {
+    let cache = HttpCache::in_memory();
+    assert!(cache.path().is_none());
+    cache.put("k".into(), entry("\"e\"", b"body")).expect("put");
+    cache.flush().expect("in-memory flush is a no-op");
+    assert!(cache.get("k").is_some());
+    drop(cache);
 }

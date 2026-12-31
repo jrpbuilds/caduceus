@@ -17,6 +17,7 @@ pub mod client_http;
 pub mod client_identity;
 pub mod client_mutations;
 pub mod http_helpers;
+pub mod rate_limit;
 pub mod response;
 pub mod voice;
 
@@ -25,5 +26,6 @@ pub use auth::*;
 pub use cache::*;
 pub use client_core::*;
 pub use http_helpers::*;
+pub use rate_limit::*;
 pub use response::*;
 pub use voice::*;

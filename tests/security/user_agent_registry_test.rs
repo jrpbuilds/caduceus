@@ -2,8 +2,9 @@
 //! `reqwest::Client::builder()` site in `src/` must be registered
 //! here with its user_agent disposition. A new
 //! unregistered construction site fails this test. The checks
-//! client path rides the github `with_config`/`with_cache` sites
-//! and the app-provider token client; those entries enumerate it
+//! client path rides the github `with_cache` site
+//! (`with_config` delegates there) and the app-provider token
+//! client (`with_shared_cache`); those entries enumerate it
 //! from day one. The inert `Client::new` site is registered with
 //! `user_agent = false` as a justified-none (type-only call sites,
 //! no real I/O) — changing that disposition is a deliberate edit
@@ -16,19 +17,15 @@ use std::path::{Path, PathBuf};
 fn registry() -> BTreeMap<(String, String), bool> {
     BTreeMap::from([
         (
-            ("src/github/client/app_provider.rs".into(), "new".into()),
+            (
+                "src/github/client/app_provider.rs".into(),
+                "with_shared_cache".into(),
+            ),
             true,
         ),
         (
             ("src/github/client/client_core.rs".into(), "new".into()),
             false,
-        ),
-        (
-            (
-                "src/github/client/client_core.rs".into(),
-                "with_config".into(),
-            ),
-            true,
         ),
         (
             (

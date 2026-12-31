@@ -48,17 +48,21 @@ pub async fn discover_watched_repos(client: &Client, cfg: &Config) -> CaduceusRe
     if !cfg.watched_repos.is_empty() {
         return Ok(validated_configured_repos(&cfg.watched_repos));
     }
-    if let Some(repos) = client
-        .github_app_accessible_repos(cfg.discovery_max_pages as usize)
-        .await?
-    {
+    let max_pages = cfg.discovery_max_pages as usize;
+    if let Some(repos) = client.cached_discovery(max_pages) {
+        return Ok(repos);
+    }
+    let repos = if let Some(repos) = client.github_app_accessible_repos(max_pages).await? {
         tracing::info!(
             count = repos.len(),
             "repository discovery via GitHub App installations"
         );
-        return Ok(validated_configured_repos(&repos));
-    }
-    discover_via_api(client, cfg.discovery_max_pages as usize).await
+        validated_configured_repos(&repos)
+    } else {
+        discover_via_api(client, max_pages).await?
+    };
+    client.store_discovery(max_pages, repos.clone());
+    Ok(repos)
 }
 
 fn validated_configured_repos(configured: &[String]) -> Vec<String> {
