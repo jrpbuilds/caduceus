@@ -1,29 +1,23 @@
-# Confidence band rescore — zero-spend sensitivity over dogfood captures
+# Confidence band rescore — sensitivity dataset (2026-12-28)
 
-Evidence for
-[#1008](https://github.com/jrpbuilds/caduceus/issues/1008) acceptance
-item 2: the band-pair sensitivity rescore over accrued schema-13
-dogfood captures, run with zero LLM calls and zero gateway spend
-(Jake's standing 2026-12-19 veto, #563 comment 7876165785). Raw
-report: [confidence-band-rescore-2026-12-28.json](confidence-band-rescore-2026-12-28.json)
+Deterministic, zero-LLM-spend sensitivity rescore over 401 pre-3.0.0 review captures
+(schemas 13–17, collected 2026-12-19 through 2026-12-27). It evaluates
+`GATE_HIGH_MIN` / `GATE_DROP_MIN` around the shipped `(70, 40)` bands
+([`src/review/gate.rs`](../../src/review/gate.rs)). Raw output:
+[confidence-band-rescore-2026-12-28.json](confidence-band-rescore-2026-12-28.json)
 (schema `band-rescore/1`, deterministic, no timestamps).
 
-**No band value changed.** `GATE_HIGH_MIN = 70` / `GATE_DROP_MIN = 40`
-(`src/review/gate.rs`) are untouched. Every band value below the
-[Proposed bands](#proposed-bands) section is a measurement, not an
-adoption; replacement values would be **PROPOSED pending Jake's
-sign-off** and would move only through a §1.9 amendment per the
-issue's acceptance item 3. This page does not satisfy §1.9 sign-off
-and does not edit the (removed at the 3.0 reset) `caduceus-3.md`
-normative claims — acceptance item 1 (spec wording) is a separate
-docs change.
+This dataset does not change any band constant. In `v3.0.0`, the gate defaults to
+`severity_verdict` mode, while `GATE_HIGH_MIN = 70` and `GATE_DROP_MIN = 40` remain
+unchanged for `confidence_bands` mode. Every band value in this report is a
+sensitivity measurement around `(70, 40)`, not a recommendation or adoption.
 
 ## Method
 
 The tool (`tests/eval/band_rescore.rs`, pins and operator entrance in
 `tests/eval/band_rescore_test.rs`) projects each captured gate row
 (`clusters[].representative` + `dropped[]`) into the exact
-[`GateInput`](../..//src/review/gate.rs) fields the production gate
+[`GateInput`](../../src/review/gate.rs) fields the production gate
 consumed — pre-gate regime from the recorded stratum, effective
 severity, finder confidence, verifier verdict/confidence/
 `category_agrees` (or error class), evidence resolved/`union_n` — and
@@ -31,8 +25,8 @@ re-decides it with the **production `gate()`** at every band pair on
 the grid. No re-implementation of gate semantics is involved.
 
 - **Grid**: 104 pairs — `high_min` 50..=95 by 5, `drop_min` 25..=90
-  by 5, `drop_min <= high_min`. All pairs reported; argmax selection
-  is forbidden downstream (#563 protocol §3 step 0).
+  by 5, `drop_min <= high_min`. All pairs are reported; no argmax
+  selection is performed.
 - **Identity anchor**: the recorded `gate_action`/`gate_reason` at
   `PRODUCTION_BANDS` (70, 40) must reproduce exactly; a mismatch
   would invalidate the cohort's grid. Result below: 881/881 matched.
@@ -42,24 +36,18 @@ the grid. No re-implementation of gate semantics is involved.
   (semantics mirror `tests/unit/h0_aggregator.rs`). CIs quantify
   sampling spread of the flip rates only — they are not accuracy
   intervals.
-- **Cohorts never pooled**: `primary` = capture schema 13 exactly
-  (the schema era named by #1008 and #563 comment 7875584993);
+- **Cohorts never pooled**: `primary` = capture schema 13 exactly;
   `extension` = schemas 14–17 (the same engine accruing until the
-  2026-12-27 3.0 reset). PR-group captures only: identity fields
+  2026-12-27 v3.0.0 reset). PR-group captures only: identity fields
   (`pull_request`, head stamps) do not exist before schema 13, so
-  earlier captures are unjoinable and excluded (#563 comment
-  7875584993, item 2).
+  earlier captures are unjoinable and excluded.
 
 ## Inputs
 
-Captures were copied read-only off the agent box (SSH target per the
-ops runbook) from the pre-3.0-reset capture backup on the operator box
-(611 `run-*.json` + SCHEMA stamp) plus the live post-reset dogfood
-capture store (39 schema-1 captures, counted as outside-cohort).
-Copies sit in a local rescore scratch directory on this machine
-(operator-local, never committed — captures carry scrubbed finding metadata and stay
-out of the repo per the #563 retention rules). Extraction:
-2026-12-28.
+Inputs were 650 persisted review capture files (`run-*.json`, extracted
+2026-12-28): 611 pre-3.0.0-reset captures plus 39 post-reset schema-1
+captures (counted outside cohort). Raw captures remain operator-local
+and are not committed to the repository.
 
 | Counted | n |
 |---|---|
@@ -90,9 +78,8 @@ Final-confidence occupancy over outcome rows (the bands act on
 
 Verifier models reported on outcome rows: primary is uniformly
 `claude-haiku-5.5` (167/167); extension is 678 `claude-haiku-5.5` +
-21 `gemini-helium` (the CAD-302/303 comparison probe era, labelled
-minority, not split out further). Capture schema versions: primary
-[13]; extension [14, 15, 16, 17].
+21 `gemini-helium` (not split out further). Capture schema versions:
+primary [13]; extension [14, 15, 16, 17].
 
 ## Production identity
 
@@ -161,9 +148,9 @@ uncertain.
 "Confusion" here = per-capture decision changes against the recorded
 production decision, at the six neighbouring pairs of (70, 40): the
 four cardinal neighbours plus the diagonals (65, 35) and (75, 45)
-(`suppressed+recovered`). The primary cohort is the issue's named
-scope and is listed per capture; the extension cohort's per-capture
-rows are in the JSON (summarised per day below).
+(`suppressed+recovered`). The primary cohort (schema 13) is listed
+per capture; the extension cohort's per-capture rows are in the JSON
+(summarised per day below).
 
 Rows: `outcome` = verifiable outcome rows; verdicts C/R/U;
 occupancy `<40 / 40-54 / 55-69 / 70-100`.
@@ -241,62 +228,44 @@ with rows of 332):
 | 2026-12-26 | 56 | 19 | 168 | 47/34/87 | 8/62/89/9 | 4 | 3 |
 | 2026-12-27 | 23 | 2 | 56 | 14/8/34 | 4/23/24/5 | 6 | 2 |
 
-## Proposed bands
+## Summary of findings
 
-**No replacement band is proposed.** The evidence supports keeping
-70/40 as the accepted prior:
+No replacement band pair is proposed from this dataset. The data
+supports keeping `(70, 40)` for `confidence_bands` mode:
 
-1. The shipped pair is the unique zero-flip plateau: every
+1. `(70, 40)` sits on the unique zero-flip plateau: every
    action-equivalent pair on the grid has `drop_min = 40` (with any
    `high_min >= 40` — those pairs differ only in severity-cap
    behaviour, which this action-level rescore does not measure).
    Every neighbouring `drop_min` moves real rows: +5 suppresses
    4.2% (primary) / 5.4% (extension) of outcome rows, -5 recovers
    1.8% / 3.3%.
-2. This corpus **cannot calibrate `high_min` at all**: raising or
-   lowering it flips zero decisions. `high_min` only decides which
-   persisted rows get severity-capped; calibrating it needs
-   severity-accuracy ground truth — exactly the §2.4 real-corpus
-   sweep, not a capture rescore.
+2. This corpus cannot calibrate `high_min`: raising or lowering it
+   flips zero persist/drop actions. `high_min` only determines which
+   persisted rows are severity-capped, so calibrating it requires
+   ground-truth severity labels rather than a capture rescore.
 
-Any pair other than (70, 40) quoted from this page would be
-**selected-on-corpus** and **PROPOSED pending Jake's §1.9 sign-off**;
-none is recommended. The decision this evidence serves is the
-issue's acceptance item 3: either (a) run the §2.4 sweep and sign
-off §1.9 with calibrated bands, or (b) formally accept the 70/40
-priors by dated amendment. This page strengthens (b): it shows the
-priors sit on the only decision-stable `drop_min` value in the
-accrued corpus, and it arms any future §2.4 sweep with the
-observation that `high_min` calibration is a ground-truth question.
+## Limitations
 
-## Evidence strength and limitations
-
-- **Stability, not accuracy.** Captured dogfood rows carry no ground
-  truth, so this measures decision stability under band changes —
-  never precision/recall. The shadow runs'
-  (84.6% / 94.2% / 75.0% / 83.6% inter-model agreement, all FAIL vs
-  the retired 95% bar) remain the failing live datapoints they were;
-  nothing here rehabilitates them.
-- **Accrual ended 2026-12-27.** The 3.0 reset started a fresh capture
-  store (schema 1); the pre-reset corpus is frozen in the
-  `bak-pre30-reset-20261227-124244` backup. The 39 post-reset
-  captures are outside these cohorts by schema and are unjoinable to
-  the pre-reset era.
+- **Stability, not accuracy.** Captured rows carry no ground truth,
+  so this dataset measures decision stability under band changes —
+  never precision or recall.
+- **Accrual ended 2026-12-27.** The v3.0.0 reset started a fresh
+  capture store (schema 1). The 39 post-reset captures are outside
+  these cohorts by schema and cannot be joined to pre-reset captures.
 - **Small primary cohort.** 167 outcome rows over 69 captures across
   two days (2026-12-19/20); CIs are correspondingly wide (the (70,35)
   recovery CI reaches 0). The extension cohort (699 rows, 8 days)
-  carries the weight.
-- **Pooling axes inside the extension cohort.** Days, PR groups,
-  template stamps and budgets were not segmented (unlike the h0
-  aggregator); the 21 `gemini-helium` rows are pooled in and
-  labelled only. Segmented re-runs are one tool invocation away
-  (`CADUCEUS_BAND_RESCORE_CAPTURE_DIRS` over any subset).
-- **Degraded runs** (34 of 401 cohort captures) are included as
-  recorded; degraded-mode labelling per the §1.9 template is not
-  applied per row.
-- **Selected-on-corpus**: every number on this page derives from
-  Jake's dogfood corpus (his own repos) and is subject to the #563
-  labelling rules.
+  carries most of the statistical weight.
+- **Unsegmented extension axes.** Days, PR groups, template stamps,
+  and budgets were not segmented (unlike the h0 aggregator); the
+  21 `gemini-helium` rows are pooled in without splitting. Segmented
+  re-runs can use `CADUCEUS_BAND_RESCORE_CAPTURE_DIRS` over any
+  capture subset.
+- **Degraded runs.** 34 of 401 cohort captures were degraded and are
+  included as recorded without per-row degraded-mode relabelling.
+- **Single-operator corpus.** All measurements come from a single
+  operator's repository corpus and reflect that workload only.
 
 ## Reproduction
 
@@ -313,17 +282,13 @@ byte-identically. `inputs.dirs` entries are reduced to their final
 path component by the tool itself, so the published JSON is the
 tool's native output.
 
-## Sources
+## Code references
 
-- Issue #1008 (this page's acceptance item 2) and its #563 lineage:
-  comments 7875584993 (27-capture census, field feasibility),
-  7876165785 (spend veto, 32 captures by 2026-12-19), 7888794885
-  (#563 close, Not planned).
-- `internal/caduceus-verifier-shadow-report-2026-12-18.md` (copy in
-  the operator handover store);
-  `caduceus-3.md` §1.9/§2.4 wording as quoted by #1008 (the spec file
-  was removed from the tree at the 3.0 reset, `6a31dde6`).
-- `src/review/gate.rs` (`GATE_HIGH_MIN`, `GATE_DROP_MIN`,
-  `PRODUCTION_BANDS`, `gate()`); `src/review/engine/capture.rs`
-  (capture record shape); `src/review/engine/mod.rs:817` (the only
-  `gate()` call site — bands are constants, not config).
+- [`src/review/gate.rs`](../../src/review/gate.rs) (`GATE_HIGH_MIN`,
+  `GATE_DROP_MIN`, `PRODUCTION_BANDS`, `gate()`)
+- [`src/review/engine/capture.rs`](../../src/review/engine/capture.rs)
+  (capture record schema)
+- [`src/review/engine/mod.rs`](../../src/review/engine/mod.rs)
+  (`gate()` call site)
+- [`tests/eval/band_rescore.rs`](../../tests/eval/band_rescore.rs)
+- [`tests/eval/band_rescore_test.rs`](../../tests/eval/band_rescore_test.rs)
