@@ -198,7 +198,6 @@ dependencies = [
  "serial_test",
  "sha2",
  "shellexpand",
- "tar",
  "temp-env",
  "tempfile",
  "terminal_size",
@@ -212,7 +211,6 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
- "walkdir 3.1.1",
  "which",
  "wiremock",
 ]
@@ -657,16 +655,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
-name = "filetime"
-version = "0.2.30"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
-dependencies = [
- "cfg-if",
- "libc",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -842,7 +830,7 @@ checksum = "0bf760ebf69878d9fd8f110c89703d90ce35095324d1f1edcb595c63945ee757"
 dependencies = [
  "bitflags",
  "ignore",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -1170,7 +1158,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "same-file",
- "walkdir 2.5.1",
+ "walkdir",
  "winapi-util",
 ]
 
@@ -2234,17 +2222,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tar"
-version = "0.4.47"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
-dependencies = [
- "filetime",
- "libc",
- "xattr",
-]
-
-[[package]]
 name = "temp-env"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2657,18 +2634,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "walkdir"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
-dependencies = [
- "cc",
- "libc",
- "same-file",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "want"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3007,16 +2972,6 @@ name = "writeable"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
-
-[[package]]
-name = "xattr"
-version = "1.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
-dependencies = [
- "libc",
- "rustix",
-]
 
 [[package]]
 name = "yoke"

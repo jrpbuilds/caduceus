@@ -382,16 +382,14 @@ async fn bot_trigger_does_not_shadow_older_operator_trigger() {
 
 #[tokio::test]
 async fn empty_allowlist_means_no_trusted_triggers() {
-    // Fail-closed: an operator who has not populated the allowlist
-    // gets skip events, never enqueues.
     let h = StepHarness::start(&[]).await;
     h.mount_prs(vec![h.pr_row(&h.tip_sha)]).await;
     h.mount_comments(vec![StepHarness::comment("alice", "/caduceus review")])
         .await;
 
     let stats = h.run_rerun().await;
-    assert_eq!(stats.skipped_untrusted, 1);
-    assert_eq!(stats.enqueued, 0);
+    assert!(received_paths(&h.server).await.is_empty());
+    assert_eq!(stats, ReviewRerunStats::default());
     assert_eq!(
         h.store
             .review_queue_snapshot()

@@ -2335,9 +2335,6 @@ async fn recover_zombie(
 /// sticky publication stats).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SweepStats {
-    /// Completed rows whose upstream run regressed and were
-    /// supersede-completed + locally superseded (G-QR rule).
-    pub regression_completed: u32,
     /// Superseded rows (or stale-generation runs) completed
     /// upstream as superseded.
     pub superseded_upstream: u32,
@@ -2377,10 +2374,9 @@ fn sweep_save(
     )
 }
 
-/// Once-per-process orphan sweep over every row carrying a check
-/// run id. Rerequest does not regress a completed run (≥9s watch),
-/// so the regression branch is a backstop for other causes, not an
-/// expected rerequest path.
+/// Reconcile unsettled check runs at startup.
+/// Rerequests leave completed runs intact. A supersede without a conclusion
+/// can still need a retry after a crash between the local edit and the PATCH.
 /// Reads never consume attempt budget; PATCH is attempted when
 /// App auth is available (flag-off included), and skipped with
 /// an Abandoned persist for Running rows under static auth.
@@ -2409,6 +2405,12 @@ pub async fn run_startup_check_sweep(
         let Some(run_id) = row.check_run_id else {
             continue;
         };
+        if row.check_state == crate::review::CheckState::Completed
+            || (row.check_state == crate::review::CheckState::Superseded
+                && row.check_conclusion.is_some())
+        {
+            continue;
+        }
         let fields = CheckFields::from_review_state(row);
         let owner = row.repository.owner.as_str();
         let repo_name = row.repository.repo.as_str();
@@ -2433,47 +2435,6 @@ pub async fn run_startup_check_sweep(
         let upstream_completed = detail.status.as_deref() == Some("completed");
         let current_gen = fields.check_review_generation == Some(row.review_generation);
         match fields.check_state {
-            crate::review::CheckState::Completed => {
-                if upstream_completed {
-                    continue;
-                }
-                // Regression (G-QR wiring rule): complete the
-                // regressed upstream run as superseded and mirror
-                // locally. The FSM has no regression transition;
-                // the validator permits Superseded + conclusion.
-                if !patch_capable {
-                    continue;
-                }
-                match supersede_complete(client, cfg, owner, repo_name, run_id, None, neutral).await
-                {
-                    Ok(_) => {
-                        let saved = sweep_save(
-                            store,
-                            &row.repository,
-                            row.pull_request,
-                            row.review_generation,
-                            |f| {
-                                f.check_state = crate::review::CheckState::Superseded;
-                                f.check_conclusion = Some(neutral);
-                                f.check_next_attempt_at = None;
-                            },
-                        );
-                        if saved {
-                            stats.regression_completed += 1;
-                        }
-                    }
-                    Err(err) => {
-                        warn!(
-                            target: "caduceus",
-                            error = %err,
-                            repo = row.repository.full_name(),
-                            pr = row.pull_request,
-                            run_id = run_id,
-                            "sweep regression supersede failed"
-                        );
-                    }
-                }
-            }
             crate::review::CheckState::Superseded => {
                 if upstream_completed || !patch_capable {
                     continue;
@@ -2482,17 +2443,15 @@ pub async fn run_startup_check_sweep(
                 {
                     Ok(_) => {
                         stats.superseded_upstream += 1;
-                        if fields.check_conclusion.is_none() {
-                            let _saved = sweep_save(
-                                store,
-                                &row.repository,
-                                row.pull_request,
-                                row.review_generation,
-                                |f| {
-                                    f.check_conclusion = Some(neutral);
-                                },
-                            );
-                        }
+                        let _saved = sweep_save(
+                            store,
+                            &row.repository,
+                            row.pull_request,
+                            row.review_generation,
+                            |f| {
+                                f.check_conclusion = Some(neutral);
+                            },
+                        );
                     }
                     Err(err) => {
                         warn!(

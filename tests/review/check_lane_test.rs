@@ -2083,10 +2083,8 @@ fn completed_fields(conclusion: CheckConclusion) -> CheckFields {
 }
 
 #[tokio::test]
-async fn w_d38_sweep_regression_supersedes_and_persists_locally() {
+async fn sweep_retries_unsettled_supersede_then_skips_settled_row() {
     let gh = MockGitHub::start().await;
-    // PV-05: rerequest does not regress in practice (≥9s watch);
-    // the sweep regression branch is the backstop for any cause.
     mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "queued", None)).await;
     mount_patch_run(
         &gh,
@@ -2099,19 +2097,24 @@ async fn w_d38_sweep_regression_supersedes_and_persists_locally() {
     let blob = blob_v3(Some(review_v3(vec![])), meta());
     let (store, _dir) = published_seed(
         "d38",
-        &completed_fields(CheckConclusion::Success),
+        &intent_fields(CheckState::Superseded, Some(7)),
         &blob,
         SHA,
     );
     let ctx = LaneContext::enabled_for_tests();
     let stats = run_startup_check_sweep(&client, &cfg, &store, &ctx).await;
-    assert_eq!(stats.regression_completed, 1);
+    assert_eq!(stats.superseded_upstream, 1);
     let bodies = patch_bodies(&gh, 7);
     assert_eq!(bodies.len(), 1);
     assert_eq!(bodies[0]["output"]["title"], "Superseded");
     let fields = check_fields_of(&load_state(&store));
     assert_eq!(fields.check_state, CheckState::Superseded);
     assert_eq!(fields.check_conclusion, Some(CheckConclusion::Neutral));
+    run_startup_check_sweep(&client, &cfg, &store, &ctx).await;
+    assert_eq!(
+        count_requests(&gh, "GET", &format!("/repos/{OWNER}/{REPO}/check-runs/7")),
+        1
+    );
 }
 
 #[tokio::test]
@@ -2139,6 +2142,10 @@ async fn w_d39_sweep_completed_calm_is_noop() {
     assert!(patch_bodies(&gh, 7).is_empty());
     let after = serde_json::to_string(&load_state(&store)).expect("serialize");
     assert_eq!(before, after, "row byte-equal after calm sweep");
+    assert_eq!(
+        count_requests(&gh, "GET", &format!("/repos/{OWNER}/{REPO}/check-runs/7")),
+        0
+    );
 }
 
 #[tokio::test]
@@ -2197,7 +2204,7 @@ async fn w_d42_sweep_get_failure_leaves_row_untouched() {
     let blob = blob_v3(Some(review_v3(vec![])), meta());
     let (store, _dir) = published_seed(
         "d42",
-        &completed_fields(CheckConclusion::Success),
+        &intent_fields(CheckState::Running, Some(7)),
         &blob,
         SHA,
     );

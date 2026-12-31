@@ -484,6 +484,18 @@ fn rate_limit_observation_is_newer_than_helper() {
     };
     assert!(newer.is_newer_than(&older));
     assert!(!older.is_newer_than(&newer));
+    let exhausted = RateLimitObservation {
+        remaining: 0,
+        ..newer.clone()
+    };
+    let later = RateLimitObservation {
+        observed_at: now + Duration::seconds(1),
+        ..exhausted.clone()
+    };
+    assert!(exhausted.is_newer_than(&newer));
+    assert!(!newer.is_newer_than(&exhausted));
+    assert!(later.is_newer_than(&exhausted));
+    assert!(!later.is_newer_than(&later));
 }
 
 // Tick outcome serialization

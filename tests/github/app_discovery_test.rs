@@ -1,20 +1,7 @@
-//! GitHub App repository-discovery regression pins (fake transport —
-//! no live App calls).
-//!
-//! Root cause (live activation failure, 2026-12-18): with
-//! `github_app` configured and `watched_repos` empty, discovery
-//! called `GET /user/repos` — a non-repository URL. The App
-//! provider fail-closed for the empty repo identity (no credential
-//! sent), GitHub answered anonymous rate-limit 403s, and the tick
-//! aborted at discovery before any PR polling (`repos_polled=0`).
-//! Installation tokens cannot use `/user/repos` at all (it is a
-//! user-scoped endpoint), so discovery under App auth must list
-//! the App's installation repositories via the JWT-scoped
-//! `/app/installations/.../repositories` endpoints instead. The
-//! first two tests pin that; the third pins that the per-repo PR
-//! list path sends the resolved installation token.
+//! App JWTs enumerate installations. Each installation token scopes its own
+//! repository listing, including all same-origin pagination requests.
 
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use caduceus::config::{Config, GitHubAppConfig};
@@ -82,15 +69,26 @@ async fn mock_installations(server: &MockServer) {
         .await;
 }
 
+async fn mock_exchange(server: &MockServer, id: u64) -> String {
+    let token = format!("{MOCK_TOKEN}_{id}");
+    Mock::given(method("POST"))
+        .and(path(format!("/app/installations/{id}/access_tokens")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"token": token})))
+        .mount(server)
+        .await;
+    format!("Bearer {token}")
+}
+
 async fn mock_installation_repositories(
     server: &MockServer,
     installation_id: u64,
     repos: serde_json::Value,
 ) {
+    let auth = mock_exchange(server, installation_id).await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/app/installations/{installation_id}/repositories"
-        )))
+        .and(path("/installation/repositories"))
+        .and(query_param("per_page", "100"))
+        .and(header("authorization", auth))
         .respond_with(ResponseTemplate::new(200).set_body_json(repos))
         .mount(server)
         .await;
@@ -234,6 +232,10 @@ async fn pr_list_sends_installation_token_under_app_provider() {
         .await;
     Mock::given(method("GET"))
         .and(path("/repos/octocat/hello-world/pulls"))
+        .and(query_param("state", "open"))
+        .and(query_param("per_page", "100"))
+        .and(query_param("sort", "created"))
+        .and(query_param("direction", "asc"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
         .mount(&server)
         .await;
@@ -271,14 +273,11 @@ async fn discovery_follows_same_origin_pagination() {
     // matched by query and mounted first (wiremock prefers the
     // earliest-mounted matching mock; page 1's request carries no
     // `page` param so it falls through to the path-only mock).
-    let page2 = format!(
-        "{}/app/installations/{BARKWAY_INSTALLATION}/repositories?page=2",
-        server.uri()
-    );
+    let auth = mock_exchange(&server, BARKWAY_INSTALLATION).await;
+    let page2 = format!("{}/installation/repositories?page=2", server.uri());
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/app/installations/{BARKWAY_INSTALLATION}/repositories"
-        )))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", auth.clone()))
         .and(query_param("page", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "total_count": 2,
@@ -287,9 +286,8 @@ async fn discovery_follows_same_origin_pagination() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/app/installations/{BARKWAY_INSTALLATION}/repositories"
-        )))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", auth))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({
@@ -318,13 +316,50 @@ async fn discovery_follows_same_origin_pagination() {
         "both pages aggregated"
     );
     assert_eq!(
-        request_count(
-            &server,
-            &format!("/app/installations/{BARKWAY_INSTALLATION}/repositories")
-        )
-        .await,
-        2,
+        request_count(&server, "/installation/repositories").await,
+        3,
         "second page fetched via the Link URL"
+    );
+}
+
+#[tokio::test]
+async fn repository_discovery_refreshes_a_rejected_token_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{BARKWAY_INSTALLATION}/access_tokens"
+        )))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"token":"expired"})),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", "Bearer expired"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mock_installation_repositories(
+        &server,
+        BARKWAY_INSTALLATION,
+        serde_json::json!({"repositories":[{"full_name":"owner/repo"}]}),
+    )
+    .await;
+    let (client, cfg) = app_client(
+        &server.uri(),
+        Some(BARKWAY_INSTALLATION),
+        "app-discovery-refresh",
+    );
+    assert_eq!(
+        discover_watched_repos(&client, &cfg).await.unwrap(),
+        ["owner/repo"]
+    );
+    assert_eq!(
+        request_count(&server, "/installation/repositories").await,
+        2
     );
 }
 
@@ -389,10 +424,12 @@ async fn discovery_rejects_unparseable_next_link() {
 async fn discovery_shares_page_budget_across_installations_and_repositories() {
     let server = MockServer::start().await;
     mock_installations(&server).await;
-    let repos_path = format!("/app/installations/{BARKWAY_INSTALLATION}/repositories");
+    let auth = mock_exchange(&server, BARKWAY_INSTALLATION).await;
+    let repos_path = "/installation/repositories";
     let page2 = format!("{}{repos_path}?page=2", server.uri());
     Mock::given(method("GET"))
-        .and(path(&repos_path))
+        .and(path(repos_path))
+        .and(header("authorization", auth.clone()))
         .and(query_param("page", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "total_count": 2,
@@ -401,7 +438,8 @@ async fn discovery_shares_page_budget_across_installations_and_repositories() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(&repos_path))
+        .and(path(repos_path))
+        .and(header("authorization", auth))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({
@@ -432,7 +470,7 @@ async fn discovery_shares_page_budget_across_installations_and_repositories() {
         "error names the shared budget: {err}"
     );
     assert_eq!(
-        request_count(&server, &repos_path).await,
+        request_count(&server, repos_path).await,
         1,
         "the over-budget repositories page is never fetched"
     );

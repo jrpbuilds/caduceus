@@ -595,22 +595,11 @@ async fn unknown_rollup_defers_without_durable_record() {
 #[tokio::test]
 async fn check_run_500_skips_row_and_admits_sibling() {
     let h = GateHarness::start("ci-500").await;
-    // Need two distinct SHAs — tip and mid. Create mid by amending.
-    // Simpler: two PRs same tip; first CI 500, second absent.
-    // Status for tip: first call 500 on check-runs only after status ok.
     h.mount_pulls(vec![
         pr_row(1, &h.tip_sha, &h.base_sha),
         pr_row(2, &h.base_sha, &h.base_sha),
     ])
     .await;
-    // tip: status ok, check-runs 500
-    Mock::given(method("GET"))
-        .and(path(format!("/repos/owner/r/commits/{}/status", h.tip_sha)))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "state": "pending", "total_count": 0, "statuses": []
-        })))
-        .mount(&h.server)
-        .await;
     Mock::given(method("GET"))
         .and(path_regex(format!(
             r"^/repos/owner/r/commits/{}/check-runs",
@@ -636,6 +625,14 @@ async fn http_403_aborts_step() {
         pr_row(2, &h.base_sha, &h.base_sha),
     ])
     .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/owner/r/commits/{}/check-runs",
+            h.tip_sha
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty_ci().1))
+        .mount(&h.server)
+        .await;
     Mock::given(method("GET"))
         .and(path(format!("/repos/owner/r/commits/{}/status", h.tip_sha)))
         .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
@@ -679,6 +676,14 @@ async fn rate_limit_on_ci_aborts_without_write() {
         .unwrap()
         .as_secs()
         + 600;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/owner/r/commits/{}/check-runs",
+            h.tip_sha
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty_ci().1))
+        .mount(&h.server)
+        .await;
     Mock::given(method("GET"))
         .and(path(format!("/repos/owner/r/commits/{}/status", h.tip_sha)))
         .respond_with(

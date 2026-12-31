@@ -46,12 +46,10 @@ shellexpand = "3"
 sha2 = "0.11"
 hex = "0.4"
 base64 = "0.23"
-walkdir = "3"
 libc = "0.2"
 nix = { version = "0.32", default-features = false, features = ["feature", "fs", "process", "signal", "time", "user"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
-tar = "0.4.46"
 terminal_size = "0.4"
 anstyle = "1"
 anstyle-parse = "1"

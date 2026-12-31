@@ -171,6 +171,13 @@ impl Client {
         self.auth.as_ref().and_then(|a| a.bearer(repo))
     }
 
+    pub(crate) fn app_provider(&self) -> Option<Arc<dyn AuthProvider>> {
+        self.auth
+            .as_ref()
+            .filter(|auth| auth.is_github_app())
+            .cloned()
+    }
+
     /// Async bearer for `repo` (mints/exchanges under App auth).
     /// `None` when unavailable — never another repo's credential.
     pub async fn token_for_repo_async(&self, repo: &crate::review::RepositoryId) -> Option<String> {

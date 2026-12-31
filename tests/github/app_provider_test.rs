@@ -540,14 +540,23 @@ async fn git_pipe_sends_installation_token_with_app_username() {
     mock_exchange(&server, INSTALLATION_ID, MOCK_TOKEN, "2030-01-01T00:00:00Z").await;
     mock_git_401(&server).await;
 
+    mock_installation(&server, "octocat", "hello-world", INSTALLATION_ID).await;
     let state_dir = tempdir("git-pipe-app");
     let mut cfg = Config::test_defaults(&state_dir);
     cfg.api_base = server.uri();
-    cfg.github_app = Some(app_config(Some(INSTALLATION_ID)));
-    let runner = temp_env::with_var(
+    cfg.github_app = Some(app_config(None));
+    let client = temp_env::with_var(
         "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
         Some(test_private_key_pem()),
-        || GitRunner::new(&cfg),
+        || Client::with_config(&cfg).unwrap(),
+    );
+    let runner = GitRunner::with_client(&cfg, &client);
+    assert_eq!(
+        client
+            .token_for_repo_async(&repo("octocat", "hello-world"))
+            .await
+            .as_deref(),
+        Some(MOCK_TOKEN)
     );
     let dir = bare_target(&runner, "git-pipe-app-repo").await;
     let remote_url = format!("{}/repo.git", server.uri());
@@ -559,6 +568,18 @@ async fn git_pipe_sends_installation_token_with_app_username() {
         )
         .await
         .expect("runner returns output");
+    assert_eq!(
+        request_count(
+            &server,
+            &format!("/app/installations/{INSTALLATION_ID}/access_tokens")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        request_count(&server, "/repos/octocat/hello-world/installation").await,
+        1
+    );
     // The mock demands auth forever, so the fetch itself fails —
     // but the retry must carry the installation token.
     assert_ne!(out.status, Some(0), "401 fetch must not succeed");
@@ -1057,10 +1078,9 @@ async fn app_discovery_429_surfaces_rate_limited() {
 #[tokio::test]
 async fn app_installation_repos_429_surfaces_rate_limited() {
     let server = MockServer::start().await;
+    mock_exchange(&server, INSTALLATION_ID, MOCK_TOKEN, "2099-01-01T00:00:00Z").await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/app/installations/{INSTALLATION_ID}/repositories"
-        )))
+        .and(path("/installation/repositories"))
         .respond_with(
             ResponseTemplate::new(429)
                 .insert_header("x-ratelimit-remaining", "0")

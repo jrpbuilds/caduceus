@@ -284,7 +284,7 @@ fn precheck_blocks_until_rate_limit_reset() {
     let state_dir = tempdir("block");
     let gate = CadenceGate::open(&state_dir).expect("gate opens");
     let now = Utc::now();
-    let reset = now + Duration::seconds(300);
+    let reset = chrono::DateTime::from_timestamp(now.timestamp() + 300, 0).unwrap();
     let info = RateLimitInfo {
         limit: Some(5000),
         remaining: 0,
@@ -353,7 +353,7 @@ fn rate_limited_outcome_keeps_persisted_reset_in_next_allowed_poll() {
     let state_dir = tempdir("keep");
     let gate = CadenceGate::open(&state_dir).expect("gate opens");
     let now = Utc::now();
-    let reset = now + Duration::seconds(600);
+    let reset = chrono::DateTime::from_timestamp(now.timestamp() + 600, 0).unwrap();
     let info = RateLimitInfo {
         limit: Some(5000),
         remaining: 0,

@@ -127,9 +127,6 @@ async fn mock_exchange(server: &MockServer) {
         .await;
 }
 
-/// Assert EVERY recorded request carried an Authorization header,
-/// and that transport (pulls) calls used the installation token
-/// while provider-internal calls used an App JWT (`Bearer eyJ…`).
 async fn assert_every_call_authenticated(server: &MockServer) {
     let requests = server.received_requests().await.expect("recorded");
     assert!(!requests.is_empty(), "tick sequence made no calls");
@@ -141,7 +138,12 @@ async fn assert_every_call_authenticated(server: &MockServer) {
             .to_str()
             .expect("authorization is text");
         let p = req.url.path();
-        if p == "/repos/Barkway/app/pulls" || p == "/repos/Barkway/app/pulls/7" {
+        if matches!(
+            p,
+            "/installation/repositories"
+                | "/repos/Barkway/app/pulls"
+                | "/repos/Barkway/app/pulls/7"
+        ) {
             assert_eq!(
                 auth,
                 format!("Bearer {MOCK_TOKEN}"),
@@ -159,29 +161,19 @@ async fn assert_every_call_authenticated(server: &MockServer) {
 #[tokio::test]
 async fn tick_sequence_unpinned_every_call_carries_bearer() {
     let server = MockServer::start().await;
-    // Discovery (JWT-scoped listings).
     Mock::given(method("GET"))
         .and(path("/app/installations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            {"id": BARKWAY_INSTALLATION},
+            {"id": BARKWAY_INSTALLATION, "account": {"login": "barkway"}},
         ])))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/app/installations/{BARKWAY_INSTALLATION}/repositories"
-        )))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", format!("Bearer {MOCK_TOKEN}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "total_count": 1,
             "repositories": [{"full_name": "Barkway/app", "archived": false}],
-        })))
-        .mount(&server)
-        .await;
-    // Per-repo resolution + exchange (provider-internal, JWT).
-    Mock::given(method("GET"))
-        .and(path("/repos/Barkway/app/installation"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": BARKWAY_INSTALLATION,
         })))
         .mount(&server)
         .await;
@@ -211,8 +203,8 @@ async fn tick_sequence_unpinned_every_call_carries_bearer() {
     assert_every_call_authenticated(&server).await;
     assert_eq!(
         request_count(&server, "/repos/Barkway/app/installation").await,
-        1,
-        "owner resolution cached across list + detail"
+        0,
+        "the installations listing already resolved the owner"
     );
     assert_eq!(
         request_count(
@@ -229,9 +221,8 @@ async fn tick_sequence_unpinned_every_call_carries_bearer() {
 async fn tick_sequence_pinned_every_call_carries_bearer() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/app/installations/{BARKWAY_INSTALLATION}/repositories"
-        )))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", format!("Bearer {MOCK_TOKEN}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "total_count": 1,
             "repositories": [{"full_name": "Barkway/app", "archived": false}],

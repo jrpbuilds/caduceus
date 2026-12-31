@@ -1,7 +1,6 @@
 //! In-tick Auto Review PR discovery + admission.
 //!
-//! For each watched repo, list pull
-//! requests (`state=all`, client-side filtering), classify
+//! For each watched repo, list open pull requests, classify
 //! every row through the pure eligibility predicate, and
 //! admit genuinely new head revisions into the review queue.
 //!

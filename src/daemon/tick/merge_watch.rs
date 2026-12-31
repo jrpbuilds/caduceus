@@ -4,8 +4,7 @@
 //! run-scoped [`CancellationToken`]. On an authoritative
 //! [`MergeStatus::Merged`] the watcher cancels that token so the
 //! executor stops; transport/API errors are fail-open (keep
-//! polling). The watcher uses [`MERGE_WATCH_ACCEPT`] so its ETag
-//! cache entry never collides with the finalizer's poll.
+//! polling). The watcher shares the PR detail ETag with the finalizer.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

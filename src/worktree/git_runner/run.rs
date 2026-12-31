@@ -150,18 +150,35 @@ impl fmt::Debug for GitRunnerInner {
 
 impl GitRunner {
     pub fn new(cfg: &Config) -> Self {
-        Self::with_allowlist(
+        Self::with_app_provider(cfg, app_provider_from_config(cfg))
+    }
+
+    pub fn with_client(cfg: &Config, client: &crate::github::Client) -> Self {
+        Self::with_app_provider(cfg, client.app_provider())
+    }
+
+    fn with_app_provider(cfg: &Config, app_provider: Option<Arc<dyn AuthProvider>>) -> Self {
+        Self::build(
             cfg,
             DEFAULT_INHERITED_ALLOWLIST
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            app_provider,
         )
     }
 
     /// Runner preserving defaults plus *extras* (test seam for
     /// otherwise-stripped names).
     pub fn with_allowlist(cfg: &Config, extras: Vec<String>) -> Self {
+        Self::build(cfg, extras, app_provider_from_config(cfg))
+    }
+
+    fn build(
+        cfg: &Config,
+        extras: Vec<String>,
+        app_provider: Option<Arc<dyn AuthProvider>>,
+    ) -> Self {
         let timeout_seconds = if cfg.git_timeout_seconds == 0 {
             DEFAULT_GIT_TIMEOUT_SECONDS
         } else {
@@ -169,7 +186,6 @@ impl GitRunner {
         };
         #[cfg(unix)]
         let seeded_token = cfg.github_token.clone();
-        let app_provider = app_provider_from_config(cfg);
         let app_configured = cfg.github_app.is_some();
         // Reap credential temp dirs orphaned by a killed
         // predecessor: Drop cannot run under SIGKILL, so

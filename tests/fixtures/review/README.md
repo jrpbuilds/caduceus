@@ -26,11 +26,10 @@ legal). Consumed via `include_str!` + `MockGitHub` mounts
 | malformed response | `malformed.json` | `mount` |
 | rate-limited | `rate-limited.json` | `mount_status(429)` |
 
-The daemon's PR list call is `GET /repos/{owner}/{repo}/pulls?state=all&per_page=100&sort=updated`
-(`src/github/pr.rs` `list_pull_requests`); it follows `Link: rel="next"`
-and caps pages. `mount_paged` matches page 1 with
-`query_param_is_missing("page")`, so the daemon's extra query params
-(`state`, `per_page`, `sort`) do not interfere with page routing (R4).
+The daemon lists open PRs in creation order, oldest first, via
+`GET /repos/{owner}/{repo}/pulls?state=open&per_page=100&sort=created&direction=asc`.
+[`list_pull_requests`](../../../src/github/pr.rs) follows `Link: rel="next"` and caps pages.
+`mount_paged` matches page 1 with `query_param_is_missing("page")`.
 
 ### Review worker harness — now the Rust `FakeExecutor`
 

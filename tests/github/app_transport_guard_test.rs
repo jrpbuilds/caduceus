@@ -215,15 +215,15 @@ async fn parsed_repo_without_credential_fails_without_wire_call() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/app/installations/{BARKWAY_INSTALLATION}/repositories"
-        )))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", format!("Bearer {MOCK_TOKEN}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "total_count": 1,
             "repositories": [{"full_name": "Other/repo", "archived": false}],
         })))
         .mount(&server)
         .await;
+    mock_exchange(&server).await;
     // Trap: an anonymous send would succeed against this mock;
     // refusal must happen before anything reaches the wire.
     Mock::given(method("GET"))
@@ -302,32 +302,15 @@ async fn with_config_tick_sequence_every_call_carries_bearer() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/app/installations/{BARKWAY_INSTALLATION}/repositories"
-        )))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", format!("Bearer {MOCK_TOKEN}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "total_count": 1,
             "repositories": [{"full_name": "Barkway/app", "archived": false}],
         })))
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/repos/Barkway/app/installation"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": BARKWAY_INSTALLATION,
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!(
-            "/app/installations/{BARKWAY_INSTALLATION}/access_tokens"
-        )))
-        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-            "token": MOCK_TOKEN,
-            "expires_at": "2030-01-01T00:00:00Z",
-        })))
-        .mount(&server)
-        .await;
+    mount_barkway_app(&server).await;
     Mock::given(method("GET"))
         .and(path("/repos/Barkway/app/pulls"))
         .and(header("authorization", format!("Bearer {MOCK_TOKEN}")))
@@ -383,7 +366,12 @@ async fn with_config_tick_sequence_every_call_carries_bearer() {
             .get("authorization")
             .expect("every tick-path call carries Authorization via with_config");
         let p = req.url.path();
-        if p == "/repos/Barkway/app/pulls" || p == "/repos/Barkway/app/pulls/7" {
+        if matches!(
+            p,
+            "/installation/repositories"
+                | "/repos/Barkway/app/pulls"
+                | "/repos/Barkway/app/pulls/7"
+        ) {
             assert_eq!(
                 auth.to_str().ok(),
                 Some(format!("Bearer {MOCK_TOKEN}").as_str()),
@@ -420,6 +408,10 @@ async fn mount_barkway_app(server: &MockServer) {
         })))
         .mount(server)
         .await;
+    mock_exchange(server).await;
+}
+
+async fn mock_exchange(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path(format!(
             "/app/installations/{BARKWAY_INSTALLATION}/access_tokens"
@@ -469,7 +461,7 @@ async fn pagination_page2_numeric_link_carries_unpinned_app() {
                     "link",
                     numeric_link(
                         &server.uri(),
-                        "/pulls?state=all&per_page=100&sort=updated&page=2",
+                        "/pulls?state=open&per_page=100&sort=created&direction=asc&page=2",
                     ),
                 )
                 .set_body_json(serde_json::json!([
@@ -516,7 +508,7 @@ async fn pagination_page2_after_304_revalidation_still_carries() {
                     "link",
                     numeric_link(
                         &server.uri(),
-                        "/pulls?state=all&per_page=100&sort=updated&page=2",
+                        "/pulls?state=open&per_page=100&sort=created&direction=asc&page=2",
                     ),
                 )
                 .set_body_json(serde_json::json!([
@@ -707,7 +699,7 @@ async fn static_pagination_page2_carries() {
                     "link",
                     numeric_link(
                         &server.uri(),
-                        "/pulls?state=all&per_page=100&sort=updated&page=2",
+                        "/pulls?state=open&per_page=100&sort=created&direction=asc&page=2",
                     ),
                 )
                 .set_body_json(serde_json::json!([
@@ -762,7 +754,7 @@ async fn pinned_pagination_page2_carries() {
                     "link",
                     numeric_link(
                         &server.uri(),
-                        "/pulls?state=all&per_page=100&sort=updated&page=2",
+                        "/pulls?state=open&per_page=100&sort=created&direction=asc&page=2",
                     ),
                 )
                 .set_body_json(serde_json::json!([

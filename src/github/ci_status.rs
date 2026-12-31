@@ -1,28 +1,9 @@
-//! Combined commit status + check-run rollup for Auto Review's CI
-//! gate.
+//! Auto Review CI gate for the watched base repository.
 //!
-//! The combined-status endpoint is legacy statuses only; GitHub
-//! Actions reports check runs. The gate therefore reads both against
-//! the watched **base** repo and rolls them up with precedence
-//! failure > unknown > pending > success > absent. Only genuine
-//! failures (`failure`/`timed_out`/`startup_failure`, legacy
-//! `failure`/`error`) count as failure; `cancelled`/`stale`
-//! conclusions are transient — a cancelled attempt is superseded
-//! by a rerun, so a rollup whose only non-success evidence is
-//! cancelled/stale runs reads as pending.
-//!
-//! Pure [`rollup`] takes already-decoded payloads so the truth table
-//! can be unit-tested without HTTP. [`fetch_ci_rollup`] owns the
-//! GETs, the legacy-failure short-circuit, pagination, and
-//! rate-limit / auth error mapping.
-//!
-//! Named check runs are deduped to their latest attempt per
-//! publishing App before classification: a rerun supersedes
-//! earlier attempts from the same App under the same name, so
-//! only the replacement's verdict gates the SHA. Same-named
-//! runs from different Apps are independent and never deduped
-//! together. Unnamed runs carry no attempt identity and are
-//! never deduped.
+//! Check runs are deduplicated by name and publishing App. Only the latest attempt
+//! gates the SHA. Unnamed runs remain independent. A hard check failure decides the
+//! result without a legacy status lookup, once all effective checks are recognized.
+//! Cancelled and stale runs stay pending because a rerun can supersede them.
 
 use std::collections::BTreeMap;
 
@@ -352,32 +333,19 @@ pub async fn fetch_ci_rollup(
         )));
     }
 
-    let combined = fetch_combined_status(client, owner, repo, head_sha).await?;
-    let status_count = combined.total_count.unwrap_or(0);
-    let status_state = combined.state.as_deref().unwrap_or("");
-    if status_count > 0 && matches!(status_state, "failure" | "error") {
-        // Failure wins; skip the check-runs GET.
-        return Ok(CiRollup::Failure);
-    }
-    if status_count > 0 && !matches!(status_state, "pending" | "success" | "failure" | "error") {
-        return Err(CiLookupError::Retryable(format!(
-            "CI gate: unrecognized combined status state '{status_state}'"
-        )));
-    }
-
     let checks = fetch_check_runs(client, owner, repo, head_sha).await?;
-    // Single classifier pass over the effective set (own runs
-    // excluded, superseded attempts deduped away): unrecognized
-    // completed conclusions become Retryable and never reach
-    // rollup (so they are not durable-skipped as pending/failure),
-    // while a superseded attempt's conclusion cannot wedge the SHA.
+    // Validate the entire effective set before acting on any failure. An unknown
+    // verdict must remain retryable regardless of the order GitHub returned.
+    let mut hard_failure = false;
     for run in dedupe_latest_attempts(
         checks
             .check_runs
             .iter()
             .filter(|run| !is_own_check_run(run)),
     ) {
-        if classify_check_run(run) == CheckVerdict::Unrecognized {
+        let verdict = classify_check_run(run);
+        hard_failure |= verdict == CheckVerdict::HardFailure;
+        if verdict == CheckVerdict::Unrecognized {
             let detail = if run.status.as_deref() != Some("completed") {
                 format!(
                     "unrecognized check-run status '{}'",
@@ -393,6 +361,18 @@ pub async fn fetch_ci_rollup(
         }
     }
 
+    if hard_failure {
+        return Ok(CiRollup::Failure);
+    }
+
+    let combined = fetch_combined_status(client, owner, repo, head_sha).await?;
+    let status_count = combined.total_count.unwrap_or(0);
+    let status_state = combined.state.as_deref().unwrap_or("");
+    if status_count > 0 && !matches!(status_state, "pending" | "success" | "failure" | "error") {
+        return Err(CiLookupError::Retryable(format!(
+            "CI gate: unrecognized combined status state '{status_state}'"
+        )));
+    }
     Ok(rollup(&combined, &checks))
 }
 

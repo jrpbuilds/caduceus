@@ -284,7 +284,7 @@ pub async fn run_with_config_and_clock(
     clock: Arc<dyn crate::daemon::orchestration::Clock>,
 ) -> CaduceusResult<TickOutcome> {
     let client = Arc::new(Client::with_config(&cfg)?);
-    let git = GitRunner::new(&cfg);
+    let git = GitRunner::with_client(&cfg, &client);
     let disk = Arc::new(crate::infra::disk::DiskPressureGuard::from_config(&cfg));
     let services = Services::production(
         &cfg,
@@ -296,11 +296,7 @@ pub async fn run_with_config_and_clock(
     );
     if !long_lived {
         let outcome = tick(cfg, services, pool, cancellation).await;
-        // Coalesce every in-tick cache put into one atomic rewrite.
-        // Drop also flushes; an explicit call surfaces I/O errors.
-        if let Err(err) = client.cache().flush() {
-            tracing::warn!(error = %err, "http cache flush failed");
-        }
+        flush_http_cache(&client);
         return outcome;
     }
     // Long-lived loop: iterate ticks in-process, retaining the
@@ -319,6 +315,7 @@ pub async fn run_with_config_and_clock(
     let _loop_lock = crate::state::LoopLock::acquire_shared(&cfg.state_dir)?;
     let mut set: JoinSet<(CaduceusResult<TickOutcome>, Option<u16>)> = JoinSet::new();
     let mut first = true;
+    let mut last_cache_flush = services.clock.now();
     let mut error_streak_start: Option<chrono::DateTime<chrono::Utc>> = None;
     let result: CaduceusResult<TickOutcome> = loop {
         let outcome = tick_inner(
@@ -332,6 +329,11 @@ pub async fn run_with_config_and_clock(
         )
         .await;
         first = false;
+        let now = services.clock.now();
+        if now - last_cache_flush >= chrono::Duration::minutes(5) {
+            flush_http_cache(&client);
+            last_cache_flush = now;
+        }
         match outcome {
             Ok(TickOutcome::Cancelled) => break Ok(TickOutcome::Cancelled),
             Ok(_) if cancellation.is_cancelled() => break Ok(TickOutcome::Cancelled),
@@ -342,7 +344,6 @@ pub async fn run_with_config_and_clock(
                 if cancellation.is_cancelled() {
                     break Ok(TickOutcome::Cancelled);
                 }
-                let now = services.clock.now();
                 let streak_start = *error_streak_start.get_or_insert(now);
                 let streak_secs = now.signed_duration_since(streak_start).num_seconds();
                 if streak_secs >= MAX_CONSECUTIVE_ERROR_WINDOW_SECS as i64 {
@@ -378,7 +379,6 @@ pub async fn run_with_config_and_clock(
                 if tick_error_exits(&err) {
                     break Err(err);
                 }
-                let now = services.clock.now();
                 let streak_start = *error_streak_start.get_or_insert(now);
                 let streak_secs = now.signed_duration_since(streak_start).num_seconds();
                 if streak_secs >= MAX_CONSECUTIVE_ERROR_WINDOW_SECS as i64 {
@@ -472,17 +472,19 @@ pub async fn run_with_config_and_clock(
     if let Some(err) = &last_error {
         tracing::warn!(error = %err, "final drain folded a task error");
     }
-    // Coalesce every in-tick cache put into one atomic rewrite.
-    // Drop also flushes; an explicit call surfaces I/O errors.
-    if let Err(err) = client.cache().flush() {
-        tracing::warn!(error = %err, "http cache flush failed");
-    }
+    flush_http_cache(&client);
     if abandoned > 0 && result.is_ok() {
         return Err(CaduceusError::Other(format!(
             "final drain timed out; {abandoned} task(s) abandoned (claims reaped on a later tick)"
         )));
     }
     result
+}
+
+fn flush_http_cache(client: &Client) {
+    if let Err(err) = client.cache().flush() {
+        tracing::warn!(error = %err, "http cache flush failed");
+    }
 }
 
 // Precedence between folded worker outcomes: a later success

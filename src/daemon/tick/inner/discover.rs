@@ -23,7 +23,6 @@ use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::scheduler::circuit::CircuitStore;
 use crate::state::meta::{CadenceGate, MetaStore, TickOutcome};
-use crate::worktree::GitRunner;
 
 /// Result of [`discover_and_poll`]: either the tick already
 /// finished (the original early return, with the finish recording
@@ -111,7 +110,6 @@ pub(super) async fn review_discovery_and_finalize(
         };
         match review_store {
             Ok(review_store) => {
-                let runner = GitRunner::new(cfg);
                 let resolve = |owner: &str, repo: &str| {
                     crate::worktree::git_https_remote(&cfg.api_base, owner, repo)
                 };
@@ -156,7 +154,7 @@ pub(super) async fn review_discovery_and_finalize(
                     &client,
                     cfg,
                     &review_store,
-                    &runner,
+                    &services.git,
                     &resolve,
                     &resolve_fork_remote,
                     Some(circuit_store),
@@ -192,7 +190,7 @@ pub(super) async fn review_discovery_and_finalize(
                         &client,
                         cfg,
                         &review_store,
-                        &runner,
+                        &services.git,
                         &resolve,
                         &resolve_fork_remote,
                         Some(circuit_store),
@@ -233,13 +231,9 @@ pub(super) async fn review_discovery_and_finalize(
         }
     }
 
-    // 5.6. Review publication finalization poll:
-    // resume-safe FSM for the sticky PR comment. Runs only
-    //      when a `review:` block is present (and not in dry run), after PR
-    //      discovery. Per-entry failures are logged + counted inside
-    //      the poll (isolation mirrors); the tick NEVER returns
-    //      early — the drain below always runs.
-    if ar_enabled && !cfg.dry_run {
+    if pr_step_error.as_ref().is_some_and(super::is_rate_limited) {
+        tracing::warn!("GitHub rate limit reached, skipping publication and new review dispatch");
+    } else if ar_enabled && !cfg.dry_run {
         match review_store_open {
             Some(Ok(ref review_store)) => {
                 match review_finalize_step::poll_publication_step(
@@ -273,10 +267,6 @@ pub(super) async fn review_discovery_and_finalize(
         }
     }
 
-    // The review store (when 5.5 opened one) feeds the review-claim
-    // drain below; a failed open just disables the review arm — 5.5
-    // already logged it and folded the error into the tick's
-    // `last_error` slots: the drain never starves.
     let review_store: Option<Arc<crate::state::review::ReviewStore>> = match review_store_open {
         Some(Ok(store)) => Some(Arc::new(store)),
         _ => None,
