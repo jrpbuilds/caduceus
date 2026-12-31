@@ -191,7 +191,10 @@ impl Client {
             .current(&bucket, now)
             .map(|info| info.reset_at_unix)
             .unwrap_or(0);
-        if self.rate_limits.should_warn(&bucket, reset_at_unix, tier) {
+        if self
+            .rate_limits
+            .should_warn(&bucket, reset_at_unix, tier, now.timestamp())
+        {
             tracing::warn!(
                 target: "caduceus",
                 bucket = bucket,

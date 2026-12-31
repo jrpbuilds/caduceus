@@ -107,10 +107,13 @@ impl GitHubAppProvider {
     /// client's configured `api_base`); trailing slashes are
     /// trimmed. The PEM is parsed here and not retained.
     pub fn new(config: &GitHubAppConfig, pem: &str, api_base: &str) -> CaduceusResult<Self> {
-        let dir =
-            std::env::temp_dir().join(format!("caduceus-app-cache-{}", ulid::Ulid::generate()));
-        let cache = Arc::new(HttpCache::open(&dir)?);
-        Self::with_shared_cache(config, pem, api_base, cache, None)
+        Self::with_shared_cache(
+            config,
+            pem,
+            api_base,
+            Arc::new(HttpCache::in_memory()),
+            None,
+        )
     }
 
     /// Provider sharing `Client`'s ETag cache and rate-limit tracker.
@@ -167,11 +170,14 @@ impl GitHubAppProvider {
         let Some(info) = rate_limit_from_headers(headers, status) else {
             return;
         };
-        let bucket = match installation_id {
-            Some(id) => format!("inst:{id}"),
-            None => format!("app:{}", self.app_id),
+        // JWT `/app/installations` uses a separate quota. Recording
+        // it under `app:<id>` would mask an exhausted installation
+        // in `last_tick_observation`. JWT 403/429 already surfaces
+        // as `CaduceusError::RateLimited` via `provider_rejection`.
+        let Some(id) = installation_id else {
+            return;
         };
-        tracker.observe(&bucket, info);
+        tracker.observe(&format!("inst:{id}"), info);
     }
 
     /// Cached installation for `owner`, ignoring TTL so rate-limit
@@ -808,11 +814,14 @@ impl GitHubAppProvider {
             None => self.jwt_cache_discriminant(),
         };
         let key = cache_key(url.as_str(), ACCEPT_VALUE, &discriminant);
-        let cached = self.cache.get(&key);
-        let etag = cached.as_ref().map(|entry| entry.etag.as_str());
+        let mut cached = self.cache.get(&key);
+        let etag = cached.as_ref().map(|entry| entry.etag.clone());
 
         let response = match installation_id {
-            None => self.bearer_get(url, &self.mint_jwt()?, etag).await?,
+            None => {
+                self.bearer_get(url, &self.mint_jwt()?, etag.as_deref())
+                    .await?
+            }
             Some(id) => {
                 let missing_token = || {
                     CaduceusError::TokenResolution(format!(
@@ -823,9 +832,10 @@ impl GitHubAppProvider {
                     .installation_token(id)
                     .await?
                     .ok_or_else(missing_token)?;
-                let response = self.bearer_get(url, &token, etag).await?;
+                let response = self.bearer_get(url, &token, etag.as_deref()).await?;
                 if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                     self.cache.invalidate(&key);
+                    cached = None;
                     let fresh = self
                         .refresh_installation_token(id, &token)
                         .await?
@@ -847,7 +857,14 @@ impl GitHubAppProvider {
                     message: "304 Not Modified with no cached body".to_string(),
                 });
             };
-            (entry.body, entry.link)
+            // Prefer a fresh Link on the 304; GitHub usually omits
+            // it, in which case the cached value keeps pagination.
+            let link = headers
+                .get(reqwest::header::LINK)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+                .or(entry.link);
+            (entry.body, link)
         } else if (200..300).contains(&status) {
             let link = headers
                 .get(reqwest::header::LINK)

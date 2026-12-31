@@ -23,22 +23,24 @@ pub enum RateLimitBudgetTier {
 }
 
 impl RateLimitBudgetTier {
-    /// Classify a live observation. Missing/zero limits and elapsed
-    /// resets are [`Self::Normal`] so a stale snapshot cannot shed.
+    /// Classify a live observation. Elapsed resets are
+    /// [`Self::Normal`]. `remaining == 0` is [`Self::Exhausted`]
+    /// even when `limit` is missing; percentage tiers need a
+    /// positive limit.
     pub fn from_info(info: &RateLimitInfo, now: DateTime<Utc>) -> Self {
-        let Some(limit) = info.limit.filter(|limit| *limit > 0) else {
-            return Self::Normal;
-        };
         if info.reset_at(now) <= now {
             return Self::Normal;
         }
         if info.remaining == 0 {
             return Self::Exhausted;
         }
-        if info.remaining.saturating_mul(100) < limit.saturating_mul(5) {
+        let Some(limit) = info.limit.filter(|limit| *limit > 0) else {
+            return Self::Normal;
+        };
+        if u64::from(info.remaining) * 100 < u64::from(limit) * 5 {
             return Self::ReserveForPublish;
         }
-        if info.remaining.saturating_mul(100) < limit.saturating_mul(20) {
+        if u64::from(info.remaining) * 100 < u64::from(limit) * 20 {
             return Self::Conserve;
         }
         Self::Normal
@@ -58,19 +60,33 @@ pub struct RateLimitTracker {
     state: Mutex<TrackerState>,
 }
 
+/// Same-window dominance matching [`crate::state::meta::RateLimitObservation::is_newer_than`].
+fn observation_dominates(info: &RateLimitInfo, prev: &RateLimitInfo) -> bool {
+    info.reset_at_unix > prev.reset_at_unix
+        || (info.reset_at_unix == prev.reset_at_unix
+            && (info.remaining < prev.remaining
+                || (info.remaining == prev.remaining && info.observed_at > prev.observed_at)))
+}
+
 impl RateLimitTracker {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Record a header observation for `bucket`. Tick-local
-    /// remaining:0 is sticky within the bucket so a later success
-    /// cannot hide exhaustion of that same credential.
+    /// Record a header observation for `bucket`. Persistent state
+    /// accepts only a dominating same-window snapshot so an
+    /// out-of-order success cannot un-shed the bucket. Tick-local
+    /// remaining:0 stays sticky within the bucket.
     pub fn observe(&self, bucket: &str, info: RateLimitInfo) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state.buckets.insert(bucket.to_string(), info.clone());
+        match state.buckets.get(bucket) {
+            Some(prev) if !observation_dominates(&info, prev) => {}
+            _ => {
+                state.buckets.insert(bucket.to_string(), info.clone());
+            }
+        }
         match state.tick.get(bucket) {
             Some(prev) if prev.remaining == 0 && info.remaining > 0 => {}
             _ => {
@@ -107,7 +123,11 @@ impl RateLimitTracker {
                 .max_by_key(|info| info.observed_at)
                 .cloned();
         }
-        state.tick.values().next().cloned()
+        state
+            .tick
+            .values()
+            .min_by_key(|info| info.reset_at_unix)
+            .cloned()
     }
 
     /// Persistent bucket snapshot if the GitHub reset is still ahead.
@@ -129,10 +149,18 @@ impl RateLimitTracker {
     }
 
     /// True the first time this `(bucket, reset, tier)` is warned.
-    pub fn should_warn(&self, bucket: &str, reset_at_unix: i64, tier: RateLimitBudgetTier) -> bool {
+    /// Expired reset windows are dropped so the set stays bounded.
+    pub fn should_warn(
+        &self,
+        bucket: &str,
+        reset_at_unix: i64,
+        tier: RateLimitBudgetTier,
+        now_unix: i64,
+    ) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return true;
         };
+        state.warned.retain(|(_, reset, _)| *reset > now_unix);
         state
             .warned
             .insert((bucket.to_string(), reset_at_unix, tier))

@@ -340,7 +340,7 @@ verdicts, and `last_publish_error`. See [operations.md](operations.md) for daemo
 | Symptom | First check |
 |---|---|
 | No reviews appearing | Check `review:` block, PR eligibility, and `doctor --config-check` / `--llm-probe`. |
-| Red-CI PR skipped | Expected (`review_skipped_ci_failed`); green reruns auto-admit after backoff. |
+| Red-CI PR skipped | Expected (`review_skipped_ci_failed`); reruns auto-admit after backoff. |
 | CI check `401` / `403` | Token lacks Checks or Commit-status read permission. |
 | Oversized PR skipped | Escaped diff exceeds 1 MiB (`review_skipped_oversized_pr`); deterministic, no retry. |
 | Stuck (`NeedsAttention`) | Run `review show`; `review_mutation_violation` is terminal and not retryable. |

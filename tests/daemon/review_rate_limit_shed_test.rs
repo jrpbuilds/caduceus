@@ -414,3 +414,165 @@ async fn exhausted_installation_does_not_block_sibling_installation() {
     assert_eq!(stats2.repos_polled, 1, "installation B still polls");
     let _ = (base_a, tip_a);
 }
+
+#[tokio::test]
+async fn single_pat_second_repo_rate_limit_aborts_the_step() {
+    let root = tempdir("shed-pat-midtick");
+    let server = MockServer::start().await;
+    let (client, mut cfg, store) = pat_client(&root, &server.uri());
+    cfg.watched_repos = vec!["owner/a".to_string(), "owner/b".to_string()];
+    cfg.review = Some(ReviewConfig {
+        require_ci_pass: false,
+        ..review_support::oci_without_ci()
+    });
+    let reset = (chrono::Utc::now().timestamp() + 600).to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/a/pulls"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-remaining", "4000")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset.clone())
+                .set_body_json(Vec::<serde_json::Value>::new()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/b/pulls"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset)
+                .set_body_string("API rate limit exceeded"),
+        )
+        .mount(&server)
+        .await;
+
+    let clock = FakeClock::at(chrono::Utc::now().timestamp());
+    let mut cache = PrListCache::new();
+    let err = poll_review_step_for_tests_with_surface(
+        &["owner/a".to_string(), "owner/b".to_string()],
+        &client,
+        &cfg,
+        &store,
+        &GitRunner::new(&cfg),
+        &|_o, _r| Ok("file:///dev/null".to_string()),
+        &|_repository: &RepositoryId, _head_repo: &str| {
+            Box::pin(async { None })
+                as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+        },
+        None,
+        &clock,
+        &mut cache,
+    )
+    .await
+    .expect_err("same PAT bucket exhausted mid-tick");
+    assert!(
+        matches!(err, caduceus::error::CaduceusError::RateLimited { .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn rerun_live_rate_limit_on_one_installation_still_scans_sibling() {
+    let root = tempdir("shed-rerun-multi");
+    let server = MockServer::start().await;
+    let mut cfg = Config::test_defaults(&root);
+    cfg.api_base = server.uri();
+    cfg.watched_repos = vec!["orga/a".to_string(), "orgb/b".to_string()];
+    cfg.github_app = Some(GitHubAppConfig {
+        app_id: APP_ID,
+        private_key_path: None,
+        private_key_env: Some("CADUCEUS_GITHUB_APP_PRIVATE_KEY".to_string()),
+        installation_id: None,
+    });
+    cfg.review = Some(review_support::oci_without_ci());
+    cfg.feedback_author_allowlist = vec!["alice".to_string()];
+    let client = temp_env::with_var(
+        "CADUCEUS_GITHUB_APP_PRIVATE_KEY",
+        Some(test_private_key_pem()),
+        || {
+            let cache = HttpCache::open(&cfg.state_dir).expect("cache");
+            Client::with_cache(&cfg, cache).expect("client")
+        },
+    );
+    let store = ReviewStore::open(&cfg.state_dir).expect("store");
+    let reset = (chrono::Utc::now().timestamp() + 600).to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/repos/orga/a/installation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": INSTALL_A})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/orgb/b/installation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": INSTALL_B})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALL_A}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": "token-a",
+            "expires_at": "2030-01-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{INSTALL_B}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "token": "token-b",
+            "expires_at": "2030-01-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/orga/a/pulls"))
+        .and(header("authorization", "Bearer token-a"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset.clone())
+                .set_body_string("API rate limit exceeded"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/orgb/b/pulls"))
+        .and(header("authorization", "Bearer token-b"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-remaining", "4000")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset)
+                .set_body_json(Vec::<serde_json::Value>::new()),
+        )
+        .mount(&server)
+        .await;
+
+    let clock = FakeClock::at(chrono::Utc::now().timestamp());
+    let stats = poll_rerun_step_for_tests_with_surface(
+        &["orga/a".to_string(), "orgb/b".to_string()],
+        &client,
+        &cfg,
+        &store,
+        &GitRunner::new(&cfg),
+        &|_o, _r| Ok("file:///dev/null".to_string()),
+        None,
+        &clock,
+        &mut PrListCache::new(),
+    )
+    .await
+    .expect("sibling installation still scans reruns");
+    assert_eq!(stats.repos_scanned, 1, "installation B still lists PRs");
+}

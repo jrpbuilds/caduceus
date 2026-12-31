@@ -269,4 +269,37 @@ fn record_failure_schedules_tiered_backoff() {
         second.next_recheck_at,
         Some(t1 + chrono::Duration::minutes(15))
     );
+
+    let t2 = t1 + chrono::Duration::minutes(16);
+    store
+        .record_ci_rejection_at(&r, 7, "abc123", t2)
+        .expect("third");
+    let third = store.ci_rejection(&r, 7, "abc123").unwrap().unwrap();
+    assert_eq!(third.recheck_count, 2);
+    assert_eq!(
+        third.next_recheck_at,
+        Some(t2 + chrono::Duration::minutes(30))
+    );
+
+    let t3 = t2 + chrono::Duration::minutes(31);
+    store
+        .record_ci_rejection_at(&r, 7, "abc123", t3)
+        .expect("fourth");
+    let fourth = store.ci_rejection(&r, 7, "abc123").unwrap().unwrap();
+    assert_eq!(fourth.recheck_count, 3);
+    assert_eq!(
+        fourth.next_recheck_at,
+        Some(t3 + chrono::Duration::minutes(60))
+    );
+
+    let t4 = t3 + chrono::Duration::minutes(61);
+    store
+        .record_ci_rejection_at(&r, 7, "abc123", t4)
+        .expect("fifth");
+    let fifth = store.ci_rejection(&r, 7, "abc123").unwrap().unwrap();
+    assert_eq!(fifth.recheck_count, 4);
+    assert_eq!(
+        fifth.next_recheck_at,
+        Some(t4 + chrono::Duration::minutes(60))
+    );
 }

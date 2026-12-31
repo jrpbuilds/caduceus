@@ -948,6 +948,18 @@ async fn unknown_and_retryable_do_not_bump_backoff() {
         .expect("retained");
     assert_eq!(row.recheck_count, 0, "Unknown must not bump backoff");
 
+    h.server.reset().await;
+    h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/r/commits/{}/status", h.tip_sha)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "state": "pending",
+            "total_count": 0,
+            "statuses": []
+        })))
+        .mount(&h.server)
+        .await;
     Mock::given(method("GET"))
         .and(path_regex(format!(
             r"^/repos/owner/r/commits/{}/check-runs",

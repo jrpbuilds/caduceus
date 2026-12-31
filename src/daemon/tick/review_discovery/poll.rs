@@ -503,24 +503,77 @@ pub(crate) async fn poll_review_step(
             }
         }
     }
-    if !repos.is_empty() && exhausted_repos as usize >= repos.len() {
-        if let Some(err) = last_rate_limited {
-            return Err(err);
-        }
-        let now = clock.now();
-        let (owner, name) = repos
-            .iter()
-            .find_map(|repo| repo.split_once('/'))
-            .unwrap_or(("", ""));
-        return Err(CaduceusError::RateLimited {
-            reset_at: client.rate_limit_reset_after(owner, name, now),
-            remaining: 0,
-            limit: client
-                .rate_limit_for_repo_at(owner, name, now)
-                .and_then(|info| info.limit),
-        });
+    if let Some(err) =
+        step_rate_limited_if_spent(repos, client, clock, exhausted_repos, last_rate_limited)
+    {
+        return Err(err);
     }
     Ok(stats)
+}
+
+/// Return step-level [`CaduceusError::RateLimited`] when at least
+/// one repo exhausted and no valid watched repo remains in a
+/// non-exhausted bucket. Headerless secondary limits fall back to
+/// `exhausted_repos >= valid_repos`. Reset wait is the minimum
+/// across exhausted repos so a later window cannot oversleep a
+/// sooner recovery.
+fn step_rate_limited_if_spent(
+    repos: &[String],
+    client: &Client,
+    clock: &dyn Clock,
+    exhausted_repos: u32,
+    last_rate_limited: Option<CaduceusError>,
+) -> Option<CaduceusError> {
+    if exhausted_repos == 0 {
+        return None;
+    }
+    let now = clock.now();
+    let valid: Vec<(&str, &str)> = repos
+        .iter()
+        .filter_map(|repo| repo.split_once('/'))
+        .collect();
+    if valid.is_empty() {
+        return last_rate_limited;
+    }
+    let any_open = valid.iter().any(|(owner, name)| {
+        client.rate_limit_budget_tier(owner, name, now) != RateLimitBudgetTier::Exhausted
+    });
+    if any_open && (exhausted_repos as usize) < valid.len() {
+        return None;
+    }
+    let mut reset_at = u64::MAX;
+    let mut limit = None;
+    for (owner, name) in &valid {
+        if client.rate_limit_budget_tier(owner, name, now) != RateLimitBudgetTier::Exhausted {
+            continue;
+        }
+        reset_at = reset_at.min(client.rate_limit_reset_after(owner, name, now));
+        if limit.is_none() {
+            limit = client
+                .rate_limit_for_repo_at(owner, name, now)
+                .and_then(|info| info.limit);
+        }
+    }
+    if reset_at == u64::MAX {
+        if let Some(CaduceusError::RateLimited {
+            reset_at: live_reset,
+            limit: live_limit,
+            ..
+        }) = last_rate_limited
+        {
+            return Some(CaduceusError::RateLimited {
+                reset_at: live_reset,
+                remaining: 0,
+                limit: live_limit,
+            });
+        }
+        reset_at = 60;
+    }
+    Some(CaduceusError::RateLimited {
+        reset_at,
+        remaining: 0,
+        limit,
+    })
 }
 
 fn ci_backoff_active(
