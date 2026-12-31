@@ -128,7 +128,7 @@ impl Client {
             let headers_snapshot = response.headers().clone();
             let body_bytes = read_response_body(response).await?;
             if (200..300).contains(&status) || status == 304 {
-                self.observe_rate_limit_headers(&headers_snapshot, status);
+                self.observe_rate_limit_headers(&headers_snapshot, status, url, None);
                 return Ok(Response {
                     status,
                     final_url: url.to_string(),
@@ -137,6 +137,7 @@ impl Client {
                     from_cache: false,
                 });
             }
+            self.observe_rate_limit_headers(&headers_snapshot, status, url, None);
             let text = String::from_utf8_lossy(&body_bytes).into_owned();
             return Err(map_status_with_headers(status, text, &headers_snapshot));
         }

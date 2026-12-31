@@ -549,3 +549,138 @@ async fn oversize_discovery_response_fails_closed_without_body_content() {
         "error must never carry body content: {message}"
     );
 }
+
+#[tokio::test]
+async fn discovery_ttl_reuses_app_listing_until_cleared() {
+    let server = MockServer::start().await;
+    mock_installations(&server).await;
+    mock_installation_repositories(
+        &server,
+        BARKWAY_INSTALLATION,
+        serde_json::json!({
+            "repositories": [{"full_name": "Barkway/app", "archived": false}],
+        }),
+    )
+    .await;
+    mock_installation_repositories(
+        &server,
+        JRPBUILDS_INSTALLATION,
+        serde_json::json!({
+            "repositories": [{"full_name": "jrpbuilds/caduceus", "archived": false}],
+        }),
+    )
+    .await;
+    let (client, cfg) = app_client(&server.uri(), None, "app-discovery-ttl");
+    let first = discover_watched_repos(&client, &cfg).await.unwrap();
+    let after_first = server.received_requests().await.unwrap().len();
+    let second = discover_watched_repos(&client, &cfg).await.unwrap();
+    assert_eq!(second, first);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        after_first,
+        "repeat App discovery within TTL issues no HTTP"
+    );
+    client.clear_discovery_cache();
+    let third = discover_watched_repos(&client, &cfg).await.unwrap();
+    assert_eq!(third, first);
+    assert!(
+        server.received_requests().await.unwrap().len() > after_first,
+        "clear_discovery_cache forces App rediscovery"
+    );
+}
+
+#[tokio::test]
+async fn app_discovery_replays_304_and_isolates_installation_cache_keys() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"inst-list\"")
+                .set_body_json(serde_json::json!([
+                    {"id": BARKWAY_INSTALLATION},
+                    {"id": JRPBUILDS_INSTALLATION},
+                ])),
+        )
+        .mount(&server)
+        .await;
+    let barkway_auth = mock_exchange(&server, BARKWAY_INSTALLATION).await;
+    let jrp_auth = mock_exchange(&server, JRPBUILDS_INSTALLATION).await;
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", barkway_auth.clone()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"barkway-repos\"")
+                .set_body_json(serde_json::json!({
+                    "repositories": [{"full_name": "Barkway/app", "archived": false}],
+                })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", jrp_auth.clone()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"jrp-repos\"")
+                .set_body_json(serde_json::json!({
+                    "repositories": [{"full_name": "jrpbuilds/caduceus", "archived": false}],
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    let (client, cfg) = app_client(&server.uri(), None, "app-discovery-etag");
+    let first = discover_watched_repos(&client, &cfg).await.unwrap();
+    assert_eq!(
+        first,
+        vec!["Barkway/app".to_string(), "jrpbuilds/caduceus".to_string()]
+    );
+
+    client.clear_discovery_cache();
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .and(header("if-none-match", "\"inst-list\""))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{BARKWAY_INSTALLATION}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(
+            serde_json::json!({"token": format!("{MOCK_TOKEN}_{BARKWAY_INSTALLATION}")}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/app/installations/{JRPBUILDS_INSTALLATION}/access_tokens"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(
+            serde_json::json!({"token": format!("{MOCK_TOKEN}_{JRPBUILDS_INSTALLATION}")}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", barkway_auth))
+        .and(header("if-none-match", "\"barkway-repos\""))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .and(header("authorization", jrp_auth))
+        .and(header("if-none-match", "\"jrp-repos\""))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&server)
+        .await;
+
+    let second = discover_watched_repos(&client, &cfg)
+        .await
+        .expect("304 replay");
+    assert_eq!(second, first, "304 replay keeps each installation's body");
+}

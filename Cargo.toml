@@ -878,6 +878,10 @@ name = "ci_rejections_test"
 path = "tests/state/ci_rejections_test.rs"
 
 [[test]]
+name = "review_rate_limit_shed_test"
+path = "tests/daemon/review_rate_limit_shed_test.rs"
+
+[[test]]
 name = "pr_fixtures_test"
 path = "tests/github/pr_fixtures_test.rs"
 

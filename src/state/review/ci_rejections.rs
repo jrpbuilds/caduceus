@@ -5,13 +5,16 @@
 //! a SHA's check runs mutate on rerun (`filter=latest`), so a
 //! rejected head is re-fetched at the CI gate each poll and its
 //! record cleared as soon as the rollup is no longer Failure
-//! (mutating on rerun). This is a sibling of the three review-era files — never
-//! written onto `ReviewState.last_reviewed_head_sha` (that field means
-//! a review finished and would bump generation on the first real
-//! review).
+//! (mutating on rerun). Rechecks of a still-red head back off on a
+//! failure-only schedule; Unknown/Retryable lookups never advance
+//! that schedule. This is a sibling of the three review-era files —
+//! never written onto `ReviewState.last_reviewed_head_sha` (that
+//! field means a review finished and would bump generation on the
+//! first real review).
 
 use std::collections::BTreeSet;
 
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::review::RepositoryId;
@@ -23,12 +26,23 @@ use crate::state::review::review_state_key;
 pub const MAX_CI_REJECTIONS_PER_PR: usize = 32;
 
 /// One rejected `(repo, pr, head_sha)` triple.
+///
+/// JSON v1 rows with only the original four identity fields still
+/// parse: the backoff fields default and are omitted when empty.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CiRejection {
     pub repository: RepositoryId,
     pub pull_request: u64,
     pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_rejected_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub recheck_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_recheck_at: Option<DateTime<Utc>>,
 }
 
 /// Versioned `review_ci_rejections.json` envelope.
@@ -37,6 +51,24 @@ pub struct CiRejection {
 pub struct CiRejectionFile {
     pub version: u32,
     pub rejections: Vec<CiRejection>,
+}
+
+/// Delay after a still-red recheck, keyed by the post-increment count.
+pub fn ci_recheck_delay(recheck_count: u32) -> Duration {
+    match recheck_count {
+        0 => Duration::minutes(5),
+        1 => Duration::minutes(15),
+        2 => Duration::minutes(30),
+        _ => Duration::minutes(60),
+    }
+}
+
+impl CiRejection {
+    /// True when a recorded `next_recheck_at` is still in the future.
+    /// Legacy rows with `None` stay immediately eligible.
+    pub fn backoff_active(&self, now: DateTime<Utc>) -> bool {
+        self.next_recheck_at.is_some_and(|at| at > now)
+    }
 }
 
 impl CiRejectionFile {
@@ -57,22 +89,63 @@ impl CiRejectionFile {
             .collect()
     }
 
+    /// Lookup one `(repo, pr, head_sha)` record.
+    pub fn get(
+        &self,
+        repository: &RepositoryId,
+        pull_request: u64,
+        head_sha: &str,
+    ) -> Option<&CiRejection> {
+        self.rejections.iter().find(|r| {
+            r.pull_request == pull_request
+                && r.head_sha == head_sha
+                && r.repository.owner.eq_ignore_ascii_case(&repository.owner)
+                && r.repository.repo.eq_ignore_ascii_case(&repository.repo)
+        })
+    }
+
     /// Insert if absent. Caps retained SHAs per `(repo, pr)` at
     /// [`MAX_CI_REJECTIONS_PER_PR`], dropping the oldest for that
     /// key when the cap would be exceeded.
     pub fn insert(&mut self, rejection: CiRejection) {
-        if self.rejections.iter().any(|r| {
-            r.pull_request == rejection.pull_request
-                && r.head_sha == rejection.head_sha
-                && r.repository
-                    .owner
-                    .eq_ignore_ascii_case(&rejection.repository.owner)
-                && r.repository
-                    .repo
-                    .eq_ignore_ascii_case(&rejection.repository.repo)
-        }) {
+        if self
+            .rejections
+            .iter()
+            .any(|r| same_rejection_key(r, &rejection))
+        {
             return;
         }
+        self.push_capped(rejection);
+    }
+
+    /// Record a CI Failure for `(repo, pr, head_sha)`.
+    ///
+    /// First observation stamps `recheck_count = 0` and a 5-minute
+    /// backoff. A later Failure on the same key keeps
+    /// `first_rejected_at`, increments `recheck_count` (saturating),
+    /// and schedules the next recheck from the post-increment count.
+    /// Unlike [`Self::insert`], an existing key is updated in place
+    /// so re-failures persist.
+    pub fn record_failure(&mut self, mut rejection: CiRejection, now: DateTime<Utc>) {
+        if let Some(existing) = self
+            .rejections
+            .iter_mut()
+            .find(|r| same_rejection_key(r, &rejection))
+        {
+            existing.first_rejected_at = existing.first_rejected_at.or(Some(now));
+            existing.last_checked_at = Some(now);
+            existing.recheck_count = existing.recheck_count.saturating_add(1);
+            existing.next_recheck_at = Some(now + ci_recheck_delay(existing.recheck_count));
+            return;
+        }
+        rejection.first_rejected_at = Some(now);
+        rejection.last_checked_at = Some(now);
+        rejection.recheck_count = 0;
+        rejection.next_recheck_at = Some(now + ci_recheck_delay(0));
+        self.push_capped(rejection);
+    }
+
+    fn push_capped(&mut self, rejection: CiRejection) {
         let want = review_state_key(&rejection.repository, rejection.pull_request);
         let mut for_pr = 0usize;
         for r in &self.rejections {
@@ -107,4 +180,17 @@ impl CiRejectionFile {
         });
         self.rejections.len() != before
     }
+}
+
+fn same_rejection_key(left: &CiRejection, right: &CiRejection) -> bool {
+    left.pull_request == right.pull_request
+        && left.head_sha == right.head_sha
+        && left
+            .repository
+            .owner
+            .eq_ignore_ascii_case(&right.repository.owner)
+        && left
+            .repository
+            .repo
+            .eq_ignore_ascii_case(&right.repository.repo)
 }

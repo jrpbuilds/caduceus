@@ -107,10 +107,10 @@ reports `Unavailable` — verify that path with `--config-check` and
   nothing usable.
 - `last_publish_error: merged` on a `Done` row is the default
   `cancel_if_merged` behaviour, not a failure.
-- A red-CI head is skipped (default `require_ci_pass`), but later polls
-  re-check the recorded rejection: once the same SHA's CI is no longer
-  failing it is auto-admitted — no new head or `/caduceus review`
-  comment is needed.
+- A red-CI head is skipped (default `require_ci_pass`). Later polls
+  re-check the recorded rejection after a 5/15/30/60 minute failure
+  backoff: once the same SHA's CI is no longer failing it is
+  auto-admitted — no new head or `/caduceus review` comment is needed.
 
 Terminal reviews that need a nudge: `caduceus review reset` retries the
 same generation, `review reprocess` starts a fresh one, `review remove`

@@ -24,9 +24,14 @@ fn json_round_trip_and_idempotent_insert() {
     store.record_ci_rejection(&r, 7, "abc123").expect("record");
     store
         .record_ci_rejection(&r, 7, "abc123")
-        .expect("idempotent");
+        .expect("re-failure");
     let shas = store.ci_rejected_head_shas(&r, 7).expect("read");
     assert_eq!(shas, vec!["abc123".to_string()]);
+    let bumped = store
+        .ci_rejection(&r, 7, "abc123")
+        .expect("lookup")
+        .expect("row");
+    assert_eq!(bumped.recheck_count, 1);
 
     let path = dir.path().join("review_ci_rejections.json");
     let body = std::fs::read_to_string(&path).expect("file written");
@@ -166,4 +171,102 @@ fn v1_store_open_creates_ci_rejections_table() {
         )
         .expect("probe");
     assert_eq!(table, 1);
+}
+
+#[test]
+fn legacy_four_field_json_parses() {
+    let body = r#"{"version":1,"rejections":[{"repository":{"owner":"owner","repo":"r"},"pull_request":7,"head_sha":"abc123"}]}"#;
+    let parsed = parse_review_ci_rejections(body).expect("legacy parse");
+    assert_eq!(parsed.rejections.len(), 1);
+    let row = &parsed.rejections[0];
+    assert_eq!(row.head_sha, "abc123");
+    assert!(row.first_rejected_at.is_none());
+    assert!(row.last_checked_at.is_none());
+    assert_eq!(row.recheck_count, 0);
+    assert!(row.next_recheck_at.is_none());
+    assert!(
+        !row.backoff_active(chrono::Utc::now()),
+        "legacy rows stay immediately eligible"
+    );
+}
+
+#[test]
+fn sqlite_alter_adds_backoff_columns_without_bumping_schema() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("state.db");
+    {
+        let conn = Connection::open(&db_path).expect("create");
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE schema_version (version INTEGER NOT NULL, migrated_at TEXT NOT NULL);
+             INSERT INTO schema_version (version, migrated_at) VALUES (1, '2026-01-01T00:00:00Z');
+             CREATE TABLE review_ci_rejections (
+                owner TEXT NOT NULL, repo TEXT NOT NULL,
+                pull_request INTEGER NOT NULL, head_sha TEXT NOT NULL,
+                PRIMARY KEY (owner, repo, pull_request, head_sha)
+             );
+             INSERT INTO review_ci_rejections (owner, repo, pull_request, head_sha)
+             VALUES ('owner', 'r', 7, 'deadbeef');",
+        )
+        .expect("seed 4-column table");
+    }
+    let conn = open(&db_path).expect("open upgrades columns");
+    let version: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+        .expect("version");
+    assert_eq!(version, SCHEMA_VERSION);
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(review_ci_rejections)")
+        .expect("pragma");
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("cols")
+        .map(|c| c.expect("name"))
+        .collect();
+    for name in [
+        "first_rejected_at",
+        "last_checked_at",
+        "recheck_count",
+        "next_recheck_at",
+    ] {
+        assert!(cols.iter().any(|c| c == name), "missing {name}: {cols:?}");
+    }
+    let store = ReviewStore::open_sqlite(dir.path()).expect("store");
+    let row = store
+        .ci_rejection(&repo(), 7, "deadbeef")
+        .expect("read")
+        .expect("legacy row");
+    assert!(row.next_recheck_at.is_none());
+    assert_eq!(row.recheck_count, 0);
+}
+
+#[test]
+fn record_failure_schedules_tiered_backoff() {
+    let dir = tempdir().expect("tempdir");
+    let store = ReviewStore::open(dir.path()).expect("open");
+    let r = repo();
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    store
+        .record_ci_rejection_at(&r, 7, "abc123", t0)
+        .expect("first");
+    let first = store.ci_rejection(&r, 7, "abc123").unwrap().unwrap();
+    assert_eq!(first.recheck_count, 0);
+    assert_eq!(
+        first.next_recheck_at,
+        Some(t0 + chrono::Duration::minutes(5))
+    );
+
+    let t1 = t0 + chrono::Duration::minutes(6);
+    store
+        .record_ci_rejection_at(&r, 7, "abc123", t1)
+        .expect("second");
+    let second = store.ci_rejection(&r, 7, "abc123").unwrap().unwrap();
+    assert_eq!(second.recheck_count, 1);
+    assert_eq!(second.first_rejected_at, first.first_rejected_at);
+    assert_eq!(
+        second.next_recheck_at,
+        Some(t1 + chrono::Duration::minutes(15))
+    );
 }

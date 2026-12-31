@@ -82,6 +82,25 @@ fn review_only_state_is_not_already_current() {
     assert_eq!(count_table(&conn, "review_state"), 1);
     assert_eq!(count_table(&conn, "review_history"), 1);
     assert_eq!(count_table(&conn, "review_ci_rejections"), 1);
+    let sha: String = conn
+        .query_row(
+            "SELECT head_sha FROM review_ci_rejections LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("migrated sha");
+    assert_eq!(sha, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+    let store = caduceus::state::review::ReviewStore::open_sqlite(&dir).expect("sqlite store");
+    let repo = caduceus::review::RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    let row = store
+        .ci_rejection(&repo, 7, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+        .expect("read migrated rejection")
+        .expect("row");
+    assert_eq!(row.recheck_count, 0);
+    assert!(row.next_recheck_at.is_none());
 
     let head: String = conn
         .query_row(

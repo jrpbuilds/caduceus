@@ -403,3 +403,25 @@ fn server_suggested_poll_interval_does_not_shorten_configured() {
     let delta = (next - now).num_seconds();
     assert!(delta >= 599, "floor must hold; got {delta}");
 }
+
+#[test]
+fn rate_limit_info_reset_at_uses_whole_second_boundary() {
+    let now = Utc::now();
+    let info = RateLimitInfo {
+        limit: Some(5000),
+        remaining: 0,
+        reset_at_unix: now.timestamp().saturating_add(90),
+        observed_at: now,
+    };
+    let reset = info.reset_at(now);
+    assert_eq!(reset.timestamp(), now.timestamp() + 90);
+    assert_eq!(reset.timestamp_subsec_nanos(), 0);
+    let jittered = now + Duration::seconds(90);
+    if now.timestamp_subsec_nanos() != 0 {
+        assert_ne!(
+            jittered.timestamp_subsec_nanos(),
+            0,
+            "chrono addition keeps observation jitter"
+        );
+    }
+}

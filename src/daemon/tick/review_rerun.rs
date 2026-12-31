@@ -71,7 +71,7 @@ use crate::github::fork_gate::classify_fork;
 use crate::github::issue::COMMENTS_PER_PAGE;
 use crate::github::link_header::{next_url_from_link_header, synthesize_next_page_query};
 use crate::github::pr::{fetch_pull_request, PullRequestDetail};
-use crate::github::{Client, Response, ACCEPT_VALUE};
+use crate::github::{Client, RateLimitBudgetTier, Response, ACCEPT_VALUE};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::BareMirror;
@@ -511,6 +511,24 @@ pub(crate) async fn poll_rerun_step(
             stats.failed_repos += 1;
             continue;
         };
+
+        let now = clock.now();
+        let tier = client.rate_limit_budget_tier(owner, name, now);
+        if matches!(
+            tier,
+            RateLimitBudgetTier::Conserve
+                | RateLimitBudgetTier::ReserveForPublish
+                | RateLimitBudgetTier::Exhausted
+        ) {
+            client.warn_rate_limit_shed(
+                owner,
+                name,
+                now,
+                tier,
+                "skipping rerun comment scan for this repository",
+            );
+            continue;
+        }
 
         let pulls = match pr_surface::list_or_skip(
             repo,

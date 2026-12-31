@@ -6,7 +6,7 @@ use tracing::{info, warn};
 
 use crate::daemon::orchestration::Clock;
 use crate::daemon::tick::pr_surface::{self, PrListCache, RepoList};
-use crate::github::Client;
+use crate::github::{Client, RateLimitBudgetTier};
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::repo::mirror::BareMirror;
@@ -17,8 +17,8 @@ use crate::worktree::git_runner::GitRunner;
 
 use super::ci_gate::{apply_ci_gate, CiGateOutcome};
 use super::events::{
-    emit_admitted, emit_discovered, emit_skipped_already_complete, emit_skipped_draft,
-    emit_stale_sha,
+    emit_admitted, emit_discovered, emit_skipped_already_complete, emit_skipped_ci_failed,
+    emit_skipped_draft, emit_stale_sha,
 };
 use super::held::read_held_shas;
 use super::types::{ReviewDiscoveryStats, RowAction};
@@ -59,6 +59,8 @@ pub(crate) async fn poll_review_step(
     // path over the store, no direct file access).
     let mut mirrors: std::collections::BTreeMap<String, BareMirror> =
         std::collections::BTreeMap::new();
+    let mut exhausted_repos = 0u32;
+    let mut last_rate_limited: Option<CaduceusError> = None;
 
     for repo in repos {
         // Parse the `owner/repo` slug. Malformed slugs cannot happen
@@ -74,6 +76,35 @@ pub(crate) async fn poll_review_step(
             continue;
         };
 
+        let now = clock.now();
+        let tier = client.rate_limit_budget_tier(owner, name, now);
+        if matches!(
+            tier,
+            RateLimitBudgetTier::Exhausted | RateLimitBudgetTier::ReserveForPublish
+        ) {
+            client.warn_rate_limit_shed(
+                owner,
+                name,
+                now,
+                tier,
+                "skipping PR discovery for this repository",
+            );
+            if tier == RateLimitBudgetTier::Exhausted {
+                exhausted_repos += 1;
+            }
+            continue;
+        }
+        let conserve = tier == RateLimitBudgetTier::Conserve;
+        if conserve {
+            client.warn_rate_limit_shed(
+                owner,
+                name,
+                now,
+                tier,
+                "skipping red-CI rechecks for this repository",
+            );
+        }
+
         let pulls = match pr_surface::list_or_skip(
             repo,
             owner,
@@ -84,20 +115,26 @@ pub(crate) async fn poll_review_step(
             cache,
             "review discovery",
         )
-        .await?
+        .await
         {
-            RepoList::Pulls(pulls) => {
+            Ok(RepoList::Pulls(pulls)) => {
                 stats.repos_polled += 1;
                 pulls
             }
-            RepoList::SkippedOpen => {
+            Ok(RepoList::SkippedOpen) => {
                 stats.repos_circuit_open += 1;
                 continue;
             }
-            RepoList::FailedTransient => {
+            Ok(RepoList::FailedTransient) => {
                 stats.failed_repos += 1;
                 continue;
             }
+            Err(err @ CaduceusError::RateLimited { .. }) => {
+                last_rate_limited = Some(err);
+                exhausted_repos += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
         };
 
         for row in &pulls {
@@ -133,6 +170,21 @@ pub(crate) async fn poll_review_step(
             let ci_recheck_head = decision.action == RowAction::RecheckCi;
             match decision.action {
                 RowAction::Admit | RowAction::RecheckCi => {
+                    if ci_recheck_head
+                        && (conserve
+                            || ci_backoff_active(
+                                review_store,
+                                owner,
+                                name,
+                                pr_number,
+                                &decision.head_sha,
+                                clock.now(),
+                            )?)
+                    {
+                        emit_skipped_ci_failed(repo, pr_number, &decision.head_sha);
+                        stats.skipped_ci_failed += 1;
+                        continue;
+                    }
                     // CI gate: before any git work and before
                     // `review_discovered`. Pending / failure do not
                     // consume the admission budget and must not look
@@ -147,12 +199,19 @@ pub(crate) async fn poll_review_step(
                         pr_number,
                         &decision.head_sha,
                         ci_recheck_head,
+                        clock.now(),
                         &mut stats,
                     )
-                    .await?
+                    .await
                     {
-                        CiGateOutcome::Admit => {}
-                        CiGateOutcome::Skipped => continue,
+                        Ok(CiGateOutcome::Admit) => {}
+                        Ok(CiGateOutcome::Skipped) => continue,
+                        Err(err @ CaduceusError::RateLimited { .. }) => {
+                            last_rate_limited = Some(err);
+                            exhausted_repos += 1;
+                            break;
+                        }
+                        Err(err) => return Err(err),
                     }
 
                     emit_discovered(repo, pr_number, &decision.head_sha);
@@ -292,6 +351,21 @@ pub(crate) async fn poll_review_step(
                     // before `review_discovered`.
                     let ci_recheck_fork =
                         held.ci_rejected.iter().any(|sha| sha == &decision.head_sha);
+                    if ci_recheck_fork
+                        && (conserve
+                            || ci_backoff_active(
+                                review_store,
+                                owner,
+                                name,
+                                pr_number,
+                                &decision.head_sha,
+                                clock.now(),
+                            )?)
+                    {
+                        emit_skipped_ci_failed(repo, pr_number, &decision.head_sha);
+                        stats.skipped_ci_failed += 1;
+                        continue;
+                    }
                     match apply_ci_gate(
                         client,
                         review_store,
@@ -302,12 +376,19 @@ pub(crate) async fn poll_review_step(
                         pr_number,
                         &decision.head_sha,
                         ci_recheck_fork,
+                        clock.now(),
                         &mut stats,
                     )
-                    .await?
+                    .await
                     {
-                        CiGateOutcome::Admit => {}
-                        CiGateOutcome::Skipped => continue,
+                        Ok(CiGateOutcome::Admit) => {}
+                        Ok(CiGateOutcome::Skipped) => continue,
+                        Err(err @ CaduceusError::RateLimited { .. }) => {
+                            last_rate_limited = Some(err);
+                            exhausted_repos += 1;
+                            break;
+                        }
+                        Err(err) => return Err(err),
                     }
 
                     emit_discovered(repo, pr_number, &decision.head_sha);
@@ -422,5 +503,39 @@ pub(crate) async fn poll_review_step(
             }
         }
     }
+    if !repos.is_empty() && exhausted_repos as usize >= repos.len() {
+        if let Some(err) = last_rate_limited {
+            return Err(err);
+        }
+        let now = clock.now();
+        let (owner, name) = repos
+            .iter()
+            .find_map(|repo| repo.split_once('/'))
+            .unwrap_or(("", ""));
+        return Err(CaduceusError::RateLimited {
+            reset_at: client.rate_limit_reset_after(owner, name, now),
+            remaining: 0,
+            limit: client
+                .rate_limit_for_repo_at(owner, name, now)
+                .and_then(|info| info.limit),
+        });
+    }
     Ok(stats)
+}
+
+fn ci_backoff_active(
+    review_store: &ReviewStore,
+    owner: &str,
+    name: &str,
+    pr_number: u64,
+    head_sha: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> CaduceusResult<bool> {
+    let repository = RepositoryId {
+        owner: owner.to_string(),
+        repo: name.to_string(),
+    };
+    Ok(review_store
+        .ci_rejection(&repository, pr_number, head_sha)?
+        .is_some_and(|row| row.backoff_active(now)))
 }

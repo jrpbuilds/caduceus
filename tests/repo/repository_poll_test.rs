@@ -342,3 +342,38 @@ fn link_header_parser_returns_none_when_only_last_rel_present() {
 fn link_header_parser_returns_none_for_empty_input() {
     assert!(next_url_from_link_header("").is_none());
 }
+
+#[tokio::test]
+async fn discovery_ttl_reuses_pat_listing_until_cleared_or_expired() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"full_name": "octocat/hello-world", "archived": false, "disabled": false}
+        ])))
+        .mount(&server)
+        .await;
+
+    let client = mock_client(&server);
+    let mut cfg = Config::test_defaults(&tempdir("ttl-pat"));
+    cfg.api_base = server.uri();
+    cfg.watched_repos.clear();
+    let first = discover_watched_repos(&client, &cfg).await.unwrap();
+    assert_eq!(first, vec!["octocat/hello-world".to_string()]);
+    let second = discover_watched_repos(&client, &cfg).await.unwrap();
+    assert_eq!(second, first);
+    let hits = server.received_requests().await.unwrap().len();
+    assert_eq!(hits, 1, "repeat discovery within TTL issues no HTTP");
+
+    client.clear_discovery_cache();
+    let third = discover_watched_repos(&client, &cfg).await.unwrap();
+    assert_eq!(third, first);
+    let hits = server.received_requests().await.unwrap().len();
+    assert_eq!(hits, 2, "clear_discovery_cache forces a refetch");
+
+    client.expire_discovery_cache_for_tests();
+    let fourth = discover_watched_repos(&client, &cfg).await.unwrap();
+    assert_eq!(fourth, first);
+    let hits = server.received_requests().await.unwrap().len();
+    assert_eq!(hits, 3, "expired TTL refetches");
+}
