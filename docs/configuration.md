@@ -140,6 +140,7 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `rerun_command` | `/caduceus review` | Trusted re-review command. |
 | `draft_pull_requests` | `false` | Review draft PRs. |
 | `checks_enabled` | `true` | Advisory check-run lane (see below). |
+| `check_conclusions` | see below | Per-outcome Check Run conclusions. |
 | `show_spend` | `false` | Token/USD footer on comments. |
 | `min_display_confidence` | `40` | Collapse low-confidence findings. |
 | `merge_poll_interval_seconds` | `30` | In-flight merge watcher cadence. |
@@ -150,9 +151,8 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `usd_rates` | auto | Per-model rate-card override. |
 | `usd_pricing_lookup` | follows ceiling | Automatic rates sourcing on/off. |
 
-- `budget_preset`: `frugal` scales walls and halves the default ceiling (3000000); `expert`
-  keeps recommended walls and honours `limits:` (`rounds`, `calls`, `tokens`, `tool_bytes`).
-  Explicit `token_ceiling` always wins.
+- `budget_preset`: `frugal` scales walls, halves default ceiling (`3000000`); `expert` keeps
+  recommended walls + `limits:` (`rounds`/`calls`/`tokens`/`tool_bytes`); explicit ceiling wins.
 - `max_changed_files`: raising the file cap does not by itself cover unseen files; expect
   to raise `token_ceiling` alongside it (raw changed-file listing stays hard-capped at `1000`).
 - `fork_policy.allow_fork_prs` names watched base repos; every entry must also appear in
@@ -166,13 +166,14 @@ Without a `github_app:` block the token chain resolves a PAT:
   differs from the host mode is rejected (worker error): roll worker image and host together.
 - `require_ci_pass` admits pending or absent CI immediately; `false` admits
   every head. `min_display_confidence` is display-only (no verdict effect).
-- `checks_enabled` gates the advisory check lane (also needs GitHub App
-  auth and a non-fork PR; static PATs and fork PRs publish sticky only).
-- `usd_rates`: automatic sourcing (gateway fetch/models.dev) runs only when `usd_pricing_lookup`
-  resolves on (absent follows `usd_ceiling`; explicit `true` works without one); hand-written
-  cards override per model id, must include `cache_read` under `usd_ceiling`/`show_spend`.
-  Unpriced responses count in `usd_unavailable_n`; `degraded_reason` stamps only with a
-  ceiling or lookup `true`.
+- `checks_enabled` gates the check lane (App auth, non-fork PR). `check_conclusions` keys:
+  `pass_suggestions` (`success`), `execution_error` (`failure`), `pass_warnings`, `partial`,
+  `degraded`, `superseded_running` (`neutral`). Values: `success`|`neutral`|`failure` (plus
+  `cancelled` on `superseded_running`); unknown keys or values fail load.
+- `usd_rates`: auto-sourcing (gateway/models.dev) runs when `usd_pricing_lookup` is on
+  (absent follows `usd_ceiling`; `true` works without one). Overrides beat cache and need
+  `cache_read` under `usd_ceiling`/`show_spend`; unpriced calls count in `usd_unavailable_n`
+  and stamp `degraded_reason` only with a ceiling or lookup `true`.
 
 | `usd_ceiling` | `usd_pricing_lookup` | Lookup |
 |---|---|---|

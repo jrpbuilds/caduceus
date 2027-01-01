@@ -320,16 +320,16 @@ contains:
 
 ### Advisory Check Run (`caduceus-review`)
 
-Enabled by default (`review.checks_enabled: true`) when authenticating with a GitHub App on
-non-fork PRs (see [github-app-setup.md](github-app-setup.md)). Static PATs and fork PRs publish
-sticky comments only. When `review.show_spend: true`, the Check Run summary embeds the same
-`Spend & tokens` block as the sticky comment.
+Enabled by default (`review.checks_enabled: true`) with GitHub App auth on non-fork PRs
+([github-app-setup.md](github-app-setup.md)); PATs/forks post sticky only. With `show_spend: true`,
+the summary embeds `Spend & tokens`. `review.check_conclusions` overrides only `pass_suggestions`,
+`pass_warnings`, `partial`, `degraded`, `execution_error`, and `superseded_running`.
 
 | Review outcome | Check Run conclusion |
 |---|---|
-| Clean pass (0 findings) | `success` |
+| Clean pass or suggestions only (0 blocking, 0 warnings) | `success` |
 | Any blocking finding or execution error | `failure` |
-| Pass with warnings/suggestions, partial, degraded, skipped, or superseded | `neutral` |
+| Pass with warnings, partial, degraded, skipped, or superseded | `neutral` |
 
 ## Quick troubleshooting
 

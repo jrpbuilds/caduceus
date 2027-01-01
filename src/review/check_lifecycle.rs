@@ -92,6 +92,9 @@ pub enum CheckOutcome {
     PassClean {
         findings: usize,
     },
+    PassSuggestions {
+        suggestions: usize,
+    },
     PassWarnings {
         findings: usize,
     },
@@ -225,7 +228,9 @@ pub enum CheckEffect {
 /// ruling changes these defaults, not the FSM).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConclusionMap {
+    pub pass_suggestions: CheckConclusion,
     pub pass_warnings: CheckConclusion,
+    pub partial: CheckConclusion,
     pub degraded: CheckConclusion,
     pub execution_error: CheckConclusion,
     pub superseded_running: CheckConclusion,
@@ -234,7 +239,9 @@ pub struct ConclusionMap {
 impl Default for ConclusionMap {
     fn default() -> Self {
         Self {
+            pass_suggestions: CheckConclusion::Success,
             pass_warnings: CheckConclusion::Neutral,
+            partial: CheckConclusion::Neutral,
             degraded: CheckConclusion::Neutral,
             execution_error: CheckConclusion::Failure,
             superseded_running: CheckConclusion::Neutral,
@@ -261,6 +268,14 @@ pub fn check_title_for(outcome: &CheckOutcome, _map: &ConclusionMap) -> String {
     match outcome {
         CheckOutcome::PassClean { findings } => {
             cap_title("Pass — ", &format!("{findings} findings"))
+        }
+        CheckOutcome::PassSuggestions { suggestions } => {
+            let noun = if *suggestions == 1 {
+                "suggestion"
+            } else {
+                "suggestions"
+            };
+            cap_title("Pass — ", &format!("{suggestions} {noun}"))
         }
         CheckOutcome::PassWarnings { findings } => {
             cap_title("Pass with warnings — ", &format!("{findings} finding(s)"))
@@ -294,7 +309,9 @@ fn conclusion_for(
     }
     Some(match outcome {
         CheckOutcome::PassClean { .. } => CheckConclusion::Success,
-        CheckOutcome::PassWarnings { .. } | CheckOutcome::Partial { .. } => map.pass_warnings,
+        CheckOutcome::PassSuggestions { .. } => map.pass_suggestions,
+        CheckOutcome::PassWarnings { .. } => map.pass_warnings,
+        CheckOutcome::Partial { .. } => map.partial,
         CheckOutcome::Fail { .. } => CheckConclusion::Failure,
         CheckOutcome::Degraded { .. } => map.degraded,
         CheckOutcome::Provisional => unreachable!("handled above"),

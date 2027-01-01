@@ -23,6 +23,7 @@ pub fn oci_without_ci() -> ReviewConfig {
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
+        check_conclusions: Default::default(),
         merge_poll_interval_seconds: 30,
         token_ceiling: 6_000_000,
         max_changed_files: DEFAULT_MAX_CHANGED_FILES,

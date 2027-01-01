@@ -25,7 +25,7 @@ use crate::github::check_run::{
 };
 use crate::github::{poll_pr_head_fork_status, Client, PrHeadForkStatus};
 use crate::infra::config::token::AuthResolution;
-use crate::infra::config::{checks_enabled, Config};
+use crate::infra::config::{checks_enabled, review_conclusion_map, Config};
 use crate::infra::error::CaduceusError;
 use crate::review::check_outcome::{derive_check_outcome, findings_in_severity_order};
 use crate::review::finalize::truncate_error;
@@ -631,7 +631,7 @@ async fn lane_pass_inner(
 ) {
     let owner = repository.owner.as_str();
     let repo_name = repository.repo.as_str();
-    let map = ConclusionMap::default();
+    let map = review_conclusion_map(cfg);
 
     let loaded = match store.review_state(repository, pr) {
         Ok(Some(row)) => row,
@@ -863,7 +863,7 @@ async fn supersede_running(
     };
     let owner = repository.owner.as_str();
     let repo_name = repository.repo.as_str();
-    let map = ConclusionMap::default();
+    let map = review_conclusion_map(cfg);
     let (sup_fields, _effect) = transition(
         fields,
         &CheckEvent::Supersede {
@@ -974,7 +974,7 @@ async fn supersede_predecessor(
 ) -> bool {
     let owner = repository.owner.as_str();
     let repo_name = repository.repo.as_str();
-    let conclusion = ConclusionMap::default().superseded_running;
+    let conclusion = review_conclusion_map(cfg).superseded_running;
     let app_id = own_app_id(cfg);
     let proceed_on = |class: CheckLaneErrorClass| {
         matches!(
@@ -1227,7 +1227,7 @@ async fn ensure_create_and_bind(
                 Some((_newest, extras)) => extras,
                 None => return None,
             };
-            let conclusion = ConclusionMap::default().superseded_running;
+            let conclusion = review_conclusion_map(cfg).superseded_running;
             for extra in extras {
                 let Ok(run_id) = extra.require_id() else {
                     continue;
@@ -1471,7 +1471,7 @@ async fn handle_complete_patch_error(
     now: DateTime<Utc>,
     ctx: &LaneContext,
 ) {
-    let map = ConclusionMap::default();
+    let map = review_conclusion_map(cfg);
     match err.class() {
         CheckLaneErrorClass::Validation => {
             // Zombie recovery: a rejected
@@ -1556,7 +1556,7 @@ async fn handle_complete_patch_error(
             // not apply to a bound-id PATCH).
             match patch_complete(client, cfg, repository, run_id, conclusion, title, seed).await {
                 Ok(()) => {
-                    let (next, _effect) = complete_transition(&f1, seed, generation, now);
+                    let (next, _effect) = complete_transition(&f1, seed, generation, now, &map);
                     if persist_or_abort(
                         store,
                         repository,
@@ -1610,6 +1610,7 @@ fn complete_transition(
     seed: &LaneSeed,
     generation: u64,
     now: DateTime<Utc>,
+    map: &ConclusionMap,
 ) -> (CheckFields, CheckEffect) {
     transition(
         fields,
@@ -1619,7 +1620,7 @@ fn complete_transition(
             generation,
             now,
         },
-        &ConclusionMap::default(),
+        map,
     )
 }
 
@@ -1646,7 +1647,7 @@ async fn complete_running(
     let Some(run_id) = fields.check_run_id else {
         return;
     };
-    let map = ConclusionMap::default();
+    let map = review_conclusion_map(cfg);
 
     // 1. Deadline overrides every outcome.
     if deadline_exceeded(seed, cfg, now) {
@@ -1709,7 +1710,7 @@ async fn complete_running(
         Some(detail) => detail,
         None => return,
     };
-    let (complete_fields, effect) = complete_transition(fields, seed, generation, now);
+    let (complete_fields, effect) = complete_transition(fields, seed, generation, now, &map);
     let (conclusion, title) = match &effect {
         CheckEffect::CompletePatch { conclusion, title } => (*conclusion, title.clone()),
         // Queued/terminal shapes never reach here (Running with
@@ -1960,11 +1961,12 @@ async fn adopt_recovery(
     }
     let owner = repository.owner.as_str();
     let repo_name = repository.repo.as_str();
+    let map = review_conclusion_map(cfg);
     let adopted_id = match list_adopt(client, owner, repo_name, head_sha, own_app_id(cfg)).await {
         Ok(AdoptOutcome::Adopted(detail)) => detail.require_id().ok(),
         Ok(AdoptOutcome::Ambiguous(rows)) => {
             // Bind the newest; supersede the extras first.
-            let conclusion = ConclusionMap::default().superseded_running;
+            let conclusion = map.superseded_running;
             match rows.split_last() {
                 Some((newest, extras)) => {
                     for extra in extras {
@@ -2019,7 +2021,7 @@ async fn adopt_recovery(
         ) {
             return;
         }
-        let (complete_fields, effect) = complete_transition(&rebound, seed, generation, now);
+        let (complete_fields, effect) = complete_transition(&rebound, seed, generation, now, &map);
         let (conclusion, title) = match &effect {
             CheckEffect::CompletePatch { conclusion, title } => (*conclusion, title.clone()),
             _ => return,
@@ -2044,11 +2046,7 @@ async fn adopt_recovery(
         return;
     }
     // AdoptMissed: Running -> Queued (class retained as marker).
-    let (f2, _effect) = transition(
-        &f1,
-        &CheckEvent::AdoptMissed { generation },
-        &ConclusionMap::default(),
-    );
+    let (f2, _effect) = transition(&f1, &CheckEvent::AdoptMissed { generation }, &map);
     if !persist_or_abort(
         store,
         repository,
@@ -2060,11 +2058,7 @@ async fn adopt_recovery(
         return;
     }
     if second_cycle {
-        let (f3, eff3) = transition(
-            &f2,
-            &CheckEvent::AdoptMissed { generation },
-            &ConclusionMap::default(),
-        );
+        let (f3, eff3) = transition(&f2, &CheckEvent::AdoptMissed { generation }, &map);
         if persist_or_abort(
             store,
             repository,
@@ -2083,7 +2077,7 @@ async fn adopt_recovery(
     )
     .await
     {
-        let (complete_fields, effect) = complete_transition(&bound, seed, generation, now);
+        let (complete_fields, effect) = complete_transition(&bound, seed, generation, now, &map);
         let (conclusion, title) = match &effect {
             CheckEffect::CompletePatch { conclusion, title } => (*conclusion, title.clone()),
             _ => return,
@@ -2284,7 +2278,7 @@ async fn recover_zombie(
     };
     match get_check_run(client, owner, repo_name, run_id).await {
         Ok(Some(detail)) if detail.status.as_deref() != Some("completed") => {
-            let conclusion = ConclusionMap::default().superseded_running;
+            let conclusion = review_conclusion_map(cfg).superseded_running;
             match supersede_complete(client, cfg, owner, repo_name, run_id, None, conclusion).await
             {
                 Ok(_) => {
@@ -2400,7 +2394,7 @@ pub async fn run_startup_check_sweep(
     };
     let patch_capable = ctx.patch_capable();
     let queue_snapshot = store.review_queue_snapshot().ok();
-    let neutral = ConclusionMap::default().superseded_running;
+    let superseded_conclusion = review_conclusion_map(cfg).superseded_running;
     for row in &rows {
         let Some(run_id) = row.check_run_id else {
             continue;
@@ -2439,7 +2433,16 @@ pub async fn run_startup_check_sweep(
                 if upstream_completed || !patch_capable {
                     continue;
                 }
-                match supersede_complete(client, cfg, owner, repo_name, run_id, None, neutral).await
+                match supersede_complete(
+                    client,
+                    cfg,
+                    owner,
+                    repo_name,
+                    run_id,
+                    None,
+                    superseded_conclusion,
+                )
+                .await
                 {
                     Ok(_) => {
                         stats.superseded_upstream += 1;
@@ -2449,7 +2452,7 @@ pub async fn run_startup_check_sweep(
                             row.pull_request,
                             row.review_generation,
                             |f| {
-                                f.check_conclusion = Some(neutral);
+                                f.check_conclusion = Some(superseded_conclusion);
                             },
                         );
                     }
@@ -2516,7 +2519,7 @@ pub async fn run_startup_check_sweep(
                     repo_name,
                     run_id,
                     successor.as_deref(),
-                    neutral,
+                    superseded_conclusion,
                 )
                 .await
                 {
@@ -2539,7 +2542,16 @@ pub async fn run_startup_check_sweep(
                 if upstream_completed || !patch_capable {
                     continue;
                 }
-                match supersede_complete(client, cfg, owner, repo_name, run_id, None, neutral).await
+                match supersede_complete(
+                    client,
+                    cfg,
+                    owner,
+                    repo_name,
+                    run_id,
+                    None,
+                    superseded_conclusion,
+                )
+                .await
                 {
                     Ok(_) => {
                         stats.zombie_cleared += 1;

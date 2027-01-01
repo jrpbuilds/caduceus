@@ -1162,3 +1162,95 @@ fn usd_ceiling_without_finder_model_is_load_error() {
     let msg = format!("{err}");
     assert!(msg.contains("llm.model"), "got: {msg}");
 }
+
+#[test]
+fn check_conclusions_defaults_match_conclusion_map() {
+    use caduceus::infra::config::review_conclusion_map;
+    use caduceus::review::ConclusionMap;
+
+    let absent = load(&sandbox_base()).expect("config loads");
+    assert_eq!(review_conclusion_map(&absent), ConclusionMap::default());
+
+    let omitted = load(&format!("{}review: {{}}\n", sandbox_base())).expect("config loads");
+    assert_eq!(review_conclusion_map(&omitted), ConclusionMap::default());
+
+    let empty = load(&format!(
+        "{}review:\n  check_conclusions: {{}}\n",
+        sandbox_base()
+    ))
+    .expect("empty check_conclusions loads");
+    assert_eq!(review_conclusion_map(&empty), ConclusionMap::default());
+}
+
+#[test]
+fn check_conclusions_partial_overrides_keep_other_defaults() {
+    use caduceus::infra::config::review_conclusion_map;
+    use caduceus::review::{CheckConclusion, ConclusionMap};
+
+    let cfg = load(&format!(
+        "{}review:\n  check_conclusions:\n    pass_suggestions: neutral\n    partial: failure\n    superseded_running: cancelled\n",
+        sandbox_base()
+    ))
+    .expect("partial overrides load");
+    assert_eq!(
+        review_conclusion_map(&cfg),
+        ConclusionMap {
+            pass_suggestions: CheckConclusion::Neutral,
+            partial: CheckConclusion::Failure,
+            superseded_running: CheckConclusion::Cancelled,
+            ..ConclusionMap::default()
+        }
+    );
+}
+
+#[test]
+fn check_conclusions_rejects_unknown_key() {
+    let err = load(&format!(
+        "{}review:\n  check_conclusions:\n    pass_clean: neutral\n",
+        sandbox_base()
+    ))
+    .expect_err("unknown field must fail");
+    let msg = format!("{err}");
+    assert!(msg.contains("unknown field"), "got: {msg}");
+    assert!(msg.contains("pass_clean"), "got: {msg}");
+}
+
+#[test]
+fn check_conclusions_rejects_invalid_values() {
+    for (field, value) in [
+        ("pass_suggestions", "skipped"),
+        ("pass_warnings", "cancelled"),
+        ("partial", "timed_out"),
+        ("degraded", "SUCCESS"),
+        ("execution_error", ""),
+        ("superseded_running", "timed_out"),
+    ] {
+        let err = load(&format!(
+            "{}review:\n  check_conclusions:\n    {field}: \"{value}\"\n",
+            sandbox_base()
+        ))
+        .expect_err("invalid conclusion value must fail");
+        let msg = format!("{err}");
+        assert!(msg.contains("check_conclusions"), "{field}={value}: {msg}");
+        assert!(msg.contains(field), "{field}={value}: {msg}");
+    }
+}
+
+#[test]
+fn check_conclusions_rejects_explicit_null() {
+    let err = load(&format!(
+        "{}review:\n  check_conclusions: null\n",
+        sandbox_base()
+    ))
+    .expect_err("explicit null block must fail");
+    let msg = format!("{err}");
+    assert!(msg.contains("null"), "got: {msg}");
+
+    let err = load(&format!(
+        "{}review:\n  check_conclusions:\n    pass_suggestions: null\n",
+        sandbox_base()
+    ))
+    .expect_err("explicit null field must fail");
+    let msg = format!("{err}");
+    assert!(msg.contains("null"), "got: {msg}");
+}
