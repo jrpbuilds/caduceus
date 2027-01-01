@@ -1729,6 +1729,35 @@ fn estimate_prompt_tokens(bytes: u64) -> u64 {
     bytes.div_ceil(PROMPT_BYTES_PER_TOKEN as u64)
 }
 
+const MAX_CALIBRATED_BYTES_PER_TOKEN: u64 = 4;
+const MIN_CALIBRATED_BYTES_PER_TOKEN: u64 = 1;
+
+/// Project prompt tokens for the next send from the prior observed
+/// `(prompt_tokens, send_bytes)` pair, falling back to `PROMPT_BYTES_PER_TOKEN`
+/// before the first observation. Clamps the extrapolated delta density to
+/// `[1/MAX_CALIBRATED_BYTES_PER_TOKEN, 1/MIN_CALIBRATED_BYTES_PER_TOKEN]` tok/B.
+pub fn project_prompt_tokens(
+    send_bytes: u64,
+    last_observed_prompt_tokens: u64,
+    last_observed_prompt_bytes: u64,
+) -> u64 {
+    if last_observed_prompt_tokens == 0 || last_observed_prompt_bytes == 0 {
+        return estimate_prompt_tokens(send_bytes);
+    }
+    let delta_bytes = send_bytes.saturating_sub(last_observed_prompt_bytes);
+    if delta_bytes == 0 {
+        return last_observed_prompt_tokens;
+    }
+    let calibrated = u64::try_from(
+        (delta_bytes as u128 * last_observed_prompt_tokens as u128)
+            .div_ceil(last_observed_prompt_bytes as u128),
+    )
+    .unwrap_or(u64::MAX);
+    let min_delta = delta_bytes.div_ceil(MAX_CALIBRATED_BYTES_PER_TOKEN);
+    let max_delta = delta_bytes.div_ceil(MIN_CALIBRATED_BYTES_PER_TOKEN);
+    last_observed_prompt_tokens.saturating_add(calibrated.clamp(min_delta, max_delta))
+}
+
 fn observed_prompt_tokens(usage: &TokenUsage) -> Option<u64> {
     usage.prompt_tokens.or_else(|| {
         match (usage.input_uncached, usage.cache_read, usage.cache_write) {
@@ -2123,16 +2152,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         let send_bytes = (prime_bytes as u64)
             .saturating_add(history_bytes as u64)
             .saturating_add(schema_bytes as u64);
-        let est_prompt_tokens = estimate_prompt_tokens(send_bytes);
-        let projected_prompt_tokens = if last_observed_prompt_tokens > 0 {
-            last_observed_prompt_tokens
-                .saturating_add(estimate_prompt_tokens(
-                    send_bytes.saturating_sub(last_observed_prompt_bytes),
-                ))
-                .max(est_prompt_tokens)
-        } else {
-            est_prompt_tokens
-        };
+        let projected_prompt_tokens = project_prompt_tokens(
+            send_bytes,
+            last_observed_prompt_tokens,
+            last_observed_prompt_bytes,
+        );
         if budgets.max_prompt_tokens > 0 && projected_prompt_tokens > budgets.max_prompt_tokens {
             exhausted_reason = Some("context window prompt limit reached".to_string());
             break_reason = LoopBreakReason::ContextWindow;
