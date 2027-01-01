@@ -279,6 +279,7 @@ pub fn config_posture_sha256_for_config(
     verifier_model: &str,
     coverage_token_nudge: bool,
     saturation_clean_exit_guard: bool,
+    tool_batching: bool,
     gate_signal: &str,
 ) -> String {
     let budget_preset = crate::infra::config::review_budget_preset(cfg);
@@ -296,7 +297,7 @@ pub fn config_posture_sha256_for_config(
         min_display_confidence: cfg.review().and_then(|ar| ar.min_display_confidence),
         saturation_clean_exit_guard,
         token_ceiling: crate::infra::config::review_token_ceiling(cfg),
-        tool_batching: crate::infra::config::tool_batching(cfg),
+        tool_batching,
         usd_ceiling_micro: crate::infra::config::review_usd_ceiling_micro(cfg),
         verifier_model,
     })
@@ -488,6 +489,9 @@ pub struct CaptureLaneLoopStats {
     /// Rounds executing ≥1 tool call; `0` = none (single-shot lanes).
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub tool_rounds: u32,
+    /// Widest tool-call vector observed on a tool round; `0` omitted.
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub max_batch_width: u32,
     /// Per-lane system-message stamp: sha256 over core pack +
     /// lane-focus segment + schema (operator instruction excluded).
     /// Empty = unstamped (`hash_unavailable`).
@@ -561,6 +565,7 @@ impl CaptureLaneLoopStats {
             model_send_ms: stats.model_send_ms,
             batch_saving_ms: stats.batch_saving_ms,
             tool_rounds: stats.tool_rounds,
+            max_batch_width: stats.max_batch_width,
             system_message_sha256: stats.system_message_sha256.clone(),
         }
     }

@@ -144,7 +144,7 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `show_spend` | `false` | Token/USD footer on comments. |
 | `min_display_confidence` | `40` | Collapse low-confidence findings. |
 | `merge_poll_interval_seconds` | `30` | In-flight merge watcher cadence. |
-| `tool_batching` | `false` | Batched tool-call path; width `1`, so execution stays serial. |
+| `tool_batching` | `true` | Batched tool-call path; width `6`. Set `false` for serial. |
 | `coverage_token_nudge` | `false` | Nudge only on unseen files under half tool-read. |
 | `saturation_clean_exit_guard` | `false` | Block clean exit on unseen files under half read. |
 | `usd_ceiling` | unset | Per-review USD ceiling. |

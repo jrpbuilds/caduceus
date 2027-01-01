@@ -1331,3 +1331,88 @@ async fn batch_duplicate_calls_respect_max_calls_parity_with_serial() {
         "[tool error] budget exhausted; call not executed"
     );
 }
+
+fn tool_round_request(requests: &[ChatRequest]) -> &ChatRequest {
+    requests
+        .iter()
+        .find(|request| !request.tools.is_empty())
+        .expect("finder tool round")
+}
+
+#[tokio::test]
+async fn tool_batching_true_sends_parallel_and_runs_batch() {
+    let root = tempdir("batch-parallel-on");
+    let h = harness(&root).await;
+    assert!(
+        !caduceus::infra::config::tool_batching(&h.cfg),
+        "harness uses test_defaults; flag must ride budgets"
+    );
+    let specs = [
+        ("c1", "read_file", r#"{"path":"a.txt"}"#),
+        ("c2", "read_file", r#"{"path":"b.txt"}"#),
+        ("c3", "read_file", r#"{"path":"c.txt"}"#),
+    ];
+    let mut fake = FakeExecutor::new();
+    for (_, _, args) in &specs {
+        fake.script("read_file", args, "ok");
+        fake.script_delay("read_file", args, Duration::from_millis(40));
+    }
+    let fake = Arc::new(fake);
+    let (outcome, requests) = run_loop_with(
+        &h,
+        &fake,
+        vec![tool_reply(&specs), synth_empty_finder()],
+        batch_budgets(),
+        None,
+        3,
+    )
+    .await;
+    let outcome = outcome.expect("batched lane");
+    assert_eq!(
+        tool_round_request(&requests).parallel_tool_calls,
+        Some(true)
+    );
+    let high = fake.high_water.load(Ordering::SeqCst);
+    assert!(
+        high > 1,
+        "execute_reply_batch must launch concurrently, high-water {high}"
+    );
+    assert_eq!(loop_stats(&outcome).max_batch_width, 3);
+}
+
+#[tokio::test]
+async fn tool_batching_false_sends_false_and_runs_serial() {
+    let root = tempdir("batch-parallel-off");
+    let h = harness(&root).await;
+    let specs = [
+        ("c1", "read_file", r#"{"path":"a.txt"}"#),
+        ("c2", "read_file", r#"{"path":"b.txt"}"#),
+        ("c3", "read_file", r#"{"path":"c.txt"}"#),
+    ];
+    let mut fake = FakeExecutor::new();
+    for (_, _, args) in &specs {
+        fake.script("read_file", args, "ok");
+        fake.script_delay("read_file", args, Duration::from_millis(40));
+    }
+    let fake = Arc::new(fake);
+    let (outcome, requests) = run_loop_with(
+        &h,
+        &fake,
+        vec![tool_reply(&specs), synth_empty_finder()],
+        serial_budgets(),
+        None,
+        3,
+    )
+    .await;
+    let outcome = outcome.expect("serial lane");
+    assert_eq!(
+        tool_round_request(&requests).parallel_tool_calls,
+        Some(false)
+    );
+    assert_eq!(
+        fake.high_water.load(Ordering::SeqCst),
+        1,
+        "serial dispatch must never overlap executions"
+    );
+    assert_eq!(loop_stats(&outcome).max_batch_width, 3);
+}

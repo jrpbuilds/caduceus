@@ -1561,6 +1561,65 @@ fn budgets_wire_tool_batching_omitted_when_false_and_round_trips_true() {
     assert!(!parsed.tool_batching);
 }
 
+/// Engine-entry OR: `Config::test_defaults` leaves the accessor
+/// off, so `inputs.budgets.tool_batching` must survive into the
+/// finder request (`parallel_tool_calls`) and select the batched
+/// dispatch (`execute_reply_batch`) rather than being clobbered.
+#[tokio::test]
+async fn budgets_tool_batching_survives_test_defaults() {
+    let root = tempdir("worker-run-batch-or");
+    let (bare, base, head) = init_v2_remote(&root);
+    let envelope = real_envelope(&base, &head);
+    let (tools, cfg) = real_tools(&root, &bare, &base, &head).await;
+    assert!(
+        !caduceus::infra::config::tool_batching(&cfg),
+        "test_defaults must stay off so this pin exercises the OR"
+    );
+
+    for (flag, expected) in [(true, Some(true)), (false, Some(false))] {
+        let client = ScriptedClient {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut budgets = budgets_wire()
+            .rebuild(Instant::now() + Duration::from_secs(5))
+            .expect("budgets");
+        budgets.tool_batching = flag;
+        let inputs = EngineInputs {
+            voice_cfg: &cfg,
+            secret: None,
+            instruction: None,
+            model: "fixture-model".to_string(),
+            verifier_model: "fixture-verifier".to_string(),
+            cancel: None,
+            use_tools: true,
+            budgets,
+            coverage_nudge_prototype: false,
+            started_at: Some(chrono::Utc::now()),
+            finished_at: None,
+            prep_timings: None,
+        };
+        let (_result, capture) = run_engine(&client, &envelope.prep, &tools, &inputs)
+            .await
+            .expect("engine run");
+        let calls = client.calls.lock().expect("calls lock");
+        let tool_round = calls
+            .iter()
+            .find(|request| !request.tools.is_empty())
+            .expect("finder tool round");
+        assert_eq!(
+            tool_round.parallel_tool_calls, expected,
+            "tool_batching={flag} must stamp parallel_tool_calls"
+        );
+        let width = capture
+            .finder_lane_loop_stats
+            .iter()
+            .map(|row| row.max_batch_width)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(width, 1, "scripted first reply carries one tool call");
+    }
+}
+
 #[test]
 fn apply_usd_posture_existing_block_branch_only_touches_usd_fields() {
     // Second apply on a config that already carries a block must

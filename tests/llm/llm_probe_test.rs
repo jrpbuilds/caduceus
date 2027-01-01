@@ -181,6 +181,21 @@ fn has_tools(body: &Value) -> bool {
         .is_some_and(|tools| !tools.is_empty())
 }
 
+fn assert_parallel_tool_calls_shape(body: &Value) {
+    if has_tools(body) {
+        assert_eq!(
+            body["parallel_tool_calls"],
+            json!(false),
+            "tool probe sends parallel_tool_calls:false"
+        );
+    } else {
+        assert!(
+            body.get("parallel_tool_calls").is_none(),
+            "tool-less probe omits parallel_tool_calls: {body}"
+        );
+    }
+}
+
 fn is_forced_tools(body: &Value) -> bool {
     has_tools(body) && body["tool_choice"] == json!("required")
 }
@@ -374,10 +389,10 @@ async fn p02a_higher_tier_fail_drop_lower_tier_passes_exit0() {
     assert_eq!(row.structured.json_object, TierVerdict::Pass);
     assert_eq!(row.ladder_level, 2, "serving level is the json_object tier");
     assert_eq!(row.dropped_params, vec!["response_format".to_string()]);
-    // P-18 folded here and in p18 below: every tier's shipped
-    // params carry parallel_tool_calls:false.
+    // P-18 folded here and in p18 below: parallel_tool_calls is
+    // present only on tool-bearing probe sends.
     for body in received_bodies(&server).await {
-        assert_eq!(body["parallel_tool_calls"], json!(false));
+        assert_parallel_tool_calls_shape(&body);
     }
 }
 
@@ -1454,7 +1469,7 @@ async fn p17_per_model_caps_are_independent() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-async fn p18_parallel_tool_calls_false_on_every_send() {
+async fn p18_parallel_tool_calls_only_on_tool_sends() {
     let server = MockServer::start().await;
     mount_shape(&server, is_strict_shape, ok_template(PROSE, false, true)).await;
     mount_shape(&server, is_nonstrict_shape, status_template(400)).await;
@@ -1474,15 +1489,19 @@ async fn p18_parallel_tool_calls_false_on_every_send() {
     let bodies = received_bodies(&server).await;
     assert!(bodies.len() >= 5, "walk touched every tier");
     for body in &bodies {
-        assert_eq!(
-            body["parallel_tool_calls"],
-            json!(false),
-            "parallel_tool_calls:false rides every shipped send"
-        );
+        assert_parallel_tool_calls_shape(body);
     }
     let has_strict = bodies.iter().any(is_strict_shape);
     let has_forced = bodies.iter().any(is_forced_tools);
     assert!(has_strict && has_forced, "strict and forced sends observed");
+    assert!(
+        bodies.iter().any(|body| !has_tools(body)),
+        "tool-less probe send observed"
+    );
+    assert!(
+        bodies.iter().any(has_tools),
+        "tool-bearing probe send observed"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -2757,7 +2776,6 @@ async fn s6_probe_request_bodies_are_exact_synthetic_constants() {
             {"role": "system", "content": "You are a capability probe. Reply in JSON only."},
             {"role": "user", "content": "Reply with a JSON object of the form {\"answer\": \"...\", \"confidence\": 0} and nothing else."}
         ],
-        "parallel_tool_calls": false,
         "max_tokens": 200,
         "response_format": {
             "type": "json_schema",

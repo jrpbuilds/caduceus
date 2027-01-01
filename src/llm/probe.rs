@@ -694,6 +694,7 @@ async fn probe_model(
             if let Ok(client) = fresh_client(llm, model, 0, base_delay) {
                 let mut request = ChatRequest::new("", vec![ChatMessage::user(AUTO_TOOL_PROMPT)]);
                 request.tools = vec![tiny_tool()];
+                request.parallel_tool_calls = Some(false);
                 request.tool_choice = Some("auto".to_string());
                 request.reasoning_effort = None;
                 request.max_tokens = Some(PROBE_MAX_TOKENS);
@@ -722,6 +723,7 @@ async fn probe_model(
             if let Ok(client) = fresh_client(llm, model, 0, base_delay) {
                 let mut request = ChatRequest::new("", vec![ChatMessage::user(AUTO_TOOL_PROMPT)]);
                 request.tools = vec![tiny_tool()];
+                request.parallel_tool_calls = Some(false);
                 request.tool_choice = Some("required".to_string());
                 request.reasoning_effort = None;
                 request.max_tokens = Some(PROBE_MAX_TOKENS);

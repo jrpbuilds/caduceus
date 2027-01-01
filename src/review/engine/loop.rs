@@ -101,9 +101,7 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// a single lane with no pool contention. Typical pooled
 /// spend (v8 p50 1.82M, p95 3.81M) stays under the cap, so
 /// ordinary converging reviews never bind there.
-/// Calls = rounds x4 planning factor
-/// (the dogfood model is batch-1, so captures do not
-/// calibrate it).
+/// Calls = rounds x4 planning factor.
 ///
 /// Bucket edges (reviewable files F, churn C): B0
 /// F<=5/<=250, B1 F<=15/<=1500, B2 F<=60/<=6000, else B3.
@@ -163,12 +161,11 @@ pub struct LoopBudgets {
     pub saturation_clean_exit_guard: bool,
     /// Execution-only batching switch: when true, one
     /// reply's independent calls launch through the batched
-    /// path behind the run-owned semaphore (shipped width 1, so
-    /// still serial) and serve in call order
-    /// (byte-identical to serial given same results).
-    /// Default `false`; production sets it only from
-    /// `review.tool_batching` at engine entry, lab tests
-    /// set it directly. Rollback = flip off.
+    /// path behind the run-owned semaphore and serve in call
+    /// order (byte-identical to serial given same results).
+    /// Struct default `false`; production ORs this with
+    /// `review.tool_batching` (default `true`) at engine entry.
+    /// Rollback = flip the config off.
     pub tool_batching: bool,
     pub deadline: Option<Instant>,
 }
@@ -999,6 +996,9 @@ struct LoopTaps {
     model_send_ms: u64,
     batch_saving_ms: u64,
     tool_rounds: u32,
+    // Widest tool-call vector observed on a tool round
+    // (`response.tool_calls.len()`), not semaphore occupancy.
+    max_batch_width: u32,
     // Coverage posture, stamped at fire time so every
     // finish path (clean, exhaustion, forced-final) records
     // the same row.
@@ -1117,6 +1117,7 @@ impl LoopTaps {
             model_send_ms: Some(self.model_send_ms),
             batch_saving_ms: Some(self.batch_saving_ms),
             tool_rounds: self.tool_rounds,
+            max_batch_width: self.max_batch_width,
             system_message_sha256: self.system_message_sha256.clone(),
             prompt_visible_paths: self.prompt_visible_paths.clone(),
         }
@@ -1888,6 +1889,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
+        request.parallel_tool_calls = Some(budgets.tool_batching);
         request.tool_choice = Some("auto".to_string());
         // Tool rounds send reasoning_effort=low until high
         // effort + verbatim thinking_blocks replay are proven.
@@ -2193,6 +2195,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             }
         }
 
+        taps.max_batch_width = taps.max_batch_width.max(response.tool_calls.len() as u32);
         messages.push(assistant_message(&response));
         // Observations for the no-progress detector below:
         // (name, arguments, result text) per executed call.

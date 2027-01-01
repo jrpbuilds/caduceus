@@ -357,6 +357,11 @@ pub const DEFAULT_MAX_CHANGED_FILES: usize = crate::review::engine::prep::MAX_CH
 fn default_max_changed_files() -> usize {
     DEFAULT_MAX_CHANGED_FILES
 }
+
+fn default_tool_batching() -> bool {
+    true
+}
+
 pub const DEFAULT_REPO_STORAGE_ROOT: &str = "repos";
 pub const DEFAULT_STATE_BACKEND: &str = "json";
 
@@ -567,11 +572,9 @@ pub struct ReviewConfig {
     /// Execution-only tool batching: when true, multi-tool finder
     /// replies route through the batched dispatch path (prompts,
     /// schemas, and budgets unchanged) and serve in call order.
-    /// The shipped batch width is 1, so execution remains
-    /// semantically serial. Default `false` (serial dispatch);
-    /// rollback is flipping this off — the serial path is
-    /// byte-identical and no state migrates.
-    #[serde(default)]
+    /// Default `true`; rollback is flipping this off — the serial
+    /// path is byte-identical and no state migrates.
+    #[serde(default = "default_tool_batching")]
     pub tool_batching: bool,
     /// Token-keyed coverage inventory nudges at 35%/65% of
     /// the lane token ceiling, under-half coverage only.
@@ -2123,7 +2126,7 @@ impl Config {
                 // Default OFF — keep spend figures out of public
                 // comment text (logs/capture retain them).
                 show_spend,
-                tool_batching: raw_ar.tool_batching.unwrap_or(false),
+                tool_batching: raw_ar.tool_batching.unwrap_or(true),
                 // Default OFF — coverage posture soaks before
                 // any rollout.
                 coverage_token_nudge: raw_ar.coverage_token_nudge.unwrap_or(false),
@@ -2996,8 +2999,10 @@ pub fn usd_pricing_lookup(cfg: &Config) -> bool {
 }
 
 /// Whether execution-only tool batching is enabled
-/// (`review.tool_batching`). Default `false` (also when
-/// the block is absent): the serial dispatch serves.
+/// (`review.tool_batching`). Default `true` when the review
+/// block is present and the key is omitted. An absent block
+/// (including [`Config::test_defaults`]) stays off so the
+/// worker honors the host-stamped envelope via OR.
 pub fn tool_batching(cfg: &Config) -> bool {
     cfg.review().map(|ar| ar.tool_batching).unwrap_or(false)
 }

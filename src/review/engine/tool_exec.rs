@@ -2,12 +2,10 @@
 //!
 //! [`ToolExecutor`] abstracts the four finder tools so the
 //! reply-batch scheduler below can run independent calls
-//! behind one run-owned semaphore (shipped width
-//! [`TOOL_BATCH_WIDTH`] is 1, so still serial). The serial
-//! path remains the default: with
-//! `review.tool_batching` off (the default) the finder
-//! loop never spawns, never dedupes, and serves byte-identical
-//! messages through the same post-processing. Batching is
+//! behind one run-owned semaphore of width [`TOOL_BATCH_WIDTH`].
+//! With `review.tool_batching` off the finder loop never
+//! spawns, never dedupes, and serves byte-identical messages
+//! through the same post-processing. Batching is
 //! execution-only — prompts, schemas, and budgets are
 //! unchanged — and rollback is flipping the flag off.
 
@@ -26,15 +24,9 @@ use crate::llm::types::ToolCall;
 
 /// Concurrent tool executions across all lanes of one run.
 ///
-/// Placeholder width `1`: flag-on execution is then
-/// semantically serial (order, dedupe, and freeze dispositions
-/// still exercised) so it can never overshoot contention on an
-/// underived guess. The derived value, citing the
-/// contention readout (batch-size distribution, duration
-/// shapes, modelled contended wall, and the concurrent-subprocess
-/// ceiling), replaces this placeholder at the batching gate;
-/// pins pass explicit widths to the scheduler directly.
-pub const TOOL_BATCH_WIDTH: usize = 1;
+/// Pins pass explicit widths to the scheduler directly; this
+/// constant is the production semaphore size.
+pub const TOOL_BATCH_WIDTH: usize = 6;
 
 /// Read-only tool allowlist (v1: exactly the four finder
 /// tools). Allowlist, never denylist: a future tool is serial

@@ -3350,6 +3350,7 @@ fn strip_echo_keys(value: &mut serde_json::Value) {
                     "model_send_ms",
                     "batch_saving_ms",
                     "tool_rounds",
+                    "max_batch_width",
                     "system_message_sha256",
                 ] {
                     sobj.remove(key);
@@ -3737,6 +3738,31 @@ fn e17_e19_lane_presence_wire_semantics() {
     assert!(echoed.batch_saving_ms <= echoed.tool_exec_ms);
     assert!(echoed.tool_rounds <= echoed.rounds_run);
     assert!(echoed.tool_rounds <= echoed.executed_calls);
+}
+
+#[test]
+fn max_batch_width_omitted_when_zero_and_echoed_when_set() {
+    let zero = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    );
+    let zero_text = serde_json::to_string(&zero).expect("serialise zero row");
+    assert!(
+        !zero_text.contains("max_batch_width"),
+        "zero width must omit the key: {zero_text}"
+    );
+    let set = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats {
+            max_batch_width: 4,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
+    );
+    let set_text = serde_json::to_string(&set).expect("serialise set row");
+    assert!(
+        set_text.contains("\"max_batch_width\":4"),
+        "non-zero width must ride the wire: {set_text}"
+    );
 }
 
 /// E20 (J-7d): both hash stamps populate on stamped captures —
