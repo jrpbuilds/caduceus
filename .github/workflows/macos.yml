@@ -90,6 +90,10 @@ jobs:
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: build tests
+        timeout-minutes: 15
+        run: |
+          cargo nextest run --no-run --locked --all-targets --profile ci
       - name: test
         id: suite
         timeout-minutes: 15

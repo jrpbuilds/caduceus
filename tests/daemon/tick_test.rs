@@ -2206,6 +2206,11 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
     // window is the discriminator: an untyped GitHubApi
     // 403 regression would accrue a streak from the first
     // poll and exit on the next tick after the jump.
+    //
+    // Retry-After is 30 (not a realistic 120) so the
+    // advancer at +1 fake sec/100ms real clears the gate
+    // in ~3 real seconds instead of ~12; the gate still
+    // blocks multiple prechecks, exercising the same path.
     let base = tempfile::Builder::new()
         .prefix("caduceus-tick-loopsecondary-")
         .tempdir()
@@ -2220,7 +2225,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
         .and(path("/repos/owner/r/pulls"))
         .respond_with(
             ResponseTemplate::new(403)
-                .insert_header("Retry-After", "120")
+                .insert_header("Retry-After", "30")
                 .set_body_json(
                     serde_json::json!({"message": "You have exceeded a secondary rate limit"}),
                 ),
@@ -2265,7 +2270,7 @@ async fn run_with_config_long_lived_survives_secondary_rate_limit_403() {
             ));
             // First: two paced polls (the cadence gate
             // admits the second only once the fake clock
-            // passes the 120s Retry-After gate).
+            // passes the Retry-After gate).
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             loop {
                 let requests = server.received_requests().await.unwrap_or_default();
