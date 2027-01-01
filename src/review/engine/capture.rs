@@ -404,6 +404,7 @@ pub enum CaptureLoopBreakReason {
     NoProgressOccurrence,
     NoProgressStagnation,
     Pool,
+    ContextWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,6 +498,9 @@ pub struct CaptureLaneLoopStats {
     /// Repeated calls replaced with a duplicate-read stub; `0` omitted.
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub duplicate_reads_stubbed: u32,
+    /// Peak observed prompt tokens reported across sends; `0` omitted.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub peak_prompt_tokens: u64,
     /// Per-lane system-message stamp: sha256 over core pack +
     /// lane-focus segment + schema (operator instruction excluded).
     /// Empty = unstamped (`hash_unavailable`).
@@ -509,6 +513,10 @@ fn is_false(value: &bool) -> bool {
 }
 
 fn u32_is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn u64_is_zero(value: &u64) -> bool {
     *value == 0
 }
 
@@ -535,6 +543,7 @@ impl CaptureLaneLoopStats {
                     CaptureLoopBreakReason::NoProgressStagnation
                 }
                 LoopBreakReason::Pool => CaptureLoopBreakReason::Pool,
+                LoopBreakReason::ContextWindow => CaptureLoopBreakReason::ContextWindow,
             },
             first_repeat_round: stats.first_repeat_round,
             first_strike_round: stats.first_strike_round,
@@ -577,6 +586,7 @@ impl CaptureLaneLoopStats {
             tool_rounds: stats.tool_rounds,
             max_batch_width: stats.max_batch_width,
             duplicate_reads_stubbed: stats.duplicate_reads_stubbed,
+            peak_prompt_tokens: stats.peak_prompt_tokens,
             system_message_sha256: stats.system_message_sha256.clone(),
         }
     }

@@ -123,6 +123,7 @@ async fn token_scaffold_nudge_completes_cleanly_and_keeps_tools_open() {
     let budgets = LoopBudgets {
         max_rounds: 40,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -415,6 +416,7 @@ async fn token_ceiling_breaks_to_forced_final_with_findings() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -452,6 +454,7 @@ async fn token_nudges_fire_at_half_and_eighty_percent() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -530,6 +533,7 @@ async fn coverage_token_nudges_fire_at_35_and_65_percent() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         coverage_token_nudge: true,
         ..LoopBudgets::default()
     };
@@ -571,6 +575,7 @@ async fn coverage_token_nudges_jump_past_both_thresholds_fire_only_65() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         coverage_token_nudge: true,
         ..LoopBudgets::default()
     };
@@ -690,6 +695,7 @@ async fn coverage_token_nudges_ignore_inlined_verbatim_diffs() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         coverage_token_nudge: true,
         ..LoopBudgets::default()
     };
@@ -810,12 +816,25 @@ async fn bucket_wall_admits_full_rounds_at_measured_p95_burn() {
     let prep = prep_for(&h).await;
     let mut script: Vec<ChatResponse> = Vec::new();
     for i in 0..35 {
-        script.push(tool_response_with_usage(
-            &format!("c{}", i + 1),
-            "search",
-            &format!(r#"{{"pattern":"line {i} of"}}"#),
-            54_472,
-        ));
+        if i % 7 == 6 {
+            let start = (i / 7) * 50 + 1;
+            script.push(tool_response_with_usage(
+                &format!("c{}", i + 1),
+                "read_file",
+                &format!(
+                    r#"{{"path":"src/big0.txt","start_line":{start},"end_line":{}}}"#,
+                    start + 49
+                ),
+                54_472,
+            ));
+        } else {
+            script.push(tool_response_with_usage(
+                &format!("c{}", i + 1),
+                "search",
+                &format!(r#"{{"pattern":"line {i} of"}}"#),
+                54_472,
+            ));
+        }
     }
     script.push(json_response(FINDING_JSON));
     let client = FakeClient::laned(script, vec![], vec![], vec![verifier_confirmed()]);
@@ -944,4 +963,402 @@ async fn forced_final_tier1_matches_preceding_tool_round_prefix() {
             .is_some_and(|c| c.contains("Tool budget exhausted. Emit your findings now")),
         "appended prompt requests final findings"
     );
+}
+
+#[test]
+fn pool_and_ceiling_math_under_twenty_million_default() {
+    use caduceus::infra::config::{DEFAULT_TOKEN_CEILING, DEFAULT_TOKEN_CEILING_FRUGAL};
+    use caduceus::review::engine::r#loop::{
+        pool_cap_tokens, FinderPool, FloorGuard, BUCKET_B0, BUCKET_B1, BUCKET_B2, BUCKET_B3,
+        VERIFIER_MINIMUM_TOKENS,
+    };
+
+    assert_eq!(DEFAULT_TOKEN_CEILING, 20_000_000);
+    assert_eq!(DEFAULT_TOKEN_CEILING_FRUGAL, 10_000_000);
+
+    let cases = [
+        ("B0", BUCKET_B0.3, 6_600_000, 5_500_000),
+        ("B1", BUCKET_B1.3, 9_300_000, 7_750_000),
+        ("B2", BUCKET_B2.3, 12_000_000, 10_000_000),
+        ("B3", BUCKET_B3.3, 15_900_000, 13_250_000),
+    ];
+    let mut prev_drain_stop = 0u64;
+    for (name, wall, expected_cap, expected_drain_stop) in cases {
+        let cap = pool_cap_tokens(DEFAULT_TOKEN_CEILING, wall, 3, VERIFIER_MINIMUM_TOKENS);
+        assert_eq!(cap, expected_cap, "{name} pool cap == 3 * wall");
+        assert!(
+            DEFAULT_TOKEN_CEILING - cap >= 4_000_000,
+            "{name} keeps >= 4M verifier/synth headroom"
+        );
+        let pool = FinderPool::new(cap, wall, 3);
+        let _g0 = FloorGuard::new(&pool, 0);
+        let _g1 = FloorGuard::new(&pool, 1);
+        let _g2 = FloorGuard::new(&pool, 2);
+        pool.add_spent(expected_drain_stop - 1);
+        assert!(!pool.drained_for(0), "{name} not drained 1 token below");
+        pool.add_spent(1);
+        assert!(
+            pool.drained_for(0),
+            "{name} drained at {expected_drain_stop}"
+        );
+        assert!(
+            expected_drain_stop > prev_drain_stop,
+            "{name} drain-stop strictly monotonic"
+        );
+        prev_drain_stop = expected_drain_stop;
+    }
+}
+
+#[test]
+fn proportional_context_split_128k_200k_and_256k() {
+    use caduceus::review::engine::finder::{
+        build_messages_with_prime_budget, effective_diet_retain_bytes,
+        effective_prime_trim_budget_bytes, effective_prompt_limit, DEFAULT_MAX_PROMPT_TOKENS,
+        PRIME_TRIM_BUDGET_BYTES,
+    };
+    use caduceus::review::engine::prep::{AddedLine, ChangedFile, PrepBundle};
+    use caduceus::review::{RepositoryId, ReviewTarget};
+
+    let limit_128k = effective_prompt_limit(128_000);
+    assert_eq!(limit_128k, 103_424);
+    assert_eq!(limit_128k, DEFAULT_MAX_PROMPT_TOKENS);
+    assert_eq!(effective_prime_trim_budget_bytes(limit_128k), 124_108);
+    assert_eq!(
+        effective_diet_retain_bytes(128 * 1024, limit_128k),
+        128 * 1024
+    );
+    assert_eq!(effective_diet_retain_bytes(192 * 1024, limit_128k), 139_622);
+    assert_eq!(effective_diet_retain_bytes(256 * 1024, limit_128k), 139_622);
+
+    let limit_200k = effective_prompt_limit(200_000);
+    assert_eq!(limit_200k, 175_424);
+    assert_eq!(effective_prime_trim_budget_bytes(limit_200k), 210_508);
+    assert_eq!(effective_diet_retain_bytes(256 * 1024, limit_200k), 236_822);
+
+    let limit_256k = effective_prompt_limit(256_000);
+    assert_eq!(
+        effective_prime_trim_budget_bytes(limit_256k),
+        PRIME_TRIM_BUDGET_BYTES
+    );
+    assert_eq!(
+        effective_diet_retain_bytes(256 * 1024, limit_256k),
+        256 * 1024
+    );
+
+    let files: Vec<ChangedFile> = (0..18)
+        .map(|i| ChangedFile {
+            path: format!("src/f{i}.rs"),
+            orig_path: None,
+            status: 'M',
+            diff: format!("@@ -1 +1 @@ MARKER{i}\n+{}", "x".repeat(40 * 1024)),
+            added_lines: vec![AddedLine {
+                line: 1,
+                text: String::new(),
+            }],
+        })
+        .collect();
+    let prep = PrepBundle {
+        schema_version: 1,
+        target: ReviewTarget {
+            repository: RepositoryId {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            pull_request: 1,
+            head_sha: "h".to_string(),
+            base_sha: "b".to_string(),
+            base_ref: "main".to_string(),
+            merge_base: "b".to_string(),
+        },
+        pr_title: "t".to_string(),
+        pr_body: String::new(),
+        discussion: String::new(),
+        changed_files: files,
+        skipped_files: Vec::new(),
+        prior_findings: Vec::new(),
+    };
+    let cap_128k = effective_prime_trim_budget_bytes(limit_128k);
+    let prompt = build_messages_with_prime_budget(&prep, None, None, &LANES[0], cap_128k);
+    let user = prompt.messages[1].content.as_deref().expect("user prime");
+    let verbatim_count = (0..18)
+        .filter(|i| user.contains(&format!("MARKER{i}")))
+        .count();
+    assert!(
+        verbatim_count <= 3,
+        "128k cap trims tail files: {verbatim_count}"
+    );
+    assert!(
+        user.len() <= cap_128k + 8 * 1024,
+        "128k prime stays tightly bounded: {} bytes (cap {cap_128k})",
+        user.len()
+    );
+}
+
+#[tokio::test]
+async fn max_prompt_tokens_breaks_cleanly_to_forced_final() {
+    let root = tempdir("loop-context-window-break");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "read_file", r#"{"path":"src/main.rs"}"#, 103_400),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 1_000_000,
+        max_prompt_tokens: 103_424,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("context window break completes via forced-final");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1, "final-pass finding kept");
+    assert!(
+        review
+            .summary
+            .contains("context window prompt limit reached"),
+        "summary names context window guard: {}",
+        review.summary
+    );
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::ContextWindow);
+    assert!(stats.final_pass_ran);
+    assert_eq!(stats.peak_prompt_tokens, 103_400);
+    assert_eq!(stats.rounds_run, 1);
+}
+
+#[tokio::test]
+async fn post_nudge_grace_cutoff_breaks_to_forced_final() {
+    let root = tempdir("loop-post-nudge-grace");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let mut script = vec![tool_response_with_usage(
+        "c0",
+        "search",
+        r#"{"pattern":"line 0 of"}"#,
+        850,
+    )];
+    for i in 1..=3 {
+        script.push(tool_response_with_usage(
+            &format!("c{i}"),
+            "search",
+            &format!(r#"{{"pattern":"line {i} of"}}"#),
+            10,
+        ));
+    }
+    script.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(script, vec![], vec![], vec![verifier_confirmed()]);
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 1000,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("grace cutoff completes via forced-final");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        review
+            .summary
+            .contains("token budget grace rounds exhausted"),
+        "summary names grace cutoff: {}",
+        review.summary
+    );
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Tokens);
+    assert!(stats.token_nudge_80_fired);
+    assert!(stats.final_pass_ran);
+    assert_eq!(stats.rounds_run, 4, "nudge round + 2 more tool rounds");
+}
+
+#[tokio::test]
+async fn search_only_streak_nudges_and_stagnates_to_forced_final() {
+    let root = tempdir("loop-search-only-streak");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let mut script: Vec<ChatResponse> = (0..13)
+        .map(|i| {
+            tool_response(
+                &format!("c{i}"),
+                "search",
+                &format!(r#"{{"pattern":"line {i} of"}}"#),
+            )
+        })
+        .collect();
+    script.push(json_response(FINDING_JSON));
+    let client = FakeClient::laned(script, vec![], vec![], vec![verifier_confirmed()]);
+    let budgets = LoopBudgets {
+        max_rounds: 30,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("search-only streak breaks cleanly via forced-final");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.break_reason,
+        CaptureLoopBreakReason::NoProgressStagnation
+    );
+    assert_eq!(
+        stats.rounds_run, 13,
+        "8 search rounds + 5 stagnation rounds"
+    );
+    assert!(stats.final_pass_ran);
+    let lane_reqs = correctness_lane_requests(&client);
+    assert!(
+        lane_reqs.iter().any(|r| r.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("only search calls for 8 consecutive rounds"))
+        })),
+        "search-only nudge must be delivered at streak threshold"
+    );
+}
+
+async fn harness_with_synthetic_bucket(
+    root: &Path,
+    file_count: usize,
+    total_churn: usize,
+) -> Harness {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    let base_per = total_churn / file_count;
+    let rem = total_churn % file_count;
+    for i in 0..file_count {
+        std::fs::write(work.join(format!("src/m{i}.rs")), format!("// base {i}\n"))
+            .expect("write base file");
+    }
+    let base = commit_all(&work, "base");
+    for i in 0..file_count {
+        let lines = base_per + usize::from(i < rem);
+        let mut body = format!("// head {i}\n");
+        for l in 0..lines.saturating_sub(1) {
+            body.push_str(&format!("pub fn f_{i}_{l}() {{}}\n"));
+        }
+        std::fs::write(work.join(format!("src/m{i}.rs")), body).expect("write head file");
+    }
+    let head = commit_all(&work, "head");
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("tools");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        },
+        pull_request: 1,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    Harness {
+        cfg,
+        runner,
+        mirror,
+        tools,
+        target,
+    }
+}
+
+#[tokio::test]
+async fn synthetic_b2_and_b3_batched_loops_clean_under_128k_and_200k() {
+    use caduceus::review::engine::finder::effective_prompt_limit;
+
+    let scenarios = [
+        ("b2-128k", 22usize, 1_702usize, 128_000u64),
+        ("b2-200k", 22, 1_702, 200_000),
+        ("b3-128k", 65, 6_500, 128_000),
+        ("b3-200k", 65, 6_500, 200_000),
+    ];
+    for (label, files, churn, ctx_window) in scenarios {
+        let root = tempdir(&format!("loop-{label}"));
+        let h = harness_with_synthetic_bucket(&root, files, churn).await;
+        let prep = prep_for(&h).await;
+        let limit = effective_prompt_limit(ctx_window);
+        let make_lane = |lane_idx: usize| {
+            let mut batch = tool_response_with_usage(
+                &format!("l{lane_idx}-c0"),
+                "read_file",
+                r#"{"path":"src/m0.rs","start_line":1,"end_line":20}"#,
+                40_000,
+            );
+            batch.tool_calls.push(ToolCall {
+                id: format!("l{lane_idx}-c1"),
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"src/m1.rs","start_line":1,"end_line":20}"#.to_string(),
+            });
+            vec![batch, json_response(FINDING_JSON)]
+        };
+        let client = FakeClient::laned(
+            make_lane(0),
+            make_lane(1),
+            make_lane(2),
+            vec![verifier_confirmed()],
+        );
+        let mut budgets = LoopBudgets::tiered(files, churn);
+        budgets.max_prompt_tokens = limit;
+        budgets.tool_batching = true;
+        let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+            .await
+            .expect("synthetic large PR review succeeds");
+        assert!(!capture.ceiling_pre_gate, "{label}: no ceiling pre-gate");
+        assert!(result.meta.gate_ran, "{label}: gate ran");
+        assert_eq!(
+            capture.finder_lane_loop_stats.len(),
+            3,
+            "{label}: all 3 lanes ran"
+        );
+        for row in &capture.finder_lane_loop_stats {
+            assert_eq!(
+                row.break_reason,
+                CaptureLoopBreakReason::Clean,
+                "{label} lane {} clean",
+                row.lane
+            );
+            assert!(
+                row.peak_prompt_tokens < limit,
+                "{label} lane {} peak {} < {limit}",
+                row.lane,
+                row.peak_prompt_tokens
+            );
+        }
+        let review = result.review.expect("review");
+        assert!(
+            !review.summary.contains("Incomplete review"),
+            "{label}: no degraded summary: {}",
+            review.summary
+        );
+    }
 }

@@ -332,17 +332,17 @@ pub const DEFAULT_CANCEL_IF_MERGED: bool = true;
 /// Default cadence for the in-flight merge watcher (seconds).
 pub const DEFAULT_MERGE_POLL_INTERVAL_SECONDS: u64 = 30;
 /// Default per-review token ceiling across all stages
-/// (recommended preset): above the STANDARD bucket worst-case
-/// pool so normal reviews never bind; only non-converging
+/// (recommended preset): above the B3 worst-case pool so
+/// normal reviews never bind and the pool is never inverted
+/// against the derived lane walls. Only non-converging
 /// reviews reach it, where later stages are skipped at their
-/// launch checks and the review publishes partial coverage
-/// (limit-defaults design 2026-12-18).
-pub const DEFAULT_TOKEN_CEILING: u64 = 6_000_000;
+/// launch checks and the review publishes partial coverage.
+pub const DEFAULT_TOKEN_CEILING: u64 = 20_000_000;
 
 /// Default per-review token ceiling under the `frugal` budget
 /// preset: half the recommended ceiling, still above typical
 /// (converging) pooled spend so ordinary reviews never bind.
-pub const DEFAULT_TOKEN_CEILING_FRUGAL: u64 = 3_000_000;
+pub const DEFAULT_TOKEN_CEILING_FRUGAL: u64 = 10_000_000;
 
 /// Serde default for [`ReviewConfig::token_ceiling`]: payloads
 /// written before the field existed deserialize with the
@@ -578,7 +578,7 @@ pub struct ReviewConfig {
     pub tool_batching: bool,
     /// Token-keyed coverage inventory nudges at 35%/65% of
     /// the lane token ceiling, under-half coverage only.
-    /// Default `false`; rollback is flipping this off.
+    /// Default `true`; rollback is flipping this off.
     #[serde(default)]
     pub coverage_token_nudge: bool,
     /// Saturation-aware clean-exit guard: refuse a
@@ -603,7 +603,7 @@ pub struct ReviewConfig {
     /// at stage launch points; crossing it skips later stages
     /// at their launch checks and the review reports partial
     /// coverage — never aborts a running call. Default
-    /// `6_000_000` — we recommend leaving this at the default
+    /// `20_000_000` — we recommend leaving this at the default
     /// for the best experience. Must be `> 0`.
     #[serde(default = "default_token_ceiling")]
     pub token_ceiling: u64,
@@ -2127,9 +2127,8 @@ impl Config {
                 // comment text (logs/capture retain them).
                 show_spend,
                 tool_batching: raw_ar.tool_batching.unwrap_or(true),
-                // Default OFF — coverage posture soaks before
-                // any rollout.
-                coverage_token_nudge: raw_ar.coverage_token_nudge.unwrap_or(false),
+                // Default ON so prime-trimmed PRs get unseen-file nudges.
+                coverage_token_nudge: raw_ar.coverage_token_nudge.unwrap_or(true),
                 saturation_clean_exit_guard: raw_ar.saturation_clean_exit_guard.unwrap_or(false),
                 // Default ON — the advisory check lane;
                 // opposite polarity to show_spend above.
@@ -3009,7 +3008,9 @@ pub fn tool_batching(cfg: &Config) -> bool {
 
 /// Whether the token-keyed (35%/65%) coverage inventory
 /// nudges are enabled (`review.coverage_token_nudge`).
-/// Default `false` (also when the block is absent).
+/// Defaults `true` when `review:` is present; absent block
+/// resolves `false` so OCI `coverage_token_nudge: false`
+/// rollback survives the worker OR.
 pub fn coverage_token_nudge(cfg: &Config) -> bool {
     cfg.review()
         .map(|ar| ar.coverage_token_nudge)
@@ -3109,6 +3110,7 @@ fn absent_key_review_config() -> ReviewConfig {
         show_spend: false,
         // Intentionally false so OCI review.tool_batching: false rollback works under ||.
         tool_batching: false,
+        // Intentionally false so OCI coverage_token_nudge: false rollback works under ||.
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,

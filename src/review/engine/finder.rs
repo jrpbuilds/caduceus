@@ -30,11 +30,71 @@ use crate::review::{
 /// Output-token cap for finder stage requests (single-shot, tool loop,
 /// and forced-final emission).
 pub const FINDER_MAX_OUTPUT_TOKENS: u32 = 16_384;
+/// Conservative context window assumed when the active model's window
+/// is not configured.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+/// Prompt-token headroom reserved alongside [`FINDER_MAX_OUTPUT_TOKENS`]
+/// for framing and tokenizer drift.
+pub const PROMPT_SAFETY_MARGIN_TOKENS: u64 = 8_192;
+/// Default effective prompt-token limit for a 128k-class model
+/// (`128_000 - 16_384 - 8_192 = 103_424`).
+pub const DEFAULT_MAX_PROMPT_TOKENS: u64 =
+    DEFAULT_CONTEXT_WINDOW_TOKENS - FINDER_MAX_OUTPUT_TOKENS as u64 - PROMPT_SAFETY_MARGIN_TOKENS;
+/// Conservative bytes-per-token conversion for prompt byte budgets.
+pub const PROMPT_BYTES_PER_TOKEN: usize = 3;
 /// Hard prompt budget; tail file sections drop first.
 pub const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
 /// Large-diff prime trim budget: file diffs ride verbatim only up
-/// to this cumulative budget; later files stub. First file exempt.
+/// to this cumulative budget; later files stub.
 pub const PRIME_TRIM_BUDGET_BYTES: usize = 256 * 1024;
+
+/// Effective prompt-token limit for a known model context window.
+pub const fn effective_prompt_limit(context_window_tokens: u64) -> u64 {
+    context_window_tokens
+        .saturating_sub(FINDER_MAX_OUTPUT_TOKENS as u64)
+        .saturating_sub(PROMPT_SAFETY_MARGIN_TOKENS)
+}
+
+/// Turn-1 prime diff byte cap: `min(PRIME_TRIM_BUDGET_BYTES, 40% of limit * 3)`.
+/// A zero `max_prompt_tokens` disables proportional clamping.
+pub const fn effective_prime_trim_budget_bytes(max_prompt_tokens: u64) -> usize {
+    if max_prompt_tokens == 0 {
+        return PRIME_TRIM_BUDGET_BYTES;
+    }
+    let proportional = (max_prompt_tokens as u128) * (PROMPT_BYTES_PER_TOKEN as u128) * 40 / 100;
+    let clamped = if proportional > usize::MAX as u128 {
+        usize::MAX
+    } else {
+        proportional as usize
+    };
+    if clamped < PRIME_TRIM_BUDGET_BYTES {
+        clamped
+    } else {
+        PRIME_TRIM_BUDGET_BYTES
+    }
+}
+
+/// Cumulative verbatim tool-history byte cap: `min(bucket, 45% of limit * 3)`.
+/// A zero `max_prompt_tokens` disables proportional clamping.
+pub const fn effective_diet_retain_bytes(
+    bucket_diet_retain_bytes: usize,
+    max_prompt_tokens: u64,
+) -> usize {
+    if max_prompt_tokens == 0 {
+        return bucket_diet_retain_bytes;
+    }
+    let proportional = (max_prompt_tokens as u128) * (PROMPT_BYTES_PER_TOKEN as u128) * 45 / 100;
+    let clamped = if proportional > usize::MAX as u128 {
+        usize::MAX
+    } else {
+        proportional as usize
+    };
+    if clamped < bucket_diet_retain_bytes {
+        clamped
+    } else {
+        bucket_diet_retain_bytes
+    }
+}
 /// Candidates examined by evidence resolution per response:
 /// presorted prefix; the rest count as over-cap before mirror reads.
 pub const MAX_CANDIDATES_PRE_RESOLUTION: usize = 100;
@@ -175,6 +235,8 @@ pub enum LoopBreakReason {
     NoProgressStagnation,
     /// The pool, not this lane's wall, bound the run.
     Pool,
+    /// Projected or observed prompt tokens would exceed the model context limit.
+    ContextWindow,
 }
 
 impl LoopBreakReason {
@@ -191,6 +253,7 @@ impl LoopBreakReason {
             LoopBreakReason::NoProgressOccurrence => "no_progress_occurrence",
             LoopBreakReason::NoProgressStagnation => "no_progress_stagnation",
             LoopBreakReason::Pool => "pool",
+            LoopBreakReason::ContextWindow => "context_window",
         }
     }
 }
@@ -257,6 +320,8 @@ pub struct FinderLoopStats {
     pub forced_final_fallback_used: bool,
     /// Final-pass completion tokens, present only when a final response was received.
     pub final_pass_completion_tokens: Option<u32>,
+    /// Peak observed prompt tokens reported across sends in this lane; `0` if unreported.
+    pub peak_prompt_tokens: u64,
     /// Summed tool/model wall and batch-saving numerator; `Some(0)`
     /// on single-shot lanes, `None` only on pre-stamp rows.
     pub tool_exec_ms: Option<u64>,
@@ -884,6 +949,16 @@ pub fn build_messages(
     instruction: Option<&str>,
     lane: &LaneDef,
 ) -> FinderPrompt {
+    build_messages_with_prime_budget(prep, secret, instruction, lane, PRIME_TRIM_BUDGET_BYTES)
+}
+
+pub fn build_messages_with_prime_budget(
+    prep: &PrepBundle,
+    secret: Option<&str>,
+    instruction: Option<&str>,
+    lane: &LaneDef,
+    prime_trim_budget_bytes: usize,
+) -> FinderPrompt {
     // Trusted order: core pack, lane focus, operator instruction,
     // schema last; the untrusted zone is lane-identical.
     let mut system = CORE_PACK.finder_markdown.to_string();
@@ -963,9 +1038,8 @@ pub fn build_messages(
     let mut omitted = 0usize;
     let mut stubbed = 0usize;
     let mut diff_bytes = 0usize;
-    // First file exempt; once tripped, every later file stubs too
-    // (prep priority order is never inverted by a smaller later file).
-    let mut kept_any = false;
+    // Once tripped, every later file stubs too (prep priority order
+    // is never inverted by a smaller later file).
     let mut trim_exhausted = false;
     let mut marks: Vec<FileSectionMark> = Vec::new();
     for file in files {
@@ -975,9 +1049,7 @@ pub fn build_messages(
             file.status
         );
         let block = untrusted_block(&heading, &file.diff, secret);
-        if prime_trim
-            && (trim_exhausted || (kept_any && diff_bytes + block.len() > PRIME_TRIM_BUDGET_BYTES))
-        {
+        if prime_trim && (trim_exhausted || diff_bytes + block.len() > prime_trim_budget_bytes) {
             trim_exhausted = true;
             let stub_body = format!(
                 "[prime trimmed (large-diff candidate): {} added line(s), {} diff bytes;{}\
@@ -1006,7 +1078,6 @@ use read_file(path, start_line, end_line)/file_diff for the full diff]",
             start,
         });
         diff_bytes += block_len;
-        kept_any = true;
     }
     if omitted > 0 {
         user.push_str(&format!(

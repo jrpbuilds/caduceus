@@ -205,9 +205,9 @@ Each finder lane selects a budget bucket by diff size (reviewable files and chur
 | B3 heavy | above B2 | above B2 | 96 | 384 | 4 MiB | 5,300,000 | 12 |
 
 - **Presets (`review.budget_preset`):** `recommended` (default) uses the table above and a default
-  `review.token_ceiling` of `6,000,000`. `frugal` scales rounds by `0.6` (floored at 30) with calls
+  `review.token_ceiling` of `20,000,000`. `frugal` scales rounds by `0.6` (floored at 30) with calls
   and token walls scaled by the same effective ratio (tool bytes unchanged) and lowers the default
-  `token_ceiling` to `3,000,000`. `expert` keeps recommended walls and honours per-field overrides
+  `token_ceiling` to `10,000,000`. `expert` keeps recommended walls and honours per-field overrides
   in `review.limits` (`rounds`, `calls`, `tokens`, `tool_bytes`, all `> 0`; rejected without
   `budget_preset: expert`). An explicit `token_ceiling` always overrides the preset default.
 - **Ceiling and exhaustion behaviour:** `token_ceiling` is enforced at stage launch points. If

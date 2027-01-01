@@ -49,9 +49,11 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::finder::{
-    build_messages, drop_from_capture, heading_safe_path, parse_candidates, resolve_candidates,
+    build_messages_with_prime_budget, drop_from_capture, effective_diet_retain_bytes,
+    effective_prime_trim_budget_bytes, heading_safe_path, parse_candidates, resolve_candidates,
     system_message_sha256, untrusted_block, CandidateCapture, CapturedDrop, FinderInputs,
-    FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome, DROP_OVER_CAP,
+    FinderLoopStats, FinderOutcome, LoopBreakReason, StallNudgeOutcome, DEFAULT_MAX_PROMPT_TOKENS,
+    DROP_OVER_CAP, PROMPT_BYTES_PER_TOKEN,
 };
 use super::lanes::{LaneDef, MAX_FINDINGS_PER_LANE};
 use super::prep::PrepBundle;
@@ -94,16 +96,11 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// walls would be 1.43M/1.99M/2.55M/3.39M, binding first
 /// on B0/B1 only.
 /// The walls are per-lane. The pooled review ceiling
-/// (default 6M; pool cap = min(ceiling - verifier carve,
-/// wall x lanes)) is unchanged, so at the re-rated walls
-/// the pool is ceiling-bound in aggregate (even B0:
-/// 3 x 2.2M > 5.9M): under multi-lane contention the pool
-/// (drain-stop included) can bind before the summed lane
-/// walls. Rounds-reachability at p95 burn is therefore a
-/// per-lane guarantee — the engine_loop_test pin exercises
-/// a single lane with no pool contention. Typical pooled
-/// spend (v8 p50 1.82M, p95 3.81M) stays under the cap, so
-/// ordinary converging reviews never bind there.
+/// (default 20M; pool cap = min(ceiling - verifier carve,
+/// wall x lanes)) sits above the B3 worst-case pool so
+/// normal reviews never hit a ceiling-bound pool inversion.
+/// Typical pooled spend (v8 p50 1.82M, p95 3.81M) stays
+/// well under the cap.
 /// Calls = rounds x4 planning factor.
 ///
 /// Bucket edges (reviewable files F, churn C): B0
@@ -160,6 +157,11 @@ pub struct LoopBudgets {
     /// response (prompt+completion; see `countable_tokens`).
     /// `0` disables the ceiling (tests/back-compat).
     pub max_tokens: u64,
+    /// Per-send prompt-token limit for the active model
+    /// (`context_window - output_cap - safety_margin`). `0`
+    /// disables the context-window guard and proportional
+    /// prime/diet byte clamping.
+    pub max_prompt_tokens: u64,
     /// Distinct coverage keys whose newest tool result
     /// stays verbatim in the resent-history diet
     /// (`diet_history`); bucket-scaled (5/8/10/12).
@@ -268,6 +270,7 @@ impl LoopBudgets {
             max_calls,
             max_tool_bytes: bucket_tool_bytes,
             max_tokens,
+            max_prompt_tokens: DEFAULT_MAX_PROMPT_TOKENS,
             diet_retain_keys,
             diet_retain_bytes,
             coverage_token_nudge: false,
@@ -1061,6 +1064,15 @@ const EVIDENCE_STAGNATION_LIMIT: u32 = 6;
 /// for one more evidence pass.
 const GUARD_SATURATION_STREAK: u32 = 2;
 
+/// Extra tool rounds allowed after the 80% token warning round
+/// before breaking cleanly to forced-final.
+pub const POST_FINAL_NUDGE_GRACE_ROUNDS: usize = 2;
+
+/// Consecutive rounds containing only `search` calls (no
+/// `read_file` or `file_diff`) before stagnation stops resetting
+/// and the lane is nudged to read located lines directly.
+pub const MAX_SEARCH_ONLY_STREAK: u32 = 8;
+
 /// Per-pair detector memory: evidence snapshot (distinct
 /// evidence keys + candidates emitted) when the pair last
 /// occurred, how many non-excused times it occurred in total
@@ -1112,6 +1124,8 @@ struct LoopTaps {
     // Widest tool-call vector observed on a tool round
     // (`response.tool_calls.len()`), not semaphore occupancy.
     max_batch_width: u32,
+    // Peak observed prompt tokens across sends in this lane.
+    peak_prompt_tokens: u64,
     // Coverage posture, stamped at fire time so every
     // finish path (clean, exhaustion, forced-final) records
     // the same row.
@@ -1234,6 +1248,7 @@ impl LoopTaps {
             batch_saving_ms: Some(self.batch_saving_ms),
             tool_rounds: self.tool_rounds,
             max_batch_width: self.max_batch_width,
+            peak_prompt_tokens: self.peak_prompt_tokens,
             system_message_sha256: self.system_message_sha256.clone(),
             prompt_visible_paths: self.prompt_visible_paths.clone(),
         }
@@ -1710,6 +1725,23 @@ fn record_lab_tap(
     guard.push(tap);
 }
 
+fn estimate_prompt_tokens(bytes: u64) -> u64 {
+    bytes.div_ceil(PROMPT_BYTES_PER_TOKEN as u64)
+}
+
+fn observed_prompt_tokens(usage: &TokenUsage) -> Option<u64> {
+    usage.prompt_tokens.or_else(|| {
+        match (usage.input_uncached, usage.cache_read, usage.cache_write) {
+            (None, None, None) => None,
+            (a, b, c) => Some(
+                a.unwrap_or(0)
+                    .saturating_add(b.unwrap_or(0))
+                    .saturating_add(c.unwrap_or(0)),
+            ),
+        }
+    })
+}
+
 /// Run the finder with tools over an explicit [`ToolExecutor`],
 /// with an optional shared [`BatchContext`] and an optional lab
 /// tap sink (production passes `None` — taps are lab-only and
@@ -1737,11 +1769,15 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     batch: Option<&BatchContext<E>>,
     lab_taps: Option<&LabTapSink>,
 ) -> Result<FinderOutcome, super::LaneFailure> {
-    let prompt = build_messages(
+    let effective_prime_budget = effective_prime_trim_budget_bytes(budgets.max_prompt_tokens);
+    let effective_diet_bytes =
+        effective_diet_retain_bytes(budgets.diet_retain_bytes, budgets.max_prompt_tokens);
+    let prompt = build_messages_with_prime_budget(
         prep,
         inputs.secret.as_deref(),
         inputs.instruction.as_deref(),
         lane,
+        effective_prime_budget,
     );
     let mut messages = prompt.messages;
     let prompt_visible: HashSet<String> =
@@ -1807,6 +1843,10 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     // rounds whose evidence snapshot did not move.
     let mut stagnation_streak: u32 = 0;
     let mut prev_snapshot: usize = 0;
+    let mut search_only_streak: u32 = 0;
+    let mut last_observed_prompt_tokens: u64 = 0;
+    let mut last_observed_prompt_bytes: u64 = 0;
+    let mut token_nudge_80_round: Option<usize> = None;
     let mut finder_tokens: u64 = 0;
     let usd_ceiling_micro = crate::infra::config::review_usd_ceiling_micro(inputs.voice_cfg);
     let finder_rates =
@@ -1917,10 +1957,19 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             break_reason = LoopBreakReason::Tokens;
             break;
         }
+        if let Some(nudge_round) = token_nudge_80_round {
+            if round.saturating_sub(nudge_round) > POST_FINAL_NUDGE_GRACE_ROUNDS {
+                exhausted_reason =
+                    Some("token budget grace rounds exhausted after 80% warning".to_string());
+                break_reason = LoopBreakReason::Tokens;
+                break;
+            }
+        }
         if budgets.max_tokens > 0 {
             if !token_nudged_80 && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 80 {
                 token_nudged_80 = true;
                 token_nudged_50 = true;
+                token_nudge_80_round = Some(round);
                 messages.push(ChatMessage::user(format!(
                     "Token budget nearly exhausted: 80% of your token budget is used. {} \
                      Emit your findings now as exactly one JSON object matching the schema, \
@@ -2051,7 +2100,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             &dup_stubbed_ids,
             &coverage_keys,
             budgets.diet_retain_keys,
-            budgets.diet_retain_bytes,
+            effective_diet_bytes,
             &priority_rank,
             shape_from,
         );
@@ -2070,6 +2119,25 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         }
         shape_from = messages.len();
         let diet_rewrote = dieted_ids.len() > dieted_before;
+        let (prime_bytes, history_bytes) = prompt_part_bytes(&messages, prime_len);
+        let send_bytes = (prime_bytes as u64)
+            .saturating_add(history_bytes as u64)
+            .saturating_add(schema_bytes as u64);
+        let est_prompt_tokens = estimate_prompt_tokens(send_bytes);
+        let projected_prompt_tokens = if last_observed_prompt_tokens > 0 {
+            last_observed_prompt_tokens
+                .saturating_add(estimate_prompt_tokens(
+                    send_bytes.saturating_sub(last_observed_prompt_bytes),
+                ))
+                .max(est_prompt_tokens)
+        } else {
+            est_prompt_tokens
+        };
+        if budgets.max_prompt_tokens > 0 && projected_prompt_tokens > budgets.max_prompt_tokens {
+            exhausted_reason = Some("context window prompt limit reached".to_string());
+            break_reason = LoopBreakReason::ContextWindow;
+            break;
+        }
         taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());
         request.tools = RepoTools::tool_defs();
@@ -2148,6 +2216,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             blind_responses = blind_responses.saturating_add(1);
         }
         if let Some(usage) = &response.usage {
+            if let Some(prompt_toks) = observed_prompt_tokens(usage) {
+                taps.peak_prompt_tokens = taps.peak_prompt_tokens.max(prompt_toks);
+                last_observed_prompt_tokens = prompt_toks;
+                last_observed_prompt_bytes = send_bytes;
+            }
             let counted = weighted_countable_tokens(
                 usage,
                 inputs.leg_weights.finder_read_milli,
@@ -2786,6 +2859,19 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             };
             break;
         }
+        // Search-only streak tracking: consecutive rounds with only `search`
+        // calls (no `read_file` or `file_diff`) stop resetting stagnation at
+        // `MAX_SEARCH_ONLY_STREAK` and nudge once toward ranged reads.
+        let has_search = response.tool_calls.iter().any(|c| c.name == "search");
+        let has_read_or_diff = response
+            .tool_calls
+            .iter()
+            .any(|c| matches!(c.name.as_str(), "read_file" | "file_diff"));
+        if has_search && !has_read_or_diff {
+            search_only_streak = search_only_streak.saturating_add(1);
+        } else {
+            search_only_streak = 0;
+        }
         // Evidence-stagnation bound: a first
         // (fully excused) recovery resets the streak; a
         // counted recovery serves no new evidence and
@@ -2793,7 +2879,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // recoveries cannot clear the bound forever.
         if round_was_recovery && !round_was_counted_recovery {
             stagnation_streak = 0;
-        } else if evidence_snapshot == prev_snapshot {
+        } else if search_only_streak >= MAX_SEARCH_ONLY_STREAK || evidence_snapshot == prev_snapshot
+        {
             stagnation_streak += 1;
         } else {
             stagnation_streak = 0;
@@ -2803,6 +2890,14 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             exhausted_reason = Some("no new evidence across consecutive rounds".to_string());
             break_reason = LoopBreakReason::NoProgressStagnation;
             break;
+        }
+        if search_only_streak == MAX_SEARCH_ONLY_STREAK {
+            messages.push(ChatMessage::user(format!(
+                "You have issued only search calls for {MAX_SEARCH_ONLY_STREAK} \
+                 consecutive rounds. Read the located lines directly with \
+                 read_file(path, start_line, end_line) or file_diff(path) \
+                 instead of continuing to grep."
+            )));
         }
         // Stall scaffold: any strike below
         // the limit nudges with the inventory AND the repeated
@@ -2980,6 +3075,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             response.http_attempts,
             response.retry_sleep_ms,
         ));
+        if let Some(usage) = &response.usage {
+            if let Some(prompt_toks) = observed_prompt_tokens(usage) {
+                taps.peak_prompt_tokens = taps.peak_prompt_tokens.max(prompt_toks);
+            }
+        }
         if let Some(pool) = pool {
             if let Some(usage) = &response.usage {
                 pool.add_spent(weighted_countable_tokens(
@@ -3174,6 +3274,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 fallback_response.http_attempts,
                 fallback_response.retry_sleep_ms,
             ));
+            if let Some(usage) = &fallback_response.usage {
+                if let Some(prompt_toks) = observed_prompt_tokens(usage) {
+                    taps.peak_prompt_tokens = taps.peak_prompt_tokens.max(prompt_toks);
+                }
+            }
             if let Some(pool) = pool {
                 if let Some(usage) = &fallback_response.usage {
                     pool.add_spent(weighted_countable_tokens(
