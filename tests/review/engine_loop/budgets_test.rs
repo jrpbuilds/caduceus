@@ -251,19 +251,21 @@ fn bucket_budgets_by_files_and_churn() {
         ),
         (40, 160, 2 * 1024 * 1024, 2_200_000)
     );
-    // Diet retention keys scale with the bucket (B0 unchanged
-    // at 5, so Default==B0 keeps every pre-existing diet pin
-    // on the old behaviour); the byte bound is 80 KiB in all
-    // buckets (candidate — walls unchanged; the earlier
-    // derivation assumed 160 KiB, so walls stay conservative).
+    // Diet retention keys and cumulative verbatim byte bounds scale
+    // with the bucket (B0=5/128 KiB, B1=8/192 KiB, B2=10/256 KiB,
+    // B3=12/256 KiB).
     assert_eq!(b0.diet_retain_keys, 5);
+    assert_eq!(b0.diet_retain_bytes, 128 * 1024);
     assert_eq!(LoopBudgets::tiered(0, 0).max_rounds, 40);
     assert_eq!(LoopBudgets::default().diet_retain_keys, 5);
+    assert_eq!(LoopBudgets::default().diet_retain_bytes, 128 * 1024);
     // Either bound exceeded promotes to the next bucket.
     assert_eq!(LoopBudgets::tiered(6, 250).max_rounds, 56);
     assert_eq!(LoopBudgets::tiered(5, 251).max_rounds, 56);
     assert_eq!(LoopBudgets::tiered(6, 250).diet_retain_keys, 8);
     assert_eq!(LoopBudgets::tiered(5, 251).diet_retain_keys, 8);
+    assert_eq!(LoopBudgets::tiered(6, 250).diet_retain_bytes, 192 * 1024);
+    assert_eq!(LoopBudgets::tiered(5, 251).diet_retain_bytes, 192 * 1024);
     let b1 = LoopBudgets::tiered(15, 1500);
     assert_eq!(
         (
@@ -275,10 +277,13 @@ fn bucket_budgets_by_files_and_churn() {
         (56, 224, 3 * 1024 * 1024, 3_100_000)
     );
     assert_eq!(b1.diet_retain_keys, 8);
+    assert_eq!(b1.diet_retain_bytes, 192 * 1024);
     assert_eq!(LoopBudgets::tiered(16, 1500).max_rounds, 72);
     assert_eq!(LoopBudgets::tiered(15, 1501).max_rounds, 72);
     assert_eq!(LoopBudgets::tiered(16, 1500).diet_retain_keys, 10);
     assert_eq!(LoopBudgets::tiered(15, 1501).diet_retain_keys, 10);
+    assert_eq!(LoopBudgets::tiered(16, 1500).diet_retain_bytes, 256 * 1024);
+    assert_eq!(LoopBudgets::tiered(15, 1501).diet_retain_bytes, 256 * 1024);
     let b2 = LoopBudgets::tiered(60, 6000);
     assert_eq!(
         (
@@ -290,10 +295,13 @@ fn bucket_budgets_by_files_and_churn() {
         (72, 288, 4 * 1024 * 1024, 4_000_000)
     );
     assert_eq!(b2.diet_retain_keys, 10);
+    assert_eq!(b2.diet_retain_bytes, 256 * 1024);
     assert_eq!(LoopBudgets::tiered(61, 6000).max_rounds, 96);
     assert_eq!(LoopBudgets::tiered(60, 6001).max_rounds, 96);
     assert_eq!(LoopBudgets::tiered(61, 6000).diet_retain_keys, 12);
     assert_eq!(LoopBudgets::tiered(60, 6001).diet_retain_keys, 12);
+    assert_eq!(LoopBudgets::tiered(61, 6000).diet_retain_bytes, 256 * 1024);
+    assert_eq!(LoopBudgets::tiered(60, 6001).diet_retain_bytes, 256 * 1024);
     let b3 = LoopBudgets::tiered(500, 50_000);
     assert_eq!(
         (
@@ -305,6 +313,7 @@ fn bucket_budgets_by_files_and_churn() {
         (96, 384, 4 * 1024 * 1024, 5_300_000)
     );
     assert_eq!(b3.diet_retain_keys, 12);
+    assert_eq!(b3.diet_retain_bytes, 256 * 1024);
 }
 
 #[test]

@@ -854,10 +854,19 @@ async fn batch_dedupe_single_flight_counts_leaders_only() {
     );
     let stats = loop_stats(&batched_outcome);
     assert_eq!(stats.executed_calls, 2, "only leaders count as executed");
+    assert_eq!(stats.duplicate_reads_stubbed, 2, "two duplicates stubbed");
     let texts = served_tool_texts(&batched_requests, 1);
     assert_eq!(texts.len(), 4, "four served rows for four emitted calls");
-    assert_eq!(texts[1], texts[0], "duplicate serves leader text");
-    assert_eq!(texts[2], texts[0], "duplicate serves leader text");
+    assert!(
+        texts[1].contains("[duplicate read:") && texts[1].contains("call c1"),
+        "first duplicate stubs back to leader: {}",
+        texts[1]
+    );
+    assert!(
+        texts[2].contains("[duplicate read:") && texts[2].contains("call c1"),
+        "second duplicate stubs back to leader: {}",
+        texts[2]
+    );
 
     let (_serial_outcome, serial_requests) =
         run_loop_with(&h, &make_fake(), responses(), serial_budgets(), None, 4).await;

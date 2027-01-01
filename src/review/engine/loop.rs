@@ -117,11 +117,8 @@ use crate::review::{TokenUsage, MAX_MODEL_NAME_BYTES};
 /// Diet retention keys scale with the bucket (5/8/10/12
 /// distinct coverage keys retained verbatim per lane;
 /// design values pending soak diet-excuse rates — not
-/// measured). The retained-byte plateau (80 KiB in
-/// `diet_history`) is unchanged across
-/// buckets: it is the cost bound, and bucket token walls
-/// are not retuned for it, so the walls stay
-/// conservative.
+/// measured). The cumulative verbatim-byte bound also scales
+/// by bucket (128/192/256/256 KiB; see `DIET_RETAIN_BYTES_B*`).
 /// Micro bucket (≤5 files, ≤250 churn).
 pub const BUCKET_B0: (usize, usize, usize, u64, usize) = (40, 160, 2 * 1024 * 1024, 2_200_000, 5);
 /// Standard bucket (≤15 files, ≤1500 churn).
@@ -130,6 +127,28 @@ pub const BUCKET_B1: (usize, usize, usize, u64, usize) = (56, 224, 3 * 1024 * 10
 pub const BUCKET_B2: (usize, usize, usize, u64, usize) = (72, 288, 4 * 1024 * 1024, 4_000_000, 10);
 /// Heavy bucket (above B2 bounds; sampling governs coverage).
 pub const BUCKET_B3: (usize, usize, usize, u64, usize) = (96, 384, 4 * 1024 * 1024, 5_300_000, 12);
+
+/// Cumulative verbatim tool-result byte budgets by bucket
+/// (`diet_history` charges locked messages before `shape_from`
+/// against this cap before allowing new verbatim appends).
+pub const DIET_RETAIN_BYTES_B0: usize = 128 * 1024;
+pub const DIET_RETAIN_BYTES_B1: usize = 192 * 1024;
+pub const DIET_RETAIN_BYTES_B2: usize = 256 * 1024;
+pub const DIET_RETAIN_BYTES_B3: usize = 256 * 1024;
+
+/// Default cumulative verbatim tool-result byte budget matching a
+/// bucket's `diet_retain_keys` tier.
+pub const fn diet_retain_bytes_for_keys(diet_retain_keys: usize) -> usize {
+    if diet_retain_keys <= 5 {
+        DIET_RETAIN_BYTES_B0
+    } else if diet_retain_keys <= 8 {
+        DIET_RETAIN_BYTES_B1
+    } else if diet_retain_keys <= 10 {
+        DIET_RETAIN_BYTES_B2
+    } else {
+        DIET_RETAIN_BYTES_B3
+    }
+}
 
 /// Loop limits plus the wall-clock deadline.
 #[derive(Clone, Copy, Debug)]
@@ -143,9 +162,12 @@ pub struct LoopBudgets {
     pub max_tokens: u64,
     /// Distinct coverage keys whose newest tool result
     /// stays verbatim in the resent-history diet
-    /// (`diet_history`); bucket-scaled (5/8/10/12), with
-    /// the retained-byte bound at 80 KiB in every bucket.
+    /// (`diet_history`); bucket-scaled (5/8/10/12).
     pub diet_retain_keys: usize,
+    /// Cumulative byte budget across locked verbatim tool
+    /// results plus newly kept winners in `diet_history`;
+    /// bucket-scaled (128/192/256/256 KiB).
+    pub diet_retain_bytes: usize,
     /// Token-keyed coverage inventory nudges (production
     /// posture via `review.coverage_token_nudge`
     /// at engine entry): one-shot changed-files inventory at
@@ -209,16 +231,18 @@ impl LoopBudgets {
         preset: BudgetPreset,
         limits: &ExpertLimits,
     ) -> Self {
-        let (bucket_rounds, bucket_calls, bucket_tool_bytes, bucket_tokens, diet_retain_keys) =
-            if changed_files <= 5 && churn <= 250 {
-                BUCKET_B0
-            } else if changed_files <= 15 && churn <= 1500 {
-                BUCKET_B1
-            } else if changed_files <= 60 && churn <= 6000 {
-                BUCKET_B2
-            } else {
-                BUCKET_B3
-            };
+        let (
+            (bucket_rounds, bucket_calls, bucket_tool_bytes, bucket_tokens, diet_retain_keys),
+            diet_retain_bytes,
+        ) = if changed_files <= 5 && churn <= 250 {
+            (BUCKET_B0, DIET_RETAIN_BYTES_B0)
+        } else if changed_files <= 15 && churn <= 1500 {
+            (BUCKET_B1, DIET_RETAIN_BYTES_B1)
+        } else if changed_files <= 60 && churn <= 6000 {
+            (BUCKET_B2, DIET_RETAIN_BYTES_B2)
+        } else {
+            (BUCKET_B3, DIET_RETAIN_BYTES_B3)
+        };
         let (max_rounds, max_calls, max_tokens) = match preset {
             BudgetPreset::Recommended | BudgetPreset::Expert => {
                 (bucket_rounds, bucket_calls, bucket_tokens)
@@ -245,6 +269,7 @@ impl LoopBudgets {
             max_tool_bytes: bucket_tool_bytes,
             max_tokens,
             diet_retain_keys,
+            diet_retain_bytes,
             coverage_token_nudge: false,
             saturation_clean_exit_guard: false,
             tool_batching: false,
@@ -706,28 +731,16 @@ impl Drop for FloorGuard<'_> {
     }
 }
 
-/// History-diet retention: distinct coverage
-/// keys whose newest tool result stays verbatim in the
-/// resent history; older same-key results are truncated
-/// in place, as are keys beyond the cap. Coverage-first
-/// beats plain recency: a lane cycling a handful of files
-/// keeps the newest read of each fresh instead of evicting
-/// the least recent — the re-read-after-diet trap the
-/// detector then never sees. The key cap is budget-derived
-/// (`LoopBudgets::diet_retain_keys`, 5/8/10/12 by bucket;
-/// B0 keeps the former fixed cap of 5); the byte bound
-/// below is unchanged in every bucket.
-/// Byte bound on the retained-verbatim set, newest result
-/// excepted (the newest result is always kept whole so the
-/// model sees at least its last observation full). Count
-/// alone is not a cost bound: five line-capped 64 KiB reads
-/// would retain ~320 KiB ≈ 80k tokens per round. With the
-/// bound, retained full text is at most ~80 KiB (≈20k
-/// tokens at 4 bytes/token) unless the single newest result
-/// alone exceeds it — worst case one 256 KiB file_diff
-/// (~265 KiB wrapped, ≈66k tokens), and then nothing else is
-/// retained. The token ceiling remains the hard outer wall.
-const DIET_RETAIN_MAX_BYTES: usize = 80 * 1024;
+/// History-diet retention: distinct coverage keys whose newest
+/// tool result stays verbatim in the resent history, capped by
+/// both `LoopBudgets::diet_retain_keys` (5/8/10/12 by bucket)
+/// and `LoopBudgets::diet_retain_bytes` (128/192/256/256 KiB).
+/// Already-sent verbatim tool messages before `shape_from` are
+/// immutable for prefix caching, so their bytes count against
+/// the cumulative byte cap before new appends are admitted.
+/// When locked verbatim bytes already meet or exceed the cap,
+/// new large results diet to the compact fenced stub rather
+/// than being dropped empty.
 /// Byte cap for a dieted tool-result body, marker included.
 const DIET_TRUNCATE_TO: usize = 256;
 /// Upper bound on the rendered marker (`… {DIET_MARKER} {n}
@@ -873,35 +886,24 @@ fn is_line_range_suffix(suffix: &str) -> bool {
         && end.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// History diet, shaped append-only: winner selection
-/// runs over the full history, but the
-/// truncation pass applies only to messages appended since
-/// the last send (`index >= shape_from`) — bytes already
-/// sent never mutate, so each round's request extends the
-/// previous request's prefix instead of rewriting its
-/// middle (the structural prefix-cache break). A result
-/// kept verbatim at its append stays verbatim even if a
-/// later round's selection would evict it; the token
-/// ceiling remains the hard outer bound. The newest result
-/// per coverage key stays verbatim up to `retain_keys`
-/// keys (`LoopBudgets::diet_retain_keys`, bucket-scaled
-/// 5/8/10/12) and `DIET_RETAIN_MAX_BYTES` retained bytes
-/// (first kept result excepted from the byte bound);
-/// everything else diets to the 256B form at append. Per-key
-/// winners fill the budget in prep priority order
-/// `priority_rank` of the key's principal path, recency as
-/// tie-break) so top-priority examined paths keep their
-/// verbatim slots over newer low-priority reads. Every
-/// message this pass (or an earlier one) truncated is
-/// recorded in `dieted_ids` by tool-call id: daemon-side
-/// state the no-progress detector uses to tell a genuine
-/// repeat from a re-read recovering a truncated result. The
-/// set is accumulated here, never read back from marker text.
+/// History diet, shaped append-only: messages before
+/// `shape_from` are never rewritten so prefix caching holds,
+/// but every non-dieted, non-duplicate-stubbed tool message
+/// locked before `shape_from` counts against `retain_bytes`.
+/// Newly appended winners fill the remaining key and byte
+/// budgets in prep priority order (recency tie-break); when
+/// `locked_bytes == 0`, the first new winner stays whole so
+/// the lane always sees at least one full observation.
+/// Duplicate-read stubs are skipped so they neither consume
+/// retain slots nor enter `dieted_ids`.
+#[allow(clippy::too_many_arguments)]
 fn diet_history(
     messages: &mut [ChatMessage],
     dieted_ids: &mut HashSet<String>,
+    dup_stubbed_ids: &HashSet<String>,
     coverage_keys: &HashMap<String, String>,
     retain_keys: usize,
+    retain_bytes: usize,
     priority_rank: &HashMap<String, usize>,
     shape_from: usize,
 ) {
@@ -919,13 +921,28 @@ fn diet_history(
             }
         }
     }
-    // Newest result per coverage key first (existing semantics),
-    // then order the per-key winners by priority rank of the
-    // key's principal path (unranked keys last), recency as the
-    // tie-break, and fill the retain budget in that order.
+    let is_id_in = |msg: &ChatMessage, set: &HashSet<String>| -> bool {
+        msg.tool_call_id
+            .as_deref()
+            .is_some_and(|id| set.contains(id))
+    };
+    let mut locked_bytes: usize = 0;
+    for (i, _, len) in &tool_msgs {
+        if *i < shape_from
+            && !is_id_in(&messages[*i], dieted_ids)
+            && !is_id_in(&messages[*i], dup_stubbed_ids)
+        {
+            locked_bytes = locked_bytes.saturating_add(*len);
+        }
+    }
+    // Skip dieted and duplicate-stubbed messages so stubs never
+    // shadow a verbatim serve or consume a priority retain slot.
     let mut winners: Vec<(usize, String, usize)> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     for (idx, key, len) in tool_msgs.iter().rev() {
+        if is_id_in(&messages[*idx], dieted_ids) || is_id_in(&messages[*idx], dup_stubbed_ids) {
+            continue;
+        }
         if seen_keys.insert(key.clone()) {
             winners.push((*idx, key.clone(), *len));
         }
@@ -942,21 +959,32 @@ fn diet_history(
             .then_with(|| b.0.cmp(&a.0))
     });
     let mut keep: HashSet<usize> = HashSet::new();
-    let mut retained_bytes: usize = 0;
+    let mut retained_new_bytes: usize = 0;
+    let mut kept_new_any = false;
     for (idx, _key, len) in &winners {
         if keep.len() >= retain_keys {
             continue;
         }
-        if !keep.is_empty() && retained_bytes + *len > DIET_RETAIN_MAX_BYTES {
+        if *idx < shape_from {
+            // Already locked and counted in `locked_bytes`; still
+            // occupies its key slot so lower-priority appends yield.
+            keep.insert(*idx);
+            continue;
+        }
+        let projected = locked_bytes
+            .saturating_add(retained_new_bytes)
+            .saturating_add(*len);
+        if (locked_bytes > 0 || kept_new_any) && projected > retain_bytes {
             continue;
         }
         keep.insert(*idx);
-        retained_bytes += *len;
+        retained_new_bytes = retained_new_bytes.saturating_add(*len);
+        kept_new_any = true;
     }
     for (i, _, _) in &tool_msgs {
-        // Append-only: messages sent in earlier
-        // rounds are final form already — never rewrite.
-        if *i < shape_from || keep.contains(i) {
+        // Append-only: messages sent in earlier rounds are final
+        // form already; duplicate-read stubs stay untouched.
+        if *i < shape_from || keep.contains(i) || is_id_in(&messages[*i], dup_stubbed_ids) {
             continue;
         }
         if let Some(content) = messages[*i].content.as_deref() {
@@ -969,6 +997,19 @@ fn diet_history(
             messages[*i].content = Some(dieted);
         }
     }
+}
+
+/// Fenced stub replacing an exact duplicate of an earlier
+/// verbatim successful tool result.
+fn duplicate_read_stub(tool: &str, prior_call_id: &str) -> String {
+    let safe_tool = crate::worker::prompt::sanitise_fences(&scrub(tool));
+    let safe_id = crate::worker::prompt::sanitise_fences(&scrub(prior_call_id));
+    format!(
+        "{TOOL_RESULT_PREFIX}\
+         [duplicate read: identical output for {safe_tool} was already served verbatim \
+         earlier in this conversation (call {safe_id}); refer to that result]\
+         {TOOL_RESULT_CLOSING}"
+    )
 }
 
 /// Zero-growth repeats of one action+observation pair that
@@ -1054,6 +1095,7 @@ struct LoopTaps {
     diet_excuses_taken: u32,
     results_empty_or_error: u32,
     results_truncated: u32,
+    duplicate_reads_stubbed: u32,
     stall_nudge_fired: bool,
     stall_nudge_outcome: StallNudgeOutcome,
     nudge_pending: bool,
@@ -1177,6 +1219,7 @@ impl LoopTaps {
                 .count() as u32,
             results_empty_or_error: self.results_empty_or_error,
             results_truncated: self.results_truncated,
+            duplicate_reads_stubbed: self.duplicate_reads_stubbed,
             token_nudge_50_fired: tokens_50,
             token_nudge_80_fired: tokens_80,
             pool_nudge_fired: pool_nudged,
@@ -1268,6 +1311,11 @@ struct ServeState<'a> {
     tool_bytes: &'a mut usize,
     observations: &'a mut Vec<(String, String, String)>,
     messages: &'a mut Vec<ChatMessage>,
+    dieted_ids: &'a HashSet<String>,
+    dup_stubbed_ids: &'a mut HashSet<String>,
+    verbatim_serves: &'a mut HashMap<(String, String), (usize, String)>,
+    pending_batch_dups: &'a mut Vec<(usize, String, usize)>,
+    shape_from: usize,
     secret: Option<&'a str>,
     max_tool_bytes: usize,
 }
@@ -1327,15 +1375,49 @@ fn apply_served(
         *state.executed_calls += 1;
     }
     let text = tool_result_message(result, state.secret);
-    *state.tool_bytes = state.tool_bytes.saturating_add(text.len());
-    state.observations.push((
-        call.name.clone(),
-        canonical_arguments(&call.arguments),
-        text.clone(),
-    ));
+    let canonical = canonical_arguments(&call.arguments);
+    let eligible_for_dup = matches!(result, Ok(out) if !out.withheld && !out.past_eof);
+    let dup_key = (call.name.clone(), canonical.clone());
+    let mut message_text = text.clone();
+    let mut matched_prior: Option<(usize, String)> = None;
+    if eligible_for_dup {
+        if let Some((prev_idx, prev_call_id)) = state.verbatim_serves.get(&dup_key) {
+            let prior_is_verbatim = !state.dieted_ids.contains(prev_call_id)
+                && !state.dup_stubbed_ids.contains(prev_call_id)
+                && state
+                    .messages
+                    .get(*prev_idx)
+                    .and_then(|m| m.content.as_deref())
+                    == Some(text.as_str());
+            if prior_is_verbatim {
+                matched_prior = Some((*prev_idx, prev_call_id.clone()));
+            }
+        }
+    }
+    let msg_idx = state.messages.len();
+    if let Some((prev_idx, prev_call_id)) = matched_prior {
+        message_text = duplicate_read_stub(&call.name, &prev_call_id);
+        state.dup_stubbed_ids.insert(call.id.clone());
+        state.taps.duplicate_reads_stubbed = state.taps.duplicate_reads_stubbed.saturating_add(1);
+        if prev_idx >= state.shape_from {
+            state
+                .pending_batch_dups
+                .push((msg_idx, call.id.clone(), prev_idx));
+        }
+    } else if eligible_for_dup {
+        state
+            .verbatim_serves
+            .insert(dup_key, (msg_idx, call.id.clone()));
+    }
+    *state.tool_bytes = state.tool_bytes.saturating_add(message_text.len());
+    // Keep the underlying served output in observations so repeat
+    // detection still sees identical action+observation pairs.
+    state
+        .observations
+        .push((call.name.clone(), canonical, text));
     state
         .messages
-        .push(ChatMessage::tool_result(call.id.clone(), text));
+        .push(ChatMessage::tool_result(call.id.clone(), message_text));
     *state.tool_bytes >= state.max_tool_bytes
 }
 
@@ -1703,6 +1785,13 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     let mut evidence: HashSet<String> = HashSet::new();
     let mut candidates_emitted: usize = 0;
     let mut dieted_ids: HashSet<String> = HashSet::new();
+    let mut dup_stubbed_ids: HashSet<String> = HashSet::new();
+    // Prior verbatim successful non-withheld serves keyed by
+    // (tool_name, canonical_arguments) -> (msg_idx, call_id).
+    let mut verbatim_serves: HashMap<(String, String), (usize, String)> = HashMap::new();
+    // Same-batch duplicate stubs awaiting `diet_history` so a
+    // stub never points back to a leader dieted before first send.
+    let mut pending_batch_dups: Vec<(usize, String, usize)> = Vec::new();
     // Append-only shaping frontier: messages
     // before this index are in final form and never resent
     // differently; advances to `messages.len()` each round
@@ -1959,11 +2048,26 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         diet_history(
             &mut messages,
             &mut dieted_ids,
+            &dup_stubbed_ids,
             &coverage_keys,
             budgets.diet_retain_keys,
+            budgets.diet_retain_bytes,
             &priority_rank,
             shape_from,
         );
+        for (dup_idx, dup_call_id, leader_idx) in pending_batch_dups.drain(..) {
+            let leader_dieted = messages
+                .get(leader_idx)
+                .and_then(|m| m.tool_call_id.as_deref())
+                .is_some_and(|id| dieted_ids.contains(id));
+            if leader_dieted && dup_idx >= shape_from {
+                messages[dup_idx].content = messages[leader_idx].content.clone();
+                if dup_stubbed_ids.remove(&dup_call_id) {
+                    taps.duplicate_reads_stubbed = taps.duplicate_reads_stubbed.saturating_sub(1);
+                }
+                dieted_ids.insert(dup_call_id);
+            }
+        }
         shape_from = messages.len();
         let diet_rewrote = dieted_ids.len() > dieted_before;
         taps.rounds_run += 1;
@@ -2452,6 +2556,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         tool_bytes: &mut tool_bytes,
                         observations: &mut observations,
                         messages: &mut messages,
+                        dieted_ids: &dieted_ids,
+                        dup_stubbed_ids: &mut dup_stubbed_ids,
+                        verbatim_serves: &mut verbatim_serves,
+                        pending_batch_dups: &mut pending_batch_dups,
+                        shape_from,
                         secret: inputs.secret.as_deref(),
                         max_tool_bytes: budgets.max_tool_bytes,
                     };
@@ -2541,6 +2650,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         tool_bytes: &mut tool_bytes,
                         observations: &mut observations,
                         messages: &mut messages,
+                        dieted_ids: &dieted_ids,
+                        dup_stubbed_ids: &mut dup_stubbed_ids,
+                        verbatim_serves: &mut verbatim_serves,
+                        pending_batch_dups: &mut pending_batch_dups,
+                        shape_from,
                         secret: inputs.secret.as_deref(),
                         max_tool_bytes: budgets.max_tool_bytes,
                     };

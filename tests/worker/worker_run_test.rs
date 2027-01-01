@@ -59,6 +59,7 @@ fn budgets_wire() -> WorkerBudgetsWire {
         max_tool_bytes: 2_000_000,
         max_tokens: 5_000_000,
         diet_retain_keys: 8,
+        diet_retain_bytes: None,
         deadline_secs: Some(3600),
         review_token_ceiling: None,
         usd_ceiling_micro: None,
@@ -237,6 +238,7 @@ fn budgets_rebuild_converts_fields_and_zero_tokens() {
     assert_eq!(budgets.max_tool_bytes, 2_000_000);
     assert_eq!(budgets.max_tokens, 0);
     assert_eq!(budgets.diet_retain_keys, 8);
+    assert_eq!(budgets.diet_retain_bytes, 192 * 1024);
 }
 
 #[test]

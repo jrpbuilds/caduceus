@@ -230,6 +230,7 @@ fn loop_stats() -> CaptureLaneLoopStats {
         batch_saving_ms: None,
         tool_rounds: 0,
         max_batch_width: 0,
+        duplicate_reads_stubbed: 0,
         system_message_sha256: String::new(),
     }
 }
@@ -1176,6 +1177,7 @@ fn prep_envelope() -> WorkerInputEnvelope {
             max_tool_bytes: 1024,
             max_tokens: 1000,
             diet_retain_keys: 5,
+            diet_retain_bytes: None,
             deadline_secs: Some(60),
             review_token_ceiling: None,
             usd_ceiling_micro: None,

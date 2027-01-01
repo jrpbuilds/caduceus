@@ -191,6 +191,11 @@ impl WorkerBudgetsWire {
             max_tool_bytes: budgets.max_tool_bytes as u64,
             max_tokens: budgets.max_tokens,
             diet_retain_keys: budgets.diet_retain_keys as u64,
+            diet_retain_bytes: (budgets.diet_retain_bytes
+                != crate::review::engine::r#loop::diet_retain_bytes_for_keys(
+                    budgets.diet_retain_keys,
+                ))
+            .then_some(budgets.diet_retain_bytes as u64),
             deadline_secs,
             review_token_ceiling: None,
             // USD posture is host-config, not a loop budget: the

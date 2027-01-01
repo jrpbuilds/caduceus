@@ -61,6 +61,10 @@ pub struct WorkerBudgetsWire {
     pub max_tool_bytes: u64,
     pub max_tokens: u64,
     pub diet_retain_keys: u64,
+    /// Optional override for the cumulative verbatim tool-result byte
+    /// budget; absent derives the bucket default from `diet_retain_keys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diet_retain_bytes: Option<u64>,
     pub deadline_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_token_ceiling: Option<u64>,
@@ -122,12 +126,18 @@ impl WorkerBudgetsWire {
                 ))
             })?),
         };
+        let diet_retain_keys = conv(self.diet_retain_keys, "diet_retain_keys")?;
+        let diet_retain_bytes = match self.diet_retain_bytes {
+            Some(value) => conv(value, "diet_retain_bytes")?,
+            None => crate::review::engine::r#loop::diet_retain_bytes_for_keys(diet_retain_keys),
+        };
         Ok(LoopBudgets {
             max_rounds: conv(self.max_rounds, "max_rounds")?,
             max_calls: conv(self.max_calls, "max_calls")?,
             max_tool_bytes: conv(self.max_tool_bytes, "max_tool_bytes")?,
             max_tokens: self.max_tokens,
-            diet_retain_keys: conv(self.diet_retain_keys, "diet_retain_keys")?,
+            diet_retain_keys,
+            diet_retain_bytes,
             coverage_token_nudge: self.coverage_token_nudge,
             saturation_clean_exit_guard: self.saturation_clean_exit_guard,
             tool_batching: self.tool_batching,

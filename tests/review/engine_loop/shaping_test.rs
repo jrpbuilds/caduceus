@@ -80,7 +80,7 @@ async fn history_shaping_is_append_only() {
     // Append-only: each round's request extends the
     // previous round's prefix byte-for-byte — earlier
     // messages never mutate, only appends grow the prompt.
-    for (prev, next) in lane_requests.windows(2).map(|w| (w[0], w[1])) {
+    for (prev, next) in lane_requests.windows(2).map(|w| (&w[0], &w[1])) {
         assert!(
             next.messages.len() >= prev.messages.len(),
             "requests only append messages"
@@ -94,21 +94,34 @@ async fn history_shaping_is_append_only() {
             assert_eq!(before.tool_call_id, after.tool_call_id);
         }
     }
-    // Growth is exactly the appended serves: sizes strictly
-    // increase while all eight verbatim serves ride along.
+    // Append-only: earlier message bytes never change across rounds,
+    // cumulative verbatim reads respect the bucket byte budget, and
+    // exact repeats of verbatim serves become duplicate-read stubs.
     assert!(
         sizes.windows(2).all(|w| w[1] > w[0]),
         "append-only growth: {sizes:?}"
     );
-    let verbatim_serves = lane_requests[8]
+    let tool_texts: Vec<&str> = lane_requests[8]
         .messages
         .iter()
+        .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
         .filter_map(|m| m.content.as_deref())
+        .collect();
+    let verbatim_serves = tool_texts
+        .iter()
         .filter(|c| c.contains("line 399 of big file"))
         .count();
+    let dup_stubs = tool_texts
+        .iter()
+        .filter(|c| c.contains("[duplicate read:"))
+        .count();
     assert_eq!(
-        verbatim_serves, 8,
-        "all eight read serves stay verbatim in history"
+        verbatim_serves, 6,
+        "all six distinct ~19 KiB reads (~114 KiB) stay verbatim under B0 128 KiB cap"
+    );
+    assert_eq!(
+        dup_stubs, 2,
+        "two repeated reads of verbatim big0/big1 are duplicate-stubbed"
     );
 }
 
@@ -325,17 +338,18 @@ async fn diet_coverage_keeps_newest_per_path_full() {
         .iter()
         .filter(|c| c.contains("line 0 of big file 0"))
         .collect();
-    assert_eq!(big0.len(), 2, "both big0 serves remain in history");
+    assert_eq!(big0.len(), 1, "original big0 serve remains verbatim");
     assert!(
-        big0.iter()
-            .any(|c| c.len() > 4096 && c.contains("line 399 of big file 0")),
-        "newest big0 result must stay verbatim"
+        big0[0].len() > 4096 && big0[0].contains("line 399 of big file 0"),
+        "initial big0 result must stay verbatim"
     );
-    assert!(
-        big0.iter()
-            .all(|c| c.len() > 4096 && c.contains("line 399 of big file 0")),
-        "append-only shaping: both big0 serves stay verbatim, \
-         already-sent results are never rewritten"
+    let big0_dup = tool_texts
+        .iter()
+        .filter(|c| c.contains("[duplicate read:") && c.contains("call c1"))
+        .count();
+    assert_eq!(
+        big0_dup, 1,
+        "exact repeat of verbatim big0 must become a duplicate-read stub"
     );
     let big1 = tool_texts
         .iter()
@@ -515,6 +529,12 @@ async fn diet_byte_bound_bites_at_append_under_shaping() {
     assert_eq!(review.findings.len(), 1, "finding survives the diet");
 
     let lane_requests = correctness_lane_requests(&client);
+    // Prefix-cache immutability: already-sent messages never change.
+    for (prev, next) in lane_requests.windows(2).map(|w| (&w[0], &w[1])) {
+        for (before, after) in prev.messages.iter().zip(next.messages.iter()) {
+            assert_eq!(before.content, after.content);
+        }
+    }
     let findings_round = lane_requests.last().expect("findings round");
     let tool_texts: Vec<&str> = findings_round
         .messages
@@ -528,33 +548,33 @@ async fn diet_byte_bound_bites_at_append_under_shaping() {
             .find(|c| c.contains(&format!("line 0 of big file {n}")))
             .unwrap_or_else(|| panic!("big{n} serve must be in history"))
     };
-    for n in [1usize, 2] {
+    let kept = serve(5);
+    assert!(
+        kept.len() > 8192 && kept.contains("of big file 5"),
+        "first append (big5) stays verbatim under B0 128 KiB cap"
+    );
+    // big5 (~80 KiB) is already locked before shape_from, so big0,
+    // big1, and big2 (~80 KiB each) exceed 128 KiB and diet at append.
+    for n in [0usize, 1, 2] {
         let dieted = serve(n);
         assert!(
-            dieted.len() < 1024 && dieted.contains("bytes omitted"),
-            "byte bound bites at append: big{n} diets immediately ({} bytes)",
+            dieted.len() < 1024
+                && dieted.starts_with("[untrusted tool result]\n```\n")
+                && dieted.contains("bytes omitted")
+                && (dieted.ends_with("\n```")
+                    || dieted.ends_with("\n```\n[result truncated by the tool]")),
+            "locked bytes force big{n} to diet to a fenced stub ({} bytes): {dieted}",
             dieted.len()
-        );
-    }
-    for n in [0usize, 5] {
-        let kept = serve(n);
-        assert!(
-            kept.len() > 8192 && kept.contains(&format!("of big file {n}")),
-            "big{n} appended within/at the bound stays verbatim \
-             (big5 keeps its append form despite later slot loss)"
         );
     }
 }
 
 #[tokio::test]
 async fn diet_byte_bound_bites_at_append_at_b3_keys() {
-    // Bucket-scaled keys must not unbind the byte bound at
-    // append: reads big5,big0,big1,big2 (~69 KiB each) under
-    // B3 budgets (12 retained keys) still diet big1/big2
-    // at append once big0 fills the 80 KiB bound by prep
-    // priority. Twin of
-    // `diet_byte_bound_bites_at_append_under_shaping`
-    // (default budgets).
+    // B3 budgets carry a 256 KiB cumulative verbatim byte cap:
+    // reads big5,big0,big1,big2 (~80 KiB each) keep big5, big0,
+    // and big1 verbatim (~240 KiB <= 256 KiB), then diet big2
+    // at append once locked bytes exceed 256 KiB.
     let root = tempdir("loop-diet-byte-bound-b3");
     let h = harness_with_changed_wide_files(&root).await;
     let prep = prep_for(&h).await;
@@ -573,6 +593,7 @@ async fn diet_byte_bound_bites_at_append_at_b3_keys() {
     let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
     let budgets = LoopBudgets::tiered(500, 50_000);
     assert_eq!(budgets.diet_retain_keys, 12);
+    assert_eq!(budgets.diet_retain_bytes, 256 * 1024);
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("B3 byte-bound diet lane completes");
@@ -596,20 +617,182 @@ async fn diet_byte_bound_bites_at_append_at_b3_keys() {
     let big2 = serve(2);
     assert!(
         big2.len() < 1024 && big2.contains("bytes omitted"),
-        "80 KiB byte bound must still bite at append under B3 keys=12 ({} bytes)",
+        "256 KiB byte bound must bite at append on big2 ({} bytes)",
         big2.len()
     );
-    let big1 = serve(1);
-    assert!(
-        big1.len() < 1024 && big1.contains("bytes omitted"),
-        "80 KiB bound already filled by big0 must diet big1 at append ({} bytes)",
-        big1.len()
-    );
-    for n in [0usize, 5] {
+    for n in [5usize, 0, 1] {
         let kept = serve(n);
         assert!(
             kept.len() > 8192 && kept.contains(&format!("of big file {n}")),
-            "big{n} stays verbatim under append-only shaping at B3"
+            "big{n} fits within B3 256 KiB cumulative cap and stays verbatim"
         );
     }
+}
+
+#[tokio::test]
+async fn duplicate_read_after_verbatim_serve_stubs_without_dieting() {
+    let root = tempdir("loop-dup-read-verbatim");
+    let h = harness_with_medium_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            // Reformatted JSON must canonicalize to the same duplicate key.
+            tool_response("c3", "read_file", r#"{ "path" : "src/big0.txt" }"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("lane completes");
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.duplicate_reads_stubbed, 1);
+    assert_eq!(stats.diet_excuses_taken, 0);
+
+    let lane_requests = correctness_lane_requests(&client);
+    let final_req = lane_requests.last().expect("findings round");
+    let c3 = final_req
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("c3"))
+        .and_then(|m| m.content.as_deref())
+        .expect("c3 message present");
+    assert!(
+        c3.starts_with("[untrusted tool result]\n```\n")
+            && c3.contains("[duplicate read:")
+            && c3.contains("call c1")
+            && c3.ends_with("\n```"),
+        "expected fenced duplicate-read stub pointing to c1, got: {c3}"
+    );
+}
+
+#[tokio::test]
+async fn reread_after_diet_is_not_duplicate_stubbed() {
+    let root = tempdir("loop-dup-after-diet");
+    let h = harness_with_medium_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/big0.txt"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        diet_retain_keys: 0,
+        ..LoopBudgets::default()
+    };
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("lane completes");
+    let stats = correctness_stats(&capture);
+    assert_eq!(
+        stats.duplicate_reads_stubbed, 0,
+        "re-read after diet truncation must not be duplicate-stubbed"
+    );
+    let lane_requests = correctness_lane_requests(&client);
+    let has_dup_stub = lane_requests.iter().any(|req| {
+        req.messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .any(|c| c.contains("[duplicate read:"))
+    });
+    assert!(!has_dup_stub, "no duplicate-read stub may be emitted");
+}
+
+#[tokio::test]
+async fn error_then_success_same_args_is_not_duplicate_stubbed() {
+    struct FlakyExecutor {
+        calls: AtomicUsize,
+    }
+    impl ToolExecutor for FlakyExecutor {
+        fn execute<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _args: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<ToolResult, String>> + Send + 'a>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Err("transient failure".to_string())
+                } else {
+                    Ok(ToolResult {
+                        text: "ok body".repeat(40),
+                        ..ToolResult::default()
+                    })
+                }
+            })
+        }
+    }
+    let root = tempdir("loop-dup-err-then-ok");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/main.rs"}"#),
+            tool_response("c3", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let executor = FlakyExecutor {
+        calls: AtomicUsize::new(0),
+    };
+    let finder_inputs = FinderInputs {
+        voice_cfg: &h.cfg,
+        secret: None,
+        cancel: None,
+        instruction: None,
+        deadline: None,
+        leg_weights: LegWeights::FACE,
+    };
+    let outcome = run_finder_loop_with(
+        &client,
+        "fake-model",
+        &prep,
+        &h.tools,
+        &finder_inputs,
+        LoopBudgets::default(),
+        false,
+        &LANES[0],
+        0,
+        None,
+        &executor,
+        None,
+        None,
+    )
+    .await
+    .expect("loop completes");
+    let stats = outcome.loop_stats.expect("loop stats");
+    assert_eq!(
+        stats.duplicate_reads_stubbed, 1,
+        "only c3 (matching verbatim c2) may be stubbed, not c2 after error c1"
+    );
+    let reqs = client.requests.lock().expect("lock");
+    let last = reqs.last().expect("final request");
+    let content = |id: &str| -> &str {
+        last.messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(id))
+            .and_then(|m| m.content.as_deref())
+            .expect("tool message")
+    };
+    assert!(content("c1").contains("transient failure"));
+    assert!(content("c2").contains("ok body") && !content("c2").contains("[duplicate read:"));
+    assert!(content("c3").contains("[duplicate read:") && content("c3").contains("call c2"));
 }
