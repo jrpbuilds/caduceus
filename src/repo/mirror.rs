@@ -573,32 +573,50 @@ impl BareMirror {
         max_hits: usize,
         cap_bytes: usize,
     ) -> CaduceusResult<(Vec<GrepHit>, bool)> {
+        self.grep_with_truncation_pathspec(runner, sha, pattern, max_hits, cap_bytes, None)
+            .await
+    }
+
+    /// Like [`Self::grep_with_truncation`], optionally scoped to one
+    /// `:(literal)` pathspec after `--` so the prefix cannot inject
+    /// flags or glob magic. SHA stays before `--` (git grep would
+    /// otherwise treat the commit as a path filter).
+    pub async fn grep_with_truncation_pathspec(
+        &self,
+        runner: &GitRunner,
+        sha: &str,
+        pattern: &str,
+        max_hits: usize,
+        cap_bytes: usize,
+        pathspec: Option<&str>,
+    ) -> CaduceusResult<(Vec<GrepHit>, bool)> {
         check_sha("mirror-grep", sha)?;
         if pattern.is_empty() || max_hits == 0 {
             return Ok((Vec::new(), false));
         }
-        // No `--` before the tree-ish: git grep reads everything after
-        // `--` as a pathspec, which silently turns the commit into a
-        // path filter with no hits. The hex check above is the guard.
+        let repo = self.path.to_string_lossy().into_owned();
+        let max_hits_s = max_hits.to_string();
+        let literal = pathspec.map(|spec| format!(":(literal){spec}"));
+        let mut args: Vec<&str> = vec![
+            "-C",
+            &repo,
+            "grep",
+            "-F",
+            "-n",
+            "-I",
+            "-z",
+            "-m",
+            &max_hits_s,
+            "-e",
+            pattern,
+            sha,
+        ];
+        if let Some(literal) = literal.as_deref() {
+            args.push("--");
+            args.push(literal);
+        }
         let output = runner
-            .run_args_raw_capped(
-                "mirror-grep",
-                [
-                    "-C",
-                    &self.path.to_string_lossy(),
-                    "grep",
-                    "-F",
-                    "-n",
-                    "-I",
-                    "-z",
-                    "-m",
-                    &max_hits.to_string(),
-                    "-e",
-                    pattern,
-                    sha,
-                ],
-                cap_bytes,
-            )
+            .run_args_raw_capped("mirror-grep", args, cap_bytes)
             .await?;
         // Capture the flag before the cancelled/status checks so
         // timeouts still error rather than flag (list_tree order).

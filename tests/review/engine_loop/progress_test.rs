@@ -608,6 +608,51 @@ async fn loop_stats_unsupported_range_args_register_no_evidence() {
     assert_eq!(stats.paths_read_distinct, 1);
 }
 
+#[tokio::test]
+async fn ranged_read_windows_count_as_new_evidence() {
+    let root = tempdir("loop-ranged-windows");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response(
+                "c1",
+                "read_file",
+                r#"{"path":"src/big0.txt","start_line":1,"end_line":400}"#,
+            ),
+            tool_response(
+                "c2",
+                "read_file",
+                r#"{"path":"src/big0.txt","start_line":401,"end_line":800}"#,
+            ),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (_result, capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("ranged windows complete cleanly");
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert_eq!(
+        stats.strikes_earned_total, 0,
+        "distinct windows must not look like a duplicate-read stall"
+    );
+    assert!(!stats.stall_nudge_fired);
+    assert_eq!(stats.evidence_keys_distinct, 2);
+    assert_eq!(
+        stats.paths_read_distinct, 1,
+        "windows of one file stay file-canonical in paths_read"
+    );
+}
+
 /// D7 multi-call cell: observations are canonicalised
 /// before sorting, so the same two calls re-emitted in a
 /// different order with reordered argument keys still match

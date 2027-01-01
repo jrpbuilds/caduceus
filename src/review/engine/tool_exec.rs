@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
-use super::tools::{RepoTools, ToolResult};
+use super::tools::{RepoTools, ToolResult, DEFAULT_SEARCH_CONTEXT_LINES, MAX_SEARCH_CONTEXT_LINES};
 use crate::llm::types::ToolCall;
 
 /// Concurrent tool executions across all lanes of one run.
@@ -51,6 +51,22 @@ pub(super) fn invalid_args(call: &ToolCall, detail: &str) -> String {
 
 pub(super) fn string_arg(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Strict optional u32: rejects floats, negatives, strings, and
+/// values above `u32::MAX`. Missing keys stay `None`.
+fn optional_u32_arg(call: &ToolCall, args: &Value, key: &str) -> Result<Option<u32>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let as_u64 = value.as_u64().ok_or_else(|| {
+                invalid_args(call, &format!("{key} must be a non-negative integer"))
+            })?;
+            u32::try_from(as_u64)
+                .map(Some)
+                .map_err(|_| invalid_args(call, &format!("{key} exceeds u32")))
+        }
+    }
 }
 
 /// Canonical JSON rendering for pair identity: object keys
@@ -132,7 +148,20 @@ async fn execute_tool(
         "read_file" => {
             let path = string_arg(args, "path")
                 .ok_or_else(|| invalid_args(call, "missing string path"))?;
-            tools.read_file(&path).await.map_err(|e| e.to_string())
+            let start_line = optional_u32_arg(call, args, "start_line")?;
+            let end_line = optional_u32_arg(call, args, "end_line")?;
+            if start_line == Some(0) {
+                return Err(invalid_args(call, "start_line must be >= 1"));
+            }
+            if let Some(end) = end_line {
+                if end < start_line.unwrap_or(1) {
+                    return Err(invalid_args(call, "end_line must be >= start_line"));
+                }
+            }
+            tools
+                .read_file_range(&path, start_line, end_line)
+                .await
+                .map_err(|e| e.to_string())
         }
         "list_files" => {
             // Missing prefix widens to a full listing; a
@@ -150,7 +179,20 @@ async fn execute_tool(
         "search" => {
             let pattern = string_arg(args, "pattern")
                 .ok_or_else(|| invalid_args(call, "missing string pattern"))?;
-            tools.search(&pattern).await.map_err(|e| e.to_string())
+            let path = match args.get("path") {
+                None => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => return Err(invalid_args(call, "path must be a string")),
+            };
+            let context_lines = optional_u32_arg(call, args, "context_lines")?
+                .unwrap_or(DEFAULT_SEARCH_CONTEXT_LINES);
+            if context_lines > MAX_SEARCH_CONTEXT_LINES {
+                return Err(invalid_args(call, "context_lines exceeds maximum 5"));
+            }
+            tools
+                .search_scoped(&pattern, path.as_deref(), context_lines)
+                .await
+                .map_err(|e| e.to_string())
         }
         "file_diff" => {
             let path = string_arg(args, "path")
