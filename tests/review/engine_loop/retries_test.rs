@@ -134,7 +134,7 @@ async fn final_pass_model_refusal_degrades_with_named_reason() {
         max_calls: 1,
         ..LoopBudgets::default()
     };
-    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("final refusal degrades, never aborts");
     let review = result.review.expect("review");
@@ -149,6 +149,23 @@ async fn final_pass_model_refusal_degrades_with_named_reason() {
         review.summary
     );
     assert_eq!(review.findings.len(), 0, "no findings from a refused final");
+    let stats = correctness_stats(&capture);
+    assert!(stats.final_pass_ran);
+    assert!(
+        !stats.forced_final_fallback_used,
+        "refusal on Tier 1 must never invoke Tier 2 fallback"
+    );
+    let requests = client.requests.lock().expect("lock");
+    let lane_reqs: Vec<&ChatRequest> = requests
+        .iter()
+        .filter(|r| client.route(r).finder_index() == Some(0))
+        .collect();
+    assert_eq!(
+        lane_reqs.len(),
+        2,
+        "one tool round plus Tier 1 refusal — no Tier 2 request"
+    );
+    assert_eq!(lane_reqs[1].tool_choice.as_deref(), Some("none"));
 }
 
 struct FailOnceFinalClient {
@@ -309,7 +326,7 @@ async fn terminal_final_failure_is_not_retried_and_names_cause() {
         max_rounds: 1,
         ..LoopBudgets::default()
     };
-    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("terminal final failure degrades");
     let review = result.review.expect("review");
@@ -326,6 +343,7 @@ async fn terminal_final_failure_is_not_retried_and_names_cause() {
         2,
         "terminal failure must not be retried"
     );
+    assert!(!correctness_stats(&capture).forced_final_fallback_used);
 }
 
 #[tokio::test]
@@ -399,12 +417,13 @@ async fn within_budget_garbage_repairs_once_then_degrades() {
             json_response("garbage one"),
             json_response("garbage two"),
             json_response("garbage three"),
+            json_response("garbage four"),
         ],
         vec![],
         vec![],
         vec![],
     );
-    let (result, _capture) = run_engine(
+    let (result, capture) = run_engine(
         &client,
         &prep,
         &h.tools,
@@ -420,7 +439,12 @@ async fn within_budget_garbage_repairs_once_then_degrades() {
         review.summary
     );
     let requests = client.requests.lock().expect("lock");
-    assert_eq!(requests.len(), 5, "round, repair round, forced final");
+    assert_eq!(
+        requests.len(),
+        6,
+        "round, repair round, Tier 1 forced final, Tier 2 fallback"
+    );
+    assert!(correctness_stats(&capture).forced_final_fallback_used);
     // The failed assistant reply is echoed before the repair note.
     let second = requests
         .iter()
@@ -951,16 +975,21 @@ async fn forced_final_degraded_ok_preserves_harvested_salvage() {
         {"title":"broken item","severity":"not-a-severity"}
     ]}"#;
 
-    for (tag, final_reply, expected_note) in [
+    for (tag, final_replies, expected_note, expect_fallback) in [
         (
             "refusal",
-            refusal_response("final refusal reason"),
+            vec![refusal_response("final refusal reason")],
             "final synthesis refused",
+            false,
         ),
         (
             "undecodable",
-            json_response("not valid json at all"),
+            vec![
+                json_response("not valid json at all"),
+                json_response("still not valid json"),
+            ],
             "final synthesis could not be decoded",
+            true,
         ),
     ] {
         let root = tempdir(&format!("loop-salvage-{tag}"));
@@ -973,12 +1002,9 @@ async fn forced_final_degraded_ok_preserves_harvested_salvage() {
             name: "read_file".to_string(),
             arguments: r#"{"path":"src/main.rs"}"#.to_string(),
         });
-        let client = FakeClient::laned(
-            vec![two_calls, final_reply],
-            vec![],
-            vec![],
-            vec![verifier_confirmed()],
-        );
+        let mut lane_replies = vec![two_calls];
+        lane_replies.extend(final_replies);
+        let client = FakeClient::laned(lane_replies, vec![], vec![], vec![verifier_confirmed()]);
         let budgets = LoopBudgets {
             max_calls: 1,
             ..LoopBudgets::default()
@@ -1006,6 +1032,274 @@ async fn forced_final_degraded_ok_preserves_harvested_salvage() {
         assert!(
             !capture.finder_drops.is_empty(),
             "{tag}: salvaged drops must survive"
+        );
+        assert_eq!(
+            correctness_stats(&capture).forced_final_fallback_used,
+            expect_fallback,
+            "{tag}: unexpected forced_final_fallback_used"
+        );
+    }
+}
+
+struct Http400Tier1Client {
+    fallback: FakeClient,
+    calls: Mutex<u32>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl ChatClient for Http400Tier1Client {
+    fn complete(
+        &self,
+        request: ChatRequest,
+        _cancel: Option<CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + '_>,
+    > {
+        if self.fallback.route(&request).finder_index() != Some(0) {
+            return self.fallback.complete(request, None);
+        }
+        self.requests.lock().expect("lock").push(request);
+        let mut calls = self.calls.lock().expect("lock");
+        *calls += 1;
+        match *calls {
+            1 => Box::pin(async move {
+                Ok(tool_response(
+                    "c1",
+                    "read_file",
+                    r#"{"path":"src/main.rs"}"#,
+                ))
+            }),
+            2 => Box::pin(async move {
+                Err(CaduceusError::LlmApi {
+                    status: 400,
+                    message: "tool_choice none rejected".to_string(),
+                })
+            }),
+            _ => Box::pin(async move {
+                let mut ok = json_response(FINDING_JSON);
+                ok.usage = Some(TokenUsage {
+                    prompt_tokens: Some(200),
+                    completion_tokens: Some(20),
+                    total_tokens: Some(220),
+                    ..TokenUsage::default()
+                });
+                Ok(ok)
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn forced_final_http_400_falls_back_to_strict_tier2() {
+    let root = tempdir("loop-final-400-fallback");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = Http400Tier1Client {
+        fallback: FakeClient::laned(vec![], vec![], vec![], vec![verifier_confirmed()]),
+        calls: Mutex::new(0),
+        requests: Mutex::new(Vec::new()),
+    };
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        ..LoopBudgets::default()
+    };
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("HTTP 400 falls back to Tier 2");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert!(stats.final_pass_ran);
+    assert!(stats.forced_final_fallback_used);
+
+    let requests = client.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 3, "tool round, Tier 1 400, Tier 2 fallback");
+    assert!(!requests[1].tools.is_empty());
+    assert_eq!(requests[1].tool_choice.as_deref(), Some("none"));
+
+    let tier2 = &requests[2];
+    assert!(tier2.tools.is_empty(), "Tier 2 sends no tools");
+    assert!(
+        tier2.parallel_tool_calls.is_none(),
+        "Tier 2 clears parallel_tool_calls"
+    );
+    assert!(
+        tier2.tool_choice.is_none(),
+        "Tier 2 clears tool_choice when tools is empty"
+    );
+    assert!(
+        tier2.response_format.is_some(),
+        "Tier 2 sends strict response_format"
+    );
+    assert_eq!(
+        tier2.reasoning_effort,
+        Some(caduceus::llm::types::ReasoningEffort::None),
+        "Tier 2 turns reasoning off"
+    );
+    let stamped: Vec<&TokenUsage> = capture
+        .finder_usage_responses
+        .iter()
+        .flatten()
+        .filter(|u| u.total_tokens == Some(220))
+        .collect();
+    assert_eq!(stamped.len(), 1);
+    assert_eq!(
+        stamped[0].prompt_schema_bytes,
+        Some(0),
+        "Tier 2 stamps schema bytes as 0"
+    );
+}
+
+#[tokio::test]
+async fn forced_final_tier1_content_or_tool_failures_record_usage_and_fall_back() {
+    let cases: [(&str, ChatResponse, u64); 3] = [
+        (
+            "prose",
+            {
+                let mut r = json_response("Here is a prose summary without JSON.");
+                r.usage = Some(TokenUsage {
+                    prompt_tokens: Some(100),
+                    completion_tokens: Some(11),
+                    total_tokens: Some(111),
+                    ..TokenUsage::default()
+                });
+                r
+            },
+            111,
+        ),
+        (
+            "spurious_tool_calls",
+            {
+                let mut r = tool_response("spurious", "read_file", r#"{"path":"src/main.rs"}"#);
+                r.content = Some(FINDING_JSON.to_string());
+                r.usage = Some(TokenUsage {
+                    prompt_tokens: Some(120),
+                    completion_tokens: Some(10),
+                    total_tokens: Some(130),
+                    ..TokenUsage::default()
+                });
+                r
+            },
+            130,
+        ),
+        (
+            "empty_content",
+            {
+                let mut r = json_response("   ");
+                r.usage = Some(TokenUsage {
+                    prompt_tokens: Some(90),
+                    completion_tokens: Some(5),
+                    total_tokens: Some(95),
+                    ..TokenUsage::default()
+                });
+                r
+            },
+            95,
+        ),
+    ];
+
+    for (tag, tier1_reply, tier1_tokens) in cases {
+        let root = tempdir(&format!("loop-final-fallback-{tag}"));
+        let h = harness(&root).await;
+        let prep = prep_for(&h).await;
+        let mut tier2_reply = json_response(FINDING_JSON);
+        tier2_reply.usage = Some(TokenUsage {
+            prompt_tokens: Some(200),
+            completion_tokens: Some(22),
+            total_tokens: Some(222),
+            ..TokenUsage::default()
+        });
+        let client = FakeClient::laned(
+            vec![
+                tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+                tier1_reply,
+                tier2_reply,
+            ],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let pool = FinderPool::new(100_000, 10_000, 1);
+        let budgets = LoopBudgets {
+            max_rounds: 1,
+            ..LoopBudgets::default()
+        };
+        let finder_inputs = FinderInputs {
+            voice_cfg: &h.cfg,
+            secret: None,
+            cancel: None,
+            instruction: None,
+            deadline: None,
+            leg_weights: LegWeights::FACE,
+        };
+        let executor = RepoToolExecutor {
+            tools: h.tools.clone(),
+        };
+        let outcome = run_finder_loop_with(
+            &client,
+            "fake-model",
+            &prep,
+            &h.tools,
+            &finder_inputs,
+            budgets,
+            false,
+            &LANES[0],
+            0,
+            Some(&pool),
+            &executor,
+            None,
+            None,
+        )
+        .await
+        .expect("Tier 2 fallback recovers findings");
+        assert_eq!(
+            outcome.captures.len(),
+            1,
+            "{tag}: Tier 2 finding must survive"
+        );
+        let stats = outcome.loop_stats.expect("loop stats");
+        assert!(stats.final_pass_ran, "{tag}: final_pass_ran");
+        assert!(
+            stats.forced_final_fallback_used,
+            "{tag}: forced_final_fallback_used must be set"
+        );
+        assert_eq!(
+            stats.final_pass_completion_tokens,
+            Some(22),
+            "{tag}: completion tokens come from Tier 2 response"
+        );
+        assert_eq!(
+            pool.spent(),
+            tier1_tokens + 222,
+            "{tag}: pool must record both Tier 1 and Tier 2 usage without double-counting"
+        );
+        let stamped: Vec<&TokenUsage> = outcome.usage_responses.iter().flatten().collect();
+        assert_eq!(
+            stamped.len(),
+            2,
+            "{tag}: both Tier 1 and Tier 2 usage responses must be recorded"
+        );
+        assert_eq!(stamped[0].total_tokens, Some(tier1_tokens));
+        assert!(
+            stamped[0].prompt_schema_bytes.expect("tier1 schema") > 0,
+            "{tag}: Tier 1 keeps non-zero schema bytes"
+        );
+        assert_eq!(stamped[1].total_tokens, Some(222));
+        assert_eq!(
+            stamped[1].prompt_schema_bytes,
+            Some(0),
+            "{tag}: Tier 2 stamps schema bytes as 0"
+        );
+
+        let requests = client.requests.lock().expect("lock");
+        assert_eq!(requests.len(), 3, "{tag}: tool round, Tier 1, Tier 2");
+        let tier2 = &requests[2];
+        assert!(tier2.tools.is_empty(), "{tag}: Tier 2 sends no tools");
+        assert!(tier2.parallel_tool_calls.is_none());
+        assert!(tier2.tool_choice.is_none());
+        assert!(tier2.response_format.is_some());
+        assert_eq!(
+            tier2.reasoning_effort,
+            Some(caduceus::llm::types::ReasoningEffort::None)
         );
     }
 }

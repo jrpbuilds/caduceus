@@ -218,6 +218,7 @@ fn loop_stats() -> CaptureLaneLoopStats {
         coverage_token_nudge_65_fired: false,
         saturation_guard_fired: false,
         final_pass_ran: false,
+        forced_final_fallback_used: false,
         final_pass_completion_tokens: None,
         // countable(usage()) == total_tokens == 15.
         finder_tokens: 15,

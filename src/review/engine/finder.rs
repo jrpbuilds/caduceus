@@ -251,6 +251,7 @@ pub struct FinderLoopStats {
     /// a first volunteer for this lane.
     pub saturation_guard_fired: bool,
     pub final_pass_ran: bool,
+    pub forced_final_fallback_used: bool,
     /// Final-pass completion tokens, present only when a final response was received.
     pub final_pass_completion_tokens: Option<u32>,
     /// Summed tool/model wall and batch-saving numerator; `Some(0)`

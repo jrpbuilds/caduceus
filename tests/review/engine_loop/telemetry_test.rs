@@ -245,9 +245,12 @@ async fn t5e_forced_final_stamp_schema_zero_diet_false() {
     }
     let fin = rows[3];
     assert_eq!(
-        fin.prompt_schema_bytes,
-        Some(0),
-        "forced-final call sends no tool schema"
+        fin.prompt_schema_bytes, rows[0].prompt_schema_bytes,
+        "Tier 1 forced-final call keeps tool schema bytes"
+    );
+    assert!(
+        fin.prompt_schema_bytes.expect("schema bytes") > 0,
+        "Tier 1 forced-final sends non-zero tool schema bytes"
     );
     assert!(
         !fin.diet_rewrote_before_send,
