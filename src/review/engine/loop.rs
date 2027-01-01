@@ -29,12 +29,15 @@
 //! prototype is the sole rounds-keyed exception; see
 //! `coverage_nudge_should_fire`.) Termination is otherwise
 //! purely model-volunteered and exhaustion becomes the
-//! common path at quadratic resend cost. On exhaustion
-//! exactly one forced final no-tools call asks for findings
-//! from gathered evidence, retried once on transient
-//! failure; if that cannot be decoded the finder degrades
-//! to an empty, explicitly-incomplete outcome — the run
-//! never hangs and never silently drops the review. Only
+//! common path at quadratic resend cost. On exhaustion a
+//! two-tier forced-final pass asks for findings from
+//! gathered evidence: Tier 1 keeps the tool-round prefix
+//! with `tool_choice: "none"` (retried once on transient
+//! failure), and an optional single Tier 2 strict fallback
+//! runs on HTTP 400, spurious tool calls, empty content, or
+//! decode failure. If decoding still fails, the finder
+//! degrades to an empty, explicitly-incomplete outcome — the
+//! run never hangs and never silently drops the review. Only
 //! cancellation propagates.
 
 use std::collections::{HashMap, HashSet};
@@ -669,7 +672,9 @@ impl FinderPool {
     /// before this lane's first check can still draw
     /// borrowable to zero, so a lane can pool-break at
     /// round 0 (overshoot past the line is bounded by one
-    /// in-flight plus one forced-final response per lane).
+    /// in-flight response plus the two-tier forced-final
+    /// pass per lane — Tier 1, plus optional single Tier 2
+    /// fallback).
     pub fn drained_for(&self, lane: usize) -> bool {
         self.cap > 0 && self.borrowable_for(lane) == 0
     }

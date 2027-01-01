@@ -197,11 +197,11 @@ fn stamped_usage() -> Option<TokenUsage> {
     })
 }
 
-/// The B9 forced-final pass stamps its usage row with
-/// schema bytes 0 (no tools are sent on that call) and
-/// `diet_rewrote_before_send=false` (no diet pass precedes
-/// it), over the same prime prefix as the tool rounds. The
-/// duplicate-break shape routes through the forced-final
+/// Tier 1 of the forced-final pass keeps the tool-round
+/// schema payload for prefix caching (same schema bytes as
+/// tool rounds) and stamps `diet_rewrote_before_send=false`
+/// (no diet pass precedes it), over the same prime prefix.
+/// The duplicate-break shape routes through the forced-final
 /// pass exactly as in `duplicate_tool_call_breaks_to_forced_final`.
 #[tokio::test]
 async fn t5e_forced_final_stamp_schema_zero_diet_false() {
@@ -284,7 +284,8 @@ async fn t5e_forced_final_stamp_schema_zero_diet_false() {
 /// shaped on its first pass, which the newest-kept retain
 /// order does not produce in this shape.) Every main-round
 /// row keeps the same prime prefix and a positive schema
-/// stamp (contrast the forced-final row's schema 0 above).
+/// stamp (matching Tier 1 forced-final; only Tier 2
+/// fallback drops the tool schema to 0).
 /// The six-reads-plus-re-read shape mirrors
 /// `reread_after_append_only_shaping_counts_as_repeat`.
 #[tokio::test]

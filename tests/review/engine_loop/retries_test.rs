@@ -482,6 +482,7 @@ async fn forced_final_decode_failure_degrades_empty_pass() {
         vec![
             tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
             json_response("not a findings document"),
+            json_response("still not a findings document"),
         ],
         vec![],
         vec![],
@@ -491,7 +492,7 @@ async fn forced_final_decode_failure_degrades_empty_pass() {
         max_rounds: 1,
         ..LoopBudgets::default()
     };
-    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
         .await
         .expect("final decode failure degrades, never aborts");
     let review = result.review.expect("review");
@@ -503,11 +504,19 @@ async fn forced_final_decode_failure_degrades_empty_pass() {
         review.summary
     );
     assert!(
+        review
+            .summary
+            .contains("final synthesis could not be decoded"),
+        "summary: {}",
+        review.summary
+    );
+    assert!(
         !review.summary.contains("**Provisional:** no verifier yet"),
         "entered degraded loop summary carries no provisional line: {}",
         review.summary
     );
     assert_eq!(result.meta.tool_calls, 1);
+    assert!(correctness_stats(&capture).forced_final_fallback_used);
 }
 
 struct FailAfterClient {
