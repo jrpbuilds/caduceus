@@ -1091,6 +1091,11 @@ async fn file_diff_withholds_deleted_content_and_redacts_credentials() {
         .await
         .expect("deleted diff stub");
     assert!(
+        deleted.withheld,
+        "deleted path serves a withheld stub: {}",
+        deleted.text
+    );
+    assert!(
         deleted.text.contains("content withheld"),
         "deleted path serves stub: {}",
         deleted.text

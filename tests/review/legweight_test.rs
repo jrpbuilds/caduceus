@@ -441,6 +441,7 @@ fn meta_with(
         verifier_tool_calls: None,
         synth_tool_calls: None,
         gate_mode: None,
+        coverage: None,
     }
 }
 

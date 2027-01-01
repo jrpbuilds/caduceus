@@ -492,7 +492,7 @@ fn coverage_inventory_messages(client: &FakeClient) -> usize {
 #[tokio::test]
 async fn coverage_token_nudges_fire_at_35_and_65_percent() {
     let root = tempdir("loop-coverage-token-nudges");
-    let h = harness(&root).await;
+    let h = harness_with_trimmed_prime(&root).await;
     // Production posture: both switches default off at the
     // config layer (rollout is opt-in until the soak).
     assert!(!caduceus::infra::config::coverage_token_nudge(&h.cfg));
@@ -539,7 +539,7 @@ async fn coverage_token_nudges_jump_past_both_thresholds_fire_only_65() {
     // otherwise the 35% inventory fires late on the next round
     // with stale "35% used" wording at >=65% actual usage.
     let root = tempdir("loop-coverage-token-nudge-jump");
-    let h = harness(&root).await;
+    let h = harness_with_trimmed_prime(&root).await;
     let prep = prep_for(&h).await;
     let client = FakeClient::laned(
         vec![
@@ -582,14 +582,14 @@ async fn coverage_token_nudges_jump_past_both_thresholds_fire_only_65() {
 #[tokio::test]
 async fn saturation_guard_reinvites_once_on_growing_evidence_low_coverage() {
     let root = tempdir("loop-saturation-guard-fires");
-    let h = harness_with_changed_wide_files(&root).await;
+    let h = harness_with_trimmed_prime(&root).await;
     let prep = prep_for(&h).await;
     assert!(prep.changed_files.len() > 2, "wide harness prep");
     let client = FakeClient::laned(
         vec![
-            tool_response("c1", "read_file", r#"{"path":"src/big0.txt"}"#),
+            tool_response("c1", "read_file", r#"{"path":"src/f0.rs"}"#),
             json_response(FINDING_JSON),
-            tool_response("c2", "read_file", r#"{"path":"src/big1.txt"}"#),
+            tool_response("c2", "read_file", r#"{"path":"src/f1.rs"}"#),
             json_response(FINDING_JSON),
         ],
         vec![],
@@ -622,7 +622,7 @@ async fn saturation_guard_reinvites_once_on_growing_evidence_low_coverage() {
 #[tokio::test]
 async fn saturation_guard_passes_through_when_evidence_saturated() {
     let root = tempdir("loop-saturation-guard-saturated");
-    let h = harness(&root).await;
+    let h = harness_with_trimmed_prime(&root).await;
     let prep = prep_for(&h).await;
     let client = FakeClient::laned(
         vec![
@@ -653,6 +653,71 @@ async fn saturation_guard_passes_through_when_evidence_saturated() {
     let stats = correctness_stats(&capture);
     assert!(!stats.saturation_guard_fired);
     assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+}
+
+#[tokio::test]
+async fn coverage_token_nudges_ignore_inlined_verbatim_diffs() {
+    let root = tempdir("loop-coverage-token-nudges-inlined");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "search", r#"{"pattern":"alpha"}"#, 200_000),
+            tool_response_with_usage("c2", "search", r#"{"pattern":"beta"}"#, 150_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 500_000,
+        coverage_token_nudge: true,
+        ..LoopBudgets::default()
+    };
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("inlined completion succeeds");
+    assert_eq!(
+        coverage_inventory_messages(&client),
+        0,
+        "already-inlined diffs must not fire coverage token nudges"
+    );
+    let stats = correctness_stats(&capture);
+    assert!(!stats.coverage_token_nudge_35_fired);
+    assert!(!stats.coverage_token_nudge_65_fired);
+}
+
+#[tokio::test]
+async fn saturation_guard_ignores_inlined_verbatim_diffs() {
+    let root = tempdir("loop-saturation-guard-inlined");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "search", r#"{"pattern":"alpha"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        saturation_clean_exit_guard: true,
+        ..LoopBudgets::default()
+    };
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("inlined guarded completion succeeds");
+    assert_eq!(
+        coverage_inventory_messages(&client),
+        0,
+        "already-inlined diffs must not fire the saturation guard"
+    );
+    let stats = correctness_stats(&capture);
+    assert!(!stats.saturation_guard_fired);
 }
 
 #[tokio::test]

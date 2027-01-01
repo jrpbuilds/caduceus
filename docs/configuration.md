@@ -144,8 +144,8 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `min_display_confidence` | `40` | Collapse low-confidence findings. |
 | `merge_poll_interval_seconds` | `30` | In-flight merge watcher cadence. |
 | `tool_batching` | `false` | Batched tool-call path; width `1`, so execution stays serial. |
-| `coverage_token_nudge` | `false` | Coverage nudges mid-review. |
-| `saturation_clean_exit_guard` | `false` | Refuse premature clean exits. |
+| `coverage_token_nudge` | `false` | Nudge only on unseen files under half tool-read. |
+| `saturation_clean_exit_guard` | `false` | Block clean exit on unseen files under half read. |
 | `usd_ceiling` | unset | Per-review USD ceiling. |
 | `usd_rates` | auto | Per-model rate-card override. |
 | `usd_pricing_lookup` | follows ceiling | Automatic rates sourcing on/off. |
@@ -153,7 +153,7 @@ Without a `github_app:` block the token chain resolves a PAT:
 - `budget_preset`: `frugal` scales walls and halves the default ceiling (3000000); `expert`
   keeps recommended walls and honours `limits:` (`rounds`, `calls`, `tokens`, `tool_bytes`).
   Explicit `token_ceiling` always wins.
-- `max_changed_files`: raising the file cap does not raise examined coverage on its own; expect
+- `max_changed_files`: raising the file cap does not by itself cover unseen files; expect
   to raise `token_ceiling` alongside it (raw changed-file listing stays hard-capped at `1000`).
 - `fork_policy.allow_fork_prs` names watched base repos; every entry must also appear in
   `watched_repos`, and an empty list blocks all fork PRs.

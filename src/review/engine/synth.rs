@@ -17,7 +17,7 @@ use crate::review::{
     category_wire_name, Finding, LaneFailureRecord, RunMeta, Severity, TokenUsage, Verification,
     MAX_DEGRADED_REASON_BYTES, MAX_LANE_FAILURES, MAX_LANE_FAILURE_CLASS_BYTES,
     MAX_LANE_FAILURE_LANE_BYTES, MAX_LANE_FAILURE_MESSAGE_BYTES, MAX_MODEL_NAME_BYTES,
-    MAX_REVIEW_SUMMARY_BYTES,
+    MAX_REVIEW_SUMMARY_BYTES, MAX_UNSEEN_PATHS,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -125,15 +125,24 @@ fn severity_counts(findings: &[Finding]) -> (usize, usize, usize) {
     counts
 }
 
-/// Exact coverage counts, never capped: no path lists are
-/// rendered, so no truncation silently drops accounting. The
-/// skip manifest has its own byte cap and omitted count.
+/// Exact coverage counts, never capped. Summary rendering
+/// stays counts-only; persisted unseen paths are capped
+/// separately. The skip manifest has its own byte cap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoverageReport {
     pub reviewable: usize,
+    /// Reviewable files covered by a surviving turn-1 verbatim
+    /// (or deleted-file) block, or by a non-withheld tool read.
+    pub diffs_seen: usize,
+    /// Reviewable files neither prompt-visible nor tool-read.
+    pub unseen: usize,
+    /// Reviewable files explicitly read via non-withheld tools.
+    pub deep_read_reviewable: usize,
+    /// Alias of [`Self::diffs_seen`] for existing call sites.
     pub examined_reviewable: usize,
-    /// May include paths outside the changed set.
+    /// Distinct non-withheld paths read, including unchanged context.
     pub examined_paths: usize,
+    /// Alias of [`Self::unseen`] for existing call sites.
     pub not_examined: usize,
     /// Equals `reviewable` when sampling is not engaged.
     pub priority_set: usize,
@@ -146,6 +155,8 @@ pub struct CoverageReport {
     /// `None` iff clean scope is claimable; otherwise the dominant
     /// partial reason, ceiling first.
     pub partial_reason: Option<&'static str>,
+    /// Canonical unseen reviewable paths, prep order.
+    pub unseen_paths: Vec<String>,
 }
 
 /// Caps the priority set at ceil(0.4 * per-lane calls); a zero
@@ -157,33 +168,64 @@ pub fn priority_set_size(reviewable: usize, max_calls: usize) -> usize {
     reviewable.min(max_calls.saturating_mul(2).div_ceil(5))
 }
 
+fn canonicalize_paths(
+    prep: &PrepBundle,
+    paths: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    paths
+        .iter()
+        .map(|path| {
+            prep.canonical_changed_path(path)
+                .unwrap_or(path.as_str())
+                .to_string()
+        })
+        .collect()
+}
+
 impl CoverageReport {
     /// Precedence for `partial_reason`: ceiling bound, then no
     /// lane ran, then a budget stop, a non-converged stop, a lost
-    /// lane, sampled files unexamined, then unexamined files.
+    /// lane, sampled files unexamined, then unseen files.
+    #[allow(clippy::too_many_arguments)] // two-tier inputs plus existing stop/ceiling flags
     pub fn new(
         prep: &PrepBundle,
-        examined: &std::collections::HashSet<String>,
+        prompt_visible: &std::collections::HashSet<String>,
+        deep_read: &std::collections::HashSet<String>,
         lane_stops: &[(String, &'static str)],
         ceiling_bound: bool,
         lanes_ran: usize,
         lane_unavailable: bool,
         priority_set: usize,
     ) -> Self {
+        let prompt_visible = canonicalize_paths(prep, prompt_visible);
+        let deep_read = canonicalize_paths(prep, deep_read);
         let reviewable_paths: std::collections::HashSet<&str> =
             prep.changed_files.iter().map(|f| f.path.as_str()).collect();
-        let examined_reviewable = examined
+        let diffs_seen = prep
+            .changed_files
+            .iter()
+            .filter(|file| prompt_visible.contains(&file.path) || deep_read.contains(&file.path))
+            .count();
+        let deep_read_reviewable = deep_read
             .iter()
             .filter(|p| reviewable_paths.contains(p.as_str()))
             .count();
-        let not_examined = prep.changed_files.len() - examined_reviewable;
+        let unseen_paths: Vec<String> = prep
+            .changed_files
+            .iter()
+            .filter(|file| !prompt_visible.contains(&file.path) && !deep_read.contains(&file.path))
+            .map(|file| file.path.clone())
+            .collect();
+        let unseen = unseen_paths.len();
+        let examined_reviewable = diffs_seen;
+        let not_examined = unseen;
         let priority_set = priority_set.min(prep.changed_files.len());
         let sampled = priority_set < prep.changed_files.len();
         let priority_unexamined = prep
             .changed_files
             .iter()
             .take(priority_set)
-            .filter(|f| !examined.contains(&f.path))
+            .filter(|f| !prompt_visible.contains(&f.path) && !deep_read.contains(&f.path))
             .count();
         let mut skipped_by_reason: Vec<(&'static str, usize)> = Vec::new();
         for reason in [
@@ -221,15 +263,18 @@ impl CoverageReport {
             Some("lane unavailable")
         } else if sampled && priority_unexamined > 0 {
             Some("sampled files unexamined")
-        } else if not_examined > 0 {
+        } else if unseen > 0 {
             Some("unexamined files remain")
         } else {
             None
         };
         Self {
             reviewable: prep.changed_files.len(),
+            diffs_seen,
+            unseen,
+            deep_read_reviewable,
             examined_reviewable,
-            examined_paths: examined.len(),
+            examined_paths: deep_read.len(),
             not_examined,
             priority_set,
             priority_unexamined,
@@ -238,23 +283,53 @@ impl CoverageReport {
             skipped_by_reason,
             lane_stops: lane_stops.to_vec(),
             partial_reason,
+            unseen_paths,
         }
     }
+
+    pub fn to_meta(&self, secret: Option<&str>) -> crate::review::CoverageMeta {
+        crate::review::CoverageMeta {
+            reviewable: self.reviewable,
+            diffs_seen: self.diffs_seen,
+            unseen: self.unseen,
+            deep_read_reviewable: self.deep_read_reviewable,
+            examined_paths: self.examined_paths,
+            partial_reason: self.partial_reason.map(str::to_string),
+            unseen_paths: redact_unseen_paths(&self.unseen_paths, secret),
+        }
+    }
+}
+
+fn redact_unseen_paths(paths: &[String], secret: Option<&str>) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|path| !super::prep::is_secret_path(path))
+        .filter_map(|path| {
+            let scrubbed =
+                scrub_blob_field_capped(path, secret, crate::review::MAX_FINDING_PATH_BYTES);
+            (crate::review::path_rejection_reason(&scrubbed).is_none()
+                && !super::prep::is_secret_path(&scrubbed))
+            .then_some(scrubbed)
+        })
+        .take(MAX_UNSEEN_PATHS)
+        .collect()
 }
 
 /// Clean lane stops collapse to `none`; non-clean stops list
 /// only themselves. The leading blank line separates it.
 fn summary_coverage(report: &CoverageReport) -> String {
     let mut out = format!(
-        "\n\n**Coverage:** {} of {} {} examined ({} {} read)",
-        report.examined_reviewable,
+        "\n\n**Coverage:** {} of {} {} reviewed ({} changed {} read via tools, {} {} read)",
+        report.diffs_seen,
         report.reviewable,
-        count_word(report.reviewable, "file", "files"),
+        count_word(report.reviewable, "diff", "diffs"),
+        report.deep_read_reviewable,
+        count_word(report.deep_read_reviewable, "file", "files"),
         report.examined_paths,
         count_word(report.examined_paths, "path", "paths"),
     );
-    if report.not_examined > 0 {
-        out.push_str(&format!(", {} not examined", report.not_examined));
+    if report.unseen > 0 {
+        out.push_str(&format!(", {} unseen", report.unseen));
     }
     if report.skipped_total > 0 {
         let parts: Vec<String> = report
@@ -1010,5 +1085,6 @@ pub fn build_meta(
         verifier_tool_calls: stage_legs.verifier_tool_calls,
         synth_tool_calls: stage_legs.synth_tool_calls,
         gate_mode: None,
+        coverage: None,
     }
 }

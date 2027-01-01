@@ -1391,6 +1391,7 @@ async fn truncated_summary_line_golden() {
     let coverage = CoverageReport::new(
         &prep,
         &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
         &[],
         false,
         3,
@@ -1837,11 +1838,11 @@ async fn f7_exempt_row_fields_conjoin() {
 
 /// Wiring: `run_engine` threads prep facts
 /// onto the capture record and fills each lane row's
-/// `examined_priority_count` from the tap read set ∩ the
-/// priority set. Priority cap 4 of 6 reviewable files
-/// (`max_calls` 10 → ceil(0.4 × 10)); the correctness lane
-/// reads main + extra_a (priority) and extra_e (outside
-/// the cap), so its count is 2.
+/// `examined_priority_count` from the union of surviving
+/// turn-1 diffs and tap-read paths ∩ the priority set.
+/// Priority cap 4 of 6 reviewable files (`max_calls` 10 →
+/// ceil(0.4 × 10)); every small diff survives turn 1, so
+/// the four priority files all count.
 #[tokio::test]
 async fn v12_prep_facts_and_examined_priority_wired() {
     let root = tempdir("l2s5-wiring");
@@ -1909,7 +1910,7 @@ async fn v12_prep_facts_and_examined_priority_wired() {
         .find(|row| row.lane == "core/correctness")
         .expect("correctness lane stats row present");
     assert_eq!(
-        row.examined_priority_count, 2,
-        "lane read main + extra_a inside the cap, extra_e outside"
+        row.examined_priority_count, 4,
+        "surviving turn-1 diffs cover the priority head"
     );
 }

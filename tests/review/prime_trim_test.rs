@@ -51,7 +51,7 @@ fn diff_with_marker(marker: &str, pad: usize) -> String {
 }
 
 fn user_of(bundle: &PrepBundle) -> String {
-    let messages = build_messages(bundle, None, None, &CORRECTNESS_LANE);
+    let messages = build_messages(bundle, None, None, &CORRECTNESS_LANE).messages;
     messages[1]
         .content
         .as_deref()

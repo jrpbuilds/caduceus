@@ -1009,6 +1009,7 @@ struct LoopTaps {
     // prime-build (right after `build_messages`) and folded
     // verbatim into every stats row this lane emits.
     system_message_sha256: String,
+    prompt_visible_paths: Vec<String>,
 }
 
 /// Fold one round's executed tool durations into the
@@ -1117,6 +1118,7 @@ impl LoopTaps {
             batch_saving_ms: Some(self.batch_saving_ms),
             tool_rounds: self.tool_rounds,
             system_message_sha256: self.system_message_sha256.clone(),
+            prompt_visible_paths: self.prompt_visible_paths.clone(),
         }
     }
 }
@@ -1180,6 +1182,7 @@ struct ServeState<'a> {
     taps: &'a mut LoopTaps,
     searches_run: &'a mut usize,
     paths_read: &'a mut Vec<String>,
+    prep: &'a PrepBundle,
     coverage_keys: &'a mut HashMap<String, String>,
     executed_calls: &'a mut u32,
     tool_bytes: &'a mut usize,
@@ -1219,9 +1222,17 @@ fn apply_served(
             *state.searches_run += 1;
         }
         if result.is_ok() && matches!(call.name.as_str(), "read_file" | "file_diff") {
-            if let Some(path) = string_arg(args, "path") {
-                if !state.paths_read.contains(&path) {
-                    state.paths_read.push(path);
+            let withheld = matches!(result, Ok(out) if out.withheld);
+            if !withheld {
+                if let Some(path) = string_arg(args, "path") {
+                    let credited = state
+                        .prep
+                        .canonical_changed_path(&path)
+                        .unwrap_or(path.as_str())
+                        .to_string();
+                    if !state.paths_read.contains(&credited) {
+                        state.paths_read.push(credited);
+                    }
                 }
             }
         }
@@ -1255,8 +1266,8 @@ fn apply_served(
 /// capture's sampled priority set). Pure predicate so
 /// the soak runner can pin the boundary matrix without a
 /// live model; the production landing reuses it verbatim.
-/// `priority_size` here is the full changed-file count and
-/// `examined_priority` counts distinct changed paths read.
+/// `priority_size` here is the unseen-file count and
+/// `examined_priority` counts unseen files credited by a tool read.
 pub fn coverage_nudge_should_fire(
     enabled: bool,
     already_fired: bool,
@@ -1273,15 +1284,33 @@ pub fn coverage_nudge_should_fire(
         && (examined_priority as u128) * 100 < (priority_size as u128) * 50
 }
 
-/// Distinct changed paths the lane has tool-read
-/// (`paths_read` ∩ changed set) — the coverage numerator
-/// shared by the L2 prototype, the token-keyed nudges, and
-/// the clean-exit guard.
-fn examined_changed_count(paths_read: &[String], changed_paths: &HashSet<String>) -> usize {
-    paths_read
+/// Unseen reviewable files: not surviving in the turn-1
+/// prompt and not yet credited by a non-withheld tool read.
+fn unseen_changed_files<'a>(
+    changed_files: &'a [super::prep::ChangedFile],
+    prompt_visible: &HashSet<String>,
+    paths_read: &[String],
+) -> Vec<&'a super::prep::ChangedFile> {
+    changed_files
         .iter()
-        .filter(|path| changed_paths.contains(*path))
-        .count()
+        .filter(|file| !prompt_visible.contains(&file.path) && !paths_read.contains(&file.path))
+        .collect()
+}
+
+fn unseen_tool_read_count(
+    changed_files: &[super::prep::ChangedFile],
+    prompt_visible: &HashSet<String>,
+    paths_read: &[String],
+) -> (usize, usize) {
+    let unseen_total = changed_files
+        .iter()
+        .filter(|file| !prompt_visible.contains(&file.path))
+        .count();
+    let unseen_read = changed_files
+        .iter()
+        .filter(|file| !prompt_visible.contains(&file.path) && paths_read.contains(&file.path))
+        .count();
+    (unseen_read, unseen_total)
 }
 
 /// Under-half coverage test shared by the coverage nudges
@@ -1298,15 +1327,19 @@ fn coverage_under_half(examined: usize, total: usize) -> bool {
 /// prose, so they never travel as bare user-turn text).
 fn coverage_inventory_text(
     changed_files: &[super::prep::ChangedFile],
+    prompt_visible: &HashSet<String>,
     paths_read: &[String],
-    changed_paths: &HashSet<String>,
     secret: Option<&str>,
     note: &str,
 ) -> String {
-    let examined_priority = examined_changed_count(paths_read, changed_paths);
-    let unexamined: Vec<String> = changed_files
+    let remaining = unseen_changed_files(changed_files, prompt_visible, paths_read);
+    let unseen_total = changed_files
         .iter()
-        .filter(|file| !paths_read.contains(&file.path))
+        .filter(|file| !prompt_visible.contains(&file.path))
+        .count();
+    let examined_unseen = unseen_total.saturating_sub(remaining.len());
+    let unexamined: Vec<String> = remaining
+        .iter()
         .take(10)
         .map(|file| heading_safe_path(&file.path))
         .collect();
@@ -1316,8 +1349,7 @@ fn coverage_inventory_text(
         secret,
     );
     format!(
-        "Coverage inventory: {examined_priority} of {} changed files examined so far.{note}\n{fenced}",
-        changed_paths.len()
+        "Coverage inventory: {examined_unseen} of {unseen_total} unseen files examined so far.{note}\n{fenced}"
     )
 }
 
@@ -1542,12 +1574,15 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     batch: Option<&BatchContext<E>>,
     lab_taps: Option<&LabTapSink>,
 ) -> Result<FinderOutcome, super::LaneFailure> {
-    let mut messages = build_messages(
+    let prompt = build_messages(
         prep,
         inputs.secret.as_deref(),
         inputs.instruction.as_deref(),
         lane,
     );
+    let mut messages = prompt.messages;
+    let prompt_visible: HashSet<String> =
+        prompt.visibility.verbatim_paths.iter().cloned().collect();
     // The prime is the once-built prefix
     // above; the tool-schema payload is identical every round,
     // serialised once here for measurement only (never sent
@@ -1556,8 +1591,6 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     let schema_bytes =
         u32::try_from(serde_json::to_vec(&RepoTools::tool_defs()).map_or(0, |bytes| bytes.len()))
             .unwrap_or(u32::MAX);
-    let changed_paths: HashSet<String> =
-        prep.changed_files.iter().map(|f| f.path.clone()).collect();
     // Prep order is the priority order: diet retention
     // ranks coverage keys by their principal path's position.
     let priority_rank: HashMap<String, usize> = prep
@@ -1635,6 +1668,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     // operator instruction is excluded by construction.
     let mut taps = LoopTaps {
         system_message_sha256: system_message_sha256(lane),
+        prompt_visible_paths: prompt.visibility.verbatim_paths.clone(),
         ..LoopTaps::default()
     };
     let mut break_reason = LoopBreakReason::Clean;
@@ -1741,8 +1775,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         // production form of the coverage inventory below, keyed on
         // lane token spend like the convergence nudges above
         // (rounds stay a backstop). One-shot each, only while
-        // under half the changed set is examined; firing is
-        // stamped on taps for the capture tap row.
+        // unseen files remain and under half of them are tool-read;
+        // firing is stamped on taps for the capture tap row.
         if budgets.coverage_token_nudge && budgets.max_tokens > 0 {
             let pct = if !cov_token_nudged_65
                 && finder_tokens as u128 * 100 >= budgets.max_tokens as u128 * 65
@@ -1756,8 +1790,9 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 None
             };
             if let Some(pct) = pct {
-                let examined = examined_changed_count(&paths_read, &changed_paths);
-                if coverage_under_half(examined, changed_paths.len()) {
+                let (examined, unseen_total) =
+                    unseen_tool_read_count(&prep.changed_files, &prompt_visible, &paths_read);
+                if coverage_under_half(examined, unseen_total) {
                     if pct == 35 {
                         cov_token_nudged_35 = true;
                         taps.coverage_token_nudge_35_fired = true;
@@ -1772,8 +1807,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                     }
                     messages.push(ChatMessage::user(coverage_inventory_text(
                         &prep.changed_files,
+                        &prompt_visible,
                         &paths_read,
-                        &changed_paths,
                         inputs.secret.as_deref(),
                         &format!(" Token budget {pct}% used."),
                     )));
@@ -1781,29 +1816,30 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             }
         }
         // Coverage-nudge prototype (lab soak posture):
-        // one-shot changed-files
+        // one-shot unseen-files
         // inventory when past 75% of rounds with under half
-        // the changed set examined (full changed count, not
-        // capture's sampled priority set). Inventory-only
+        // the unseen set tool-read. Zero unseen files never
+        // fires. Inventory-only
         // wording (no
         // imperative to stop searching: the anti-thrash bound).
         // Off unless the lab runner
         // opts in via budgets.
         if !coverage_nudged && coverage_nudge_prototype {
-            let examined_priority = examined_changed_count(&paths_read, &changed_paths);
+            let (examined_unseen, unseen_total) =
+                unseen_tool_read_count(&prep.changed_files, &prompt_visible, &paths_read);
             if coverage_nudge_should_fire(
                 coverage_nudge_prototype,
                 coverage_nudged,
                 round,
                 budgets.max_rounds,
-                examined_priority,
-                changed_paths.len(),
+                examined_unseen,
+                unseen_total,
             ) {
                 coverage_nudged = true;
                 messages.push(ChatMessage::user(coverage_inventory_text(
                     &prep.changed_files,
+                    &prompt_visible,
                     &paths_read,
-                    &changed_paths,
                     inputs.secret.as_deref(),
                     "",
                 )));
@@ -2031,8 +2067,12 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                     // repair echo so the resend stays capped
                     // and scrubbed like the repair path above.
                     if budgets.saturation_clean_exit_guard && !saturation_guard_fired {
-                        let examined = examined_changed_count(&paths_read, &changed_paths);
-                        if coverage_under_half(examined, changed_paths.len())
+                        let (examined, unseen_total) = unseen_tool_read_count(
+                            &prep.changed_files,
+                            &prompt_visible,
+                            &paths_read,
+                        );
+                        if coverage_under_half(examined, unseen_total)
                             && stagnation_streak < GUARD_SATURATION_STREAK
                         {
                             saturation_guard_fired = true;
@@ -2043,12 +2083,12 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                             )));
                             messages.push(ChatMessage::user(coverage_inventory_text(
                                 &prep.changed_files,
+                                &prompt_visible,
                                 &paths_read,
-                                &changed_paths,
                                 inputs.secret.as_deref(),
                                 " Evidence is still growing and coverage is under half \
-                                 the changed set, so one more evidence pass is required \
-                                 before findings are accepted; examine the unexamined \
+                                 the unseen set, so one more evidence pass is required \
+                                 before findings are accepted; examine the unseen \
                                  files below, then emit findings.",
                             )));
                             continue;
@@ -2323,6 +2363,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         taps: &mut taps,
                         searches_run: &mut searches_run,
                         paths_read: &mut paths_read,
+                        prep,
                         coverage_keys: &mut coverage_keys,
                         executed_calls: &mut executed_calls,
                         tool_bytes: &mut tool_bytes,
@@ -2411,6 +2452,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                         taps: &mut taps,
                         searches_run: &mut searches_run,
                         paths_read: &mut paths_read,
+                        prep,
                         coverage_keys: &mut coverage_keys,
                         executed_calls: &mut executed_calls,
                         tool_bytes: &mut tool_bytes,

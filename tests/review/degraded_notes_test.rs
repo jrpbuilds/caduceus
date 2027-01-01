@@ -64,6 +64,7 @@ fn meta(degraded_reason: Option<String>) -> RunMeta {
         verifier_tool_calls: None,
         synth_tool_calls: None,
         gate_mode: None,
+        coverage: None,
     }
 }
 
@@ -203,7 +204,16 @@ fn v3_sticky_strips_real_build_summary_paragraph() {
         prior_findings: Vec::new(),
     };
     let examined: HashSet<String> = ["src/main.rs".to_string()].into_iter().collect();
-    let coverage = CoverageReport::new(&prep, &examined, &[], false, 3, false, 1);
+    let coverage = CoverageReport::new(
+        &prep,
+        &std::collections::HashSet::new(),
+        &examined,
+        &[],
+        false,
+        3,
+        false,
+        1,
+    );
     let summary = build_summary(&prep, &[], &[], Some(NOTE), false, 0, &coverage);
     assert!(
         summary.starts_with(&format!("**Incomplete review:** {NOTE}")),

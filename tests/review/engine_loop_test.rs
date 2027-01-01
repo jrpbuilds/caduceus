@@ -202,6 +202,74 @@ async fn harness_with_changed_wide_files(root: &Path) -> Harness {
     harness_with_big_files_inner(root, false, 400, 160, true).await
 }
 
+/// Twenty changed files of ~20 KiB each: prime trim stubs the
+/// tail, leaving unseen files for coverage nudges and the guard.
+async fn harness_with_trimmed_prime(root: &Path) -> Harness {
+    let work = root.join("work");
+    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    for n in 0..20 {
+        let body = format!("fn f{n}() {{}}\n{}", "x".repeat(20 * 1024));
+        std::fs::write(work.join(format!("src/f{n}.rs")), body).expect("write file");
+    }
+    let base = commit_all(&work, "base");
+    std::fs::write(
+        work.join("src/main.rs"),
+        "fn main() {\n    println!(\"world\");\n}\n",
+    )
+    .expect("write head main");
+    for n in 0..20 {
+        let body = format!("fn f{n}() {{ 1 }}\n{}", "y".repeat(20 * 1024));
+        std::fs::write(work.join(format!("src/f{n}.rs")), body).expect("rewrite file");
+    }
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let remote_url = format!("file://{}", remote.display());
+    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
+        .await
+        .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
+        .await
+        .expect("tools");
+    let target = ReviewTarget {
+        repository: RepositoryId {
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+        },
+        pull_request: 7,
+        head_sha: head,
+        base_sha: base.clone(),
+        base_ref: "main".to_string(),
+        merge_base: base,
+    };
+    Harness {
+        cfg,
+        runner,
+        mirror,
+        tools,
+        target,
+    }
+}
+
 fn big_file_body(
     n: usize,
     marker_first_file: bool,

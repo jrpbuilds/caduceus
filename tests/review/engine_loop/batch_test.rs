@@ -76,6 +76,7 @@ impl FakeExecutor {
             Ok(ToolResult {
                 text: text.to_string(),
                 truncated: false,
+                withheld: false,
             }),
         );
     }
@@ -156,6 +157,7 @@ impl ToolExecutor for FakeExecutor {
                 Ok(ToolResult {
                     text: format!("ran {} {}", key.0, key.1),
                     truncated: false,
+                    withheld: false,
                 })
             })
         })

@@ -153,6 +153,12 @@ pub const MAX_LANE_FAILURE_CLASS_BYTES: usize = 32;
 pub const MAX_LANE_FAILURE_MESSAGE_BYTES: usize = 512;
 /// v3 `RunMeta.degraded_reason` — scrubbed at write time.
 pub const MAX_DEGRADED_REASON_BYTES: usize = 512;
+/// Cap on persisted unseen-path lists (capture + meta). Counts
+/// stay exact; the list is observability only.
+pub const MAX_UNSEEN_PATHS: usize = 64;
+/// Closed `CoverageMeta.partial_reason` strings are short; this
+/// is validator headroom over the longest shipped reason.
+pub const MAX_COVERAGE_PARTIAL_REASON_BYTES: usize = 64;
 
 // Identity
 
@@ -1055,6 +1061,28 @@ pub struct RunMeta {
     /// by enforcement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_mode: Option<String>,
+    /// Two-tier coverage snapshot for this run. `None` on
+    /// historical and migrated-v1 rows; check-outcome then
+    /// falls back to summary literals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageMeta>,
+}
+
+/// Structured two-tier coverage persisted on [`RunMeta`].
+/// Counts are exact; `unseen_paths` is capped and redacted.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
+pub struct CoverageMeta {
+    pub reviewable: usize,
+    pub diffs_seen: usize,
+    pub unseen: usize,
+    pub deep_read_reviewable: usize,
+    pub examined_paths: usize,
+    #[serde(default)]
+    pub partial_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen_paths: Vec<String>,
 }
 
 /// v3 review payload. `verdict` stays the wire copy of
@@ -1293,6 +1321,7 @@ pub fn migrate_v1_result(v1: ReviewResultV1) -> ReviewResult {
             verifier_tool_calls: None,
             synth_tool_calls: None,
             gate_mode: None,
+            coverage: None,
         },
     }
 }
@@ -1434,6 +1463,9 @@ pub fn validate_review_result(result: &ReviewResult) -> CaduceusResult<()> {
                 "review result v3: meta.finished_at precedes meta.started_at".to_string(),
             ));
         }
+    }
+    if let Some(coverage) = &result.meta.coverage {
+        validate_coverage_meta(coverage)?;
     }
     match (result.status, &result.review) {
         (ExecutionStatus::Success, None) => {
@@ -1661,6 +1693,62 @@ pub fn validate_review_result(result: &ReviewResult) -> CaduceusResult<()> {
             ));
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_coverage_meta(coverage: &CoverageMeta) -> CaduceusResult<()> {
+    if coverage.diffs_seen.checked_add(coverage.unseen) != Some(coverage.reviewable) {
+        return Err(CaduceusError::Config(format!(
+            "review result v3: meta.coverage diffs_seen + unseen must equal reviewable ({} + {} != {})",
+            coverage.diffs_seen, coverage.unseen, coverage.reviewable
+        )));
+    }
+    if coverage.deep_read_reviewable > coverage.diffs_seen {
+        return Err(CaduceusError::Config(format!(
+            "review result v3: meta.coverage deep_read_reviewable must be <= diffs_seen ({} > {})",
+            coverage.deep_read_reviewable, coverage.diffs_seen
+        )));
+    }
+    if coverage.deep_read_reviewable > coverage.examined_paths {
+        return Err(CaduceusError::Config(format!(
+            "review result v3: meta.coverage deep_read_reviewable must be <= examined_paths ({} > {})",
+            coverage.deep_read_reviewable, coverage.examined_paths
+        )));
+    }
+    let path_cap = MAX_UNSEEN_PATHS.min(coverage.unseen);
+    if coverage.unseen_paths.len() > path_cap {
+        return Err(CaduceusError::Config(format!(
+            "review result v3: meta.coverage unseen_paths exceeds limit of {path_cap} entries (got {})",
+            coverage.unseen_paths.len()
+        )));
+    }
+    optional_string(
+        "review result v3",
+        "meta.coverage.partial_reason",
+        &coverage.partial_reason,
+        MAX_COVERAGE_PARTIAL_REASON_BYTES,
+    )?;
+    // Check-outcome treats structured coverage as partial iff
+    // partial_reason is present; unseen files without a reason
+    // would otherwise publish as clean.
+    if coverage.unseen > 0 && coverage.partial_reason.is_none() {
+        return Err(CaduceusError::Config(
+            "review result v3: meta.coverage partial_reason is required when unseen > 0"
+                .to_string(),
+        ));
+    }
+    for (idx, path) in coverage.unseen_paths.iter().enumerate() {
+        let scope = format!("review result v3: meta.coverage.unseen_paths[{idx}]");
+        required_string(&scope, "path", path, MAX_FINDING_PATH_BYTES)?;
+        if let Some(reason) = path_rejection_reason(path) {
+            return Err(CaduceusError::Config(format!("{scope}: {reason}")));
+        }
+        if engine::prep::is_secret_path(path) {
+            return Err(CaduceusError::Config(format!(
+                "{scope}: secret path must not appear in unseen_paths"
+            )));
+        }
     }
     Ok(())
 }

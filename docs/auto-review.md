@@ -221,7 +221,7 @@ Each finder lane selects a budget bucket by diff size (reviewable files and chur
   ceilings with a disclosure so blind gateways cannot bypass token or USD ceilings.
 - **Prep inclusion cap (`review.max_changed_files`, default `300`, range `1..=1000`):** bounds
   non-deleted files included in prep (deleted files are slot-free; raw diff listing stays capped at
-  `1000`). Raising it does not increase examined coverage on its own — raise `token_ceiling` too.
+  `1000`). Clean scope needs every diff in turn 1 or a tool read; unseen files mark partial.
 - **Tool batching (`review.tool_batching`, default `false`):** routes multi-tool finder replies
   through the batched execution path (ordering, dedupe, freeze accounting) in `in_process` and
   `oci` (`caduceus worker-run`); shipped batch width is 1 (execution stays semantically serial).

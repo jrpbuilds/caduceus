@@ -18,10 +18,14 @@ use super::{CheckOutcome, ExecutionStatus, Finding, Review, RunMeta, Severity, V
 pub(crate) const PARTIAL_SEGMENT: &str = "**Verdict scope:** partial (";
 
 /// Daemon-generated summary segment for a zero-size reviewable
-/// set (exact literal from `engine::synth::summary_coverage`:
-/// `0 of 0` with the plural count word). Checked before Partial
-/// because scope-zero rows typically also carry a partial segment.
+/// set (legacy literal from historical `summary_coverage`).
+/// Checked before Partial because scope-zero rows typically also
+/// carry a partial segment.
 pub(crate) const SCOPE_ZERO_SEGMENT: &str = "**Coverage:** 0 of 0 files examined";
+
+/// Current scope-zero literal from `engine::synth::summary_coverage`.
+/// Historical rows keep [`SCOPE_ZERO_SEGMENT`]; both stay tick-stable.
+pub(crate) const SCOPE_ZERO_DIFFS_SEGMENT: &str = "**Coverage:** 0 of 0 diffs reviewed";
 
 fn verdict_word(verdict: Verdict) -> String {
     match verdict {
@@ -81,16 +85,18 @@ pub fn derive_check_outcome(
             false,
         );
     }
-    // 4. Skipped — scope-zero segment (before Partial: scope-zero
-    //    rows typically also carry a partial segment).
-    if review.summary.contains(SCOPE_ZERO_SEGMENT) {
+    // 4. Skipped — structured coverage when present, else the
+    //    scope-zero literals (legacy and current). Before Partial:
+    //    scope-zero rows typically also carry a partial segment.
+    if scope_zero(review, meta) {
         return (CheckOutcome::Skipped, false);
     }
-    // 5. Partial — partial segment, folded with the
-    //    provisional derivation (a provisional row
-    //    at finalize is a finished run whose verifier never ran;
-    //    Partial is its honest terminal label, never in_progress).
-    if review.summary.contains(PARTIAL_SEGMENT) || super::is_provisional(meta, &review.findings) {
+    // 5. Partial — structured partial_reason when present, else
+    //    the partial segment, folded with the provisional
+    //    derivation (a provisional row at finalize is a finished
+    //    run whose verifier never ran; Partial is its honest
+    //    terminal label, never in_progress).
+    if is_partial_scope(review, meta) {
         return (
             CheckOutcome::Partial {
                 verdict_word: verdict_word(review.verdict),
@@ -110,6 +116,23 @@ pub fn derive_check_outcome(
     }
     // 7. PassClean.
     (CheckOutcome::PassClean { findings: 0 }, false)
+}
+
+fn scope_zero(review: &Review, meta: &RunMeta) -> bool {
+    if let Some(coverage) = &meta.coverage {
+        return coverage.reviewable == 0;
+    }
+    review.summary.contains(SCOPE_ZERO_SEGMENT) || review.summary.contains(SCOPE_ZERO_DIFFS_SEGMENT)
+}
+
+fn is_partial_scope(review: &Review, meta: &RunMeta) -> bool {
+    if super::is_provisional(meta, &review.findings) {
+        return true;
+    }
+    if let Some(coverage) = &meta.coverage {
+        return coverage.partial_reason.is_some();
+    }
+    review.summary.contains(PARTIAL_SEGMENT)
 }
 
 /// Severity-ordered finding slices for summary rendering

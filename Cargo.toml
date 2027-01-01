@@ -210,6 +210,10 @@ name = "prime_trim_test"
 path = "tests/review/prime_trim_test.rs"
 
 [[test]]
+name = "coverage_visibility_test"
+path = "tests/review/coverage_visibility_test.rs"
+
+[[test]]
 name = "engine_loop_test"
 path = "tests/review/engine_loop_test.rs"
 

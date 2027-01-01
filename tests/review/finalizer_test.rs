@@ -1940,6 +1940,7 @@ async fn native_v3_row_publishes_through_canonical_renderer() {
             verifier_tool_calls: None,
             synth_tool_calls: None,
             gate_mode: None,
+            coverage: None,
         },
     };
     let row = ReviewHistoryRow {
@@ -2070,6 +2071,7 @@ fn v3_history_row(engine_version: &str) -> ReviewHistoryRow {
             verifier_tool_calls: None,
             synth_tool_calls: None,
             gate_mode: None,
+            coverage: None,
         },
     };
     ReviewHistoryRow {
@@ -2291,6 +2293,7 @@ fn spend_pin_meta() -> caduceus::review::RunMeta {
         verifier_tool_calls: Some(0),
         synth_tool_calls: Some(0),
         gate_mode: None,
+        coverage: None,
     }
 }
 
@@ -2365,6 +2368,7 @@ fn spend_pin_assembly<'a>(
         repository: String::new(),
         config_posture_sha256: String::new(),
         gate_signal: None,
+        coverage: None,
     }
 }
 

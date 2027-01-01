@@ -7,8 +7,8 @@
 
 use caduceus::review::check_outcome::derive_check_outcome;
 use caduceus::review::{
-    Category, Evidence, ExecutionStatus, Finding, Review, RunMeta, Severity, TokenUsage, Verdict,
-    REVIEW_SCHEMA_VERSION_V1,
+    Category, CoverageMeta, Evidence, ExecutionStatus, Finding, Review, RunMeta, Severity,
+    TokenUsage, Verdict, REVIEW_SCHEMA_VERSION_V1,
 };
 
 const CLEAN_SUMMARY: &str = "looks fine\n\n**Coverage:** 3 of 3 files examined (3 paths read) · **Lane stops:** none · **Verdict scope:** clean over the examined set";
@@ -71,6 +71,7 @@ fn meta() -> RunMeta {
         verifier_tool_calls: None,
         synth_tool_calls: None,
         gate_mode: None,
+        coverage: None,
     }
 }
 
@@ -289,4 +290,76 @@ fn w_c37_zero_findings_degraded_is_degraded_not_pass_clean() {
             verdict_word: "pass".to_string()
         }
     );
+}
+
+fn coverage_meta(reviewable: usize, partial_reason: Option<&str>) -> CoverageMeta {
+    CoverageMeta {
+        reviewable,
+        diffs_seen: reviewable.saturating_sub(usize::from(partial_reason.is_some())),
+        unseen: usize::from(partial_reason.is_some()),
+        deep_read_reviewable: 0,
+        examined_paths: 0,
+        partial_reason: partial_reason.map(str::to_string),
+        unseen_paths: Vec::new(),
+    }
+}
+
+#[test]
+fn structured_coverage_prefers_partial_reason_over_clean_summary() {
+    let mut m = meta();
+    m.coverage = Some(coverage_meta(3, Some("unexamined files remain")));
+    let r = review(CLEAN_SUMMARY, vec![]);
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &m);
+    assert_eq!(
+        outcome,
+        CheckOutcome::Partial {
+            verdict_word: "pass".to_string(),
+            findings: 0
+        }
+    );
+}
+
+#[test]
+fn structured_coverage_clean_ignores_legacy_partial_literal() {
+    let mut m = meta();
+    m.coverage = Some(coverage_meta(3, None));
+    let r = review(PARTIAL_SUMMARY, vec![]);
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &m);
+    assert_eq!(outcome, CheckOutcome::PassClean { findings: 0 });
+}
+
+#[test]
+fn structured_scope_zero_is_skipped() {
+    let mut m = meta();
+    m.coverage = Some(coverage_meta(0, Some("no finder lane ran")));
+    let r = review(CLEAN_SUMMARY, vec![]);
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &m);
+    assert_eq!(outcome, CheckOutcome::Skipped);
+}
+
+#[test]
+fn new_scope_zero_literal_stays_skipped_without_structured_coverage() {
+    let r = review(
+        "nothing to review\n\n**Coverage:** 0 of 0 diffs reviewed (0 changed files read via tools, 0 paths read) · **Lane stops:** finder no finder lane ran · **Verdict scope:** partial (no finder lane ran)",
+        vec![],
+    );
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &meta());
+    assert_eq!(outcome, CheckOutcome::Skipped);
+}
+
+#[test]
+fn historical_partial_and_truncated_summaries_stay_tick_stable() {
+    let partial = review(PARTIAL_SUMMARY, vec![]);
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&partial), &meta());
+    assert_eq!(
+        outcome,
+        CheckOutcome::Partial {
+            verdict_word: "pass".to_string(),
+            findings: 0
+        }
+    );
+
+    let truncated = review("mostly fine without the daemon footer", vec![]);
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&truncated), &meta());
+    assert_eq!(outcome, CheckOutcome::PassClean { findings: 0 });
 }
