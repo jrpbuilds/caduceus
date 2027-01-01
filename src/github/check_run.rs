@@ -13,7 +13,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::Deserialize;
 use url::Url;
 
@@ -44,6 +44,78 @@ const LIST_PER_PAGE: u32 = 100;
 const MAX_WRAPPED_MESSAGE_CHARS: usize = 512;
 
 pub use crate::review::{CheckConclusion, CheckLaneErrorClass};
+
+/// Optional UTC timestamps for check-run create/complete requests.
+/// Wire values format as `YYYY-MM-DDTHH:MM:SSZ` (subseconds
+/// truncated); `None` omits the JSON key rather than sending `null`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckRunTimestamps {
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl CheckRunTimestamps {
+    /// Truncate subseconds and drop invalid pairs: `completed_at`
+    /// without `started_at`, or `started_at > completed_at`.
+    pub fn normalize_pair(self) -> Self {
+        let Some(started) = self.started_at.map(trunc_seconds) else {
+            return Self::default();
+        };
+        match self.completed_at.map(trunc_seconds) {
+            Some(completed) if completed < started => Self::default(),
+            Some(completed) => Self {
+                started_at: Some(started),
+                completed_at: Some(completed),
+            },
+            None => Self {
+                started_at: Some(started),
+                completed_at: None,
+            },
+        }
+    }
+
+    /// Normalize against `now`, also dropping both stamps if either
+    /// lies in the future relative to `now`.
+    pub fn sanitize(
+        started_at: Option<DateTime<Utc>>,
+        completed_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let now = trunc_seconds(now);
+        let pair = Self {
+            started_at,
+            completed_at,
+        }
+        .normalize_pair();
+        if pair.started_at.is_some_and(|s| s > now) || pair.completed_at.is_some_and(|c| c > now) {
+            Self::default()
+        } else {
+            pair
+        }
+    }
+
+    /// Drop both stamps when an adopted run's existing upstream
+    /// `started_at` exceeds `completed_at`, avoiding a 422 on PATCH.
+    pub fn for_existing_start(self, existing_started_at: Option<DateTime<Utc>>) -> Self {
+        let pair = self.normalize_pair();
+        if let (Some(existing), Some(completed)) =
+            (existing_started_at.map(trunc_seconds), pair.completed_at)
+        {
+            if existing > completed {
+                return Self::default();
+            }
+        }
+        pair
+    }
+}
+
+fn trunc_seconds(ts: DateTime<Utc>) -> DateTime<Utc> {
+    ts.with_nanosecond(0).unwrap_or(ts)
+}
+
+fn format_github_timestamp(ts: DateTime<Utc>) -> String {
+    trunc_seconds(ts).format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
 
 /// Payload for completing a run. There is deliberately no
 /// `annotations` field — omission by construction.
@@ -263,6 +335,7 @@ pub async fn create_in_progress(
     owner: &str,
     repo: &str,
     head_sha: &str,
+    started_at: Option<DateTime<Utc>>,
 ) -> Result<CheckRunDetail, CheckClientError> {
     if !is_safe_commit_sha(head_sha) {
         return Err(CheckClientError::Validation(format!(
@@ -270,12 +343,15 @@ pub async fn create_in_progress(
         )));
     }
     let path = format!("/repos/{owner}/{repo}/check-runs");
-    let payload = serde_json::to_vec(&serde_json::json!({
+    let mut body = serde_json::json!({
         "name": CHECK_RUN_NAME,
         "head_sha": head_sha,
         "status": "in_progress",
-    }))
-    .map_err(|err| {
+    });
+    if let Some(started) = started_at {
+        body["started_at"] = serde_json::Value::String(format_github_timestamp(started));
+    }
+    let payload = serde_json::to_vec(&body).map_err(|err| {
         CheckClientError::Validation(format!("serialize check-run create body: {err}"))
     })?;
     let response = client.post(&path, ACCEPT_VALUE, &payload).await?;
@@ -303,11 +379,12 @@ pub async fn create_or_adopt(
     repo: &str,
     head_sha: &str,
     own_app_id: Option<u64>,
+    started_at: Option<DateTime<Utc>>,
 ) -> Result<CreateOutcome, CheckClientError> {
     match list_adopt(client, owner, repo, head_sha, own_app_id).await? {
         AdoptOutcome::Adopted(detail) => Ok(CreateOutcome::Adopted(detail)),
         AdoptOutcome::Absent => {
-            let detail = create_in_progress(client, owner, repo, head_sha).await?;
+            let detail = create_in_progress(client, owner, repo, head_sha, started_at).await?;
             Ok(CreateOutcome::Created(detail))
         }
         AdoptOutcome::Ambiguous(rows) => Err(CheckClientError::Ambiguous(rows)),
@@ -425,6 +502,7 @@ pub async fn list_adopt(
 /// validation (title shape, empty summary, public-voice gate,
 /// per-field byte caps) runs before any HTTP; a rejection sends
 /// zero requests. The response must be exactly 200 with an `id`.
+#[allow(clippy::too_many_arguments)]
 pub async fn complete_check_run(
     client: &Client,
     cfg: &Config,
@@ -433,6 +511,7 @@ pub async fn complete_check_run(
     run_id: u64,
     conclusion: CheckConclusion,
     output: &CheckRunOutput,
+    timestamps: CheckRunTimestamps,
 ) -> Result<CheckRunDetail, CheckClientError> {
     validate_output(cfg, output)?;
     let mut output_json = serde_json::json!({
@@ -442,12 +521,19 @@ pub async fn complete_check_run(
     if let Some(text) = &output.text {
         output_json["text"] = serde_json::Value::String(text.clone());
     }
-    let payload = serde_json::to_vec(&serde_json::json!({
+    let mut body = serde_json::json!({
         "status": "completed",
         "conclusion": conclusion.wire(),
         "output": output_json,
-    }))
-    .map_err(|err| {
+    });
+    let normalized = timestamps.normalize_pair();
+    if let Some(started) = normalized.started_at {
+        body["started_at"] = serde_json::Value::String(format_github_timestamp(started));
+    }
+    if let Some(completed) = normalized.completed_at {
+        body["completed_at"] = serde_json::Value::String(format_github_timestamp(completed));
+    }
+    let payload = serde_json::to_vec(&body).map_err(|err| {
         CheckClientError::Validation(format!("serialize check-run complete body: {err}"))
     })?;
     let path = format!("/repos/{owner}/{repo}/check-runs/{run_id}");
@@ -498,7 +584,17 @@ pub async fn supersede_complete(
         summary,
         text: None,
     };
-    complete_check_run(client, cfg, owner, repo, run_id, conclusion, &output).await
+    complete_check_run(
+        client,
+        cfg,
+        owner,
+        repo,
+        run_id,
+        conclusion,
+        &output,
+        CheckRunTimestamps::default(),
+    )
+    .await
 }
 
 /// Fetch one run by id. A 404 is `Ok(None)` (the run is gone);

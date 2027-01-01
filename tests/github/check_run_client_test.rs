@@ -27,8 +27,10 @@ use caduceus::config::{Config, GitHubAppConfig};
 use caduceus::github::{
     complete_check_run, create_in_progress, create_or_adopt, get_check_run, list_adopt,
     list_check_runs_for_head, supersede_complete, AdoptOutcome, CheckClientError, CheckConclusion,
-    CheckLaneErrorClass, CheckRunOutput, Client, CreateOutcome, HttpCache, CHECK_RUN_NAME,
+    CheckLaneErrorClass, CheckRunOutput, CheckRunTimestamps, Client, CreateOutcome, HttpCache,
+    CHECK_RUN_NAME,
 };
+use chrono::{TimeZone, Utc};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -287,7 +289,7 @@ async fn c01_create_happy_pv06() {
     )
     .await;
 
-    let detail = create_in_progress(&client, OWNER, REPO, SHA)
+    let detail = create_in_progress(&client, OWNER, REPO, SHA, None)
         .await
         .expect("create succeeds");
     assert_eq!(detail.id, Some(4242));
@@ -311,7 +313,7 @@ async fn c02_unsafe_sha_rejected_pre_http() {
         let server = MockServer::start().await;
         let state_dir = tempdir("check-run-client");
         let (client, _cfg) = client_for(&server, &state_dir);
-        let err = create_in_progress(&client, OWNER, REPO, sha)
+        let err = create_in_progress(&client, OWNER, REPO, sha, None)
             .await
             .expect_err("unsafe sha rejected");
         assert!(
@@ -330,7 +332,7 @@ async fn c03_create_200_is_malformed_pv06_settled() {
     let state_dir = tempdir("check-run-client");
     let (client, _cfg) = client_for(&server, &state_dir);
     mount_create(&server, 200, run_row(4243, "in_progress", None, None)).await;
-    let err = create_in_progress(&client, OWNER, REPO, SHA)
+    let err = create_in_progress(&client, OWNER, REPO, SHA, None)
         .await
         .expect_err("200 create is malformed; 201-only per PV-06");
     assert!(
@@ -355,7 +357,7 @@ async fn c04_create_status_table() {
         let state_dir = tempdir("check-run-client");
         let (client, _cfg) = client_for(&server, &state_dir);
         mount_create_raw(&server, status, "err").await;
-        let err = create_in_progress(&client, OWNER, REPO, SHA)
+        let err = create_in_progress(&client, OWNER, REPO, SHA, None)
             .await
             .expect_err("error status surfaces");
         assert_eq!(err.class(), class, "status {status}");
@@ -380,7 +382,7 @@ async fn create_conflict_and_locked_are_retryable() {
         let state_dir = tempdir("check-run-client");
         let (client, _cfg) = client_for(&server, &state_dir);
         mount_create_raw(&server, status, "err").await;
-        let err = create_in_progress(&client, OWNER, REPO, SHA)
+        let err = create_in_progress(&client, OWNER, REPO, SHA, None)
             .await
             .expect_err("error status surfaces");
         assert_eq!(
@@ -426,6 +428,7 @@ async fn c05_complete_happy_all_conclusions_pv04() {
             88,
             conclusion,
             &output("Review passed", "all good"),
+            CheckRunTimestamps::default(),
         )
         .await
         .unwrap_or_else(|err| panic!("complete {wire}: {err:?}"));
@@ -470,6 +473,7 @@ async fn c06_complete_with_text() {
         89,
         CheckConclusion::Failure,
         &out,
+        CheckRunTimestamps::default(),
     )
     .await
     .expect("complete succeeds");
@@ -515,6 +519,7 @@ async fn c07_complete_pre_http_validation() {
             90,
             CheckConclusion::Success,
             &out,
+            CheckRunTimestamps::default(),
         )
         .await
         .expect_err("invalid output rejected");
@@ -561,6 +566,7 @@ async fn c08_boundary_sizes_accepted_pv10() {
         91,
         CheckConclusion::Success,
         &out,
+        CheckRunTimestamps::default(),
     )
     .await
     .expect("boundary sizes accepted");
@@ -603,6 +609,7 @@ async fn c09_voice_gate_pre_http() {
             92,
             CheckConclusion::Success,
             &out,
+            CheckRunTimestamps::default(),
         )
         .await
         .expect_err("forbidden term rejected");
@@ -655,6 +662,7 @@ async fn c10_complete_twice_pv01() {
         66,
         CheckConclusion::Success,
         &output("t", "s"),
+        CheckRunTimestamps::default(),
     )
     .await
     .expect("first complete succeeds");
@@ -666,6 +674,7 @@ async fn c10_complete_twice_pv01() {
         66,
         CheckConclusion::Failure,
         &output("t2", "s2"),
+        CheckRunTimestamps::default(),
     )
     .await
     .expect("second complete succeeds (PV-01 settled)");
@@ -734,7 +743,7 @@ async fn c12_create_or_adopt_absent_creates_pv07() {
     mount_list(&server, 200, list_body(vec![])).await;
     mount_create(&server, 201, run_row(4242, "in_progress", None, None)).await;
 
-    let outcome = create_or_adopt(&client, OWNER, REPO, SHA, Some(999))
+    let outcome = create_or_adopt(&client, OWNER, REPO, SHA, Some(999), None)
         .await
         .expect("create-or-adopt succeeds");
     match outcome {
@@ -756,7 +765,7 @@ async fn c13_create_or_adopt_present_adopts_pv07_pv08() {
     let (client, _cfg) = client_for(&server, &state_dir);
     mount_list(&server, 200, list_body(vec![own_live(7)])).await;
 
-    let outcome = create_or_adopt(&client, OWNER, REPO, SHA, Some(999))
+    let outcome = create_or_adopt(&client, OWNER, REPO, SHA, Some(999), None)
         .await
         .expect("adopt succeeds");
     match outcome {
@@ -772,7 +781,7 @@ async fn c14_bare_create_issues_no_get() {
     let state_dir = tempdir("check-run-client");
     let (client, _cfg) = client_for(&server, &state_dir);
     mount_create(&server, 201, run_row(4244, "in_progress", None, None)).await;
-    create_in_progress(&client, OWNER, REPO, SHA)
+    create_in_progress(&client, OWNER, REPO, SHA, None)
         .await
         .expect("bare create succeeds");
     let reqs = recorded(&server).await;
@@ -807,12 +816,12 @@ async fn c15_post_500_then_adopt_pv07() {
         .await;
     mount_create_raw(&server, 500, "boom").await;
 
-    let err = create_or_adopt(&client, OWNER, REPO, SHA, Some(999))
+    let err = create_or_adopt(&client, OWNER, REPO, SHA, Some(999), None)
         .await
         .expect_err("first call fails at the POST");
     assert_eq!(err.class(), CheckLaneErrorClass::Retryable);
 
-    let outcome = create_or_adopt(&client, OWNER, REPO, SHA, Some(999))
+    let outcome = create_or_adopt(&client, OWNER, REPO, SHA, Some(999), None)
         .await
         .expect("second call adopts");
     match outcome {
@@ -945,7 +954,7 @@ async fn c19_adopt_completed_only_is_absent_pv07() {
         let (client, _cfg) = client_for(&server, &state_dir);
         mount_list(&server, 200, list_body(vec![done()])).await;
         mount_create(&server, 201, run_row(77, "in_progress", None, None)).await;
-        let outcome = create_or_adopt(&client, OWNER, REPO, SHA, Some(999))
+        let outcome = create_or_adopt(&client, OWNER, REPO, SHA, Some(999), None)
             .await
             .expect("fresh create succeeds");
         match outcome {
@@ -1167,7 +1176,7 @@ async fn c23_app_post_401_refreshes_once() {
         .mount(&server)
         .await;
 
-    let detail = create_in_progress(&client, OWNER, REPO, SHA)
+    let detail = create_in_progress(&client, OWNER, REPO, SHA, None)
         .await
         .expect("refresh-replay succeeds");
     assert_eq!(detail.id, Some(4242));
@@ -1204,7 +1213,7 @@ async fn c24_app_second_401_is_terminal() {
         .mount(&server)
         .await;
 
-    let err = create_in_progress(&client, OWNER, REPO, SHA)
+    let err = create_in_progress(&client, OWNER, REPO, SHA, None)
         .await
         .expect_err("second 401 surfaces");
     assert_eq!(err.class(), CheckLaneErrorClass::Unauthorized);
@@ -1222,7 +1231,7 @@ async fn c25_static_401_has_no_refresh() {
     let state_dir = tempdir("check-run-client");
     let (client, _cfg) = client_for(&server, &state_dir);
     mount_create_raw(&server, 401, "Bad credentials").await;
-    let err = create_in_progress(&client, OWNER, REPO, SHA)
+    let err = create_in_progress(&client, OWNER, REPO, SHA, None)
         .await
         .expect_err("static 401 surfaces immediately");
     assert_eq!(err.class(), CheckLaneErrorClass::Unauthorized);
@@ -1267,6 +1276,7 @@ async fn c26_app_patch_401_refreshes_once() {
         93,
         CheckConclusion::Success,
         &output("t", "s"),
+        CheckRunTimestamps::default(),
     )
     .await
     .expect("refresh-replay completes");
@@ -1328,7 +1338,7 @@ async fn c28_app_mint_reused_across_create_and_complete() {
     )
     .await;
 
-    create_in_progress(&client, OWNER, REPO, SHA)
+    create_in_progress(&client, OWNER, REPO, SHA, None)
         .await
         .expect("create succeeds");
     complete_check_run(
@@ -1339,6 +1349,7 @@ async fn c28_app_mint_reused_across_create_and_complete() {
         94,
         CheckConclusion::Success,
         &output("t", "s"),
+        CheckRunTimestamps::default(),
     )
     .await
     .expect("complete succeeds");
@@ -1460,6 +1471,7 @@ async fn c30_complete_error_mapping() {
             95,
             CheckConclusion::Failure,
             &output("t", "s"),
+            CheckRunTimestamps::default(),
         )
         .await
         .expect_err("error surfaces");
@@ -1478,7 +1490,7 @@ async fn c31_malformed_success_responses_pv06() {
         let state_dir = tempdir("check-run-client");
         let (client, _cfg) = client_for(&server, &state_dir);
         mount_create(&server, 201, serde_json::json!({})).await;
-        let err = create_in_progress(&client, OWNER, REPO, SHA)
+        let err = create_in_progress(&client, OWNER, REPO, SHA, None)
             .await
             .expect_err("id-less 201 is malformed");
         assert!(
@@ -1493,7 +1505,7 @@ async fn c31_malformed_success_responses_pv06() {
         let state_dir = tempdir("check-run-client");
         let (client, _cfg) = client_for(&server, &state_dir);
         mount_create_raw(&server, 201, "not json").await;
-        let err = create_in_progress(&client, OWNER, REPO, SHA)
+        let err = create_in_progress(&client, OWNER, REPO, SHA, None)
             .await
             .expect_err("non-JSON 201 is malformed");
         assert!(
@@ -1522,6 +1534,7 @@ async fn c31_malformed_success_responses_pv06() {
             96,
             CheckConclusion::Success,
             &output("t", "s"),
+            CheckRunTimestamps::default(),
         )
         .await
         .expect_err("201 on complete is malformed");
@@ -1577,6 +1590,7 @@ async fn c33_patch_429_honours_retry_after() {
         97,
         CheckConclusion::Failure,
         &output("t", "s"),
+        CheckRunTimestamps::default(),
     )
     .await
     .expect_err("429 surfaces");
@@ -1599,7 +1613,7 @@ async fn c34_every_request_carries_canonical_headers() {
     )
     .await;
 
-    create_in_progress(&client, OWNER, REPO, SHA)
+    create_in_progress(&client, OWNER, REPO, SHA, None)
         .await
         .expect("create succeeds");
     list_check_runs_for_head(&client, OWNER, REPO, SHA)
@@ -1613,6 +1627,7 @@ async fn c34_every_request_carries_canonical_headers() {
         98,
         CheckConclusion::Success,
         &output("t", "s"),
+        CheckRunTimestamps::default(),
     )
     .await
     .expect("complete succeeds");
@@ -1646,7 +1661,7 @@ async fn c35_fork_sha_surface_pv09() {
         let state_dir = tempdir("check-run-client");
         let (client, _cfg) = client_for(&server, &state_dir);
         mount_create_raw(&server, 422, "Validation Failed").await;
-        let err = create_in_progress(&client, OWNER, REPO, SHA)
+        let err = create_in_progress(&client, OWNER, REPO, SHA, None)
             .await
             .expect_err("422 surfaces");
         assert_eq!(err.class(), CheckLaneErrorClass::Validation);
@@ -1656,7 +1671,7 @@ async fn c35_fork_sha_surface_pv09() {
         let state_dir = tempdir("check-run-client");
         let (client, _cfg) = client_for(&server, &state_dir);
         mount_create(&server, 201, run_row(71, "in_progress", None, None)).await;
-        let detail = create_in_progress(&client, OWNER, REPO, SHA)
+        let detail = create_in_progress(&client, OWNER, REPO, SHA, None)
             .await
             .expect("201 surfaces as Ok");
         assert_eq!(detail.id, Some(71));
@@ -1671,7 +1686,7 @@ async fn c36_create_or_adopt_ambiguous_posts_nothing_pv07() {
     let state_dir = tempdir("check-run-client");
     let (client, _cfg) = client_for(&server, &state_dir);
     mount_list(&server, 200, list_body(vec![own_live(8), own_live(3)])).await;
-    let err = create_or_adopt(&client, OWNER, REPO, SHA, Some(999))
+    let err = create_or_adopt(&client, OWNER, REPO, SHA, Some(999), None)
         .await
         .expect_err("ambiguous surfaces as error");
     match &err {
@@ -1741,5 +1756,193 @@ async fn list_403_with_remaining_zero_surfaces_rate_limited() {
     assert!(
         err.retry_after().is_some(),
         "typed rate limit carries a delay: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn timestamps_create_and_complete_format_utc_seconds() {
+    let server = MockServer::start().await;
+    let state_dir = tempdir("check-run-client");
+    let (client, cfg) = client_for(&server, &state_dir);
+    mount_create(&server, 201, run_row(120, "in_progress", None, None)).await;
+    mount_patch(
+        &server,
+        &run_path(120),
+        200,
+        run_row(120, "completed", Some("success"), None),
+    )
+    .await;
+
+    let started =
+        Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap() + chrono::Duration::milliseconds(789);
+    let completed =
+        Utc.with_ymd_and_hms(2026, 9, 7, 12, 4, 12).unwrap() + chrono::Duration::milliseconds(456);
+
+    create_in_progress(&client, OWNER, REPO, SHA, Some(started))
+        .await
+        .expect("create succeeds");
+    complete_check_run(
+        &client,
+        &cfg,
+        OWNER,
+        REPO,
+        120,
+        CheckConclusion::Success,
+        &output("Passed", "all good"),
+        CheckRunTimestamps {
+            started_at: Some(started),
+            completed_at: Some(completed),
+        },
+    )
+    .await
+    .expect("complete succeeds");
+
+    let creates = bodies_json(&server, "POST", CREATE_PATH).await;
+    assert_eq!(creates.len(), 1);
+    assert_eq!(
+        key_set(&creates[0]),
+        ["head_sha", "name", "started_at", "status"]
+    );
+    assert_eq!(creates[0]["started_at"], "2026-09-07T12:00:00Z");
+
+    let patches = bodies_json(&server, "PATCH", &run_path(120)).await;
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        key_set(&patches[0]),
+        [
+            "completed_at",
+            "conclusion",
+            "output",
+            "started_at",
+            "status"
+        ]
+    );
+    assert_eq!(patches[0]["started_at"], "2026-09-07T12:00:00Z");
+    assert_eq!(patches[0]["completed_at"], "2026-09-07T12:04:12Z");
+}
+
+#[tokio::test]
+async fn timestamps_invalid_pairs_omit_keys() {
+    let server = MockServer::start().await;
+    let state_dir = tempdir("check-run-client");
+    let (client, cfg) = client_for(&server, &state_dir);
+    mount_patch(
+        &server,
+        &run_path(121),
+        200,
+        run_row(121, "completed", Some("success"), None),
+    )
+    .await;
+
+    let t1 = Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap();
+    let t2 = Utc.with_ymd_and_hms(2026, 9, 7, 12, 5, 0).unwrap();
+    let cases = [
+        CheckRunTimestamps {
+            started_at: None,
+            completed_at: Some(t2),
+        },
+        CheckRunTimestamps {
+            started_at: Some(t2),
+            completed_at: Some(t1),
+        },
+    ];
+    for ts in cases {
+        complete_check_run(
+            &client,
+            &cfg,
+            OWNER,
+            REPO,
+            121,
+            CheckConclusion::Success,
+            &output("Passed", "all good"),
+            ts,
+        )
+        .await
+        .expect("complete succeeds");
+    }
+
+    let patches = bodies_json(&server, "PATCH", &run_path(121)).await;
+    assert_eq!(patches.len(), 2);
+    for body in &patches {
+        assert_eq!(key_set(body), ["conclusion", "output", "status"]);
+    }
+}
+
+#[tokio::test]
+async fn timestamps_start_only_omits_completed_at() {
+    let server = MockServer::start().await;
+    let state_dir = tempdir("check-run-client");
+    let (client, cfg) = client_for(&server, &state_dir);
+    mount_patch(
+        &server,
+        &run_path(122),
+        200,
+        run_row(122, "completed", Some("success"), None),
+    )
+    .await;
+    let started = Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap();
+    complete_check_run(
+        &client,
+        &cfg,
+        OWNER,
+        REPO,
+        122,
+        CheckConclusion::Success,
+        &output("Passed", "all good"),
+        CheckRunTimestamps {
+            started_at: Some(started),
+            completed_at: None,
+        },
+    )
+    .await
+    .expect("complete succeeds");
+
+    let patches = bodies_json(&server, "PATCH", &run_path(122)).await;
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        key_set(&patches[0]),
+        ["conclusion", "output", "started_at", "status"]
+    );
+    assert_eq!(patches[0]["started_at"], "2026-09-07T12:00:00Z");
+}
+
+#[test]
+fn timestamps_sanitize_guards_future_skew_and_adopted_start() {
+    let now =
+        Utc.with_ymd_and_hms(2026, 9, 7, 12, 10, 0).unwrap() + chrono::Duration::milliseconds(100);
+    let t0 =
+        Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap() + chrono::Duration::milliseconds(900);
+    let t_same_sec_now =
+        Utc.with_ymd_and_hms(2026, 9, 7, 12, 10, 0).unwrap() + chrono::Duration::milliseconds(900);
+    let t_future = Utc.with_ymd_and_hms(2026, 9, 7, 12, 10, 1).unwrap();
+
+    // Same-second subsecond end is not treated as future skew after truncation.
+    assert_eq!(
+        CheckRunTimestamps::sanitize(Some(t0), Some(t_same_sec_now), now),
+        CheckRunTimestamps {
+            started_at: Some(Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap()),
+            completed_at: Some(Utc.with_ymd_and_hms(2026, 9, 7, 12, 10, 0).unwrap()),
+        }
+    );
+    assert_eq!(
+        CheckRunTimestamps::sanitize(Some(t_future), None, now),
+        CheckRunTimestamps::default()
+    );
+    assert_eq!(
+        CheckRunTimestamps::sanitize(Some(t0), Some(t_future), now),
+        CheckRunTimestamps::default()
+    );
+
+    let pair = CheckRunTimestamps {
+        started_at: Some(Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap()),
+        completed_at: Some(Utc.with_ymd_and_hms(2026, 9, 7, 12, 5, 0).unwrap()),
+    };
+    assert_eq!(
+        pair.for_existing_start(Some(Utc.with_ymd_and_hms(2026, 9, 7, 12, 2, 0).unwrap())),
+        pair
+    );
+    assert_eq!(
+        pair.for_existing_start(Some(Utc.with_ymd_and_hms(2026, 9, 7, 12, 5, 1).unwrap())),
+        CheckRunTimestamps::default()
     );
 }

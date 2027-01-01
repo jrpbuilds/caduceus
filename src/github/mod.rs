@@ -24,8 +24,8 @@ pub mod pr;
 pub use crate::github::check_run::{
     complete_check_run, create_in_progress, create_or_adopt, get_check_run, list_adopt,
     list_check_runs_for_head, supersede_complete, AdoptOutcome, CheckClientError, CheckConclusion,
-    CheckLaneErrorClass, CheckRunDetail, CheckRunOutput, CheckRunsListPage, CreateOutcome,
-    CHECK_OUTPUT_MAX_BYTES, CHECK_RUN_NAME, CHECK_TITLE_MAX_CHARS,
+    CheckLaneErrorClass, CheckRunDetail, CheckRunOutput, CheckRunTimestamps, CheckRunsListPage,
+    CreateOutcome, CHECK_OUTPUT_MAX_BYTES, CHECK_RUN_NAME, CHECK_TITLE_MAX_CHARS,
 };
 pub use crate::github::ci_status::{
     fetch_ci_rollup, is_safe_commit_sha, rollup, CheckRun, CheckRunApp, CheckRunsPage,

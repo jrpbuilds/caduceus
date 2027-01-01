@@ -3065,6 +3065,7 @@ async fn w_f_c4_findings_wholly_displaced_by_footer() {
     let seed = LaneSeed {
         derived: Some((CheckOutcome::PassWarnings { findings: 1 }, false)),
         started_at: None,
+        finished_at: None,
         finding_lines: render_finding_lines(&one_warning_review("small body")),
         spend_footer: Some(footer.clone()),
         context_block: None,
@@ -3141,6 +3142,7 @@ async fn w_f_c6_pathological_footer_dropped_whole() {
     let seed = LaneSeed {
         derived: Some((CheckOutcome::PassWarnings { findings: 10 }, false)),
         started_at: None,
+        finished_at: None,
         finding_lines: render_finding_lines(&review_v3(findings)),
         spend_footer: Some(footer),
         context_block: None,
@@ -3780,6 +3782,7 @@ async fn oversized_multibyte_context_respects_cap_without_findings() {
     let seed = LaneSeed {
         derived: Some((CheckOutcome::PassClean { findings: 0 }, false)),
         started_at: None,
+        finished_at: None,
         finding_lines: Vec::new(),
         spend_footer: None,
         context_block: Some(context),
@@ -3804,6 +3807,7 @@ async fn oversized_multibyte_context_respects_cap_with_findings_and_footer() {
     let seed = LaneSeed {
         derived: Some((CheckOutcome::PassWarnings { findings: 1 }, false)),
         started_at: None,
+        finished_at: None,
         finding_lines: render_finding_lines(&review),
         spend_footer: Some(footer.clone()),
         context_block: Some(context),
@@ -3821,4 +3825,433 @@ async fn oversized_multibyte_context_respects_cap_with_findings_and_footer() {
         !summary.contains("Spend & tokens"),
         "footer dropped whole when clipped context fills the cap: {summary}"
     );
+}
+
+#[tokio::test]
+async fn check_run_timestamps_backdated_on_create_and_complete() {
+    let mut m = meta();
+    m.started_at = Some(now() - Duration::seconds(180) + Duration::milliseconds(650));
+    m.finished_at = Some(now() - Duration::seconds(30) + Duration::milliseconds(250));
+    let blob = blob_v3(Some(review_v3(vec![])), m);
+    let (gh, _store, _dir, outcome) =
+        finalize_happy("ts-backdate", blob, false, Some("success")).await;
+    assert_eq!(outcome, FinalizeOutcome::Published);
+
+    let creates: Vec<serde_json::Value> = gh
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/check-runs"))
+        .map(|r| request_body(&r))
+        .collect();
+    assert_eq!(creates.len(), 1);
+    assert_eq!(creates[0]["started_at"], "2026-09-07T12:57:00Z");
+    assert!(creates[0].get("completed_at").is_none());
+
+    let patches = patch_bodies(&gh, 7);
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["started_at"], "2026-09-07T12:57:00Z");
+    assert_eq!(patches[0]["completed_at"], "2026-09-07T12:59:30Z");
+}
+
+#[tokio::test]
+async fn check_run_timestamps_omitted_when_started_at_absent() {
+    let mut m = meta();
+    m.started_at = None;
+    m.finished_at = Some(now() - Duration::seconds(30));
+    let blob = blob_v3(Some(review_v3(vec![])), m);
+    let (gh, _store, _dir, outcome) =
+        finalize_happy("ts-no-start", blob, false, Some("success")).await;
+    assert_eq!(outcome, FinalizeOutcome::Published);
+
+    let creates: Vec<serde_json::Value> = gh
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/check-runs"))
+        .map(|r| request_body(&r))
+        .collect();
+    assert_eq!(creates.len(), 1);
+    assert!(creates[0].get("started_at").is_none());
+
+    let patches = patch_bodies(&gh, 7);
+    assert_eq!(patches.len(), 1);
+    assert!(patches[0].get("started_at").is_none());
+    assert!(patches[0].get("completed_at").is_none());
+}
+
+#[tokio::test]
+async fn check_run_timestamps_omitted_when_inverted_or_future() {
+    let cases = [
+        (
+            "ts-inverted",
+            Some(now() - Duration::seconds(10)),
+            Some(now() - Duration::seconds(20)),
+        ),
+        (
+            "ts-future",
+            Some(now() - Duration::seconds(60)),
+            Some(now() + Duration::seconds(30)),
+        ),
+    ];
+    for (label, started_at, finished_at) in cases {
+        let gh = MockGitHub::start().await;
+        mount_pulls_open(&gh).await;
+        mount_check_list(&gh, SHA, vec![]).await;
+        mount_create(&gh, 201, check_run_json(7, SHA, "in_progress", None)).await;
+        mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+        mount_patch_run(
+            &gh,
+            7,
+            200,
+            check_run_json(7, SHA, "completed", Some("success")),
+        )
+        .await;
+        let (client, cfg) = mock_client(&gh);
+        let blob = blob_v3(Some(review_v3(vec![])), meta());
+        let (store, _dir) =
+            published_seed(label, &intent_fields(CheckState::Queued, None), &blob, SHA);
+        let seed = LaneSeed {
+            derived: Some((CheckOutcome::PassClean { findings: 0 }, false)),
+            started_at,
+            finished_at,
+            finding_lines: Vec::new(),
+            spend_footer: None,
+            context_block: None,
+        };
+        let ctx = LaneContext::enabled_for_tests();
+        run_lane_pass_after_sticky(
+            &client,
+            &cfg,
+            &store,
+            &repository(),
+            PR,
+            SHA,
+            1,
+            &seed,
+            &ctx,
+            now(),
+            false,
+        )
+        .await;
+
+        let creates: Vec<serde_json::Value> = gh
+            .received_requests()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/check-runs"))
+            .map(|r| request_body(&r))
+            .collect();
+        assert_eq!(creates.len(), 1, "{label}: one POST");
+        assert!(
+            creates[0].get("started_at").is_none(),
+            "{label}: POST omitted"
+        );
+
+        let patches = patch_bodies(&gh, 7);
+        assert_eq!(patches.len(), 1, "{label}: one PATCH");
+        assert!(
+            patches[0].get("started_at").is_none(),
+            "{label}: PATCH started_at omitted"
+        );
+        assert!(
+            patches[0].get("completed_at").is_none(),
+            "{label}: PATCH completed_at omitted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn check_run_timestamps_adopted_run_patch_consistency() {
+    let cases = [
+        ("ts-adopt-ok", now() - Duration::seconds(120), true),
+        ("ts-adopt-late", now() - Duration::seconds(10), false),
+    ];
+    for (label, existing_started, expect_timestamps) in cases {
+        let gh = MockGitHub::start().await;
+        mount_pulls_open(&gh).await;
+        let mut adopted = check_run_json(7, SHA, "in_progress", None);
+        adopted["started_at"] =
+            serde_json::json!(existing_started.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        mount_get_run(&gh, 7, 200, adopted).await;
+        mount_patch_run(
+            &gh,
+            7,
+            200,
+            check_run_json(7, SHA, "completed", Some("success")),
+        )
+        .await;
+        let (client, cfg) = mock_client(&gh);
+        let blob = blob_v3(Some(review_v3(vec![])), meta());
+        let (store, _dir) = published_seed(
+            label,
+            &intent_fields(CheckState::Running, Some(7)),
+            &blob,
+            SHA,
+        );
+        let seed = LaneSeed {
+            derived: Some((CheckOutcome::PassClean { findings: 0 }, false)),
+            started_at: Some(now() - Duration::seconds(180)),
+            finished_at: Some(now() - Duration::seconds(30)),
+            finding_lines: Vec::new(),
+            spend_footer: None,
+            context_block: None,
+        };
+        let ctx = LaneContext::enabled_for_tests();
+        run_lane_pass_after_sticky(
+            &client,
+            &cfg,
+            &store,
+            &repository(),
+            PR,
+            SHA,
+            1,
+            &seed,
+            &ctx,
+            now(),
+            false,
+        )
+        .await;
+
+        let patches = patch_bodies(&gh, 7);
+        assert_eq!(patches.len(), 1, "{label}: one PATCH");
+        if expect_timestamps {
+            assert_eq!(patches[0]["started_at"], "2026-09-07T12:57:00Z");
+            assert_eq!(patches[0]["completed_at"], "2026-09-07T12:59:30Z");
+        } else {
+            assert!(
+                patches[0].get("started_at").is_none(),
+                "{label}: omitted when adopted start > finished_at"
+            );
+            assert!(
+                patches[0].get("completed_at").is_none(),
+                "{label}: omitted when adopted start > finished_at"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn check_run_timestamps_omitted_on_deadline_and_cancel() {
+    // Deadline branch: upstream started_at is not read back, so omit both keys.
+    {
+        let gh = MockGitHub::start().await;
+        mount_pulls_open(&gh).await;
+        mount_patch_run(
+            &gh,
+            7,
+            200,
+            check_run_json(7, SHA, "completed", Some("timed_out")),
+        )
+        .await;
+        let (client, mut cfg) = mock_client(&gh);
+        cfg.run_timeout_seconds = 60;
+        let blob = blob_v3(Some(review_v3(vec![])), meta());
+        let (store, _dir) = published_seed(
+            "ts-deadline",
+            &intent_fields(CheckState::Running, Some(7)),
+            &blob,
+            SHA,
+        );
+        let seed = LaneSeed {
+            derived: Some((CheckOutcome::PassClean { findings: 0 }, false)),
+            started_at: Some(now() - Duration::seconds(180)),
+            finished_at: Some(now() - Duration::seconds(30)),
+            finding_lines: Vec::new(),
+            spend_footer: None,
+            context_block: None,
+        };
+        let ctx = LaneContext::enabled_for_tests();
+        run_lane_pass_after_sticky(
+            &client,
+            &cfg,
+            &store,
+            &repository(),
+            PR,
+            SHA,
+            1,
+            &seed,
+            &ctx,
+            now(),
+            false,
+        )
+        .await;
+
+        let patches = patch_bodies(&gh, 7);
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0]["conclusion"], "timed_out");
+        assert!(patches[0].get("started_at").is_none());
+        assert!(patches[0].get("completed_at").is_none());
+    }
+
+    // Cancel branch: upstream started_at is not read back, so omit both keys.
+    {
+        let gh = MockGitHub::start().await;
+        mount_pulls_open(&gh).await;
+        mount_patch_run(
+            &gh,
+            7,
+            200,
+            check_run_json(7, SHA, "completed", Some("cancelled")),
+        )
+        .await;
+        let (client, cfg) = mock_client(&gh);
+        let blob = blob_v3(Some(review_v3(vec![])), meta());
+        let (store, _dir) = published_seed(
+            "ts-cancel",
+            &intent_fields(CheckState::Running, Some(7)),
+            &blob,
+            SHA,
+        );
+        let seed = LaneSeed {
+            derived: Some((CheckOutcome::PassClean { findings: 0 }, false)),
+            started_at: Some(now() - Duration::seconds(180)),
+            finished_at: Some(now() - Duration::seconds(30)),
+            finding_lines: Vec::new(),
+            spend_footer: None,
+            context_block: None,
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let ctx = LaneContext::enabled_for_tests_with_token(token);
+        run_lane_pass_after_sticky(
+            &client,
+            &cfg,
+            &store,
+            &repository(),
+            PR,
+            SHA,
+            1,
+            &seed,
+            &ctx,
+            now(),
+            false,
+        )
+        .await;
+
+        let patches = patch_bodies(&gh, 7);
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0]["conclusion"], "cancelled");
+        assert!(patches[0].get("started_at").is_none());
+        assert!(patches[0].get("completed_at").is_none());
+    }
+}
+
+#[tokio::test]
+async fn check_run_timestamps_recreate_via_adopt_guards_late_start() {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_get_run(&gh, 7, 404, serde_json::json!({ "message": "Not Found" })).await;
+    // First list (adopt_recovery) returns Absent; second list (ensure_create_and_bind)
+    // adopts run 8 whose upstream started_at is later than seed.finished_at.
+    let mut late_adopted = check_run_json(8, SHA, "in_progress", None);
+    late_adopted["started_at"] = serde_json::json!((now() - Duration::seconds(10))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string());
+    mount_seq(
+        &gh,
+        "GET",
+        format!("/repos/{OWNER}/{REPO}/commits/{SHA}/check-runs"),
+        vec![
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "total_count": 0, "check_runs": [] })),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "check_runs": [late_adopted],
+            })),
+        ],
+    )
+    .await;
+    mount_patch_run(
+        &gh,
+        8,
+        200,
+        check_run_json(8, SHA, "completed", Some("success")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let (store, _dir) = published_seed(
+        "ts-recreate-adopt",
+        &intent_fields(CheckState::Running, Some(7)),
+        &blob,
+        SHA,
+    );
+    let seed = LaneSeed {
+        derived: Some((CheckOutcome::PassClean { findings: 0 }, false)),
+        started_at: Some(now() - Duration::seconds(180)),
+        finished_at: Some(now() - Duration::seconds(30)),
+        finding_lines: Vec::new(),
+        spend_footer: None,
+        context_block: None,
+    };
+    let ctx = LaneContext::enabled_for_tests();
+    run_lane_pass_after_sticky(
+        &client,
+        &cfg,
+        &store,
+        &repository(),
+        PR,
+        SHA,
+        1,
+        &seed,
+        &ctx,
+        now(),
+        false,
+    )
+    .await;
+
+    let patches = patch_bodies(&gh, 8);
+    assert_eq!(patches.len(), 1);
+    assert!(
+        patches[0].get("started_at").is_none(),
+        "recreate-via-adopt must omit started_at when upstream start > finished_at"
+    );
+    assert!(
+        patches[0].get("completed_at").is_none(),
+        "recreate-via-adopt must omit completed_at when upstream start > finished_at"
+    );
+}
+
+#[tokio::test]
+async fn check_run_timestamps_due_scan_preserves_meta_pair() {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_check_list(&gh, SHA, vec![]).await;
+    let mut created = check_run_json(7, SHA, "in_progress", None);
+    created["started_at"] = serde_json::json!("2026-09-07T12:57:00Z");
+    mount_create(&gh, 201, created.clone()).await;
+    mount_get_run(&gh, 7, 200, created).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("success")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let mut m = meta();
+    m.started_at = Some(now() - Duration::seconds(180) + Duration::milliseconds(400));
+    m.finished_at = Some(now() - Duration::seconds(30) + Duration::milliseconds(900));
+    let blob = blob_v3(Some(review_v3(vec![])), m);
+    let (store, _dir) = published_seed(
+        "ts-due-scan",
+        &intent_fields(CheckState::Queued, None),
+        &blob,
+        SHA,
+    );
+    let ctx = LaneContext::enabled_for_tests();
+    let attempted = run_due_check_lane_pass(&client, &cfg, &store, now(), &ctx).await;
+    assert_eq!(attempted, 1);
+
+    let creates: Vec<serde_json::Value> = gh
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/check-runs"))
+        .map(|r| request_body(&r))
+        .collect();
+    assert_eq!(creates.len(), 1);
+    assert_eq!(creates[0]["started_at"], "2026-09-07T12:57:00Z");
+
+    let patches = patch_bodies(&gh, 7);
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["started_at"], "2026-09-07T12:57:00Z");
+    assert_eq!(patches[0]["completed_at"], "2026-09-07T12:59:30Z");
 }
