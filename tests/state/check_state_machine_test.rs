@@ -190,7 +190,6 @@ fn conclusion_row02_pass_warnings() {
         &map(),
     );
     assert_eq!(fields.check_state, CheckState::Completed);
-    // Ruled neutral (the row's exception from the fail-overrides rule).
     assert_eq!(fields.check_conclusion, Some(CheckConclusion::Neutral));
     assert_eq!(
         fields.check_conclusion,
@@ -202,6 +201,43 @@ fn conclusion_row02_pass_warnings() {
         CheckEffect::CompletePatch {
             conclusion: CheckConclusion::Neutral,
             title: "Pass with warnings — 3 finding(s)".to_string(),
+        }
+    );
+}
+
+#[test]
+fn conclusion_row02b_pass_suggestions() {
+    let (fields_one, effect_one) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(CheckOutcome::PassSuggestions { suggestions: 1 }, false, 1),
+        &map(),
+    );
+    assert_eq!(fields_one.check_state, CheckState::Completed);
+    assert_eq!(fields_one.check_conclusion, Some(CheckConclusion::Success));
+    assert_eq!(
+        fields_one.check_conclusion,
+        Some(map().pass_suggestions),
+        "conclusion must come from the map"
+    );
+    assert_eq!(
+        effect_one,
+        CheckEffect::CompletePatch {
+            conclusion: CheckConclusion::Success,
+            title: "Pass — 1 suggestion".to_string(),
+        }
+    );
+
+    let (fields_two, effect_two) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(CheckOutcome::PassSuggestions { suggestions: 2 }, false, 1),
+        &map(),
+    );
+    assert_eq!(fields_two.check_conclusion, Some(CheckConclusion::Success));
+    assert_eq!(
+        effect_two,
+        CheckEffect::CompletePatch {
+            conclusion: CheckConclusion::Success,
+            title: "Pass — 2 suggestions".to_string(),
         }
     );
 }
@@ -239,10 +275,11 @@ fn conclusion_row04_partial() {
         &map(),
     );
     assert_eq!(fields.check_state, CheckState::Completed);
+    assert_eq!(fields.check_conclusion, Some(CheckConclusion::Neutral));
     assert_eq!(
         fields.check_conclusion,
-        Some(map().pass_warnings),
-        "partial without Fail inherits the pass-warnings conclusion"
+        Some(map().partial),
+        "partial conclusion comes from its own map field"
     );
     assert_eq!(
         effect,
@@ -444,10 +481,10 @@ fn partial_with_fail_is_failure() {
 
 #[test]
 fn conclusion_map_flip() {
-    // J-1 placeholders stay isolated in the map: flipping rulings
-    // changes conclusions without touching FSM code/constants.
     let flipped = ConclusionMap {
+        pass_suggestions: CheckConclusion::Neutral,
         pass_warnings: CheckConclusion::Success,
+        partial: CheckConclusion::Failure,
         degraded: CheckConclusion::Failure,
         execution_error: CheckConclusion::Neutral,
         superseded_running: CheckConclusion::Cancelled,
@@ -483,6 +520,80 @@ fn conclusion_map_flip() {
             successor_head_sha: Some(SHA_B.to_string()),
         }
     );
+}
+
+#[test]
+fn conclusion_map_fields_are_decoupled() {
+    let only_warnings_flipped = ConclusionMap {
+        pass_warnings: CheckConclusion::Failure,
+        ..ConclusionMap::default()
+    };
+    let (w, _) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(CheckOutcome::PassWarnings { findings: 1 }, false, 1),
+        &only_warnings_flipped,
+    );
+    let (p, _) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(
+            CheckOutcome::Partial {
+                verdict_word: "pass".to_string(),
+                findings: 1,
+            },
+            false,
+            1,
+        ),
+        &only_warnings_flipped,
+    );
+    assert_eq!(w.check_conclusion, Some(CheckConclusion::Failure));
+    assert_eq!(p.check_conclusion, Some(CheckConclusion::Neutral));
+
+    let only_partial_flipped = ConclusionMap {
+        partial: CheckConclusion::Failure,
+        ..ConclusionMap::default()
+    };
+    let (w, _) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(CheckOutcome::PassWarnings { findings: 1 }, false, 1),
+        &only_partial_flipped,
+    );
+    let (p, _) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(
+            CheckOutcome::Partial {
+                verdict_word: "pass".to_string(),
+                findings: 1,
+            },
+            false,
+            1,
+        ),
+        &only_partial_flipped,
+    );
+    assert_eq!(w.check_conclusion, Some(CheckConclusion::Neutral));
+    assert_eq!(p.check_conclusion, Some(CheckConclusion::Failure));
+
+    let only_suggestions_flipped = ConclusionMap {
+        pass_suggestions: CheckConclusion::Neutral,
+        ..ConclusionMap::default()
+    };
+    let (s, _) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(CheckOutcome::PassSuggestions { suggestions: 1 }, false, 1),
+        &only_suggestions_flipped,
+    );
+    let (clean, _) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(CheckOutcome::PassClean { findings: 0 }, false, 1),
+        &only_suggestions_flipped,
+    );
+    let (w, _) = transition(
+        &running(SHA_A, 1, 42),
+        &complete(CheckOutcome::PassWarnings { findings: 1 }, false, 1),
+        &only_suggestions_flipped,
+    );
+    assert_eq!(s.check_conclusion, Some(CheckConclusion::Neutral));
+    assert_eq!(clean.check_conclusion, Some(CheckConclusion::Success));
+    assert_eq!(w.check_conclusion, Some(CheckConclusion::Neutral));
 }
 
 // Intent / create / idempotence / reset transitions

@@ -3471,3 +3471,103 @@ async fn w_f_d6_patch_shape_with_footer() {
         "footer suffix: {summary}"
     );
 }
+
+#[tokio::test]
+async fn lane_uses_check_conclusions_config_override() {
+    use caduceus::infra::config::CheckConclusionsConfig;
+
+    let blob = blob_v3(
+        Some(review_v3(vec![finding(
+            Severity::Suggestion,
+            "nit",
+            "consider renaming",
+        )])),
+        meta(),
+    );
+
+    // Suggestions-only clean pass defaults to success with singular title.
+    let (gh, _store, _dir, _outcome) =
+        finalize_happy("cc-default", blob.clone(), false, Some("success")).await;
+    let bodies = patch_bodies(&gh, 7);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["conclusion"], "success");
+    assert_eq!(bodies[0]["output"]["title"], "Pass — 1 suggestion");
+
+    // Config override: pass_suggestions -> neutral propagates through the lane boundary.
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_sticky_create(&gh, 99).await;
+    mount_check_list(&gh, SHA, vec![]).await;
+    mount_create(&gh, 201, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("neutral")),
+    )
+    .await;
+    let (client, mut cfg) = mock_client(&gh);
+    cfg.review = Some(ReviewConfig {
+        check_conclusions: CheckConclusionsConfig {
+            pass_suggestions: CheckConclusion::Neutral,
+            ..CheckConclusionsConfig::default()
+        },
+        ..review_support::in_process_with_ci()
+    });
+    let state = base_state(1, PublicationState::Pending);
+    let (store, _dir) = seed_store(
+        "cc-override",
+        &state,
+        vec![history_row("run-1", 1, SHA, &blob)],
+    );
+    let ctx = LaneContext::enabled_for_tests();
+    let outcome =
+        caduceus::review::finalize_review(&client, &cfg, &store, &due(1, SHA), now(), &ctx)
+            .await
+            .expect("finalize ok");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let bodies = patch_bodies(&gh, 7);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["conclusion"], "neutral");
+    assert_eq!(bodies[0]["output"]["title"], "Pass — 1 suggestion");
+}
+
+#[tokio::test]
+async fn sweep_uses_superseded_running_config_override() {
+    use caduceus::infra::config::CheckConclusionsConfig;
+
+    let gh = MockGitHub::start().await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "queued", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("cancelled")),
+    )
+    .await;
+    let (client, mut cfg) = mock_client(&gh);
+    cfg.review = Some(ReviewConfig {
+        check_conclusions: CheckConclusionsConfig {
+            superseded_running: CheckConclusion::Cancelled,
+            ..CheckConclusionsConfig::default()
+        },
+        ..review_support::in_process_with_ci()
+    });
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let (store, _dir) = published_seed(
+        "cc-sweep-cancelled",
+        &intent_fields(CheckState::Superseded, Some(7)),
+        &blob,
+        SHA,
+    );
+    let ctx = LaneContext::enabled_for_tests();
+    let stats = run_startup_check_sweep(&client, &cfg, &store, &ctx).await;
+    assert_eq!(stats.superseded_upstream, 1);
+    let bodies = patch_bodies(&gh, 7);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["conclusion"], "cancelled");
+    let fields = check_fields_of(&load_state(&store));
+    assert_eq!(fields.check_state, CheckState::Superseded);
+    assert_eq!(fields.check_conclusion, Some(CheckConclusion::Cancelled));
+}

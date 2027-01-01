@@ -6,8 +6,9 @@
 //!
 //! Precedence (top-down, first match wins):
 //! ExecutionError > Fail > Degraded > Skipped > Partial >
-//! PassWarnings > PassClean. `has_fail` is always recomputed from
-//! severities — the stored verdict word is never trusted for it.
+//! PassWarnings > PassSuggestions > PassClean. `has_fail` is
+//! always recomputed from severities — the stored verdict word is
+//! never trusted for it.
 
 use super::{CheckOutcome, ExecutionStatus, Finding, Review, RunMeta, Severity, Verdict};
 
@@ -35,9 +36,7 @@ fn verdict_word(verdict: Verdict) -> String {
 }
 
 /// Severity counts over one finding set: `(blocking, warning,
-/// suggestion)`. The warning count is every
-/// persisted non-blocking finding (Warning + Suggestion), so a
-/// `PassClean` title of "0 findings" is always truthful.
+/// suggestion)`.
 fn severity_counts(severities: impl Iterator<Item = Severity>) -> (usize, usize, usize) {
     let (mut blocking, mut warning, mut suggestion) = (0usize, 0usize, 0usize);
     for severity in severities {
@@ -62,7 +61,7 @@ pub fn derive_check_outcome(
     };
     let (blocking, warning, suggestion) =
         severity_counts(review.findings.iter().map(|f| f.severity));
-    let warning_count = warning + suggestion;
+    let non_blocking = warning + suggestion;
     let has_fail = blocking > 0;
 
     // 1. ExecutionError — a failed execution never completes as a
@@ -100,21 +99,27 @@ pub fn derive_check_outcome(
         return (
             CheckOutcome::Partial {
                 verdict_word: verdict_word(review.verdict),
-                findings: warning_count,
+                findings: non_blocking,
             },
             false,
         );
     }
-    // 6. PassWarnings.
-    if warning_count > 0 {
+    if warning > 0 {
         return (
             CheckOutcome::PassWarnings {
-                findings: warning_count,
+                findings: non_blocking,
             },
             false,
         );
     }
-    // 7. PassClean.
+    if suggestion > 0 {
+        return (
+            CheckOutcome::PassSuggestions {
+                suggestions: suggestion,
+            },
+            false,
+        );
+    }
     (CheckOutcome::PassClean { findings: 0 }, false)
 }
 

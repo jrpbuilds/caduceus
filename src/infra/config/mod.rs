@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::executor::SandboxEngine;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 pub use crate::review::gate::GateMode;
+use crate::review::{CheckConclusion, ConclusionMap};
 
 /// GitHub App credentials for installation-token authentication.
 /// When a `github_app` block is present, App auth takes
@@ -588,6 +589,9 @@ pub struct ReviewConfig {
     /// both resolve on.
     #[serde(default)]
     pub checks_enabled: bool,
+    /// Per-outcome Check Run conclusion overrides.
+    #[serde(default)]
+    pub check_conclusions: CheckConclusionsConfig,
     /// How often the in-flight merge watcher polls GitHub while a
     /// worker runs. Default `30`. Must be `> 0`.
     pub merge_poll_interval_seconds: u64,
@@ -845,6 +849,64 @@ impl ForkPolicy {
     }
 }
 
+/// Resolved `review.check_conclusions` overrides (defaults mirror
+/// [`ConclusionMap::default`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckConclusionsConfig {
+    pub pass_suggestions: CheckConclusion,
+    pub pass_warnings: CheckConclusion,
+    pub partial: CheckConclusion,
+    pub degraded: CheckConclusion,
+    pub execution_error: CheckConclusion,
+    pub superseded_running: CheckConclusion,
+}
+
+impl Default for CheckConclusionsConfig {
+    fn default() -> Self {
+        let map = ConclusionMap::default();
+        Self {
+            pass_suggestions: map.pass_suggestions,
+            pass_warnings: map.pass_warnings,
+            partial: map.partial,
+            degraded: map.degraded,
+            execution_error: map.execution_error,
+            superseded_running: map.superseded_running,
+        }
+    }
+}
+
+impl CheckConclusionsConfig {
+    pub fn to_conclusion_map(self) -> ConclusionMap {
+        ConclusionMap {
+            pass_suggestions: self.pass_suggestions,
+            pass_warnings: self.pass_warnings,
+            partial: self.partial,
+            degraded: self.degraded,
+            execution_error: self.execution_error,
+            superseded_running: self.superseded_running,
+        }
+    }
+}
+
+/// Raw layer — optional per-outcome Check Run conclusion overrides.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawCheckConclusionsConfig {
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub pass_suggestions: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub pass_warnings: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub partial: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub degraded: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub execution_error: Option<String>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub superseded_running: Option<String>,
+}
+
 /// Raw layer — mirrors the schema with all-`Option` fields.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -871,6 +933,8 @@ pub struct RawReviewConfig {
     pub coverage_token_nudge: Option<bool>,
     pub saturation_clean_exit_guard: Option<bool>,
     pub checks_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub check_conclusions: Option<RawCheckConclusionsConfig>,
     pub merge_poll_interval_seconds: Option<u64>,
     #[serde(default, deserialize_with = "de_reject_null")]
     pub token_ceiling: Option<u64>,
@@ -2038,6 +2102,8 @@ impl Config {
                     }
                 }
             };
+            let check_conclusions =
+                resolve_check_conclusions(raw_ar.check_conclusions, &mut errors);
             let usd_rates =
                 resolve_usd_rates(raw_ar.usd_rates, usd_ceiling_set || show_spend, &mut errors);
             ReviewConfig {
@@ -2065,6 +2131,7 @@ impl Config {
                 // Default ON — the advisory check lane;
                 // opposite polarity to show_spend above.
                 checks_enabled: raw_ar.checks_enabled.unwrap_or(true),
+                check_conclusions,
                 merge_poll_interval_seconds,
                 token_ceiling,
                 max_changed_files,
@@ -2961,6 +3028,13 @@ pub fn checks_enabled(cfg: &Config) -> bool {
     cfg.review().map(|ar| ar.checks_enabled).unwrap_or(true)
 }
 
+/// Resolved Check Run conclusion map (`review.check_conclusions`).
+pub fn review_conclusion_map(cfg: &Config) -> ConclusionMap {
+    cfg.review()
+        .map(|ar| ar.check_conclusions.to_conclusion_map())
+        .unwrap_or_default()
+}
+
 /// Per-review token ceiling across all stages. The
 /// resolved `review.token_ceiling` when a block is present;
 /// an absent block (e.g. `Config::test_defaults`) resolves the
@@ -3032,6 +3106,7 @@ fn absent_key_review_config() -> ReviewConfig {
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,
         checks_enabled: true,
+        check_conclusions: CheckConclusionsConfig::default(),
         merge_poll_interval_seconds: DEFAULT_MERGE_POLL_INTERVAL_SECONDS,
         token_ceiling: BudgetPreset::Recommended.default_token_ceiling(),
         max_changed_files: DEFAULT_MAX_CHANGED_FILES,
@@ -3165,6 +3240,86 @@ fn usd_rate_required(
         }
         None => None,
     }
+}
+
+fn parse_check_conclusion(
+    field: &str,
+    raw: Option<&str>,
+    default: CheckConclusion,
+    allow_cancelled: bool,
+    errors: &mut Vec<String>,
+) -> CheckConclusion {
+    match raw {
+        None => default,
+        Some("success") => CheckConclusion::Success,
+        Some("neutral") => CheckConclusion::Neutral,
+        Some("failure") => CheckConclusion::Failure,
+        Some("cancelled") if allow_cancelled => CheckConclusion::Cancelled,
+        Some(other) => {
+            let allowed = if allow_cancelled {
+                "success, neutral, failure, or cancelled"
+            } else {
+                "success, neutral, or failure"
+            };
+            errors.push(format!(
+                "review.check_conclusions.{field}: invalid value '{other}' (expected {allowed})"
+            ));
+            default
+        }
+    }
+}
+
+fn resolve_check_conclusions(
+    raw: Option<RawCheckConclusionsConfig>,
+    errors: &mut Vec<String>,
+) -> CheckConclusionsConfig {
+    let mut cfg = CheckConclusionsConfig::default();
+    let Some(raw) = raw else {
+        return cfg;
+    };
+    cfg.pass_suggestions = parse_check_conclusion(
+        "pass_suggestions",
+        raw.pass_suggestions.as_deref(),
+        cfg.pass_suggestions,
+        false,
+        errors,
+    );
+    cfg.pass_warnings = parse_check_conclusion(
+        "pass_warnings",
+        raw.pass_warnings.as_deref(),
+        cfg.pass_warnings,
+        false,
+        errors,
+    );
+    cfg.partial = parse_check_conclusion(
+        "partial",
+        raw.partial.as_deref(),
+        cfg.partial,
+        false,
+        errors,
+    );
+    cfg.degraded = parse_check_conclusion(
+        "degraded",
+        raw.degraded.as_deref(),
+        cfg.degraded,
+        false,
+        errors,
+    );
+    cfg.execution_error = parse_check_conclusion(
+        "execution_error",
+        raw.execution_error.as_deref(),
+        cfg.execution_error,
+        false,
+        errors,
+    );
+    cfg.superseded_running = parse_check_conclusion(
+        "superseded_running",
+        raw.superseded_running.as_deref(),
+        cfg.superseded_running,
+        true,
+        errors,
+    );
+    cfg
 }
 
 /// Resolve the raw `usd_rates` map into standard-rate cards.

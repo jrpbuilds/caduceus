@@ -3,7 +3,7 @@
 //! Summary fixture literals mirror the daemon-generated segments
 //! in `engine::synth::summary_coverage` verbatim (verified at
 //! build base): the partial segment and the scope-zero coverage
-//! line. Warning count = Warning + Suggestion.
+//! line. Warnings and suggestions derive distinct outcomes.
 
 use caduceus::review::check_outcome::derive_check_outcome;
 use caduceus::review::{
@@ -134,19 +134,24 @@ fn w_c27_pass_clean_zero_findings() {
 }
 
 #[test]
-fn w_c28_suggestions_only_are_pass_warnings() {
-    // Suggestion findings count as warnings.
+fn w_c28_suggestions_only_are_pass_suggestions() {
     let r = review(
         CLEAN_SUMMARY,
         vec![finding(Severity::Suggestion), finding(Severity::Suggestion)],
     );
     let (outcome, has_fail) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &meta());
-    assert_eq!(outcome, CheckOutcome::PassWarnings { findings: 2 });
+    assert_eq!(outcome, CheckOutcome::PassSuggestions { suggestions: 2 });
+    assert!(!has_fail);
+
+    let single = review(CLEAN_SUMMARY, vec![finding(Severity::Suggestion)]);
+    let (outcome, has_fail) =
+        derive_check_outcome(ExecutionStatus::Success, Some(&single), &meta());
+    assert_eq!(outcome, CheckOutcome::PassSuggestions { suggestions: 1 });
     assert!(!has_fail);
 }
 
 #[test]
-fn w_c29_mixed_warning_and_suggestions_count_all_non_blocking() {
+fn w_c29_mixed_warning_and_suggestions_are_pass_warnings() {
     let r = review(
         CLEAN_SUMMARY,
         vec![
@@ -155,8 +160,18 @@ fn w_c29_mixed_warning_and_suggestions_count_all_non_blocking() {
             finding(Severity::Suggestion),
         ],
     );
-    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &meta());
+    let (outcome, has_fail) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &meta());
     assert_eq!(outcome, CheckOutcome::PassWarnings { findings: 3 });
+    assert!(!has_fail);
+
+    let warnings_only = review(
+        CLEAN_SUMMARY,
+        vec![finding(Severity::Warning), finding(Severity::Warning)],
+    );
+    let (outcome, has_fail) =
+        derive_check_outcome(ExecutionStatus::Success, Some(&warnings_only), &meta());
+    assert_eq!(outcome, CheckOutcome::PassWarnings { findings: 2 });
+    assert!(!has_fail);
 }
 
 #[test]
