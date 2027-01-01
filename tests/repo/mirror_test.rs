@@ -577,3 +577,189 @@ async fn mirror_fetch_accepts_slashed_base_branch_behind_separator() {
         "got: {err:?}"
     );
 }
+
+// split_multi_file_diff: pure-function pins for the batched diff splitter.
+
+#[test]
+fn split_multi_file_diff_standard_and_empty_inputs() {
+    use caduceus::repo::mirror::split_multi_file_diff;
+    // Empty input yields an empty map.
+    let empty = split_multi_file_diff(b"", &["a.txt"]);
+    assert_eq!(empty.unwrap().len(), 0);
+
+    // Two files, each with one section.
+    let stdout = b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-foo\n+bar\n";
+    let map = split_multi_file_diff(stdout, &["a.txt", "b.txt"]).unwrap();
+    assert_eq!(map.len(), 2);
+    let a = &map["a.txt"];
+    assert!(a.starts_with(b"diff --git a/a.txt b/a.txt\n"));
+    assert!(a.ends_with(b"+new\n"));
+    // Exactly one section header in this file's body (properly split).
+    let header_count = a.windows(11).filter(|w| *w == b"diff --git ").count();
+    assert_eq!(
+        header_count,
+        1,
+        "a.txt body: {:?}",
+        String::from_utf8_lossy(a)
+    );
+    let b = &map["b.txt"];
+    assert!(b.starts_with(b"diff --git a/b.txt b/b.txt\n"));
+    assert!(b.ends_with(b"+bar\n"));
+
+    // Unchanged path (no section) is absent from the map.
+    let stdout_one =
+        b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    let map_one = split_multi_file_diff(stdout_one, &["a.txt", "unchanged.txt"]).unwrap();
+    assert_eq!(map_one.len(), 1);
+    assert!(!map_one.contains_key("unchanged.txt"));
+}
+
+#[test]
+fn split_multi_file_diff_concatenates_typechange_sections() {
+    use caduceus::repo::mirror::split_multi_file_diff;
+    // A typechange (T) can emit two consecutive sections for the
+    // same path; they must concatenate under one key.
+    let stdout = b"diff --git a/f.txt b/f.txt\nold mode 100644\nnew mode 120000\ndiff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    let map = split_multi_file_diff(stdout, &["f.txt"]).unwrap();
+    assert_eq!(map.len(), 1);
+    let body = &map["f.txt"];
+    // Both sections present, concatenated in order.
+    let first = body.windows(11).filter(|w| *w == b"diff --git ").count();
+    assert_eq!(first, 2, "body: {:?}", String::from_utf8_lossy(body));
+    assert!(body.starts_with(b"diff --git a/f.txt b/f.txt\nold mode"));
+    assert!(body.ends_with(b"+new\n"));
+}
+
+#[test]
+fn split_multi_file_diff_handles_spaced_ambiguous_and_quoted_paths() {
+    use caduceus::repo::mirror::split_multi_file_diff;
+
+    // Spaced path (unquoted header, path contains a space).
+    let stdout = b"diff --git a/dir with space/f.txt b/dir with space/f.txt\n--- a/dir with space/f.txt\n+++ b/dir with space/f.txt\n@@ -1 +1 @@\n-x\n+y\n";
+    let map = split_multi_file_diff(stdout, &["dir with space/f.txt"]).unwrap();
+    assert!(map.contains_key("dir with space/f.txt"));
+
+    // C-quoted path with a tab character (git quotes non-printable).
+    let stdout = b"diff --git \"a/tab\\tname.txt\" \"b/tab\\tname.txt\"\n--- \"a/tab\\tname.txt\"\n+++ \"b/tab\\tname.txt\"\n@@ -1 +1 @@\n-x\n+y\n";
+    let map = split_multi_file_diff(stdout, &["tab\tname.txt"]).unwrap();
+    assert!(
+        map.contains_key("tab\tname.txt"),
+        "map keys: {:?}",
+        map.keys()
+    );
+
+    // C-quoted path with an octal escape (newline = \n = \012).
+    let stdout = b"diff --git \"a/new\\012line.txt\" \"b/new\\012line.txt\"\n@@ -1 +1 @@\n-x\n+y\n";
+    let map = split_multi_file_diff(stdout, &["new\nline.txt"]).unwrap();
+    assert!(
+        map.contains_key("new\nline.txt"),
+        "map keys: {:?}",
+        map.keys()
+    );
+
+    // C-quoted path with a backslash escape.
+    let stdout =
+        b"diff --git \"a/back\\\\slash.txt\" \"b/back\\\\slash.txt\"\n@@ -1 +1 @@\n-x\n+y\n";
+    let map = split_multi_file_diff(stdout, &["back\\slash.txt"]).unwrap();
+    assert!(
+        map.contains_key("back\\slash.txt"),
+        "map keys: {:?}",
+        map.keys()
+    );
+
+    // Non-ASCII UTF-8 path (unquoted, raw bytes pass through).
+    let stdout = "diff --git a/caf\u{e9}.txt b/caf\u{e9}.txt\n@@ -1 +1 @@\n-x\n+y\n".as_bytes();
+    let map = split_multi_file_diff(stdout, &["caf\u{e9}.txt"]).unwrap();
+    assert!(
+        map.contains_key("caf\u{e9}.txt"),
+        "map keys: {:?}",
+        map.keys()
+    );
+
+    // Ambiguous unquoted path containing " b/" — the header parser
+    // must split at the correct midpoint, not at the embedded " b/".
+    // Path is "foo b/bar.txt": header is "a/foo b/bar.txt b/foo b/bar.txt".
+    let stdout = b"diff --git a/foo b/bar.txt b/foo b/bar.txt\n@@ -1 +1 @@\n-x\n+y\n";
+    let map = split_multi_file_diff(stdout, &["foo b/bar.txt"]).unwrap();
+    assert!(
+        map.contains_key("foo b/bar.txt"),
+        "map keys: {:?}",
+        map.keys()
+    );
+
+    // CRLF line endings inside hunk bodies are preserved verbatim.
+    // (Git header lines always use \n; CRLF appears only in hunk content.)
+    let stdout = b"diff --git a/crlf.txt b/crlf.txt\n--- a/crlf.txt\n+++ b/crlf.txt\n@@ -1 +1 @@\n-old\r\n+new\r\n";
+    let map = split_multi_file_diff(stdout, &["crlf.txt"]).unwrap();
+    let body = &map["crlf.txt"];
+    assert!(
+        body.windows(2).any(|w| w == b"\r\n"),
+        "CRLF must be preserved: {:?}",
+        String::from_utf8_lossy(body)
+    );
+
+    // Raw non-UTF-8 bytes inside hunk bodies are preserved verbatim.
+    let stdout = b"diff --git a/bin.txt b/bin.txt\n@@ -1 +1 @@\n-\xff\xfe\n+\x00\x01\n";
+    let map = split_multi_file_diff(stdout, &["bin.txt"]).unwrap();
+    let body = &map["bin.txt"];
+    assert!(
+        body.contains(&0xff) && body.contains(&0xfe) && body.contains(&0x00),
+        "non-UTF-8 bytes must be preserved: {:?}",
+        body
+    );
+}
+
+#[test]
+fn split_multi_file_diff_rejects_malformed_and_unexpected_inputs() {
+    use caduceus::repo::mirror::{split_multi_file_diff, DiffSplitError};
+
+    // Leading data before the first diff --git header.
+    let err =
+        split_multi_file_diff(b"garbage\ndiff --git a/a.txt b/a.txt\n", &["a.txt"]).unwrap_err();
+    assert_eq!(err, DiffSplitError::LeadingData);
+
+    // Header naming a path outside the expected set.
+    let err = split_multi_file_diff(
+        b"diff --git a/evil.txt b/evil.txt\n@@ -1 +1 @@\n-x\n+y\n",
+        &["a.txt"],
+    )
+    .unwrap_err();
+    assert_eq!(err, DiffSplitError::UnexpectedPath);
+
+    // Malformed unquoted header: a/ and b/ paths differ.
+    let err = split_multi_file_diff(
+        b"diff --git a/a.txt b/b.txt\n@@ -1 +1 @@\n-x\n+y\n",
+        &["a.txt"],
+    )
+    .unwrap_err();
+    assert_eq!(err, DiffSplitError::InvalidHeader);
+
+    // Malformed unquoted header: too short.
+    let err = split_multi_file_diff(b"diff --git a/ b/\n", &[""]).unwrap_err();
+    assert_eq!(err, DiffSplitError::InvalidHeader);
+
+    // Malformed C-quoted header: unclosed quote.
+    let err = split_multi_file_diff(b"diff --git \"a/a.txt \"b/a.txt\"\n", &["a.txt"]).unwrap_err();
+    assert_eq!(err, DiffSplitError::InvalidHeader);
+
+    // Malformed C-quoted header: bad escape.
+    let err = split_multi_file_diff(b"diff --git \"a/a\\xq.txt\" \"b/a\\xq.txt\"\n", &["a.txt"])
+        .unwrap_err();
+    assert_eq!(err, DiffSplitError::InvalidHeader);
+
+    // Malformed C-quoted header: a/ and b/ paths differ after decode.
+    let err = split_multi_file_diff(
+        b"diff --git \"a/a.txt\" \"b/b.txt\"\n@@ -1 +1 @@\n-x\n+y\n",
+        &["a.txt"],
+    )
+    .unwrap_err();
+    assert_eq!(err, DiffSplitError::InvalidHeader);
+
+    // Malformed C-quoted header: out-of-range octal escape (\400 = 256 > 255).
+    let err = split_multi_file_diff(
+        b"diff --git \"a/a\\400.txt\" \"b/a\\400.txt\"\n@@ -1 +1 @@\n-x\n+y\n",
+        &["a.txt"],
+    )
+    .unwrap_err();
+    assert_eq!(err, DiffSplitError::InvalidHeader);
+}

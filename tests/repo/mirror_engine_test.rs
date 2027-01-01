@@ -375,3 +375,336 @@ async fn setup_c5_mirror(root: &Path) -> (BareMirror, GitRunner, Config, String,
     mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     (mirror, runner, cfg, base, head)
 }
+
+/// Build a remote with a rich set of change shapes for batch-diff
+/// parity testing. Returns `(remote_dir, base_sha, head_sha, paths)`
+/// where `paths` lists every changed path in `base..head`.
+fn init_batch_remote(root: &Path) -> (std::path::PathBuf, String, String, Vec<String>) {
+    let work = root.join("work-batch");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+
+    // Base commit: files that will be edited, deleted, renamed,
+    // typechanged, mode-changed, or left unchanged.
+    std::fs::write(work.join("edit.txt"), "line one\nline two\n").expect("write edit base");
+    std::fs::write(work.join("delete_me.txt"), "gone\n").expect("write delete base");
+    std::fs::write(work.join("rename_orig.txt"), "rename me\n").expect("write rename base");
+    std::fs::write(work.join("typechange.txt"), "i will become a symlink\n")
+        .expect("write tc base");
+    std::fs::write(work.join("mode_only.txt"), "chmod me\n").expect("write mode base");
+    std::fs::write(work.join("binary.dat"), b"\x00\x01\x02binary\x00").expect("write bin base");
+    std::fs::write(work.join("unchanged.txt"), "stay same\n").expect("write unchanged");
+    std::fs::write(work.join("empty_file.txt"), "").expect("write empty base");
+    let spaced = work.join("dir with space");
+    std::fs::create_dir_all(&spaced).expect("mkdir spaced");
+    std::fs::write(spaced.join("spaced file.txt"), "spaced\n").expect("write spaced base");
+    std::fs::write(work.join("a:b*.txt"), "colon glob\n").expect("write colon base");
+    std::fs::write(work.join("quote\"back\\slash.txt"), "quoted\n").expect("write quote base");
+    std::fs::write(work.join("caf\u{e9}.txt"), "unicode\n").expect("write unicode base");
+    let base = commit_all(&work, "base");
+
+    // Head commit: apply all change shapes.
+    std::fs::write(
+        work.join("edit.txt"),
+        "line one\nline two\nline three added\n",
+    )
+    .expect("write edit head");
+    std::fs::remove_file(work.join("delete_me.txt")).expect("delete file");
+    run_command(Command::new("git").current_dir(&work).args([
+        "mv",
+        "rename_orig.txt",
+        "rename_new.txt",
+    ]));
+    // Recreate at old path after rename (rename-with-recreate).
+    std::fs::write(work.join("rename_orig.txt"), "recreated\n").expect("write recreate");
+    std::fs::remove_file(work.join("typechange.txt")).expect("rm typechange");
+    std::os::unix::fs::symlink("edit.txt", work.join("typechange.txt")).expect("symlink tc");
+    let mut perms = std::fs::metadata(work.join("mode_only.txt"))
+        .expect("meta")
+        .permissions();
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(0o755);
+    std::fs::set_permissions(work.join("mode_only.txt"), perms).expect("chmod");
+    std::fs::write(work.join("binary.dat"), b"\x00\x01\x02\x03binary\x00\xff")
+        .expect("write bin head");
+    std::fs::write(work.join("empty_file.txt"), "now non-empty\n").expect("write empty head");
+    std::fs::write(work.join("brand_new.txt"), "new file\n").expect("write new");
+    std::fs::write(spaced.join("spaced file.txt"), "spaced\nchanged\n").expect("write spaced head");
+    std::fs::write(work.join("a:b*.txt"), "colon glob\nchanged\n").expect("write colon head");
+    std::fs::write(work.join("quote\"back\\slash.txt"), "quoted\nchanged\n")
+        .expect("write quote head");
+    std::fs::write(work.join("caf\u{e9}.txt"), "unicode\nchanged\n").expect("write unicode head");
+    // A genuinely empty (0-byte) added file.
+    std::fs::write(work.join("zero_byte.txt"), "").expect("write zero");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote-batch.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+
+    let paths = vec![
+        "edit.txt".to_string(),
+        "delete_me.txt".to_string(),
+        "rename_orig.txt".to_string(),
+        "rename_new.txt".to_string(),
+        "typechange.txt".to_string(),
+        "mode_only.txt".to_string(),
+        "binary.dat".to_string(),
+        "unchanged.txt".to_string(),
+        "empty_file.txt".to_string(),
+        "dir with space/spaced file.txt".to_string(),
+        "a:b*.txt".to_string(),
+        "quote\"back\\slash.txt".to_string(),
+        "caf\u{e9}.txt".to_string(),
+        "brand_new.txt".to_string(),
+        "zero_byte.txt".to_string(),
+    ];
+    (remote, base, head, paths)
+}
+
+async fn setup_batch_mirror(
+    root: &Path,
+) -> (BareMirror, GitRunner, Config, String, String, Vec<String>) {
+    let (remote, base, head, paths) = init_batch_remote(root);
+    let remote_url = format!("file://{}", remote.display());
+    let mut cfg = Config::test_defaults(root);
+    cfg.repo_storage_root = root.join("repos-batch");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+    (mirror, runner, cfg, base, head, paths)
+}
+
+#[tokio::test]
+async fn diff_files_batch_matches_diff_file_byte_for_byte() {
+    let root = tempdir("mirror-engine-batch-parity");
+    let (mirror, runner, _cfg, base, head, paths) = setup_batch_mirror(&root).await;
+
+    let path_refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
+    let batch = mirror
+        .diff_files_batch(&runner, &base, &head, &path_refs, None)
+        .await
+        .expect("batch diff");
+
+    assert_eq!(batch.len(), paths.len(), "one result per input path");
+
+    for (i, path) in paths.iter().enumerate() {
+        let single = mirror
+            .diff_file(&runner, &base, &head, path)
+            .await
+            .unwrap_or_else(|e| panic!("diff_file {path}: {e}"));
+        assert_eq!(
+            batch[i],
+            single,
+            "byte parity for {path:?}:\nbatch: {:?}\nsingle: {:?}",
+            String::from_utf8_lossy(&batch[i]),
+            String::from_utf8_lossy(&single),
+        );
+    }
+}
+
+#[tokio::test]
+async fn diff_files_batch_capped_bisects_on_truncation_with_exact_parity() {
+    let root = tempdir("mirror-engine-batch-bisect");
+    let work = root.join("work-bisect");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    run_command(
+        Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"]),
+    );
+    std::fs::write(work.join("small_a.txt"), "a\n").expect("write small_a base");
+    std::fs::write(work.join("small_b.txt"), "b\n").expect("write small_b base");
+    let base = commit_all(&work, "base");
+    std::fs::write(work.join("small_a.txt"), "a\nchanged\n").expect("write small_a head");
+    // big_60k: a diff well over the 512-byte cap.
+    let mut big = String::new();
+    for i in 0..2000 {
+        big.push_str(&format!("big line {i} with padding padding padding\n"));
+    }
+    std::fs::write(work.join("big_60k.txt"), &big).expect("write big");
+    std::fs::write(work.join("small_b.txt"), "b\nchanged\n").expect("write small_b head");
+    let head = commit_all(&work, "head");
+
+    let remote = root.join("remote-bisect.git");
+    run_command(Command::new("git").args([
+        "clone",
+        "--bare",
+        "-q",
+        &work.to_string_lossy(),
+        &remote.to_string_lossy(),
+    ]));
+    let remote_url = format!("file://{}", remote.display());
+    let mut cfg = Config::test_defaults(&root);
+    cfg.repo_storage_root = root.join("repos-bisect");
+    cfg.git_timeout_seconds = 30;
+    let runner = GitRunner::new(&cfg);
+    let mirror = BareMirror::ensure(
+        &runner,
+        &cfg,
+        "test-owner",
+        "test-repo",
+        &remote_url,
+        "main",
+    )
+    .await
+    .expect("ensure mirror");
+    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
+
+    let paths: Vec<&str> = vec!["small_a.txt", "big_60k.txt", "small_b.txt"];
+    // Tiny cap forces bisection: the combined output exceeds 512 bytes.
+    let batch = mirror
+        .diff_files_batch_capped(&runner, &base, &head, &paths, 512, None, None)
+        .await
+        .expect("capped batch diff");
+
+    assert_eq!(batch.len(), 3);
+    for (i, path) in paths.iter().enumerate() {
+        let single = mirror
+            .diff_file(&runner, &base, &head, path)
+            .await
+            .unwrap_or_else(|e| panic!("diff_file {path}: {e}"));
+        assert_eq!(batch[i], single, "byte parity after bisection for {path:?}");
+    }
+}
+
+#[tokio::test]
+async fn diff_files_batch_capped_respects_max_total_bytes_and_cancel() {
+    let root = tempdir("mirror-engine-batch-budget");
+    let (mirror, runner, _cfg, base, head, paths) = setup_batch_mirror(&root).await;
+    let path_refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
+
+    // max_total_bytes = 0: nothing is accumulated, all results empty.
+    let batch = mirror
+        .diff_files_batch_capped(
+            &runner,
+            &base,
+            &head,
+            &path_refs,
+            16 * 1024 * 1024,
+            Some(0),
+            None,
+        )
+        .await
+        .expect("zero-budget batch");
+    assert_eq!(batch.len(), paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        assert!(
+            batch[i].is_empty(),
+            "path {path} should be empty under zero budget, got {} bytes",
+            batch[i].len()
+        );
+    }
+
+    // Cancelled token: returns Err(Cancelled).
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let err = mirror
+        .diff_files_batch(&runner, &base, &head, &path_refs, Some(&token))
+        .await
+        .expect_err("cancelled batch must error");
+    assert!(
+        matches!(err, caduceus::error::CaduceusError::Cancelled),
+        "expected Cancelled, got: {err:?}"
+    );
+
+    // Cancelled token with max_total_bytes = Some(0): cancel wins over
+    // budget exhaustion, returning Err(Cancelled) rather than Ok.
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let err = mirror
+        .diff_files_batch_capped(
+            &runner,
+            &base,
+            &head,
+            &path_refs,
+            16 * 1024 * 1024,
+            Some(0),
+            Some(&token),
+        )
+        .await
+        .expect_err("cancelled + zero budget must error with Cancelled");
+    assert!(
+        matches!(err, caduceus::error::CaduceusError::Cancelled),
+        "expected Cancelled, got: {err:?}"
+    );
+
+    // Non-zero max_total_bytes cutting off mid-chunk: batched (large
+    // cap) and bisected (tiny cap) paths must return identical results.
+    // Pick a budget that lands partway through the first few files.
+    let mid_budget = 2000usize;
+    let batched = mirror
+        .diff_files_batch_capped(
+            &runner,
+            &base,
+            &head,
+            &path_refs,
+            16 * 1024 * 1024,
+            Some(mid_budget),
+            None,
+        )
+        .await
+        .expect("mid-budget batched");
+    let bisected = mirror
+        .diff_files_batch_capped(
+            &runner,
+            &base,
+            &head,
+            &path_refs,
+            128,
+            Some(mid_budget),
+            None,
+        )
+        .await
+        .expect("mid-budget bisected");
+    assert_eq!(
+        batched, bisected,
+        "batched and bisected must agree under mid-chunk budget cutoff"
+    );
+    // At least one file must have been cut off (empty) by the budget.
+    assert!(
+        batched.iter().any(|b| b.is_empty()),
+        "mid-chunk budget should leave some files empty"
+    );
+    // At least one file must have been fetched (non-empty) before cutoff.
+    assert!(
+        batched.iter().any(|b| !b.is_empty()),
+        "mid-chunk budget should still fetch some files"
+    );
+
+    // Duplicate paths: results are projected back to input order.
+    let dup_paths: Vec<&str> = vec!["edit.txt", "binary.dat", "edit.txt"];
+    let batch = mirror
+        .diff_files_batch(&runner, &base, &head, &dup_paths, None)
+        .await
+        .expect("dup batch");
+    assert_eq!(batch.len(), 3);
+    assert_eq!(
+        batch[0], batch[2],
+        "duplicate paths yield identical results"
+    );
+    let single_edit = mirror
+        .diff_file(&runner, &base, &head, "edit.txt")
+        .await
+        .expect("single edit");
+    assert_eq!(batch[0], single_edit);
+}
