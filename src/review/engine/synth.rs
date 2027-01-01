@@ -365,9 +365,15 @@ fn summary_coverage(report: &CoverageReport) -> String {
             stops.join(", ")
         }
     ));
-    match report.partial_reason {
-        Some(reason) => out.push_str(&format!(" · **Verdict scope:** partial ({reason})")),
-        None => out.push_str(" · **Verdict scope:** clean over the examined set"),
+    if report.reviewable == 0 {
+        // Scope-zero rows are Skipped on the Check Run; keep the
+        // summary from claiming a clean or partial examined set.
+        out.push_str(" · **Verdict scope:** skipped (no reviewable files)");
+    } else {
+        match report.partial_reason {
+            Some(reason) => out.push_str(&format!(" · **Verdict scope:** partial ({reason})")),
+            None => out.push_str(" · **Verdict scope:** clean over the examined set"),
+        }
     }
     out
 }

@@ -13,11 +13,11 @@ use caduceus::github::check_run::CHECK_RUN_NAME;
 use caduceus::github::{Client, HttpCache};
 use caduceus::review::check_lane::{
     render_finding_lines, resolve_lane_context, run_due_check_lane_pass,
-    run_lane_pass_after_sticky, run_startup_check_sweep, LaneContext, LaneSeed,
+    run_lane_pass_after_sticky, run_startup_check_sweep, seed_check_context, LaneContext, LaneSeed,
 };
 use caduceus::review::sticky_comment::{render_sticky_comment, RenderInput};
 use caduceus::review::{
-    Category, CheckConclusion, CheckFields, CheckOutcome, CheckState, ConclusionMap,
+    Category, CheckConclusion, CheckFields, CheckOutcome, CheckState, ConclusionMap, CoverageMeta,
     DueFinalization, Evidence, ExecutionStatus, FinalizeOutcome, Finding, PublicationState,
     RepositoryId, Review, ReviewResult, ReviewResultV1, ReviewState, ReviewV1, RunMeta, Severity,
     TokenUsage, Verdict, REVIEW_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION_V1,
@@ -2563,6 +2563,16 @@ const TRUNC_MARKER: &str = "\n\n… (findings truncated to fit the check output 
 const SUMMARY_CAP: usize = 65_535;
 const ONE_WARNING_TITLE: &str = "Pass with warnings — 1 finding(s)";
 const SIZED_TITLE: &str = "Pass with warnings — 5 finding(s)";
+const REVIEW_V3_CONTEXT: &str = "**Coverage:** 3 of 3 files examined (3 paths read) · **Lane stops:** none · **Verdict scope:** clean over the examined set";
+
+fn summary_with_context(title: impl AsRef<str>, rest: &str) -> String {
+    let title = title.as_ref();
+    if rest.is_empty() {
+        format!("{title}\n\n{REVIEW_V3_CONTEXT}")
+    } else {
+        format!("{title}\n\n{REVIEW_V3_CONTEXT}\n\n{rest}")
+    }
+}
 
 fn enable_spend(cfg: &mut Config) {
     cfg.review = Some(ReviewConfig {
@@ -2697,7 +2707,7 @@ fn sized_review(body: &str) -> Review {
 /// body length for plain padding text).
 fn sized_body_len_needed(meta: &RunMeta, title: &str) -> usize {
     let base = render_finding_lines(&sized_review("")).join("\n\n").len();
-    SUMMARY_CAP - title.len() - 2 - 2 - spend_block(meta).len() - base
+    SUMMARY_CAP - title.len() - 2 - REVIEW_V3_CONTEXT.len() - 2 - 2 - spend_block(meta).len() - base
 }
 
 #[tokio::test]
@@ -2712,7 +2722,10 @@ async fn w_f_b1_happy_path_summary_carries_spend_footer() {
     let (title, summary) = patch_summary(&gh, 7);
     assert_eq!(title, ONE_WARNING_TITLE);
     let footer = spend_block(&meta);
-    assert_eq!(summary, format!("{title}\n\n{joined}\n\n{footer}"));
+    assert_eq!(
+        summary,
+        summary_with_context(title, &format!("{joined}\n\n{footer}"))
+    );
     let parsed = caduceus::review::parse_review_result_any(&blob_keep).expect("blob parses");
     let parsed_review = parsed.review.as_ref().expect("review present");
     let repo_full = format!("{OWNER}/{REPO}");
@@ -2757,7 +2770,7 @@ async fn w_f_b2_spend_off_summary_matches_day_one() {
     assert_eq!(outcome, FinalizeOutcome::Published);
     let (title, summary) = patch_summary(&gh, 7);
     assert_eq!(title, ONE_WARNING_TITLE);
-    assert_eq!(summary, format!("{title}\n\n{joined}"));
+    assert_eq!(summary, summary_with_context(title, &joined));
     assert!(
         !summary.contains("Spend & tokens"),
         "day-one shape: {summary}"
@@ -2855,7 +2868,7 @@ async fn w_f_b5_meta_fuzz_shapes_no_panic() {
     let blob = blob_v3(Some(review_v3(vec![])), meta.clone());
     let (gh, store, _dir, _outcome) = finalize_happy("fb5", blob, true, Some("success")).await;
     let (title, summary) = patch_summary(&gh, 7);
-    assert_eq!(summary, format!("{title}\n\n{}", spend_block(&meta)));
+    assert_eq!(summary, summary_with_context(title, &spend_block(&meta)));
     assert!(
         summary.contains("| Finder | — | — | — |"),
         "absent legs: {summary}"
@@ -2877,7 +2890,7 @@ async fn w_f_b6_deadline_and_cancel_carry_footer() {
     let (gh, _store, _dir, _outcome) = finalize_happy("fb6a", blob, true, Some("timed_out")).await;
     let (title, summary) = patch_summary(&gh, 7);
     assert_eq!(title, "Timed out");
-    assert_eq!(summary, format!("Timed out\n\n{footer}"));
+    assert_eq!(summary, summary_with_context("Timed out", &footer));
 
     // Operator-cancel from running (scan path, uniform footer).
     let gh = MockGitHub::start().await;
@@ -2906,7 +2919,7 @@ async fn w_f_b6_deadline_and_cancel_carry_footer() {
     run_due_check_lane_pass(&client, &cfg, &store, now(), &ctx).await;
     let (title, summary) = patch_summary(&gh, 7);
     assert_eq!(title, "Cancelled");
-    assert_eq!(summary, format!("Cancelled\n\n{footer}"));
+    assert_eq!(summary, summary_with_context("Cancelled", &footer));
 }
 
 #[tokio::test]
@@ -2921,7 +2934,10 @@ async fn w_f_c1_exact_fit_boundary() {
     let (title, summary) = patch_summary(&gh, 7);
     assert_eq!(title, SIZED_TITLE);
     assert_eq!(summary.len(), SUMMARY_CAP, "exact fit accepted as-is");
-    assert_eq!(summary, format!("{title}\n\n{joined}\n\n{footer}"));
+    assert_eq!(
+        summary,
+        summary_with_context(title, &format!("{joined}\n\n{footer}"))
+    );
     assert!(
         !summary.contains("findings truncated"),
         "no marker at exact fit"
@@ -2940,10 +2956,19 @@ async fn w_f_c2_one_byte_over_truncates_findings_only() {
     let (gh, _store, _dir, _outcome) = finalize_happy("fc2", blob, true, Some("neutral")).await;
     let (title, summary) = patch_summary(&gh, 7);
     assert_eq!(title, SIZED_TITLE);
-    let keep = SUMMARY_CAP - title.len() - 2 - (2 + footer.len()) - TRUNC_MARKER.len();
+    let keep = SUMMARY_CAP
+        - title.len()
+        - 2
+        - REVIEW_V3_CONTEXT.len()
+        - 2
+        - (2 + footer.len())
+        - TRUNC_MARKER.len();
     assert_eq!(
         summary,
-        format!("{title}\n\n{}{TRUNC_MARKER}\n\n{footer}", &joined[..keep]),
+        format!(
+            "{title}\n\n{REVIEW_V3_CONTEXT}\n\n{}{TRUNC_MARKER}\n\n{footer}",
+            &joined[..keep]
+        ),
         "overage taken from findings tail only, footer byte-identical"
     );
     assert_eq!(summary.len(), SUMMARY_CAP);
@@ -2975,14 +3000,20 @@ async fn w_f_c3_multibyte_units_at_boundary() {
     let (gh, _store, _dir, _outcome) = finalize_happy("fc3b", blob, true, Some("neutral")).await;
     let (title, summary) = patch_summary(&gh, 7);
     assert!(summary.len() <= SUMMARY_CAP, "🔴 over case within cap");
-    let mut keep = SUMMARY_CAP - title.len() - 2 - (2 + footer.len()) - TRUNC_MARKER.len();
+    let mut keep = SUMMARY_CAP
+        - title.len()
+        - 2
+        - REVIEW_V3_CONTEXT.len()
+        - 2
+        - (2 + footer.len())
+        - TRUNC_MARKER.len();
     while keep > 0 && !joined.is_char_boundary(keep) {
         keep -= 1;
     }
     assert_eq!(
         summary,
         format!(
-            "{title}\n\n{kept}{TRUNC_MARKER}\n\n{footer}",
+            "{title}\n\n{REVIEW_V3_CONTEXT}\n\n{kept}{TRUNC_MARKER}\n\n{footer}",
             kept = &joined[..keep]
         ),
         "no char-boundary split, footer intact"
@@ -3036,6 +3067,7 @@ async fn w_f_c4_findings_wholly_displaced_by_footer() {
         started_at: None,
         finding_lines: render_finding_lines(&one_warning_review("small body")),
         spend_footer: Some(footer.clone()),
+        context_block: None,
     };
     let ctx = LaneContext::enabled_for_tests();
     run_lane_pass_after_sticky(
@@ -3073,7 +3105,7 @@ async fn w_f_c5_zero_findings_with_footer() {
     let (gh, _store, _dir, _outcome) = finalize_happy("fc5", blob, true, Some("success")).await;
     let (title, summary) = patch_summary(&gh, 7);
     assert_eq!(title, "Pass — 0 findings");
-    assert_eq!(summary, format!("{title}\n\n{}", spend_block(&meta)));
+    assert_eq!(summary, summary_with_context(title, &spend_block(&meta)));
     assert!(!summary.contains("findings truncated"));
 }
 
@@ -3111,6 +3143,7 @@ async fn w_f_c6_pathological_footer_dropped_whole() {
         started_at: None,
         finding_lines: render_finding_lines(&review_v3(findings)),
         spend_footer: Some(footer),
+        context_block: None,
     };
     let ctx = LaneContext::enabled_for_tests();
     run_lane_pass_after_sticky(
@@ -3570,4 +3603,222 @@ async fn sweep_uses_superseded_running_config_override() {
     let fields = check_fields_of(&load_state(&store));
     assert_eq!(fields.check_state, CheckState::Superseded);
     assert_eq!(fields.check_conclusion, Some(CheckConclusion::Cancelled));
+}
+
+fn coverage_meta(reviewable: usize, partial_reason: Option<&str>) -> CoverageMeta {
+    CoverageMeta {
+        reviewable,
+        diffs_seen: reviewable.saturating_sub(usize::from(partial_reason.is_some())),
+        unseen: usize::from(partial_reason.is_some()),
+        deep_read_reviewable: 0,
+        examined_paths: 0,
+        partial_reason: partial_reason.map(str::to_string),
+        unseen_paths: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn check_summary_includes_structured_coverage_and_keeps_text_omitted() {
+    let mut meta = meta();
+    meta.coverage = Some(coverage_meta(3, Some("unexamined files remain")));
+    let review = Review {
+        verdict: Verdict::Pass,
+        summary: "mostly fine without a coverage footer".to_string(),
+        findings: vec![],
+    };
+    let expected = seed_check_context(&review, &meta).expect("structured coverage");
+    assert!(
+        expected.contains("**Coverage:**"),
+        "structured coverage rendered: {expected}"
+    );
+    assert!(
+        expected.contains("partial (unexamined files remain)"),
+        "verdict scope from structured coverage: {expected}"
+    );
+    let blob = blob_v3(Some(review), meta);
+    let (gh, _store, _dir, outcome) =
+        finalize_happy("cov-structured", blob, false, Some("neutral")).await;
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let bodies = patch_bodies(&gh, 7);
+    let output = &bodies[0]["output"];
+    assert!(output.get("text").is_none(), "text stays omitted: {output}");
+    let summary = output["summary"].as_str().expect("summary");
+    assert!(
+        summary.contains(&expected),
+        "structured coverage in summary: {summary}"
+    );
+    assert!(summary.len() <= SUMMARY_CAP);
+}
+
+#[tokio::test]
+async fn check_summary_falls_back_to_legacy_coverage_line() {
+    let review = review_v3(vec![]);
+    let meta = meta();
+    assert!(meta.coverage.is_none());
+    let expected = seed_check_context(&review, &meta).expect("legacy coverage");
+    assert_eq!(expected, REVIEW_V3_CONTEXT);
+    let again = seed_check_context(&review, &meta).expect("legacy coverage");
+    assert_eq!(expected, again, "tick-stable context from the same blob");
+    let blob = blob_v3(Some(review), meta);
+    let (gh, _store, _dir, outcome) =
+        finalize_happy("cov-legacy", blob, false, Some("success")).await;
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let (_title, summary) = patch_summary(&gh, 7);
+    assert!(
+        summary.contains(REVIEW_V3_CONTEXT),
+        "legacy coverage line extracted: {summary}"
+    );
+    assert!(
+        patch_bodies(&gh, 7)[0]["output"].get("text").is_none(),
+        "text stays omitted"
+    );
+}
+
+#[tokio::test]
+async fn check_summary_includes_incomplete_review_when_degraded() {
+    let mut meta = meta();
+    meta.degraded_reason = Some("loop exhausted".to_string());
+    let review = review_v3(vec![]);
+    let blob = blob_v3(Some(review), meta);
+    let (gh, _store, _dir, outcome) =
+        finalize_happy("cov-degraded", blob, false, Some("neutral")).await;
+    assert_eq!(outcome, FinalizeOutcome::Published);
+    let (title, summary) = patch_summary(&gh, 7);
+    assert_eq!(title, "Degraded — pass");
+    assert!(
+        summary.contains("**Incomplete review:** loop exhausted"),
+        "incomplete review in summary: {summary}"
+    );
+    assert!(
+        summary.contains(REVIEW_V3_CONTEXT),
+        "coverage still present: {summary}"
+    );
+    assert!(
+        patch_bodies(&gh, 7)[0]["output"].get("text").is_none(),
+        "text stays omitted"
+    );
+    assert!(summary.len() <= SUMMARY_CAP);
+}
+
+#[test]
+fn legacy_coverage_fallback_ignores_skipped_file_bullet() {
+    let review = Review {
+        verdict: Verdict::Pass,
+        summary: format!(
+            "looks fine\n\n{REVIEW_V3_CONTEXT}\n\n**Skipped files:**\n- vendor.bin (**Coverage:** decoy · **Verdict scope:** skipped)"
+        ),
+        findings: vec![],
+    };
+    let extracted = seed_check_context(&review, &meta()).expect("daemon coverage");
+    assert_eq!(extracted, REVIEW_V3_CONTEXT);
+}
+
+#[test]
+fn legacy_coverage_fallback_ignores_untrusted_model_prose() {
+    let review = Review {
+        verdict: Verdict::Pass,
+        summary: "The model wrote **Coverage:** everything looks fine".to_string(),
+        findings: vec![],
+    };
+    assert_eq!(seed_check_context(&review, &meta()), None);
+
+    let mut migrated = meta();
+    migrated.migrated_from_schema_version = Some(REVIEW_SCHEMA_VERSION_V1);
+    let v1_shaped = Review {
+        verdict: Verdict::Pass,
+        summary: format!("legacy prose\n\n{REVIEW_V3_CONTEXT}"),
+        findings: vec![],
+    };
+    assert_eq!(
+        seed_check_context(&v1_shaped, &migrated),
+        None,
+        "migrated v1 rows never extract a coverage footer"
+    );
+}
+
+async fn patch_synthetic_seed(label: &str, seed: &LaneSeed) -> (String, String) {
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_get_run(&gh, 7, 200, check_run_json(7, SHA, "in_progress", None)).await;
+    mount_patch_run(
+        &gh,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("success")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let (store, _dir) = published_seed(
+        label,
+        &intent_fields(CheckState::Running, Some(7)),
+        &blob,
+        SHA,
+    );
+    let ctx = LaneContext::enabled_for_tests();
+    run_lane_pass_after_sticky(
+        &client,
+        &cfg,
+        &store,
+        &repository(),
+        PR,
+        SHA,
+        1,
+        seed,
+        &ctx,
+        now(),
+        false,
+    )
+    .await;
+    patch_summary(&gh, 7)
+}
+
+#[tokio::test]
+async fn oversized_multibyte_context_respects_cap_without_findings() {
+    let context = format!("{}{}", "é".repeat(20_000), "🔴".repeat(10_000));
+    assert!(context.len() > SUMMARY_CAP);
+    let seed = LaneSeed {
+        derived: Some((CheckOutcome::PassClean { findings: 0 }, false)),
+        started_at: None,
+        finding_lines: Vec::new(),
+        spend_footer: None,
+        context_block: Some(context),
+    };
+    let (title, summary) = patch_synthetic_seed("ctx-zero", &seed).await;
+    assert_eq!(title, "Pass — 0 findings");
+    assert!(summary.len() <= SUMMARY_CAP, "len {}", summary.len());
+    assert!(std::str::from_utf8(summary.as_bytes()).is_ok());
+    assert!(
+        !summary.contains("findings truncated"),
+        "no marker on zero findings: {summary}"
+    );
+    assert!(summary.starts_with(&title));
+}
+
+#[tokio::test]
+async fn oversized_multibyte_context_respects_cap_with_findings_and_footer() {
+    let meta = full_meta();
+    let footer = spend_block(&meta);
+    let context = format!("{}{}", "é".repeat(20_000), "🔴".repeat(10_000));
+    let review = one_warning_review("broken thing");
+    let seed = LaneSeed {
+        derived: Some((CheckOutcome::PassWarnings { findings: 1 }, false)),
+        started_at: None,
+        finding_lines: render_finding_lines(&review),
+        spend_footer: Some(footer.clone()),
+        context_block: Some(context),
+    };
+    let (title, summary) = patch_synthetic_seed("ctx-findings", &seed).await;
+    assert_eq!(title, ONE_WARNING_TITLE);
+    assert!(summary.len() <= SUMMARY_CAP, "len {}", summary.len());
+    assert!(std::str::from_utf8(summary.as_bytes()).is_ok());
+    assert!(summary.starts_with(&title));
+    assert!(
+        summary.contains("findings truncated"),
+        "findings yield to the clipped context: {summary}"
+    );
+    assert!(
+        !summary.contains("Spend & tokens"),
+        "footer dropped whole when clipped context fills the cap: {summary}"
+    );
 }

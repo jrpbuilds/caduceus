@@ -43,6 +43,34 @@ fn is_severity_verdict(meta: Option<&RunMeta>) -> bool {
     meta.and_then(|meta| meta.gate_mode.as_deref()) == Some(GATE_SIGNAL_SEVERITY_VERDICT)
 }
 
+// Heading word follows the Check Run outcome for Pass rows:
+// skipped and genuine partial coverage must not render a plain
+// green PASS. Degraded Pass keeps PASS plus the warning alert.
+// Fail still wins whenever a blocking finding is present.
+fn sticky_verdict_heading(review: &Review, meta: Option<&RunMeta>) -> String {
+    if review.verdict == Verdict::Fail
+        || review
+            .findings
+            .iter()
+            .any(|finding| finding.severity == Severity::Blocking)
+    {
+        return "## ❌ Auto review: FAIL".to_string();
+    }
+    let Some(meta) = meta else {
+        return "## ✅ Auto review: PASS".to_string();
+    };
+    if meta.degraded_reason.is_some() {
+        return "## ✅ Auto review: PASS".to_string();
+    }
+    if crate::review::check_outcome::scope_zero(review, meta) {
+        return "## ⏭️ Auto review: SKIPPED".to_string();
+    }
+    if crate::review::check_outcome::genuine_partial_scope(review, meta) {
+        return "## ⚠️ Auto review: PASS (partial coverage)".to_string();
+    }
+    "## ✅ Auto review: PASS".to_string()
+}
+
 /// Whether the mode renders the update banner on re-publication:
 /// the in-place-edit modes (`update`, and the hybrid's sticky
 /// lane). `new_comment` never renders it — the fresh comment is
@@ -301,10 +329,7 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     // line, provisional suffix last. Counts describe the whole
     // review; budget-dropped findings still surface via the
     // truncation notice.
-    let mut heading = match review.verdict {
-        Verdict::Pass => "## ✅ Auto review: PASS".to_string(),
-        Verdict::Fail => "## ❌ Auto review: FAIL".to_string(),
-    };
+    let mut heading = sticky_verdict_heading(review, input.meta);
     let mut blocking = 0u32;
     let mut warnings = 0u32;
     let mut suggestions = 0u32;
