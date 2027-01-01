@@ -599,6 +599,9 @@ fn scrub_capture_host_side(capture: &mut CaptureRecord, secret: Option<&str>) {
             scrub_blob_field_capped(reason, secret, crate::review::MAX_DEGRADED_REASON_BYTES);
         capture.degraded_reason = Some(scrubbed);
     }
+    if let Some(coverage) = capture.coverage.as_mut() {
+        scrub_coverage_host_side(coverage, secret);
+    }
 }
 
 /// Re-apply the producer-side scrubs to the published
@@ -638,6 +641,24 @@ fn scrub_result_host_side(result: &mut ReviewResult, secret: Option<&str>) {
     }
     for failure in result.meta.lane_failures.iter_mut() {
         failure.message = scrub_blob_field_capped(&failure.message, secret, 80);
+    }
+    if let Some(coverage) = result.meta.coverage.as_mut() {
+        scrub_coverage_host_side(coverage, secret);
+    }
+}
+
+fn scrub_coverage_host_side(coverage: &mut crate::review::CoverageMeta, secret: Option<&str>) {
+    coverage.unseen_paths.retain_mut(|path| {
+        *path = scrub_blob_field_capped(path, secret, crate::review::MAX_FINDING_PATH_BYTES);
+        crate::review::path_rejection_reason(path).is_none()
+            && !crate::review::engine::prep::is_secret_path(path)
+    });
+    if let Some(reason) = &coverage.partial_reason {
+        coverage.partial_reason = Some(scrub_blob_field_capped(
+            reason,
+            secret,
+            crate::review::MAX_COVERAGE_PARTIAL_REASON_BYTES,
+        ));
     }
 }
 
@@ -1049,6 +1070,11 @@ pub fn validate_capture_coherence(
     if capture.degraded_reason != meta.degraded_reason {
         return Err(coherence_err(
             "degraded_reason echo != result meta degraded_reason".to_string(),
+        ));
+    }
+    if capture.coverage != meta.coverage {
+        return Err(coherence_err(
+            "coverage echo != result meta coverage".to_string(),
         ));
     }
     if capture.started_at != meta.started_at || capture.finished_at != meta.finished_at {

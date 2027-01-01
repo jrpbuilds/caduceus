@@ -137,6 +137,7 @@ fn meta() -> RunMeta {
         verifier_tool_calls: None,
         synth_tool_calls: None,
         gate_mode: None,
+        coverage: None,
     }
 }
 
@@ -265,6 +266,7 @@ fn assembly<'a>(
         repository: String::new(),
         config_posture_sha256: String::new(),
         gate_signal: None,
+        coverage: None,
     }
 }
 
@@ -2205,6 +2207,7 @@ fn o6_ok_capture_carries_lane_strata_and_echo_verbatim() {
         repository: String::new(),
         config_posture_sha256: String::new(),
         gate_signal: None,
+        coverage: None,
     });
     let concat: Vec<Option<TokenUsage>> = record
         .finder_lane_usage_responses
@@ -2507,6 +2510,7 @@ fn pooled_finder_attribution_from_lane_rows() {
         repository: String::new(),
         config_posture_sha256: String::new(),
         gate_signal: None,
+        coverage: None,
     });
     assert_eq!(
         record.capture_schema_version, CAPTURE_SCHEMA_VERSION,

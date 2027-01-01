@@ -26,8 +26,9 @@ use caduceus::review::engine::capture::{CaptureLoopBreakReason, CaptureStallNudg
 use caduceus::review::engine::prep::{PrepBundle, PREP_BUNDLE_SCHEMA_VERSION};
 use caduceus::review::engine::verifier::SpanReadOutcome;
 use caduceus::review::{
-    Category, Evidence, ExecutionStatus, Finding, GateStratum, LaneFailureRecord, RepositoryId,
-    Review, ReviewResult, ReviewTarget, RunMeta, Severity, TokenUsage, Verdict,
+    Category, CoverageMeta, Evidence, ExecutionStatus, Finding, GateStratum, LaneFailureRecord,
+    RepositoryId, Review, ReviewResult, ReviewTarget, RunMeta, Severity, TokenUsage, Verdict,
+    MAX_FINDING_PATH_BYTES,
 };
 
 #[path = "../fixtures/mod.rs"]
@@ -104,6 +105,7 @@ fn meta() -> RunMeta {
         verifier_tool_calls: None,
         synth_tool_calls: None,
         gate_mode: None,
+        coverage: None,
     }
 }
 
@@ -304,6 +306,7 @@ fn capture() -> CaptureRecord {
         repository: String::new(),
         config_posture_sha256: String::new(),
         gate_signal: None,
+        coverage: None,
     }
 }
 
@@ -1725,5 +1728,159 @@ fn pre_mode_worker_gate_signal_skew_fails_closed() {
         stored.gate_signal.as_deref(),
         Some("confidence_bands"),
         "worker signal preserved, never relabeled"
+    );
+}
+
+fn sample_coverage() -> CoverageMeta {
+    CoverageMeta {
+        reviewable: 2,
+        diffs_seen: 1,
+        unseen: 1,
+        deep_read_reviewable: 0,
+        examined_paths: 0,
+        partial_reason: Some("unexamined files remain".to_string()),
+        unseen_paths: vec!["src/unseen.rs".to_string()],
+    }
+}
+
+fn envelope_with_coverage(coverage: CoverageMeta) -> serde_json::Value {
+    let mut result = result();
+    result.meta.coverage = Some(coverage.clone());
+    let mut capture = capture();
+    capture.coverage = Some(coverage);
+    serde_json::to_value(WorkerOutputEnvelope {
+        schema_version: 3,
+        run_id: HOST_RUN_ID.to_string(),
+        head_sha: HEAD_SHA.to_string(),
+        result,
+        capture: serde_json::to_value(capture).expect("serialize capture"),
+    })
+    .expect("serialize envelope")
+}
+
+#[test]
+fn malformed_coverage_rejects_at_intake() {
+    let dir = tempdir("oci-tail-coverage-malformed");
+    let mut coverage = sample_coverage();
+    coverage.diffs_seen = 2;
+    coverage.unseen = 1;
+    coverage.reviewable = 2;
+    let value = envelope_with_coverage(coverage);
+    assert_rejected(&dir.join("arithmetic"), &value);
+
+    let mut secret = sample_coverage();
+    secret.unseen_paths = vec![".env".to_string()];
+    assert_rejected(&dir.join("secret-path"), &envelope_with_coverage(secret));
+
+    let mut dash = sample_coverage();
+    dash.unseen_paths = vec!["src/-flag.rs".to_string()];
+    assert_rejected(&dir.join("dash-path"), &envelope_with_coverage(dash));
+
+    let mut missing_reason = sample_coverage();
+    missing_reason.partial_reason = None;
+    assert_rejected(
+        &dir.join("unseen-without-reason"),
+        &envelope_with_coverage(missing_reason),
+    );
+}
+
+#[test]
+fn capture_coverage_mismatch_rejects() {
+    let base = result();
+    let base_capture = capture();
+    validate_capture_coherence(&base, &base_capture).expect("both coverage absent");
+
+    let mut matching = result();
+    matching.meta.coverage = Some(sample_coverage());
+    let mut matching_capture = capture();
+    matching_capture.coverage = Some(sample_coverage());
+    validate_capture_coherence(&matching, &matching_capture).expect("matching coverage");
+
+    let mismatch = validate_capture_coherence(&matching, &base_capture)
+        .expect_err("capture.coverage != meta.coverage must reject");
+    assert!(mismatch.to_string().contains("coverage"), "err: {mismatch}");
+
+    let dir = tempdir("oci-tail-coverage-mismatch");
+    let mut value = envelope_with_coverage(sample_coverage());
+    value["capture"]["coverage"] = serde_json::Value::Null;
+    assert_rejected(&dir.join("mismatch"), &value);
+}
+
+#[test]
+fn coverage_unseen_paths_host_side_rescrubbed() {
+    let dir = tempdir("oci-tail-coverage-scrub");
+    let mut coverage = sample_coverage();
+    coverage.unseen_paths = vec![format!("src/{HOST_SECRET}.rs")];
+    let value = envelope_with_coverage(coverage);
+    let path = write_envelope(&dir, &value);
+    let validated = parse_worker_output_envelope_file(&path, &expectation(Some(HOST_SECRET)))
+        .expect("envelope intakes");
+    let meta_paths = &validated
+        .result
+        .meta
+        .coverage
+        .as_ref()
+        .expect("meta coverage")
+        .unseen_paths;
+    let capture_paths = &validated
+        .capture
+        .coverage
+        .as_ref()
+        .expect("capture coverage")
+        .unseen_paths;
+    assert!(
+        meta_paths.iter().all(|path| !path.contains(HOST_SECRET)),
+        "host secret scrubbed from meta unseen_paths: {meta_paths:?}"
+    );
+    assert!(
+        capture_paths.iter().all(|path| !path.contains(HOST_SECRET)),
+        "host secret scrubbed from capture unseen_paths: {capture_paths:?}"
+    );
+}
+
+#[test]
+fn coverage_unseen_paths_dropped_when_post_scrub_invalid() {
+    let dir = tempdir("oci-tail-coverage-scrub-drop");
+    // A 4096-byte path is intake-valid. Host scrub replaces an
+    // 8-byte secret with the longer «redacted» marker, then caps
+    // at MAX_FINDING_PATH_BYTES. Place the secret so the cap
+    // lands on '/', leaving a trailing empty component that
+    // validation would reject; host scrub must drop that entry.
+    let secret = "SECRETX1";
+    let prefix = "src/";
+    let suffix = "/abcd";
+    let pad = MAX_FINDING_PATH_BYTES - prefix.len() - secret.len() - suffix.len();
+    let hostile = format!("{prefix}{secret}{}{suffix}", "a".repeat(pad));
+    assert_eq!(hostile.len(), MAX_FINDING_PATH_BYTES);
+    let mut coverage = sample_coverage();
+    coverage.unseen_paths = vec!["src/ok.rs".to_string(), hostile];
+    coverage.unseen = 2;
+    coverage.reviewable = 2;
+    coverage.diffs_seen = 0;
+    let value = envelope_with_coverage(coverage);
+    let path = write_envelope(&dir, &value);
+    let validated = parse_worker_output_envelope_file(&path, &expectation(Some(secret)))
+        .expect("envelope intakes");
+    let meta_paths = &validated
+        .result
+        .meta
+        .coverage
+        .as_ref()
+        .expect("meta coverage")
+        .unseen_paths;
+    let capture_paths = &validated
+        .capture
+        .coverage
+        .as_ref()
+        .expect("capture coverage")
+        .unseen_paths;
+    assert_eq!(meta_paths, capture_paths);
+    assert!(
+        meta_paths.iter().any(|path| path == "src/ok.rs"),
+        "valid path survives host scrub: {meta_paths:?}"
+    );
+    assert!(
+        meta_paths.iter().all(|path| path == "src/ok.rs"),
+        "post-scrub invalid unseen path must be dropped: {meta_paths:?}"
     );
 }

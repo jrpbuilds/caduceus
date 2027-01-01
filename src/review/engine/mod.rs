@@ -469,9 +469,12 @@ pub async fn run_engine<C: ChatClient>(
     let mut lane_usage: Vec<capture::CaptureLaneUsage> = Vec::new();
     let mut lane_skips: Vec<capture::CaptureLaneSkip> = Vec::new();
     let mut lane_loop_stats: Vec<capture::CaptureLaneLoopStats> = Vec::new();
-    // Coverage inputs at the same reap site: union of tap-read
-    // paths over Ok lanes plus each launched lane's stop label.
+    // Coverage inputs at the same reap site: union of non-withheld
+    // tap-read paths over Ok lanes, intersection of turn-1 prompt
+    // visibility (never over-claim if lanes differed), plus each
+    // launched lane's stop label.
     let mut examined_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut prompt_visible: Option<std::collections::HashSet<String>> = None;
     let mut lane_stops: Vec<(String, &'static str)> = Vec::new();
     // Priority set (same cap coverage judges against) for examined counts.
     let priority_paths: std::collections::HashSet<&str> = prep
@@ -495,10 +498,20 @@ pub async fn run_engine<C: ChatClient>(
                 });
                 if let Some(stats) = &outcome.loop_stats {
                     let mut row = capture::CaptureLaneLoopStats::from_tap(lane.id, stats);
+                    let mut covered = stats.paths_read.clone();
+                    covered.extend(stats.prompt_visible_paths.iter().cloned());
+                    covered.sort_unstable();
+                    covered.dedup();
                     row.examined_priority_count =
-                        capture::examined_priority_count(&stats.paths_read, &priority_paths);
+                        capture::examined_priority_count(&covered, &priority_paths);
                     lane_loop_stats.push(row);
                     examined_paths.extend(stats.paths_read.iter().cloned());
+                    let lane_visible: std::collections::HashSet<String> =
+                        stats.prompt_visible_paths.iter().cloned().collect();
+                    prompt_visible = Some(match prompt_visible {
+                        None => lane_visible,
+                        Some(prev) => prev.intersection(&lane_visible).cloned().collect(),
+                    });
                     lane_stops.push((lane.id.to_string(), stats.break_reason.as_str()));
                 }
                 if let Some(note) = &outcome.degraded {
@@ -1181,8 +1194,10 @@ pub async fn run_engine<C: ChatClient>(
     // Summary assembly: accepted synth ships with the daemon footer
     // and provenance; every fallback publishes the template
     // byte-identically (plus the ceiling line when a check fired).
+    let prompt_visible = prompt_visible.unwrap_or_default();
     let coverage = synth::CoverageReport::new(
         prep,
+        &prompt_visible,
         &examined_paths,
         &lane_stops,
         ceiling_pre_gate || ceiling_fired,
@@ -1190,6 +1205,7 @@ pub async fn run_engine<C: ChatClient>(
         lane_unavailable,
         synth::priority_set_size(prep.changed_files.len(), inputs.budgets.max_calls),
     );
+    meta.coverage = Some(coverage.to_meta(inputs.secret.as_deref()));
     let summary = match &synth_stage.accepted_text {
         Some(text) => synth::build_accepted_summary(
             text,
@@ -1306,6 +1322,7 @@ pub async fn run_engine<C: ChatClient>(
         repository: prep.target.repository.full_name(),
         config_posture_sha256,
         gate_signal: Some(gate_mode.as_str().to_string()),
+        coverage: result.meta.coverage.clone(),
     });
 
     validate_review_result(&result).map_err(|e| {

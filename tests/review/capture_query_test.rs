@@ -136,6 +136,7 @@ fn sample_meta() -> RunMeta {
         verifier_tool_calls: None,
         synth_tool_calls: None,
         gate_mode: None,
+        coverage: None,
     }
 }
 
@@ -399,6 +400,7 @@ fn build_rich_capture(
         repository: repo.to_string(),
         config_posture_sha256: posture_hash,
         gate_signal: Some(GATE_SIGNAL_CONFIDENCE_BANDS.to_string()),
+        coverage: None,
     })
 }
 
@@ -856,6 +858,7 @@ fn oci_fixture_pair() -> (ReviewResult, CaptureRecord) {
         repository: "acme/widget".to_string(),
         config_posture_sha256: "a".repeat(64),
         gate_signal: Some(GATE_SIGNAL_CONFIDENCE_BANDS.to_string()),
+        coverage: None,
     };
     (result, capture)
 }
@@ -1216,6 +1219,7 @@ fn test_fixture_secret_suppression_flows_to_capture_query() {
         repository: "acme/widget".to_string(),
         config_posture_sha256: posture_hash,
         gate_signal: Some(GATE_SIGNAL_CONFIDENCE_BANDS.to_string()),
+        coverage: None,
     });
 
     // The suppressed drop must be in finder_drops.

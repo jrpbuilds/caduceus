@@ -786,6 +786,7 @@ fn meta(gate_mode: Option<&str>) -> RunMeta {
         verifier_tool_calls: None,
         synth_tool_calls: None,
         gate_mode: gate_mode.map(str::to_string),
+        coverage: None,
     }
 }
 

@@ -238,6 +238,9 @@ pub struct CaptureRecord {
     /// ([`crate::review::gate::GateMode::as_str`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_signal: Option<String>,
+    /// Two-tier coverage snapshot; `None` on pre-existing rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<crate::review::CoverageMeta>,
 }
 
 /// Non-secret review configuration posture hashed into
@@ -761,6 +764,7 @@ pub struct CaptureAssembly<'a> {
     pub repository: String,
     pub config_posture_sha256: String,
     pub gate_signal: Option<String>,
+    pub coverage: Option<crate::review::CoverageMeta>,
 }
 
 impl std::fmt::Debug for CaptureAssembly<'_> {
@@ -1119,6 +1123,7 @@ pub fn assemble_capture(input: CaptureAssembly<'_>) -> CaptureRecord {
         repository: input.repository,
         config_posture_sha256: input.config_posture_sha256,
         gate_signal: input.gate_signal,
+        coverage: input.coverage,
     }
 }
 

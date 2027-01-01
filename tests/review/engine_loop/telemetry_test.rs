@@ -993,8 +993,8 @@ async fn e22_hash_stamps_at_prime_build_operator_excluded() {
     fn sha256_hex(text: &str) -> String {
         hex::encode(Sha256::digest(text.as_bytes()))
     }
-    fn system_of(messages: &[caduceus::llm::types::ChatMessage]) -> &str {
-        messages[0]
+    fn system_of(prompt: &caduceus::review::engine::finder::FinderPrompt) -> &str {
+        prompt.messages[0]
             .content
             .as_deref()
             .expect("prime system message carries content")

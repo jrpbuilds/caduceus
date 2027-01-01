@@ -318,6 +318,7 @@ impl ToolExecutor for DelayedExecutor {
             Ok(ToolResult {
                 text,
                 truncated: false,
+                withheld: false,
             })
         })
     }

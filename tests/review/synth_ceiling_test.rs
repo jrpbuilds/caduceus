@@ -306,7 +306,7 @@ fn inputs<'a>(cfg: &'a Config, budgets: LoopBudgets) -> EngineInputs<'a> {
 
 const FINDING_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
 
-const TEMPLATE_COUNTS: &str = "**0 blocking · 1 warning · 0 suggestions** across 1 changed file; 0 skipped.\n\n**Coverage:** 0 of 1 file examined (0 paths read), 1 not examined · **Lane stops:** none · **Verdict scope:** partial (unexamined files remain)\n\n**Dropped candidates:** none";
+const TEMPLATE_COUNTS: &str = "**0 blocking · 1 warning · 0 suggestions** across 1 changed file; 0 skipped.\n\n**Coverage:** 1 of 1 diff reviewed (0 changed files read via tools, 0 paths read) · **Lane stops:** none · **Verdict scope:** clean over the examined set\n\n**Dropped candidates:** none";
 /// Accepted-path footer line (no trailing newline; coverage
 /// provenance follows it in the accepted composition).
 const FOOTER_COUNTS: &str =
@@ -1965,12 +1965,14 @@ async fn coverage_clean_when_tool_loop_reads_every_reviewable_file() {
         .expect("run publishes");
     let summary = &result.review.as_ref().expect("review").summary;
     assert!(
-        summary.contains("**Coverage:** 1 of 1 file examined"),
-        "examined count from tap-read paths: {summary}"
+        summary.contains(
+            "**Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read)"
+        ),
+        "diff coverage plus deep-read counts: {summary}"
     );
     assert!(
-        !summary.contains("not examined"),
-        "nothing unexamined remains (clause omitted at zero): {summary}"
+        !summary.contains("unseen"),
+        "nothing unseen remains (clause omitted at zero): {summary}"
     );
     assert!(
         summary.contains("**Verdict scope:** clean over the examined set"),
@@ -2012,8 +2014,10 @@ async fn coverage_partial_when_lane_stops_on_rounds_with_forced_final() {
         .expect("run publishes");
     let summary = &result.review.as_ref().expect("review").summary;
     assert!(
-        summary.contains("**Coverage:** 1 of 1 file examined"),
-        "read path counts as examined: {summary}"
+        summary.contains(
+            "**Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read)"
+        ),
+        "surviving diff plus tool read counts as seen: {summary}"
     );
     assert!(
         summary.contains("core/correctness rounds"),
@@ -2116,6 +2120,7 @@ fn coverage_report_groups_prep_skips_by_reason_exactly() {
             .collect();
     let report = CoverageReport::new(
         &prep,
+        &std::collections::HashSet::new(),
         &examined,
         &[],
         false,
@@ -2156,6 +2161,7 @@ fn coverage_report_partial_precedence() {
 
     let ceiling = CoverageReport::new(
         &prep,
+        &std::collections::HashSet::new(),
         &all_read,
         &rounds_stops,
         true,
@@ -2167,6 +2173,7 @@ fn coverage_report_partial_precedence() {
 
     let no_lane = CoverageReport::new(
         &prep,
+        &std::collections::HashSet::new(),
         &all_read,
         &[],
         false,
@@ -2178,6 +2185,7 @@ fn coverage_report_partial_precedence() {
 
     let stopped = CoverageReport::new(
         &prep,
+        &std::collections::HashSet::new(),
         &all_read,
         &rounds_stops,
         false,
@@ -2193,6 +2201,7 @@ fn coverage_report_partial_precedence() {
     let pool_stops = vec![("core/correctness".to_string(), "pool")];
     let pool_report = CoverageReport::new(
         &prep,
+        &std::collections::HashSet::new(),
         &all_read,
         &pool_stops,
         false,
@@ -2212,6 +2221,7 @@ fn coverage_report_partial_precedence() {
         let stops = vec![("core/correctness".to_string(), label)];
         let report = CoverageReport::new(
             &prep,
+            &std::collections::HashSet::new(),
             &all_read,
             &stops,
             false,
@@ -2228,6 +2238,7 @@ fn coverage_report_partial_precedence() {
 
     let unavailable = CoverageReport::new(
         &prep,
+        &std::collections::HashSet::new(),
         &all_read,
         &clean_stops,
         false,
@@ -2239,6 +2250,7 @@ fn coverage_report_partial_precedence() {
 
     let clean = CoverageReport::new(
         &prep,
+        &std::collections::HashSet::new(),
         &all_read,
         &clean_stops,
         false,
@@ -2292,7 +2304,16 @@ fn coverage_report_sampled_priority_unexamined_is_named_partial() {
             .into_iter()
             .collect();
     let clean_stops = vec![("core/correctness".to_string(), "clean")];
-    let report = CoverageReport::new(&prep, &examined, &clean_stops, false, 3, false, 3);
+    let report = CoverageReport::new(
+        &prep,
+        &std::collections::HashSet::new(),
+        &examined,
+        &clean_stops,
+        false,
+        3,
+        false,
+        3,
+    );
     assert!(report.sampled, "priority set below reviewable set");
     assert_eq!(report.priority_set, 3);
     assert_eq!(report.priority_unexamined, 1, "p2 is in the priority head");
@@ -2326,7 +2347,16 @@ fn coverage_report_sampled_tail_only_keeps_generic_reason() {
     .into_iter()
     .collect();
     let clean_stops = vec![("core/correctness".to_string(), "clean")];
-    let report = CoverageReport::new(&prep, &examined, &clean_stops, false, 3, false, 3);
+    let report = CoverageReport::new(
+        &prep,
+        &std::collections::HashSet::new(),
+        &examined,
+        &clean_stops,
+        false,
+        3,
+        false,
+        3,
+    );
     assert!(report.sampled);
     assert_eq!(report.priority_unexamined, 0);
     assert_eq!(report.partial_reason, Some("unexamined files remain"));

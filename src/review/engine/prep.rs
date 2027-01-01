@@ -133,6 +133,26 @@ impl PrepBundle {
         out.trim_end().to_string()
     }
 
+    /// Canonical `ChangedFile.path` for a tool lookup.
+    ///
+    /// An exact `path` match wins across the whole change set, so a
+    /// rename `orig_path` cannot steal credit from a live file that
+    /// now occupies that name (swap, or rename plus recreate).
+    /// `orig_path` aliases only for status `'R'`: a copy leaves the
+    /// source unchanged, and reading it must not credit the copy.
+    pub fn canonical_changed_path(&self, path: &str) -> Option<&str> {
+        if let Some(file) = self.changed_files.iter().find(|file| file.path == path) {
+            return Some(file.path.as_str());
+        }
+        self.changed_files.iter().find_map(|file| {
+            if file.status == 'R' && file.orig_path.as_deref() == Some(path) {
+                Some(file.path.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
     /// Reviewable churn: added plus deleted lines across included
     /// files. Skipped, deleted, and mode-only files contribute 0.
     pub fn reviewable_churn(&self) -> usize {

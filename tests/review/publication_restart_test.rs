@@ -690,6 +690,7 @@ fn history_row_v3_native(pr: u64, completed_at: DateTime<Utc>) -> ReviewHistoryR
             verifier_tool_calls: None,
             synth_tool_calls: None,
             gate_mode: None,
+            coverage: None,
         },
     })
     .expect("result serializes");

@@ -230,6 +230,9 @@ pub struct FinderLoopStats {
     pub paths_read_distinct: u32,
     /// Distinct paths served, sorted; internal only (wire row counts-only).
     pub paths_read: Vec<String>,
+    /// Turn-1 paths whose full diff (or deleted-file) section survived
+    /// the final prompt ceiling slice. Internal; capture stays counts-only.
+    pub prompt_visible_paths: Vec<String>,
     /// Distinct hit-bearing search patterns served; patterns never stored.
     pub searches_with_hits_distinct: u32,
     /// Executed calls whose result errored or recorded no evidence.
@@ -832,15 +835,36 @@ fn prime_path_class(path: &str) -> u8 {
     0
 }
 
+/// Turn-1 file sections that survived intact in the final user
+/// message. Stubbed, omitted, and ceiling-sliced sections are absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptVisibility {
+    pub verbatim_paths: Vec<String>,
+}
+
+/// Assembled finder prime plus the post-slice visibility manifest.
+#[derive(Clone, Debug)]
+pub struct FinderPrompt {
+    pub messages: Vec<ChatMessage>,
+    pub visibility: PromptVisibility,
+}
+
+struct FileSectionMark {
+    path: String,
+    block: String,
+    start: usize,
+}
+
 /// Build the two finder messages. Effective order: path class,
 /// status (deletions last within class), prep order. Under the
 /// large-diff trim, files past the budget stub instead of riding verbatim.
+/// Visibility is classified after the final `user_budget` ceiling slice.
 pub fn build_messages(
     prep: &PrepBundle,
     secret: Option<&str>,
     instruction: Option<&str>,
     lane: &LaneDef,
-) -> Vec<ChatMessage> {
+) -> FinderPrompt {
     // Trusted order: core pack, lane focus, operator instruction,
     // schema last; the untrusted zone is lane-identical.
     let mut system = CORE_PACK.finder_markdown.to_string();
@@ -924,6 +948,7 @@ pub fn build_messages(
     // (prep priority order is never inverted by a smaller later file).
     let mut kept_any = false;
     let mut trim_exhausted = false;
+    let mut marks: Vec<FileSectionMark> = Vec::new();
     for file in files {
         let heading = format!(
             "diff for {} ({})",
@@ -952,8 +977,15 @@ pub fn build_messages(
             continue;
         }
         user.push_str("\n\n");
+        let start = user.len();
+        let block_len = block.len();
         user.push_str(&block);
-        diff_bytes += block.len();
+        marks.push(FileSectionMark {
+            path: file.path.clone(),
+            block,
+            start,
+        });
+        diff_bytes += block_len;
         kept_any = true;
     }
     if omitted > 0 {
@@ -982,7 +1014,18 @@ pub fn build_messages(
         };
     }
 
-    vec![ChatMessage::system(system), ChatMessage::user(user)]
+    let mut verbatim_paths = Vec::new();
+    for mark in marks {
+        let end = mark.start.saturating_add(mark.block.len());
+        if end <= user.len() && user.get(mark.start..end) == Some(mark.block.as_str()) {
+            verbatim_paths.push(mark.path);
+        }
+    }
+
+    FinderPrompt {
+        messages: vec![ChatMessage::system(system), ChatMessage::user(user)],
+        visibility: PromptVisibility { verbatim_paths },
+    }
 }
 
 // No minimum/maximum anywhere: Anthropic strict schemas reject
@@ -1388,12 +1431,14 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
     inputs: &FinderInputs<'_>,
     lane: &LaneDef,
 ) -> Result<FinderOutcome, super::LaneFailure> {
-    let mut messages = build_messages(
+    let prompt = build_messages(
         prep,
         inputs.secret.as_deref(),
         inputs.instruction.as_deref(),
         lane,
     );
+    let mut messages = prompt.messages;
+    let prompt_visible_paths = prompt.visibility.verbatim_paths;
     let mut last_error = String::new();
     let mut usage_responses: Vec<Option<crate::review::TokenUsage>> = Vec::new();
     let mut model_used = model.to_string();
@@ -1495,6 +1540,7 @@ pub(crate) async fn run_finder_single<C: ChatClient>(
                             tool_exec_ms: Some(0),
                             batch_saving_ms: Some(0),
                             system_message_sha256: system_message_sha256(lane),
+                            prompt_visible_paths: prompt_visible_paths.clone(),
                             ..FinderLoopStats::default()
                         }),
                     });

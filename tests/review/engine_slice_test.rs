@@ -1885,7 +1885,8 @@ fn prompt_budget_drops_tail_diff_sections_with_notice() {
         None,
         None,
         &caduceus::review::engine::lanes::CORRECTNESS_LANE,
-    );
+    )
+    .messages;
     let user = messages[1].content.as_deref().expect("user");
     assert!(
         user.len() <= MAX_PROMPT_BYTES,
@@ -2111,7 +2112,8 @@ fn diff_heading_sanitises_newline_and_backtick_filenames() {
         None,
         None,
         &caduceus::review::engine::lanes::CORRECTNESS_LANE,
-    );
+    )
+    .messages;
     let user = messages[1].content.as_deref().expect("user");
     assert!(
         user.contains("diff for src/bad?path?tick.rs"),
@@ -2162,7 +2164,8 @@ fn prompt_total_includes_system_zone() {
         None,
         Some(&instruction),
         &caduceus::review::engine::lanes::CORRECTNESS_LANE,
-    );
+    )
+    .messages;
     let system_len = messages[0].content.as_deref().expect("system").len();
     let user_len = messages[1].content.as_deref().expect("user").len();
     assert!(
@@ -2279,7 +2282,8 @@ fn prompt_backstop_cut_floors_to_char_boundary_with_multibyte_tail() {
         None,
         None,
         &caduceus::review::engine::lanes::CORRECTNESS_LANE,
-    );
+    )
+    .messages;
     let system_len = probe[0].content.as_deref().expect("system").len();
     let user_budget = MAX_PROMPT_BYTES - system_len;
     let mut chosen: Option<(String, PrepBundle)> = None;
@@ -2289,7 +2293,8 @@ fn prompt_backstop_cut_floors_to_char_boundary_with_multibyte_tail() {
             None,
             None,
             &caduceus::review::engine::lanes::CORRECTNESS_LANE,
-        );
+        )
+        .messages;
         let user = probe[1].content.as_deref().expect("user");
         let run_start = user.find("MARKERPATHZZ").expect("marker path rendered");
         if user_budget > run_start && !(user_budget - run_start).is_multiple_of(3) {
@@ -2303,7 +2308,8 @@ fn prompt_backstop_cut_floors_to_char_boundary_with_multibyte_tail() {
         None,
         None,
         &caduceus::review::engine::lanes::CORRECTNESS_LANE,
-    );
+    )
+    .messages;
     let system = messages[0].content.as_deref().expect("system");
     let user = messages[1].content.as_deref().expect("user");
     assert!(

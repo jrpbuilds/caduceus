@@ -1626,6 +1626,7 @@ fn run_row_folds_all_stage_usage() {
         repository: String::new(),
         config_posture_sha256: String::new(),
         gate_signal: None,
+        coverage: None,
     };
     let row = build_run_row(
         case,
@@ -1646,9 +1647,9 @@ fn run_row_folds_all_stage_usage() {
     assert_eq!(row["tokens"]["total_tokens"], 47);
 }
 
-/// Four-file mini repo for the nudge probe: priority set
-/// is all four changed files; the fake stimulus only
-/// searches, so examined-priority stays 0 throughout.
+/// Four-file mini repo for the nudge probe. Diffs are large
+/// enough to trip prime trim, so later files stay unseen;
+/// the fake stimulus only searches.
 async fn mini_harness(root: &Path) -> (Config, RepoTools, PrepBundle) {
     let work = root.join("work");
     std::fs::create_dir_all(work.join("src")).expect("mkdir src");
@@ -1657,16 +1658,24 @@ async fn mini_harness(root: &Path) -> (Config, RepoTools, PrepBundle) {
             .current_dir(&work)
             .args(["init", "-q", "-b", "main"]),
     );
+    let body = |name: &str, head: bool| {
+        let mut out = if head {
+            format!("fn f() {{ println!(\"{name}\"); }}\n")
+        } else {
+            "fn f() {}\n".to_string()
+        };
+        let pad = if head { "q" } else { "p" };
+        for i in 0..500 {
+            out.push_str(&format!("line {i} {}\n", pad.repeat(80)));
+        }
+        out
+    };
     for name in ["a", "b", "c", "d"] {
-        write_file(&work, &format!("src/{name}.rs"), "fn f() {}\n");
+        write_file(&work, &format!("src/{name}.rs"), &body(name, false));
     }
     let base = commit_all(&work, "base");
     for name in ["a", "b", "c", "d"] {
-        write_file(
-            &work,
-            &format!("src/{name}.rs"),
-            &format!("fn f() {{ println!(\"{name}\"); }}\n"),
-        );
+        write_file(&work, &format!("src/{name}.rs"), &body(name, true));
     }
     let head = commit_all(&work, "head");
     let remote = root.join("remote.git");
@@ -1726,7 +1735,7 @@ async fn run_nudge_probe(
 ) -> (bool, Option<u32>, u32) {
     // Distinct present-in-every-file patterns: evidence
     // grows each round (no stall), nothing is ever read,
-    // so the <50% examined condition holds at the 75%
+    // so unseen files stay under half tool-read at the 75%
     // round (round 6 of 8) when the prototype is on.
     let queue: Vec<ChatResponse> = ["fn", "println", "(", ")", "{", "}", ";", "f"]
         .iter()

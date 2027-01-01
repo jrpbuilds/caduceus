@@ -53,10 +53,15 @@ const MAX_BLOB_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// One tool call's result: plain text the loop labels and
 /// fence-escapes before returning it to the model, plus whether
 /// any cap truncated the underlying data.
+///
+/// `withheld` is true only for a deleted-file `file_diff` stub.
+/// Coverage credit keys off this flag, never the stub text: a
+/// live file may contain the same words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolResult {
     pub text: String,
     pub truncated: bool,
+    pub withheld: bool,
 }
 
 /// Closed failure class for a classified span read (capture
@@ -409,6 +414,7 @@ impl RepoTools {
             ToolResult {
                 text: format!("[binary file: {} bytes, content omitted]", bytes.len()),
                 truncated: false,
+                withheld: false,
             }
         } else {
             let total = bytes.len();
@@ -446,6 +452,7 @@ impl RepoTools {
             ToolResult {
                 text: numbered,
                 truncated,
+                withheld: false,
             }
         };
         self.cache_put(key, &result);
@@ -554,6 +561,7 @@ impl RepoTools {
         let result = ToolResult {
             text,
             truncated: truncated || self.tree_listing_truncated,
+            withheld: false,
         };
         self.cache_put(key, &result);
         Ok(result)
@@ -629,7 +637,11 @@ impl RepoTools {
                 line
             ));
         }
-        let result = ToolResult { text, truncated };
+        let result = ToolResult {
+            text,
+            truncated,
+            withheld: false,
+        };
         self.cache_put(key, &result);
         Ok(result)
     }
@@ -656,6 +668,7 @@ impl RepoTools {
                     redact_all_credential_patterns(path)
                 ),
                 truncated: false,
+                withheld: true,
             }
         } else {
             let bytes = self
@@ -669,6 +682,7 @@ impl RepoTools {
                         redact_all_credential_patterns(path)
                     ),
                     truncated: false,
+                    withheld: false,
                 }
             } else {
                 let total = bytes.len();
@@ -684,7 +698,11 @@ impl RepoTools {
                 if truncated {
                     text.push_str("\n[diff truncated at 256 KiB]");
                 }
-                ToolResult { text, truncated }
+                ToolResult {
+                    text,
+                    truncated,
+                    withheld: false,
+                }
             }
         };
         self.cache_put(key, &result);
