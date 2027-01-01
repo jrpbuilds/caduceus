@@ -129,6 +129,11 @@ jobs:
       - name: fmt
         if: steps.scope.outputs.rust_needed != 'false'
         run: cargo fmt --check
+      - name: build tests
+        if: steps.scope.outputs.rust_needed != 'false'
+        timeout-minutes: 15
+        run: |
+          cargo nextest run --no-run --locked --all-targets --profile ci
       - name: test
         id: suite
         if: steps.scope.outputs.rust_needed != 'false'
