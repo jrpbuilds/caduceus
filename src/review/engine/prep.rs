@@ -9,7 +9,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::static_analysis::is_test_path;
 use crate::infra::error::{CaduceusError, CaduceusResult};
-use crate::repo::mirror::{BareMirror, DiffListingDegradation, DiffName, MAX_DIFF_NAMES_BYTES};
+use crate::repo::mirror::{
+    BareMirror, DiffListingDegradation, DiffName, MAX_DIFF_BATCH_ARG_BYTES, MAX_DIFF_BATCH_BYTES,
+    MAX_DIFF_BATCH_PATHS, MAX_DIFF_NAMES_BYTES,
+};
 use crate::review::{find_ascii_case_insensitive, Category, ReviewResult, ReviewTarget, Severity};
 use crate::worktree::GitRunner;
 
@@ -500,7 +503,7 @@ pub struct PrepTimings {
     pub prep_ms: u64,
     /// Around the changed-name listing call only.
     pub prep_listing_ms: u64,
-    /// Per-file fetch loop: `diff_file` awaits plus in-loop
+    /// Batched diff fetch awaits plus in-loop
     /// classification/parsing. Invariant: listing + fetch <= prep_ms.
     pub prep_fetch_ms: u64,
 }
@@ -527,7 +530,16 @@ pub async fn build_prep_timed(
     target: &ReviewTarget,
     inputs: PrepInputs<'_>,
 ) -> CaduceusResult<(PrepBundle, PrepTimings)> {
-    build_prep_inner(mirror, runner, target, inputs, MAX_DIFF_NAMES_BYTES, None).await
+    build_prep_inner(
+        mirror,
+        runner,
+        target,
+        inputs,
+        MAX_DIFF_NAMES_BYTES,
+        MAX_DIFF_BATCH_BYTES,
+        None,
+    )
+    .await
 }
 
 /// [`build_prep`] against an explicit diff-names byte cap:
@@ -542,8 +554,41 @@ pub async fn build_prep_with_diff_names_cap(
     inputs: PrepInputs<'_>,
     diff_names_cap_bytes: usize,
 ) -> CaduceusResult<PrepBundle> {
-    let (bundle, _timings) =
-        build_prep_inner(mirror, runner, target, inputs, diff_names_cap_bytes, None).await?;
+    let (bundle, _timings) = build_prep_inner(
+        mirror,
+        runner,
+        target,
+        inputs,
+        diff_names_cap_bytes,
+        MAX_DIFF_BATCH_BYTES,
+        None,
+    )
+    .await?;
+    Ok(bundle)
+}
+
+/// [`build_prep`] against an explicit per-spawn diff batch byte
+/// cap: the seam that lets tests drive the batch-bisection and
+/// fallback paths without generating >16 MiB diffs. Production
+/// callers use [`build_prep`] (const cap).
+#[doc(hidden)]
+pub async fn build_prep_with_diff_batch_cap(
+    mirror: &BareMirror,
+    runner: &GitRunner,
+    target: &ReviewTarget,
+    inputs: PrepInputs<'_>,
+    diff_batch_cap_bytes: usize,
+) -> CaduceusResult<PrepBundle> {
+    let (bundle, _timings) = build_prep_inner(
+        mirror,
+        runner,
+        target,
+        inputs,
+        MAX_DIFF_NAMES_BYTES,
+        diff_batch_cap_bytes,
+        None,
+    )
+    .await?;
     Ok(bundle)
 }
 
@@ -566,6 +611,7 @@ pub async fn build_prep_with_diff_names(
         target,
         inputs,
         MAX_DIFF_NAMES_BYTES,
+        MAX_DIFF_BATCH_BYTES,
         Some((names, degradation)),
     )
     .await?;
@@ -578,6 +624,7 @@ async fn build_prep_inner(
     target: &ReviewTarget,
     inputs: PrepInputs<'_>,
     diff_names_cap_bytes: usize,
+    diff_batch_cap_bytes: usize,
     names_override: Option<(Vec<DiffName>, DiffListingDegradation)>,
 ) -> CaduceusResult<(PrepBundle, PrepTimings)> {
     let prep_start = std::time::Instant::now();
@@ -615,121 +662,196 @@ async fn build_prep_inner(
     // ordinary and mode-only alike — so chmod-only floods are
     // bounded too.
     let mut included_count: usize = 0;
-    for (index, name) in names.into_iter().enumerate() {
-        if let Some(token) = cancel {
-            if token.is_cancelled() {
+    enum WaveItem {
+        Skipped(SkippedFile),
+        Deleted(DiffName),
+        Fetch { name: DiffName, fetch_idx: usize },
+    }
+    let mut names_iter = names.into_iter().enumerate().peekable();
+    while names_iter.peek().is_some() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CaduceusError::Cancelled);
+        }
+        let remaining_slots = max_changed_files.saturating_sub(included_count);
+        let wave_max_paths = remaining_slots.min(MAX_DIFF_BATCH_PATHS);
+        let mut wave: Vec<WaveItem> = Vec::new();
+        let mut fetch_paths: Vec<String> = Vec::new();
+        let mut fetch_arg_bytes: usize = 0;
+        while let Some((_, peeked_name)) = names_iter.peek() {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(CaduceusError::Cancelled);
             }
-        }
-        let path_skip = |bytes: Option<usize>| SkippedFile {
-            path: name.path.clone(),
-            reason: SkipReason::TooManyFiles,
-            bytes,
-        };
-        if index >= MAX_RAW_CHANGED_FILES {
-            skipped_files.push(path_skip(None));
-            continue;
-        }
-        // Path-only reasons first (incl. rename-from, so a renamed
-        // `.env` cannot leak its diff under a clean name).
-        if name.orig_path.as_deref().is_some_and(is_secret_path) {
-            skipped_files.push(SkippedFile {
-                path: name.path,
-                reason: SkipReason::SecretFile,
-                bytes: None,
-            });
-            continue;
-        }
-        // Rename-from-lockfile/vendor: the orig path
-        // is classified too, or a renamed lockfile/vendor file
-        // leaks its diff under a clean name (the secret-origin
-        // check above is the secret-origin special case of the same rule).
-        if let Some(reason) = name.orig_path.as_deref().and_then(classify_path_skip) {
-            skipped_files.push(SkippedFile {
-                path: name.path,
-                reason,
-                bytes: None,
-            });
-            continue;
-        }
-        if let Some(reason) = classify_path_skip(&name.path) {
-            skipped_files.push(SkippedFile {
-                path: name.path,
-                reason,
-                bytes: None,
-            });
-            continue;
-        }
-        if name.status == 'D' {
-            // Deleted files carry no diff text; the finder needs
-            // the name, never the removed body.
-            changed_files.push(ChangedFile {
-                path: name.path,
-                orig_path: name.orig_path,
-                status: name.status,
-                diff: String::new(),
-                added_lines: Vec::new(),
-            });
-            continue;
-        }
-        // Slot cap before any diff fetch: past
-        // `max_changed_files` non-deleted inclusions, entries are
-        // skipped unloaded instead of spawning a diff fetch whose
-        // result would be discarded. Deleted entries above are
-        // exempt (name-only, slot-free).
-        if included_count >= max_changed_files {
-            skipped_files.push(path_skip(None));
-            continue;
-        }
-        if total_diff_bytes >= MAX_TOTAL_DIFF_BYTES {
-            skipped_files.push(SkippedFile {
-                path: name.path,
-                reason: SkipReason::OversizedDiff,
-                bytes: None,
-            });
-            continue;
-        }
-        let diff_bytes = mirror
-            .diff_file(runner, &target.merge_base, &target.head_sha, &name.path)
-            .await?;
-        let bytes = diff_bytes.len();
-        total_diff_bytes = total_diff_bytes.saturating_add(bytes);
-        let diff = String::from_utf8_lossy(&diff_bytes).into_owned();
-        // Path classes already applied; then binary, generated
-        // marker, then size — so each skip reports its real reason.
-        let content_skip = if is_binary_diff(&diff) {
-            Some(SkipReason::Binary)
-        } else if has_generated_marker(&diff) {
-            Some(SkipReason::Generated)
-        } else if bytes > MAX_DIFF_BYTES_PER_FILE {
-            Some(SkipReason::OversizedDiff)
-        } else {
-            None
-        };
-        match content_skip {
-            Some(reason) => skipped_files.push(SkippedFile {
-                path: name.path,
-                reason,
-                bytes: Some(bytes),
-            }),
-            None => {
-                // Mode-only changes carry no diff text either.
-                let mode_only = !diff.contains("\n@@ ")
-                    && (diff.contains("old mode") || diff.contains("new mode"));
-                let (diff, added_lines) = if mode_only {
-                    (String::new(), Vec::new())
-                } else {
-                    let added_lines = parse_added_lines(&diff);
-                    (diff, added_lines)
-                };
-                included_count += 1;
-                changed_files.push(ChangedFile {
+            if !fetch_paths.is_empty()
+                && (fetch_paths.len() >= wave_max_paths
+                    || fetch_arg_bytes.saturating_add(peeked_name.path.len().saturating_add(16))
+                        > MAX_DIFF_BATCH_ARG_BYTES)
+            {
+                break;
+            }
+            let (index, name) = names_iter.next().expect("peeked above");
+            if index >= MAX_RAW_CHANGED_FILES {
+                wave.push(WaveItem::Skipped(SkippedFile {
                     path: name.path,
-                    orig_path: name.orig_path,
-                    status: name.status,
-                    diff,
-                    added_lines,
-                });
+                    reason: SkipReason::TooManyFiles,
+                    bytes: None,
+                }));
+                continue;
+            }
+            // Path-only reasons first (incl. rename-from, so a renamed
+            // `.env` cannot leak its diff under a clean name).
+            if name.orig_path.as_deref().is_some_and(is_secret_path) {
+                wave.push(WaveItem::Skipped(SkippedFile {
+                    path: name.path,
+                    reason: SkipReason::SecretFile,
+                    bytes: None,
+                }));
+                continue;
+            }
+            // Rename-from-lockfile/vendor: the orig path
+            // is classified too, or a renamed lockfile/vendor file
+            // leaks its diff under a clean name (the secret-origin
+            // check above is the secret-origin special case of the same rule).
+            if let Some(reason) = name.orig_path.as_deref().and_then(classify_path_skip) {
+                wave.push(WaveItem::Skipped(SkippedFile {
+                    path: name.path,
+                    reason,
+                    bytes: None,
+                }));
+                continue;
+            }
+            if let Some(reason) = classify_path_skip(&name.path) {
+                wave.push(WaveItem::Skipped(SkippedFile {
+                    path: name.path,
+                    reason,
+                    bytes: None,
+                }));
+                continue;
+            }
+            if name.status == 'D' {
+                // Deleted files carry no diff text; the finder needs
+                // the name, never the removed body.
+                wave.push(WaveItem::Deleted(name));
+                continue;
+            }
+            // Slot cap before any diff fetch: past
+            // `max_changed_files` non-deleted inclusions, entries are
+            // skipped unloaded instead of spawning a diff fetch whose
+            // result would be discarded. Deleted entries above are
+            // exempt (name-only, slot-free).
+            if included_count >= max_changed_files {
+                wave.push(WaveItem::Skipped(SkippedFile {
+                    path: name.path,
+                    reason: SkipReason::TooManyFiles,
+                    bytes: None,
+                }));
+                continue;
+            }
+            if total_diff_bytes >= MAX_TOTAL_DIFF_BYTES {
+                wave.push(WaveItem::Skipped(SkippedFile {
+                    path: name.path,
+                    reason: SkipReason::OversizedDiff,
+                    bytes: None,
+                }));
+                continue;
+            }
+            let fetch_idx = fetch_paths.len();
+            fetch_arg_bytes = fetch_arg_bytes.saturating_add(name.path.len().saturating_add(16));
+            fetch_paths.push(name.path.clone());
+            wave.push(WaveItem::Fetch { name, fetch_idx });
+            if fetch_paths.len() >= wave_max_paths || fetch_arg_bytes >= MAX_DIFF_BATCH_ARG_BYTES {
+                break;
+            }
+        }
+        let mut batch_diffs: Vec<Vec<u8>> = Vec::new();
+        if !fetch_paths.is_empty() {
+            let fetch_refs: Vec<&str> = fetch_paths.iter().map(|s| s.as_str()).collect();
+            let remaining_budget = MAX_TOTAL_DIFF_BYTES.saturating_sub(total_diff_bytes);
+            batch_diffs = mirror
+                .diff_files_batch_capped(
+                    runner,
+                    &target.merge_base,
+                    &target.head_sha,
+                    &fetch_refs,
+                    diff_batch_cap_bytes,
+                    Some(remaining_budget),
+                    cancel,
+                )
+                .await?;
+        }
+        for item in wave {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(CaduceusError::Cancelled);
+            }
+            match item {
+                WaveItem::Skipped(skipped) => skipped_files.push(skipped),
+                WaveItem::Deleted(name) => {
+                    changed_files.push(ChangedFile {
+                        path: name.path,
+                        orig_path: name.orig_path,
+                        status: name.status,
+                        diff: String::new(),
+                        added_lines: Vec::new(),
+                    });
+                }
+                WaveItem::Fetch { name, fetch_idx } => {
+                    if included_count >= max_changed_files {
+                        skipped_files.push(SkippedFile {
+                            path: name.path,
+                            reason: SkipReason::TooManyFiles,
+                            bytes: None,
+                        });
+                        continue;
+                    }
+                    if total_diff_bytes >= MAX_TOTAL_DIFF_BYTES {
+                        skipped_files.push(SkippedFile {
+                            path: name.path,
+                            reason: SkipReason::OversizedDiff,
+                            bytes: None,
+                        });
+                        continue;
+                    }
+                    let diff_bytes = std::mem::take(&mut batch_diffs[fetch_idx]);
+                    let bytes = diff_bytes.len();
+                    total_diff_bytes = total_diff_bytes.saturating_add(bytes);
+                    let diff = String::from_utf8_lossy(&diff_bytes).into_owned();
+                    // Path classes already applied; then binary, generated
+                    // marker, then size — so each skip reports its real reason.
+                    let content_skip = if is_binary_diff(&diff) {
+                        Some(SkipReason::Binary)
+                    } else if has_generated_marker(&diff) {
+                        Some(SkipReason::Generated)
+                    } else if bytes > MAX_DIFF_BYTES_PER_FILE {
+                        Some(SkipReason::OversizedDiff)
+                    } else {
+                        None
+                    };
+                    match content_skip {
+                        Some(reason) => skipped_files.push(SkippedFile {
+                            path: name.path,
+                            reason,
+                            bytes: Some(bytes),
+                        }),
+                        None => {
+                            // Mode-only changes carry no diff text either.
+                            let mode_only = !diff.contains("\n@@ ")
+                                && (diff.contains("old mode") || diff.contains("new mode"));
+                            let (diff, added_lines) = if mode_only {
+                                (String::new(), Vec::new())
+                            } else {
+                                let added_lines = parse_added_lines(&diff);
+                                (diff, added_lines)
+                            };
+                            included_count += 1;
+                            changed_files.push(ChangedFile {
+                                path: name.path,
+                                orig_path: name.orig_path,
+                                status: name.status,
+                                diff,
+                                added_lines,
+                            });
+                        }
+                    }
+                }
             }
         }
     }

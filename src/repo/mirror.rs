@@ -11,8 +11,11 @@
 //! after the repository positional, so a `--upload-pack=<cmd>`
 //! branch name would otherwise execute.
 
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+use tokio_util::sync::CancellationToken;
 
 use crate::infra::config::Config;
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -34,6 +37,16 @@ pub const MAX_GREP_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Per-file diff read cap: anything larger is stored truncated;
 /// prep/tools classify it oversized from the stored length.
 pub const MAX_DIFF_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Stdout cap for one batched multi-file diff read. Large enough
+/// to hold many typical file diffs in one git spawn; a batch that
+/// exceeds it is bisected, never served truncated.
+pub const MAX_DIFF_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum paths in one batched diff git invocation.
+pub const MAX_DIFF_BATCH_PATHS: usize = 256;
+/// Argument-byte budget for one batched diff invocation
+/// (`path.len() + 16` per path); keeps argv well under ARG_MAX.
+pub const MAX_DIFF_BATCH_ARG_BYTES: usize = 64 * 1024;
 
 /// One entry of `git ls-tree -r` at a pinned commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -812,6 +825,154 @@ impl BareMirror {
         Ok(output.stdout)
     }
 
+    /// Batched raw diffs for many paths between two endpoints, one
+    /// git spawn per `MAX_DIFF_BATCH_PATHS`/`MAX_DIFF_BATCH_ARG_BYTES`
+    /// chunk. Returns one entry per input path, in input order;
+    /// unchanged paths yield empty vecs. `--no-renames` keeps the
+    /// output byte-equivalent to per-file [`Self::diff_file`] calls.
+    pub async fn diff_files_batch(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+        paths: &[&str],
+        cancel: Option<&CancellationToken>,
+    ) -> CaduceusResult<Vec<Vec<u8>>> {
+        self.diff_files_batch_capped(
+            runner,
+            base_sha,
+            head_sha,
+            paths,
+            MAX_DIFF_BATCH_BYTES,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    /// [`Self::diff_files_batch`] against an explicit per-spawn
+    /// stdout cap and an optional cumulative byte budget. A spawn
+    /// whose stdout hits the cap is bisected (never served
+    /// truncated); a chunk that fails to split falls back to
+    /// per-file [`Self::diff_file`] calls. When `max_total_bytes`
+    /// is reached, remaining paths yield empty vecs.
+    #[allow(clippy::too_many_arguments)] // cap + budget + cancel are independent axes
+    pub async fn diff_files_batch_capped(
+        &self,
+        runner: &GitRunner,
+        base_sha: &str,
+        head_sha: &str,
+        paths: &[&str],
+        cap_bytes: usize,
+        max_total_bytes: Option<usize>,
+        cancel: Option<&CancellationToken>,
+    ) -> CaduceusResult<Vec<Vec<u8>>> {
+        check_sha("mirror-diff-files", base_sha)?;
+        check_sha("mirror-diff-files", head_sha)?;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        let mut unique_paths: Vec<&str> = Vec::new();
+        let mut index_map: Vec<usize> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let idx = *seen.entry(path).or_insert_with(|| {
+                unique_paths.push(path);
+                unique_paths.len() - 1
+            });
+            index_map.push(idx);
+        }
+        let all_unique = unique_paths.len() == paths.len();
+        let ranges = partition_diff_batch_ranges(&unique_paths);
+        let mut unique_results: Vec<Vec<u8>> = vec![Vec::new(); unique_paths.len()];
+        let mut accumulated_bytes: usize = 0;
+        let mut work: Vec<(usize, usize)> = ranges.into_iter().rev().collect();
+        while let Some((start, end)) = work.pop() {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(CaduceusError::Cancelled);
+            }
+            if max_total_bytes.is_some_and(|limit| accumulated_bytes >= limit) {
+                break;
+            }
+            if end - start == 1 {
+                let bytes = self
+                    .diff_file(runner, base_sha, head_sha, unique_paths[start])
+                    .await?;
+                accumulated_bytes = accumulated_bytes.saturating_add(bytes.len());
+                unique_results[start] = bytes;
+                continue;
+            }
+            let repo = self.path.to_string_lossy().into_owned();
+            let mut args: Vec<String> = vec![
+                "-C".to_string(),
+                repo,
+                "diff".to_string(),
+                "--no-renames".to_string(),
+                "--end-of-options".to_string(),
+                base_sha.to_string(),
+                head_sha.to_string(),
+                "--".to_string(),
+            ];
+            for path in &unique_paths[start..end] {
+                args.push(format!(":(literal){path}"));
+            }
+            let output = runner
+                .run_args_raw_capped("mirror-diff-files", &args, cap_bytes)
+                .await?;
+            if output.cancelled {
+                return Err(CaduceusError::Cancelled);
+            }
+            if output.timed_out || output.status != Some(0) {
+                return Err(CaduceusError::Git {
+                    operation: "mirror-diff-files",
+                    stderr: output.stderr,
+                });
+            }
+            if output.stdout_truncated {
+                let mid = start + (end - start) / 2;
+                work.push((mid, end));
+                work.push((start, mid));
+                continue;
+            }
+            match split_multi_file_diff(&output.stdout, &unique_paths[start..end]) {
+                Ok(mut map) => {
+                    for (offset, path) in unique_paths[start..end].iter().enumerate() {
+                        if max_total_bytes.is_some_and(|limit| accumulated_bytes >= limit) {
+                            break;
+                        }
+                        let mut bytes = map.remove(*path).unwrap_or_default();
+                        bytes.truncate(MAX_DIFF_FILE_BYTES);
+                        accumulated_bytes = accumulated_bytes.saturating_add(bytes.len());
+                        unique_results[start + offset] = bytes;
+                    }
+                }
+                Err(_) => {
+                    for i in start..end {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(CaduceusError::Cancelled);
+                        }
+                        if max_total_bytes.is_some_and(|limit| accumulated_bytes >= limit) {
+                            break;
+                        }
+                        let bytes = self
+                            .diff_file(runner, base_sha, head_sha, unique_paths[i])
+                            .await?;
+                        accumulated_bytes = accumulated_bytes.saturating_add(bytes.len());
+                        unique_results[i] = bytes;
+                    }
+                }
+            }
+        }
+        if all_unique {
+            Ok(unique_results)
+        } else {
+            Ok(index_map
+                .iter()
+                .map(|&idx| unique_results[idx].clone())
+                .collect())
+        }
+    }
+
     /// Expose the mirror path.
     pub fn path(&self) -> &Path {
         &self.path
@@ -887,6 +1048,197 @@ pub fn parse_diff_names_output(
         }
     }
     (names, degradation)
+}
+
+/// Why a multi-file diff split failed: data before the first
+/// `diff --git ` header, an unparseable header line, or a header
+/// naming a path outside the expected set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiffSplitError {
+    LeadingData,
+    InvalidHeader,
+    UnexpectedPath,
+}
+
+/// Split the combined stdout of one batched
+/// `git diff --no-renames <base> <head> -- <paths...>` into
+/// per-path diff bodies keyed by repo-relative path. Scans raw
+/// bytes on `\n` boundaries only, so CRLF, trailing newlines, and
+/// non-UTF-8 hunk bytes survive byte-for-byte. Paths with no
+/// section (unchanged) are absent from the map. Consecutive
+/// sections for the same path (typechange `T`) concatenate.
+pub fn split_multi_file_diff(
+    stdout: &[u8],
+    expected_paths: &[&str],
+) -> Result<HashMap<String, Vec<u8>>, DiffSplitError> {
+    if stdout.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if !stdout.starts_with(b"diff --git ") {
+        return Err(DiffSplitError::LeadingData);
+    }
+    let expected: HashSet<&str> = expected_paths.iter().copied().collect();
+    let mut out: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut pos = 0;
+    let mut section_start: usize = 0;
+    let mut prev_path: Option<String> = None;
+    while pos < stdout.len() {
+        let line_end = stdout[pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|p| pos + p + 1)
+            .unwrap_or(stdout.len());
+        let line = &stdout[pos..line_end];
+        if line.starts_with(b"diff --git ") {
+            if let Some(path) = prev_path.take() {
+                out.entry(path)
+                    .or_default()
+                    .extend_from_slice(&stdout[section_start..pos]);
+            }
+            let path = parse_diff_git_header(line).ok_or(DiffSplitError::InvalidHeader)?;
+            if !expected.contains(path.as_str()) {
+                return Err(DiffSplitError::UnexpectedPath);
+            }
+            section_start = pos;
+            prev_path = Some(path);
+        }
+        pos = line_end;
+    }
+    if let Some(path) = prev_path.take() {
+        out.entry(path)
+            .or_default()
+            .extend_from_slice(&stdout[section_start..]);
+    }
+    Ok(out)
+}
+
+// Parse the path out of one `diff --git a/<P> b/<P>` header line.
+// Handles both C-quoted (`"a/..." "b/..."`) and unquoted forms;
+// under `--no-renames` both sides name the same path.
+fn parse_diff_git_header(line: &[u8]) -> Option<String> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let rest = line.strip_prefix(b"diff --git ")?;
+    if rest.starts_with(b"\"") {
+        let (a_raw, after_a) = parse_c_quoted(rest)?;
+        let after_space = after_a.strip_prefix(b" ")?;
+        let (b_raw, after_b) = parse_c_quoted(after_space)?;
+        if !after_b.is_empty() {
+            return None;
+        }
+        let a_path = a_raw.strip_prefix(b"a/")?;
+        let b_path = b_raw.strip_prefix(b"b/")?;
+        if a_path != b_path || a_path.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(a_path).into_owned())
+    } else {
+        if rest.len() < 7 || (rest.len() - 5) % 2 != 0 {
+            return None;
+        }
+        let p_len = (rest.len() - 5) / 2;
+        if !rest.starts_with(b"a/") {
+            return None;
+        }
+        if rest[2 + p_len] != b' ' {
+            return None;
+        }
+        if &rest[2 + p_len + 1..2 + p_len + 3] != b"b/" {
+            return None;
+        }
+        if rest[2..2 + p_len] != rest[2 + p_len + 3..] {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&rest[2..2 + p_len]).into_owned())
+    }
+}
+
+// Parse one C-quoted string (git's `quote.c` style) from the
+// front of `input`, returning the decoded bytes and the unconsumed
+// remainder. Supports `\a\b\f\n\r\t\v\\\"` and 3-digit octal
+// escapes; rejects bad escapes, values > 255, and unclosed quotes.
+fn parse_c_quoted(input: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    if !input.starts_with(b"\"") {
+        return None;
+    }
+    let mut result = Vec::new();
+    let mut i = 1;
+    while i < input.len() {
+        match input[i] {
+            b'\\' => {
+                i += 1;
+                if i >= input.len() {
+                    return None;
+                }
+                match input[i] {
+                    b'a' => result.push(0x07),
+                    b'b' => result.push(0x08),
+                    b'f' => result.push(0x0C),
+                    b'n' => result.push(b'\n'),
+                    b'r' => result.push(b'\r'),
+                    b't' => result.push(b'\t'),
+                    b'v' => result.push(0x0B),
+                    b'\\' => result.push(b'\\'),
+                    b'"' => result.push(b'"'),
+                    b'0'..=b'7' => {
+                        if i + 2 >= input.len() {
+                            return None;
+                        }
+                        let d1 = input[i];
+                        let d2 = input[i + 1];
+                        let d3 = input[i + 2];
+                        if !(b'0'..=b'7').contains(&d1)
+                            || !(b'0'..=b'7').contains(&d2)
+                            || !(b'0'..=b'7').contains(&d3)
+                        {
+                            return None;
+                        }
+                        let value = u16::from(d1 - b'0') * 64
+                            + u16::from(d2 - b'0') * 8
+                            + u16::from(d3 - b'0');
+                        if value > 255 {
+                            return None;
+                        }
+                        result.push(value as u8);
+                        i += 2;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b'"' => return Some((result, &input[i + 1..])),
+            byte => {
+                result.push(byte);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+// Partition path indices into `(start, end)` ranges bounded by
+// [`MAX_DIFF_BATCH_PATHS`] and [`MAX_DIFF_BATCH_ARG_BYTES`]
+// (`path.len() + 16` per path). Always admits at least one path
+// per chunk so progress is guaranteed.
+fn partition_diff_batch_ranges(paths: &[&str]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut arg_bytes = 0usize;
+    for (i, path) in paths.iter().enumerate() {
+        let path_cost = path.len().saturating_add(16);
+        if i > start
+            && (i - start >= MAX_DIFF_BATCH_PATHS
+                || arg_bytes.saturating_add(path_cost) > MAX_DIFF_BATCH_ARG_BYTES)
+        {
+            ranges.push((start, i));
+            start = i;
+            arg_bytes = 0;
+        }
+        arg_bytes = arg_bytes.saturating_add(path_cost);
+    }
+    if start < paths.len() {
+        ranges.push((start, paths.len()));
+    }
+    ranges
 }
 
 /// Local `git cat-file -e <sha>^{commit}` presence check.
