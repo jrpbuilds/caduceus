@@ -80,6 +80,7 @@ pub fn derive_check_outcome(
         return (
             CheckOutcome::Degraded {
                 verdict_word: verdict_word(review.verdict),
+                findings: non_blocking,
             },
             false,
         );
@@ -123,21 +124,33 @@ pub fn derive_check_outcome(
     (CheckOutcome::PassClean { findings: 0 }, false)
 }
 
-fn scope_zero(review: &Review, meta: &RunMeta) -> bool {
+/// Scope-zero: structured `reviewable == 0` when coverage is
+/// stamped, else the historical and current Coverage literals.
+pub(crate) fn scope_zero(review: &Review, meta: &RunMeta) -> bool {
     if let Some(coverage) = &meta.coverage {
         return coverage.reviewable == 0;
     }
     review.summary.contains(SCOPE_ZERO_SEGMENT) || review.summary.contains(SCOPE_ZERO_DIFFS_SEGMENT)
 }
 
-fn is_partial_scope(review: &Review, meta: &RunMeta) -> bool {
-    if super::is_provisional(meta, &review.findings) {
-        return true;
+/// Genuine partial coverage from structured `partial_reason` or
+/// the legacy summary segment. Provisional-only rows stay out so
+/// the sticky heading can keep the provisional suffix.
+pub(crate) fn genuine_partial_scope(review: &Review, meta: &RunMeta) -> bool {
+    if scope_zero(review, meta) {
+        return false;
     }
     if let Some(coverage) = &meta.coverage {
         return coverage.partial_reason.is_some();
     }
     review.summary.contains(PARTIAL_SEGMENT)
+}
+
+fn is_partial_scope(review: &Review, meta: &RunMeta) -> bool {
+    if super::is_provisional(meta, &review.findings) {
+        return true;
+    }
+    genuine_partial_scope(review, meta)
 }
 
 /// Severity-ordered finding slices for summary rendering

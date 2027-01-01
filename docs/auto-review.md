@@ -295,9 +295,9 @@ contains:
 
 1. Hidden marker `<!-- caduceus-auto-review gen=N -->` and, on generation `≥ 2` in `update` or
    `update_notify_on_change` mode, a `> [!IMPORTANT]` updated-commit banner.
-2. Verdict heading (`## ✅ Auto review: PASS` or `## ❌ Auto review: FAIL`) with severity counts,
-   a linked short SHA line (noting stopped lanes only when a lane stopped), an optional stale-head
-   notice, and a `> [!WARNING]` degraded alert if the run was incomplete.
+2. Verdict heading (`## ✅ Auto review: PASS`, `## ⚠️ Auto review: PASS (partial coverage)`,
+   `## ⏭️ Auto review: SKIPPED`, or `## ❌ Auto review: FAIL`) with severity counts, linked short
+   SHA, stopped lanes only when a lane stopped, stale-head notice, and degraded alert as needed.
 3. Summary, severity-ordered findings table (`Blocking`, `Warning`, `Suggestion`), and collapsible
    `<details>` blocks with category, confidence, explanation, and remediation.
 4. Optional collapsed section for findings below `review.min_display_confidence` (default `40` —
@@ -321,9 +321,9 @@ contains:
 ### Advisory Check Run (`caduceus-review`)
 
 Enabled by default (`review.checks_enabled: true`) with GitHub App auth on non-fork PRs
-([github-app-setup.md](github-app-setup.md)); PATs/forks post sticky only. With `show_spend: true`,
-the summary embeds `Spend & tokens`. `review.check_conclusions` overrides only `pass_suggestions`,
-`pass_warnings`, `partial`, `degraded`, `execution_error`, and `superseded_running`.
+([github-app-setup.md](github-app-setup.md)); PATs/forks post sticky only. Summary includes
+coverage, verdict scope, and incomplete-review notes; `output.text` is omitted. `show_spend`
+embeds spend. Partial/Degraded titles add a non-zero count ([configuration.md](configuration.md)).
 
 | Review outcome | Check Run conclusion |
 |---|---|

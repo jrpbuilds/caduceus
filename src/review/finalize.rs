@@ -93,8 +93,8 @@ use crate::github::Client;
 use crate::infra::config::{Config, PublicationMode};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::check_lane::{
-    apply_record_intent, render_finding_lines, run_lane_pass_after_sticky, seed_spend_footer,
-    LaneContext, LaneSeed,
+    apply_record_intent, render_finding_lines, run_lane_pass_after_sticky, seed_check_context,
+    seed_spend_footer, LaneContext, LaneSeed,
 };
 use crate::review::check_outcome::derive_check_outcome;
 use crate::review::sticky_comment::{publish, RenderInput, StickyOutcome};
@@ -626,6 +626,7 @@ pub async fn finalize_review(
         started_at: result.meta.started_at,
         finding_lines: render_finding_lines(review),
         spend_footer: seed_spend_footer(&meta, input.show_spend),
+        context_block: seed_check_context(review, &result.meta),
     };
     let sticky = match sticky_result {
         Ok(sticky) => sticky,

@@ -183,7 +183,8 @@ fn w_c30_degraded_pass() {
     assert_eq!(
         outcome,
         CheckOutcome::Degraded {
-            verdict_word: "pass".to_string()
+            verdict_word: "pass".to_string(),
+            findings: 0,
         }
     );
     assert!(!has_fail);
@@ -201,7 +202,8 @@ fn w_c30b_degraded_usd_coverage_note_only_counts() {
     assert_eq!(
         outcome,
         CheckOutcome::Degraded {
-            verdict_word: "pass".to_string()
+            verdict_word: "pass".to_string(),
+            findings: 0,
         }
     );
 }
@@ -250,7 +252,8 @@ fn w_c33_skipped_beats_partial_but_not_degraded() {
     assert_eq!(
         outcome,
         CheckOutcome::Degraded {
-            verdict_word: "pass".to_string()
+            verdict_word: "pass".to_string(),
+            findings: 0,
         },
         "degraded + scope-zero -> Degraded (precedence step 3)"
     );
@@ -302,7 +305,8 @@ fn w_c37_zero_findings_degraded_is_degraded_not_pass_clean() {
     assert_eq!(
         outcome,
         CheckOutcome::Degraded {
-            verdict_word: "pass".to_string()
+            verdict_word: "pass".to_string(),
+            findings: 0,
         }
     );
 }
@@ -356,6 +360,44 @@ fn structured_scope_zero_is_skipped() {
 fn new_scope_zero_literal_stays_skipped_without_structured_coverage() {
     let r = review(
         "nothing to review\n\n**Coverage:** 0 of 0 diffs reviewed (0 changed files read via tools, 0 paths read) · **Lane stops:** finder no finder lane ran · **Verdict scope:** partial (no finder lane ran)",
+        vec![],
+    );
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &meta());
+    assert_eq!(outcome, CheckOutcome::Skipped);
+}
+
+#[test]
+fn degraded_carries_non_blocking_finding_counts() {
+    let mut m = meta();
+    m.degraded_reason = Some("lane x failed".to_string());
+    let one = review(CLEAN_SUMMARY, vec![finding(Severity::Warning)]);
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&one), &m);
+    assert_eq!(
+        outcome,
+        CheckOutcome::Degraded {
+            verdict_word: "pass".to_string(),
+            findings: 1,
+        }
+    );
+
+    let two = review(
+        CLEAN_SUMMARY,
+        vec![finding(Severity::Warning), finding(Severity::Suggestion)],
+    );
+    let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&two), &m);
+    assert_eq!(
+        outcome,
+        CheckOutcome::Degraded {
+            verdict_word: "pass".to_string(),
+            findings: 2,
+        }
+    );
+}
+
+#[test]
+fn new_scope_zero_skipped_wording_stays_skipped() {
+    let r = review(
+        "nothing to review\n\n**Coverage:** 0 of 0 diffs reviewed (0 changed files read via tools, 0 paths read) · **Lane stops:** finder no finder lane ran · **Verdict scope:** skipped (no reviewable files)",
         vec![],
     );
     let (outcome, _) = derive_check_outcome(ExecutionStatus::Success, Some(&r), &meta());

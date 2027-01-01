@@ -285,7 +285,7 @@ fn conclusion_row04_partial() {
         effect,
         CheckEffect::CompletePatch {
             conclusion: fields.check_conclusion.unwrap(),
-            title: "Partial — pass".to_string(),
+            title: "Partial — pass (5 findings)".to_string(),
         }
     );
 }
@@ -297,6 +297,7 @@ fn conclusion_row05_degraded() {
         &complete(
             CheckOutcome::Degraded {
                 verdict_word: "pass".to_string(),
+                findings: 0,
             },
             false,
             1,
@@ -474,7 +475,7 @@ fn partial_with_fail_is_failure() {
         effect,
         CheckEffect::CompletePatch {
             conclusion: CheckConclusion::Failure,
-            title: "Partial — pass".to_string(),
+            title: "Partial — pass (9 findings)".to_string(),
         }
     );
 }
@@ -1619,6 +1620,70 @@ fn check_fields_keyed_per_owner_pr() {
         .expect("both owners persisted independently");
     assert_eq!(state_a, "queued");
     assert_eq!(state_b, "running");
+}
+
+#[test]
+fn partial_and_degraded_titles_include_nonzero_finding_counts() {
+    assert_eq!(
+        check_title_for(
+            &CheckOutcome::Partial {
+                verdict_word: "pass".to_string(),
+                findings: 0,
+            },
+            &map(),
+        ),
+        "Partial — pass"
+    );
+    assert_eq!(
+        check_title_for(
+            &CheckOutcome::Partial {
+                verdict_word: "pass".to_string(),
+                findings: 1,
+            },
+            &map(),
+        ),
+        "Partial — pass (1 finding)"
+    );
+    assert_eq!(
+        check_title_for(
+            &CheckOutcome::Partial {
+                verdict_word: "pass".to_string(),
+                findings: 2,
+            },
+            &map(),
+        ),
+        "Partial — pass (2 findings)"
+    );
+    assert_eq!(
+        check_title_for(
+            &CheckOutcome::Degraded {
+                verdict_word: "pass".to_string(),
+                findings: 0,
+            },
+            &map(),
+        ),
+        "Degraded — pass"
+    );
+    assert_eq!(
+        check_title_for(
+            &CheckOutcome::Degraded {
+                verdict_word: "pass".to_string(),
+                findings: 1,
+            },
+            &map(),
+        ),
+        "Degraded — pass (1 finding)"
+    );
+    assert_eq!(
+        check_title_for(
+            &CheckOutcome::Degraded {
+                verdict_word: "pass".to_string(),
+                findings: 2,
+            },
+            &map(),
+        ),
+        "Degraded — pass (2 findings)"
+    );
 }
 
 #[test]

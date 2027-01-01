@@ -2452,3 +2452,32 @@ async fn frugal_bucket_wall_scales_gate_threshold() {
         "verifier not launched above frugal wall"
     );
 }
+
+#[test]
+fn scope_zero_summary_names_skipped_verdict_scope() {
+    let prep = sampled_coverage_prep(0);
+    let report = CoverageReport::new(
+        &prep,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        &[],
+        false,
+        0,
+        false,
+        0,
+    );
+    assert_eq!(report.reviewable, 0);
+    let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
+    assert!(
+        summary.contains("**Coverage:** 0 of 0 diffs reviewed"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("**Verdict scope:** skipped (no reviewable files)"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("clean over the examined set"),
+        "scope-zero never claims a clean examined set: {summary}"
+    );
+}

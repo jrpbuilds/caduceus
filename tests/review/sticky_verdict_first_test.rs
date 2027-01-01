@@ -35,8 +35,8 @@ use caduceus::review::sticky_comment::{
     marker_for_generation, render_sticky_comment, RenderInput, STICKY_COMMENT_MAX_BYTES,
 };
 use caduceus::review::{
-    Category, Evidence, Finding, LaneFailureRecord, RepositoryId, Review, ReviewTarget, RunMeta,
-    Severity, TokenUsage, Verdict,
+    Category, CoverageMeta, Evidence, Finding, LaneFailureRecord, RepositoryId, Review,
+    ReviewTarget, RunMeta, Severity, TokenUsage, Verdict,
 };
 use fixtures::{tempdir, FakeClient};
 use git_commit::run_command as run824_command;
@@ -1412,5 +1412,122 @@ async fn footer_stage_tool_calls_populate_end_to_end_across_stages() {
     assert!(
         rendered.contains("Engine `caduceus-engine-3` · 1 tool calls"),
         "provenance line untouched:\n{rendered}"
+    );
+}
+
+fn coverage_meta(reviewable: usize, partial_reason: Option<&str>) -> CoverageMeta {
+    CoverageMeta {
+        reviewable,
+        diffs_seen: reviewable.saturating_sub(usize::from(partial_reason.is_some())),
+        unseen: usize::from(partial_reason.is_some()),
+        deep_read_reviewable: 0,
+        examined_paths: 0,
+        partial_reason: partial_reason.map(str::to_string),
+        unseen_paths: Vec::new(),
+    }
+}
+
+fn heading_of(rendered: &str) -> &str {
+    rendered
+        .lines()
+        .find(|line| line.starts_with("## "))
+        .expect("verdict heading present")
+}
+
+#[test]
+fn genuine_partial_pass_heading_names_partial_coverage() {
+    let review = pass_review(vec![]);
+    let mut m = gated_meta();
+    m.coverage = Some(coverage_meta(3, Some("unexamined files remain")));
+    let rendered = render_sticky_comment(&input(&review, Some(&m)));
+    assert_eq!(
+        heading_of(&rendered),
+        "## ⚠️ Auto review: PASS (partial coverage)"
+    );
+    let again = render_sticky_comment(&input(&review, Some(&m)));
+    assert_eq!(rendered, again, "tick-stable sticky render");
+}
+
+#[test]
+fn legacy_partial_segment_aligns_pass_heading() {
+    let review = Review {
+        verdict: Verdict::Pass,
+        summary: "mostly fine\n\n**Coverage:** 2 of 3 files examined (2 paths read) · **Lane stops:** none · **Verdict scope:** partial (unexamined files remain)".to_string(),
+        findings: vec![],
+    };
+    let m = gated_meta();
+    assert!(m.coverage.is_none());
+    let rendered = render_sticky_comment(&input(&review, Some(&m)));
+    assert_eq!(
+        heading_of(&rendered),
+        "## ⚠️ Auto review: PASS (partial coverage)"
+    );
+}
+
+#[test]
+fn scope_zero_pass_heading_is_skipped() {
+    let review = Review {
+        verdict: Verdict::Pass,
+        summary: "nothing to review\n\n**Coverage:** 0 of 0 diffs reviewed (0 changed files read via tools, 0 paths read) · **Lane stops:** none · **Verdict scope:** skipped (no reviewable files)".to_string(),
+        findings: vec![],
+    };
+    let mut m = gated_meta();
+    m.coverage = Some(coverage_meta(0, None));
+    let rendered = render_sticky_comment(&input(&review, Some(&m)));
+    assert_eq!(heading_of(&rendered), "## ⏭️ Auto review: SKIPPED");
+
+    let historical = Review {
+        verdict: Verdict::Pass,
+        summary: "nothing to review\n\n**Coverage:** 0 of 0 files examined (0 paths read) · **Lane stops:** finder no finder lane ran · **Verdict scope:** partial (no finder lane ran)".to_string(),
+        findings: vec![],
+    };
+    let historical_meta = gated_meta();
+    let rendered = render_sticky_comment(&input(&historical, Some(&historical_meta)));
+    assert_eq!(heading_of(&rendered), "## ⏭️ Auto review: SKIPPED");
+}
+
+#[test]
+fn clean_complete_pass_keeps_plain_pass_heading() {
+    let review = pass_review(vec![]);
+    let mut m = gated_meta();
+    m.coverage = Some(coverage_meta(3, None));
+    let rendered = render_sticky_comment(&input(&review, Some(&m)));
+    assert_eq!(heading_of(&rendered), "## ✅ Auto review: PASS");
+}
+
+#[test]
+fn degraded_pass_keeps_pass_heading_and_incomplete_alert() {
+    let review = pass_review(vec![]);
+    let mut m = gated_meta();
+    m.degraded_reason = Some("loop exhausted".to_string());
+    m.coverage = Some(coverage_meta(3, Some("unexamined files remain")));
+    let rendered = render_sticky_comment(&input(&review, Some(&m)));
+    assert_eq!(heading_of(&rendered), "## ✅ Auto review: PASS");
+    assert!(
+        rendered.contains("> [!WARNING]\n> **Incomplete review:** loop exhausted"),
+        "degraded alert:\n{rendered}"
+    );
+}
+
+#[test]
+fn provisional_pass_keeps_plain_heading_and_suffix() {
+    let review = pass_review(vec![]);
+    let m = meta(); // gate_ran=false → provisional
+    let rendered = render_sticky_comment(&input(&review, Some(&m)));
+    assert_eq!(
+        heading_of(&rendered),
+        "## ✅ Auto review: PASS · provisional: no verifier yet"
+    );
+}
+
+#[test]
+fn partial_with_blocking_finding_keeps_fail_heading() {
+    let review = fail_review(vec![finding("hardcoded secret", Severity::Blocking)]);
+    let mut m = gated_meta();
+    m.coverage = Some(coverage_meta(3, Some("unexamined files remain")));
+    let rendered = render_sticky_comment(&input(&review, Some(&m)));
+    assert_eq!(
+        heading_of(&rendered),
+        "## ❌ Auto review: FAIL — **1 blocking**"
     );
 }

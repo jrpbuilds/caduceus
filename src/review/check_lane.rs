@@ -34,7 +34,7 @@ use crate::review::sticky_comment::{neutralised, render_spend_block};
 use crate::review::{
     parse_review_result_any, transition, CheckConclusion, CheckEffect, CheckEvent, CheckFields,
     CheckLaneErrorClass, CheckOutcome, ConclusionMap, Finding, RepositoryId, Review, ReviewState,
-    RunMeta,
+    RunMeta, REVIEW_SCHEMA_VERSION_V1,
 };
 use crate::state::review::ReviewStore;
 
@@ -248,6 +248,9 @@ pub struct LaneSeed {
     /// Pre-rendered spend block for the summary footer
     /// (`show_spend` + v3 meta only; `None` renders no footer).
     pub spend_footer: Option<String>,
+    /// Coverage, verdict-scope, and incomplete-review block
+    /// (`None` when the blob has neither).
+    pub context_block: Option<String>,
 }
 
 impl LaneSeed {
@@ -258,6 +261,7 @@ impl LaneSeed {
             started_at,
             finding_lines: Vec::new(),
             spend_footer: None,
+            context_block: None,
         }
     }
 
@@ -337,19 +341,146 @@ pub fn seed_spend_footer(meta: &RunMeta, show_spend: bool) -> Option<String> {
     show_spend.then(|| render_spend_block(meta))
 }
 
+// Historical coverage lines stay well under this; a longer
+// extracted line is clipped so the reserved summary prefix
+// cannot crowd out the verdict, marker, and footer.
+const COVERAGE_LINE_MAX_BYTES: usize = 2_048;
+
+fn count_word(n: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if n == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+fn clip_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut keep = max_bytes;
+    while keep > 0 && !text.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    &text[..keep]
+}
+
+fn render_structured_coverage(coverage: &crate::review::CoverageMeta) -> String {
+    let mut out = format!(
+        "**Coverage:** {} of {} {} reviewed ({} changed {} read via tools, {} {} read)",
+        coverage.diffs_seen,
+        coverage.reviewable,
+        count_word(coverage.reviewable, "diff", "diffs"),
+        coverage.deep_read_reviewable,
+        count_word(coverage.deep_read_reviewable, "file", "files"),
+        coverage.examined_paths,
+        count_word(coverage.examined_paths, "path", "paths"),
+    );
+    if coverage.unseen > 0 {
+        out.push_str(&format!(", {} unseen", coverage.unseen));
+    }
+    out.push_str(" · **Verdict scope:** ");
+    if coverage.reviewable == 0 {
+        out.push_str("skipped (no reviewable files)");
+    } else if let Some(reason) = &coverage.partial_reason {
+        out.push_str(&format!("partial ({})", neutralised(reason)));
+    } else {
+        out.push_str("clean over the examined set");
+    }
+    out
+}
+
+fn is_daemon_coverage_line(line: &str) -> bool {
+    line.starts_with("**Coverage:** ") && line.contains(" · **Verdict scope:** ")
+}
+
+fn coverage_line_from_summary(summary: &str) -> Option<String> {
+    let line = summary
+        .lines()
+        .rev()
+        .find(|line| is_daemon_coverage_line(line))?;
+    let scrubbed = neutralised(line);
+    if scrubbed.is_empty() {
+        None
+    } else {
+        Some(clip_bytes(&scrubbed, COVERAGE_LINE_MAX_BYTES).to_string())
+    }
+}
+
+/// Coverage and incomplete-review context for the check summary.
+/// Structured `meta.coverage` wins; historical rows fall back to
+/// a daemon-authored coverage line. Tick-stable from the blob.
+pub fn seed_check_context(review: &Review, meta: &RunMeta) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(reason) = &meta.degraded_reason {
+        let bare = crate::review::sticky_comment::bare_degraded_note(reason);
+        if !bare.is_empty() {
+            let note = format!("**Incomplete review:** {}", neutralised(bare));
+            parts.push(clip_bytes(&note, COVERAGE_LINE_MAX_BYTES).to_string());
+        }
+    }
+    let coverage = if let Some(structured) = &meta.coverage {
+        Some(render_structured_coverage(structured))
+    } else if meta.migrated_from_schema_version == Some(REVIEW_SCHEMA_VERSION_V1) {
+        None
+    } else {
+        coverage_line_from_summary(&review.summary)
+    };
+    if let Some(line) = coverage {
+        parts.push(line);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        let joined = parts.join("\n\n");
+        Some(clip_bytes(&joined, CHECK_OUTPUT_MAX_BYTES).to_string())
+    }
+}
+
 const TRUNCATION_MARKER: &str = "\n\n… (findings truncated to fit the check output cap)";
 
+fn summary_header(title: &str, context: Option<&str>) -> String {
+    match context.filter(|block| !block.is_empty()) {
+        Some(block) => format!("{title}\n\n{block}"),
+        None => title.to_string(),
+    }
+}
+
 /// Assemble the complete-PATCH summary in exact bytes: verdict
-/// line, finding blocks, truncation marker when truncated, then
-/// the spend footer when present. Findings truncate first
-/// (char-boundary walk-back); a footer that cannot fit beside
-/// title + marker is dropped whole, never truncated itself, so
-/// the verdict line, marker, and footer each survive intact
-/// whenever the cap admits them.
-fn build_summary(title: &str, finding_lines: &[String], footer: Option<&str>) -> String {
-    let footer = footer.filter(|block| {
-        title.len() + 2 + block.len() + TRUNCATION_MARKER.len() <= CHECK_OUTPUT_MAX_BYTES
-    });
+/// line, coverage/incomplete block, finding blocks, truncation
+/// marker when truncated, then the spend footer when present.
+/// Findings truncate first (char-boundary walk-back); a footer
+/// that cannot fit beside header + marker is dropped whole,
+/// never truncated itself, so the verdict line, context block,
+/// marker, and footer each survive intact whenever the cap
+/// admits them.
+fn build_summary(
+    title: &str,
+    context: Option<&str>,
+    finding_lines: &[String],
+    footer: Option<&str>,
+) -> String {
+    let title = clip_bytes(title, CHECK_OUTPUT_MAX_BYTES);
+    let marker_reserve = if finding_lines.is_empty() {
+        0
+    } else {
+        TRUNCATION_MARKER.len()
+    };
+    let context_budget = CHECK_OUTPUT_MAX_BYTES
+        .saturating_sub(title.len())
+        .saturating_sub(2)
+        .saturating_sub(marker_reserve);
+    let context = if context_budget == 0 {
+        None
+    } else {
+        context
+            .filter(|block| !block.is_empty())
+            .map(|block| clip_bytes(block, context_budget))
+            .filter(|block| !block.is_empty())
+    };
+    let header = summary_header(title, context);
+    let footer = footer
+        .filter(|block| header.len() + 2 + block.len() + marker_reserve <= CHECK_OUTPUT_MAX_BYTES);
     let footer_cost = footer.map_or(0, |block| 2 + block.len());
     let joined = finding_lines.join("\n\n");
     let findings_len = if joined.is_empty() {
@@ -357,8 +488,8 @@ fn build_summary(title: &str, finding_lines: &[String], footer: Option<&str>) ->
     } else {
         2 + joined.len()
     };
-    if title.len() + findings_len + footer_cost <= CHECK_OUTPUT_MAX_BYTES {
-        let mut out = title.to_string();
+    if header.len() + findings_len + footer_cost <= CHECK_OUTPUT_MAX_BYTES {
+        let mut out = header;
         if !joined.is_empty() {
             out.push_str("\n\n");
             out.push_str(&joined);
@@ -369,8 +500,11 @@ fn build_summary(title: &str, finding_lines: &[String], footer: Option<&str>) ->
         }
         return out;
     }
+    if finding_lines.is_empty() {
+        return header;
+    }
     let keep_budget = CHECK_OUTPUT_MAX_BYTES
-        .saturating_sub(title.len())
+        .saturating_sub(header.len())
         .saturating_sub(2)
         .saturating_sub(footer_cost)
         .saturating_sub(TRUNCATION_MARKER.len());
@@ -378,7 +512,7 @@ fn build_summary(title: &str, finding_lines: &[String], footer: Option<&str>) ->
     while keep > 0 && !joined.is_char_boundary(keep) {
         keep -= 1;
     }
-    let mut out = title.to_string();
+    let mut out = header;
     if keep > 0 {
         out.push_str("\n\n");
         out.push_str(&joined[..keep]);
@@ -1433,7 +1567,12 @@ async fn patch_complete(
 ) -> Result<(), CheckClientError> {
     let output = CheckRunOutput {
         title: title.to_string(),
-        summary: build_summary(title, &seed.finding_lines, seed.spend_footer.as_deref()),
+        summary: build_summary(
+            title,
+            seed.context_block.as_deref(),
+            &seed.finding_lines,
+            seed.spend_footer.as_deref(),
+        ),
         text: None,
     };
     complete_check_run(
@@ -2134,6 +2273,7 @@ fn build_seed_from_history(
             started_at: parsed.meta.started_at,
             finding_lines: render_finding_lines(review),
             spend_footer: seed_spend_footer(&parsed.meta, crate::infra::config::show_spend(cfg)),
+            context_block: seed_check_context(review, &parsed.meta),
         },
         None => LaneSeed::execution_error(parsed.meta.started_at),
     }))

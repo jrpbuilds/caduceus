@@ -107,6 +107,7 @@ pub enum CheckOutcome {
     },
     Degraded {
         verdict_word: String,
+        findings: usize,
     },
     Provisional,
     ExecutionError,
@@ -261,6 +262,16 @@ fn cap_title(prefix: &str, tail: &str) -> String {
     format!("{prefix}{}", tail.chars().take(keep).collect::<String>())
 }
 
+fn partial_or_degraded_tail(verdict_word: &str, findings: usize) -> String {
+    if findings == 0 {
+        verdict_word.to_string()
+    } else if findings == 1 {
+        format!("{verdict_word} (1 finding)")
+    } else {
+        format!("{verdict_word} ({findings} findings)")
+    }
+}
+
 /// Title for an outcome. `map` is accepted for
 /// signature symmetry with the conclusion rules; titles do not
 /// depend on it.
@@ -283,8 +294,20 @@ pub fn check_title_for(outcome: &CheckOutcome, _map: &ConclusionMap) -> String {
         CheckOutcome::Fail { blocking } => {
             cap_title("Fail — ", &format!("{blocking} blocking finding(s)"))
         }
-        CheckOutcome::Partial { verdict_word, .. } => cap_title("Partial — ", verdict_word),
-        CheckOutcome::Degraded { verdict_word } => cap_title("Degraded — ", verdict_word),
+        CheckOutcome::Partial {
+            verdict_word,
+            findings,
+        } => cap_title(
+            "Partial — ",
+            &partial_or_degraded_tail(verdict_word, *findings),
+        ),
+        CheckOutcome::Degraded {
+            verdict_word,
+            findings,
+        } => cap_title(
+            "Degraded — ",
+            &partial_or_degraded_tail(verdict_word, *findings),
+        ),
         CheckOutcome::Provisional => "Review in progress".to_string(),
         CheckOutcome::ExecutionError => "Error — review did not complete".to_string(),
         CheckOutcome::Skipped => "Skipped".to_string(),
