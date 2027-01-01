@@ -4,7 +4,7 @@
 use caduceus::config::Config;
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::tools::{
-    ReadLinesError, RepoTools, SpanReadFailure, DEFAULT_SEARCH_CONTEXT_LINES,
+    ReadLinesError, RepoTools, SpanReadFailure, DEFAULT_SEARCH_CONTEXT_LINES, MAX_READ_FILE_BYTES,
     MAX_SEARCH_CONTEXT_LINES, MAX_SEARCH_OUTPUT_BYTES,
 };
 use caduceus::worktree::GitRunner;
@@ -76,6 +76,13 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
         "Authorization: Bearer\nabcdefgh12345678\nafter\n",
     )
     .expect("write split credential");
+    // Multi-line PEM: a window that skips the BEGIN marker
+    // must still mask the body (full-blob redaction).
+    std::fs::write(
+        work.join("split-pem.txt"),
+        "-----BEGIN PRIVATE KEY-----\nMIISECRETBODYLINE\n-----END PRIVATE KEY-----\nafter-pem\n",
+    )
+    .expect("write split pem");
     let bulk: String = (1..=101)
         .map(|i| {
             if i == 51 {
@@ -1285,6 +1292,21 @@ async fn read_file_range_windows_past_line_400() {
         defaulted.text
     );
     assert_eq!(defaulted.served_span, Some((1, 400)));
+
+    let last = tools
+        .read_file_range("many-lines.txt", Some(1601), Some(2000))
+        .await
+        .expect("last page");
+    assert!(
+        last.text.contains("[showing lines 1601-2000 of 2000]"),
+        "last page footer names bounds: {}",
+        last.text
+    );
+    assert!(
+        !last.text.contains("next start_line"),
+        "EOF window must omit next start_line: {}",
+        last.text
+    );
 }
 
 #[tokio::test]
@@ -1325,6 +1347,7 @@ async fn read_file_range_past_eof_is_a_notice_not_content() {
     assert!(!past.truncated);
     assert!(!past.withheld);
     assert_eq!(past.served_span, None);
+    assert!(past.past_eof, "typed past-EOF flag must be set");
     assert!(
         !past.text.contains('|'),
         "past-EOF must not number phantom lines: {}",
@@ -1351,6 +1374,36 @@ async fn read_file_range_redacts_multiline_credentials() {
         "line numbers shifted after multi-line match: {}",
         split.text
     );
+
+    let mid = tools
+        .read_file_range("split-credential.txt", Some(2), Some(3))
+        .await
+        .expect("mid-window split");
+    assert!(
+        !mid.text.contains("abcdefgh12345678"),
+        "sliced window leaked split bearer: {}",
+        mid.text
+    );
+    assert!(
+        mid.text.contains("3| after"),
+        "mid-window lost following line: {}",
+        mid.text
+    );
+
+    let pem = tools
+        .read_file_range("split-pem.txt", Some(2), Some(2))
+        .await
+        .expect("mid-body pem");
+    assert!(
+        !pem.text.contains("MIISECRETBODYLINE"),
+        "sliced window leaked PEM body: {}",
+        pem.text
+    );
+    assert!(
+        pem.text.contains("«redacted»"),
+        "PEM body must be masked: {}",
+        pem.text
+    );
 }
 
 #[tokio::test]
@@ -1374,6 +1427,48 @@ async fn read_file_range_byte_cap_in_window() {
         windowed.text
     );
     assert_eq!(windowed.served_span.map(|(s, _)| s), Some(10));
+}
+
+#[tokio::test]
+async fn read_file_truncates_single_line_over_byte_cap() {
+    let root = tempdir("tools-read-huge-line");
+    let mut body = "x".repeat(MAX_READ_FILE_BYTES - 1);
+    body.push('é');
+    body.push_str("TAILSHOULDNOTAPPEAR\n");
+    let (mirror, runner, base, head) = setup_custom_repo(
+        &root,
+        vec![
+            ("huge.txt".to_string(), body.into_bytes()),
+            ("src/main.rs".to_string(), b"fn main() {}\n".to_vec()),
+        ],
+        vec![(
+            "src/main.rs".to_string(),
+            b"fn main() { println!(\"x\"); }\n".to_vec(),
+        )],
+        &[],
+    )
+    .await;
+    let tools = RepoTools::new(mirror, runner, &base, &head)
+        .await
+        .expect("repo tools");
+
+    let served = tools.read_file("huge.txt").await.expect("huge line");
+    assert!(served.truncated, "single oversize line must byte-cap");
+    assert!(
+        served.text.contains("[truncated at 64 KiB]\n"),
+        "byte-only marker: {}",
+        served.text
+    );
+    assert!(
+        !served.text.contains("TAILSHOULDNOTAPPEAR"),
+        "truncated line leaked the tail: {}",
+        served.text
+    );
+    assert!(
+        !served.text.contains('é'),
+        "cut must land on a UTF-8 boundary, not mid-character: {}",
+        served.text
+    );
 }
 
 #[tokio::test]
@@ -1429,6 +1524,14 @@ async fn search_path_prefix_scopes_hits() {
         .search_scoped("world", Some(".aws"), 0)
         .await
         .expect_err("aws prefix");
+    tools
+        .search_scoped("world", Some("/"), 0)
+        .await
+        .expect_err("root slash prefix");
+    tools
+        .search_scoped("world", Some("///"), 0)
+        .await
+        .expect_err("triple-slash prefix");
 }
 
 #[tokio::test]
@@ -1484,7 +1587,37 @@ async fn search_context_lines_redact_neighbours() {
         "credential leaked via search context: {}",
         hits.text
     );
-    assert!(hits.text.contains("«redacted»") || hits.text.contains("example config notes"));
+    assert!(hits.text.contains("«redacted»") && hits.text.contains("example config notes"));
+
+    let split_hits = tools
+        .search_scoped("after", Some("split-credential.txt"), 1)
+        .await
+        .expect("split-credential search");
+    assert!(
+        !split_hits.text.contains("abcdefgh12345678"),
+        "search context leaked split bearer: {}",
+        split_hits.text
+    );
+    assert!(
+        split_hits.text.contains("after"),
+        "search missed following line: {}",
+        split_hits.text
+    );
+
+    let pem_hits = tools
+        .search_scoped("after-pem", Some("split-pem.txt"), 2)
+        .await
+        .expect("split-pem search");
+    assert!(
+        !pem_hits.text.contains("MIISECRETBODYLINE"),
+        "search context leaked PEM body: {}",
+        pem_hits.text
+    );
+    assert!(
+        pem_hits.text.contains("after-pem"),
+        "search missed after-pem: {}",
+        pem_hits.text
+    );
 }
 
 #[tokio::test]

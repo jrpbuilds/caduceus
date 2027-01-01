@@ -320,6 +320,7 @@ impl ToolExecutor for DelayedExecutor {
                 truncated: false,
                 withheld: false,
                 served_span: None,
+                past_eof: false,
             })
         })
     }

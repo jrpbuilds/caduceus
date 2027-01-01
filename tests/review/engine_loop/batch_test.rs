@@ -78,6 +78,7 @@ impl FakeExecutor {
                 truncated: false,
                 withheld: false,
                 served_span: None,
+                past_eof: false,
             }),
         );
     }
@@ -160,6 +161,7 @@ impl ToolExecutor for FakeExecutor {
                     truncated: false,
                     withheld: false,
                     served_span: None,
+                    past_eof: false,
                 })
             })
         })

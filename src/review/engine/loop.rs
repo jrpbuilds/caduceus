@@ -791,20 +791,86 @@ fn diet_one_tool_message(content: &str) -> String {
     )
 }
 
-/// Coverage key for diet retention: the tool
-/// name plus its principal argument (path, pattern, or
-/// prefix), falling back to the raw arguments when no
-/// principal string parses. The newest result per key is
-/// the retention candidate; older same-key results diet.
+/// Coverage key for diet retention. `search` keys
+/// `(pattern, normalized path)` and `read_file` keys
+/// `(path, start_line, end_line)` so batched scoped searches
+/// and ranged windows of one file keep distinct slots.
+/// Other tools keep name-plus-principal. The newest result
+/// per key is the retention candidate; older same-key
+/// results diet.
 fn coverage_key(call: &ToolCall, args: Option<&Value>) -> String {
-    let principal = args
-        .and_then(|a| {
-            string_arg(a, "path")
-                .or_else(|| string_arg(a, "pattern"))
-                .or_else(|| string_arg(a, "prefix"))
-        })
-        .unwrap_or_else(|| call.arguments.clone());
-    format!("{}:{principal}", call.name)
+    let Some(args) = args else {
+        return format!("{}:{}", call.name, call.arguments);
+    };
+    match call.name.as_str() {
+        "search" => {
+            let pattern = string_arg(args, "pattern").unwrap_or_default();
+            let path = string_arg(args, "path")
+                .map(|p| p.strip_suffix('/').unwrap_or(&p).to_string())
+                .unwrap_or_default();
+            format!("search:{pattern}:{path}")
+        }
+        "read_file" => {
+            let path = string_arg(args, "path").unwrap_or_default();
+            let start = arg_u32(args, "start_line").unwrap_or(1);
+            let end = arg_u32(args, "end_line")
+                .map(|end| end.to_string())
+                .unwrap_or_default();
+            format!("read_file:{path}:{start}-{end}")
+        }
+        "file_diff" => format!(
+            "file_diff:{}",
+            string_arg(args, "path").unwrap_or_else(|| call.arguments.clone())
+        ),
+        "list_files" => format!(
+            "list_files:{}",
+            string_arg(args, "prefix").unwrap_or_default()
+        ),
+        _ => {
+            let principal = string_arg(args, "path")
+                .or_else(|| string_arg(args, "pattern"))
+                .or_else(|| string_arg(args, "prefix"))
+                .unwrap_or_else(|| call.arguments.clone());
+            format!("{}:{principal}", call.name)
+        }
+    }
+}
+
+fn arg_u32(args: &Value, key: &str) -> Option<u32> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+/// Prep-priority rank looks up a canonical file path, not the
+/// whole coverage key (`read_file:src/main.rs:1-400` ranks as
+/// `src/main.rs`; `search:foo:src/main.rs` ranks as the path).
+fn coverage_rank_path(key: &str) -> Option<&str> {
+    let (name, rest) = key.split_once(':')?;
+    match name {
+        "read_file" => {
+            if let Some((path, suffix)) = rest.rsplit_once(':') {
+                if is_line_range_suffix(suffix) {
+                    return Some(path);
+                }
+            }
+            Some(rest)
+        }
+        "search" => rest
+            .rsplit_once(':')
+            .map(|(_, path)| path)
+            .filter(|path| !path.is_empty()),
+        _ => Some(rest).filter(|path| !path.is_empty()),
+    }
+}
+
+fn is_line_range_suffix(suffix: &str) -> bool {
+    let Some((start, end)) = suffix.split_once('-') else {
+        return false;
+    };
+    !start.is_empty()
+        && start.bytes().all(|b| b.is_ascii_digit())
+        && end.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// History diet, shaped append-only: winner selection
@@ -865,8 +931,8 @@ fn diet_history(
         }
     }
     let rank_of = |key: &str| -> usize {
-        key.split_once(':')
-            .and_then(|(_, principal)| priority_rank.get(principal))
+        coverage_rank_path(key)
+            .and_then(|path| priority_rank.get(path))
             .copied()
             .unwrap_or(usize::MAX)
     };
@@ -1161,14 +1227,16 @@ fn record_evidence(
         return false;
     };
     let key = match call.name.as_str() {
-        "read_file" if is_past_eof_read(out) => None,
+        "read_file" if out.past_eof => None,
         "read_file" => string_arg(args, "path").map(|path| match out.served_span {
             Some((start, end)) => format!("read_file:{path}:{start}-{end}"),
             None => format!("read_file:{path}"),
         }),
         "file_diff" => string_arg(args, "path").map(|path| format!("file_diff:{path}")),
         "search" if !out.text.is_empty() => string_arg(args, "pattern").map(|pattern| {
-            let prefix = string_arg(args, "path").unwrap_or_default();
+            let prefix = string_arg(args, "path")
+                .map(|p| p.strip_suffix('/').unwrap_or(&p).to_string())
+                .unwrap_or_default();
             format!("search:{pattern}:{prefix}")
         }),
         "list_files" if !out.text.is_empty() => Some(format!(
@@ -1182,10 +1250,6 @@ fn record_evidence(
         return true;
     }
     false
-}
-
-fn is_past_eof_read(out: &ToolResult) -> bool {
-    out.text.starts_with("[file has ") && out.text.contains(" is past EOF]")
 }
 
 /// Mutable finder-loop state one served call updates. The
@@ -1239,7 +1303,7 @@ fn apply_served(
         }
         if result.is_ok() && matches!(call.name.as_str(), "read_file" | "file_diff") {
             let withheld = matches!(result, Ok(out) if out.withheld);
-            let past_eof = matches!(result, Ok(out) if is_past_eof_read(out));
+            let past_eof = matches!(result, Ok(out) if out.past_eof);
             if !withheld && !past_eof {
                 if let Some(path) = string_arg(args, "path") {
                     let credited = state

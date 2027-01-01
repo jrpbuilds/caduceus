@@ -405,3 +405,76 @@ async fn search_context_lines_over_max_is_per_call_error() {
         "error names the field: {err_text}"
     );
 }
+
+#[tokio::test]
+async fn batched_scoped_search_and_ranged_read_keep_distinct_coverage_keys() {
+    // Same-path scoped searches and ranged windows of one file
+    // must not share a diet coverage key: colliding keys would
+    // truncate the earlier result before the model sees it.
+    let root = tempdir("loop-coverage-keys");
+    let h = harness_with_big_files(&root).await;
+    let prep = prep_for(&h).await;
+    let mut batch = tool_response(
+        "c1",
+        "search",
+        r#"{"pattern":"of big file 0","path":"src/","context_lines":0}"#,
+    );
+    batch.tool_calls.push(ToolCall {
+        id: "c2".to_string(),
+        name: "search".to_string(),
+        arguments: r#"{"pattern":"of big file 1","path":"src/","context_lines":0}"#.to_string(),
+    });
+    batch.tool_calls.push(ToolCall {
+        id: "c3".to_string(),
+        name: "read_file".to_string(),
+        arguments: r#"{"path":"src/big0.txt","start_line":1,"end_line":200}"#.to_string(),
+    });
+    batch.tool_calls.push(ToolCall {
+        id: "c4".to_string(),
+        name: "read_file".to_string(),
+        arguments: r#"{"path":"src/big0.txt","start_line":201,"end_line":400}"#.to_string(),
+    });
+    let client = FakeClient::laned(
+        vec![batch, json_response(FINDING_JSON)],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("distinct coverage keys complete");
+    let review = result.review.expect("review");
+    assert_eq!(review.findings.len(), 1);
+
+    let lane_requests = correctness_lane_requests(&client);
+    let findings_round = lane_requests.last().expect("findings round");
+    let tool_texts: Vec<&str> = findings_round
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, caduceus::llm::types::Role::Tool))
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert_eq!(
+        tool_texts.len(),
+        4,
+        "all four batched results stay in history"
+    );
+    assert!(
+        !tool_texts.iter().any(|c| c.contains("bytes omitted")),
+        "distinct coverage keys must not diet on arrival"
+    );
+    let joined = tool_texts.join("\n");
+    assert!(
+        joined.contains("of big file 0") && joined.contains("of big file 1"),
+        "both scoped searches must remain: {joined}"
+    );
+    assert!(
+        joined.contains("line 0 of big file 0") && joined.contains("line 200 of big file 0"),
+        "both ranged read windows must remain: {joined}"
+    );
+}

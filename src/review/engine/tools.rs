@@ -75,6 +75,9 @@ pub struct ToolResult {
     /// 1-based inclusive window actually served by `read_file`;
     /// `None` for non-reads, binary stubs, empty files, and past-EOF.
     pub served_span: Option<(u32, u32)>,
+    /// True only for the past-EOF `read_file` notice; the loop
+    /// keys coverage and evidence off this flag, never the notice text.
+    pub past_eof: bool,
 }
 
 /// Closed failure class for a classified span read (capture
@@ -127,6 +130,12 @@ type BlobCache = std::sync::Arc<
     )>,
 >;
 
+/// Path -> full-blob redacted text, shared across clones and
+/// flushed with `blob_cache` (waste-only). Multi-hit searches
+/// redact each blob once, then slice windows from the cache.
+type RedactCache =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<str>>>>;
+
 /// Memoised `read_lines` slices by exact call inputs, shared
 /// across clones (alias keeps the field type under clippy's
 /// complexity threshold).
@@ -161,6 +170,7 @@ pub struct RepoTools {
     /// spans/reads on one path — interleaved with others —
     /// cost one subprocess pair per distinct path per run.
     blob_cache: BlobCache,
+    redact_cache: RedactCache,
     /// Memoised Ok tool results by exact call inputs. The
     /// mirror is pinned to one `(merge_base, head_sha)` and
     /// blobs are content-addressed, so a repeated call computes
@@ -259,6 +269,9 @@ impl RepoTools {
                 std::collections::HashMap::new(),
                 0,
             ))),
+            redact_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             result_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -404,10 +417,12 @@ impl RepoTools {
             .ok_or_else(|| CaduceusError::Other(format!("no such file at head: {path}")))?;
         let bytes = std::sync::Arc::new(self.mirror.read_blob(&self.runner, &entry.oid).await?);
         if bytes.len() <= MAX_BLOB_CACHE_BYTES {
+            let mut flushed = false;
             if let Ok(mut cache) = self.blob_cache.lock() {
                 if cache.1 + bytes.len() > MAX_BLOB_CACHE_BYTES {
                     cache.0.clear();
                     cache.1 = 0;
+                    flushed = true;
                 }
                 // Concurrent duplicate fetches of one path can
                 // over-count the total (last insert wins);
@@ -417,8 +432,32 @@ impl RepoTools {
                     .0
                     .insert(path.to_string(), std::sync::Arc::clone(&bytes));
             }
+            if flushed {
+                if let Ok(mut redact) = self.redact_cache.lock() {
+                    redact.clear();
+                }
+            }
         }
         Ok(bytes)
+    }
+
+    /// Redact the full blob once, then slice. Window-then-redact
+    /// leaks PEM bodies and split Bearer tokens whose header
+    /// sits outside the served lines. Cached per path next to
+    /// `blob_cache` so a multi-hit search does not re-scan.
+    fn redacted_blob_text(&self, path: &str, bytes: &[u8]) -> std::sync::Arc<str> {
+        if let Ok(cache) = self.redact_cache.lock() {
+            if let Some(text) = cache.get(path) {
+                return std::sync::Arc::clone(text);
+            }
+        }
+        let raw = String::from_utf8_lossy(bytes);
+        let redacted: std::sync::Arc<str> =
+            std::sync::Arc::from(redact_all_credential_patterns(&raw));
+        if let Ok(mut cache) = self.redact_cache.lock() {
+            cache.insert(path.to_string(), std::sync::Arc::clone(&redacted));
+        }
+        redacted
     }
 
     /// Read a file at head, line-numbered, capped. A symlink blob
@@ -468,10 +507,11 @@ impl RepoTools {
                 truncated: false,
                 withheld: false,
                 served_span: None,
+                past_eof: false,
             }
         } else {
-            let raw = String::from_utf8_lossy(&bytes);
-            let window = collect_read_window(&raw, start, end_line);
+            let redacted = self.redacted_blob_text(path, &bytes);
+            let window = collect_read_window(&redacted, start, end_line);
             let past_eof = if window.total_lines == 0 {
                 start > 1
             } else {
@@ -486,6 +526,7 @@ impl RepoTools {
                     truncated: false,
                     withheld: false,
                     served_span: None,
+                    past_eof: true,
                 }
             } else {
                 render_read_window(&window, start, start_line.is_some() || end_line.is_some())
@@ -599,6 +640,7 @@ impl RepoTools {
             truncated: truncated || self.tree_listing_truncated,
             withheld: false,
             served_span: None,
+            past_eof: false,
         };
         self.cache_put(key, &result);
         Ok(result)
@@ -664,14 +706,22 @@ impl RepoTools {
                 "context_lines exceeds the maximum".to_string(),
             ));
         }
-        let prefix = path.map(|p| p.trim_end_matches('/'));
-        if let Some(prefix) = prefix {
-            if !prefix.is_empty() {
-                Self::validate_path(prefix)?;
-                self.deny_renamed_secret(prefix)?;
-                self.deny_secret_search_prefix(prefix)?;
+        // Strip at most one trailing `/` so `"/"` / `"///"` stay
+        // non-empty and still run `validate_path`. Validate the
+        // original whenever it is non-empty.
+        let prefix = match path {
+            Some(raw) if !raw.is_empty() => {
+                let stripped = raw.strip_suffix('/').unwrap_or(raw);
+                let to_validate = if stripped.is_empty() { raw } else { stripped };
+                Self::validate_path(to_validate)?;
+                if !stripped.is_empty() {
+                    self.deny_renamed_secret(stripped)?;
+                    self.deny_secret_search_prefix(stripped)?;
+                }
+                Some(stripped).filter(|p| !p.is_empty())
             }
-        }
+            _ => None,
+        };
         let prefix_key = prefix.unwrap_or("");
         let key = format!("search\0{cap_bytes}\0{pattern}\0{prefix_key}\0{context_lines}");
         if let Some(cached) = self.cache_get(&key) {
@@ -731,6 +781,7 @@ impl RepoTools {
             truncated,
             withheld: false,
             served_span: None,
+            past_eof: false,
         };
         self.cache_put(key, &result);
         Ok(result)
@@ -743,51 +794,43 @@ impl RepoTools {
         more_hits: bool,
     ) -> String {
         let path_shown = redact_all_credential_patterns(&hit.path);
-        if context_lines == 0 {
+        let fallback = || {
             let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
             let line = redact_all_credential_patterns(&capped);
-            return format!("{path_shown}:{}: {line}\n", hit.line);
-        }
+            format!("{path_shown}:{}: {line}\n", hit.line)
+        };
         let Ok(bytes) = self.blob_bytes(&hit.path).await else {
-            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
-            let line = redact_all_credential_patterns(&capped);
-            return format!("{path_shown}:{}: {line}\n", hit.line);
+            return fallback();
         };
         if bytes.contains(&0) {
-            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
-            let line = redact_all_credential_patterns(&capped);
-            return format!("{path_shown}:{}: {line}\n", hit.line);
+            return fallback();
         }
-        let raw = String::from_utf8_lossy(&bytes);
+        let redacted = self.redacted_blob_text(&hit.path, &bytes);
         let start = hit.line.saturating_sub(context_lines).max(1);
         let end = hit.line.saturating_add(context_lines);
-        let mut window: Vec<&str> = Vec::new();
+        let mut out = String::new();
         let mut n = 0u32;
-        for line in raw.lines() {
+        let mut any = false;
+        for line in source_lines(&redacted) {
             n += 1;
-            if n >= start && n <= end {
-                window.push(line);
+            if n < start {
+                continue;
             }
-            if n >= end {
+            if n > end {
                 break;
             }
-        }
-        if window.is_empty() {
-            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
-            let line = redact_all_credential_patterns(&capped);
-            return format!("{path_shown}:{}: {line}\n", hit.line);
-        }
-        // Redact the whole context window once so a credential
-        // split across a match and its neighbours still masks.
-        let redacted = redact_all_credential_patterns(&window.join("\n"));
-        let mut out = String::new();
-        for (idx, line) in redacted.lines().enumerate() {
-            let lineno = start.saturating_add(idx as u32);
+            any = true;
             let capped: String = line.chars().take(MAX_HIT_TEXT_CHARS).collect();
-            let sep = if lineno == hit.line { ':' } else { '-' };
-            out.push_str(&format!("{path_shown}:{lineno}{sep} {capped}\n"));
+            let sep = if n == hit.line { ':' } else { '-' };
+            out.push_str(&format!("{path_shown}:{n}{sep} {capped}\n"));
         }
-        if more_hits {
+        if !any {
+            return fallback();
+        }
+        // Context windows use `--` between hits; the compact
+        // one-line form must not, or a 100-hit search doubles
+        // its line count.
+        if more_hits && context_lines > 0 {
             out.push_str("--\n");
         }
         out
@@ -817,6 +860,7 @@ impl RepoTools {
                 truncated: false,
                 withheld: true,
                 served_span: None,
+                past_eof: false,
             }
         } else {
             let bytes = self
@@ -832,6 +876,7 @@ impl RepoTools {
                     truncated: false,
                     withheld: false,
                     served_span: None,
+                    past_eof: false,
                 }
             } else {
                 let total = bytes.len();
@@ -852,6 +897,7 @@ impl RepoTools {
                     truncated,
                     withheld: false,
                     served_span: None,
+                    past_eof: false,
                 }
             }
         };
@@ -873,7 +919,7 @@ fn collect_read_window(text: &str, start: u32, end_line: Option<u32>) -> ReadWin
     let mut window_bytes = 0usize;
     let mut byte_capped = false;
     let mut line_capped = false;
-    for line in text.lines() {
+    for line in source_lines(text) {
         total_lines = total_lines.saturating_add(1);
         let in_range = total_lines >= start && end_line.is_none_or(|end| total_lines <= end);
         if !in_range {
@@ -889,8 +935,14 @@ fn collect_read_window(text: &str, start: u32, end_line: Option<u32>) -> ReadWin
         let add = line.len().saturating_add(1);
         if window_bytes.saturating_add(add) > MAX_READ_FILE_BYTES {
             if lines.is_empty() {
-                lines.push(line);
-                window_bytes = window_bytes.saturating_add(add);
+                // First in-range line exceeds the cap: serve a
+                // UTF-8-safe prefix rather than overshooting.
+                let mut cut = MAX_READ_FILE_BYTES.min(line.len());
+                while cut > 0 && !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                lines.push(&line[..cut]);
+                window_bytes = window_bytes.saturating_add(cut);
             }
             byte_capped = true;
             continue;
@@ -907,13 +959,10 @@ fn collect_read_window(text: &str, start: u32, end_line: Option<u32>) -> ReadWin
 }
 
 fn render_read_window(window: &ReadWindow<'_>, start: u32, ranged: bool) -> ToolResult {
-    // Redact the raw window once so a credential spanning
-    // adjacent served lines still masks, then number from
-    // the original 1-based start.
-    let redacted = redact_all_credential_patterns(&window.lines.join("\n"));
+    // Blob text is already redacted; number the sliced window.
     let mut numbered = String::new();
-    for (idx, line) in redacted.lines().enumerate() {
-        numbered.push_str(&format!("{:>6}| {}\n", start as usize + idx, line));
+    for (idx, line) in window.lines.iter().enumerate() {
+        numbered.push_str(&format!("{:>6}| {line}\n", start as usize + idx));
     }
     let last_served = if window.lines.is_empty() {
         start.saturating_sub(1)
@@ -923,11 +972,18 @@ fn render_read_window(window: &ReadWindow<'_>, start: u32, ranged: bool) -> Tool
     let truncated = window.byte_capped || window.line_capped;
     let show_bounds = truncated || ranged || last_served < window.total_lines || start > 1;
     if show_bounds && !window.lines.is_empty() {
-        let next = last_served.saturating_add(1);
-        numbered.push_str(&format!(
-            "[showing lines {start}-{last_served} of {}; next start_line: {next}]\n",
+        let mut footer = format!(
+            "[showing lines {start}-{last_served} of {}",
             window.total_lines
-        ));
+        );
+        if last_served < window.total_lines {
+            footer.push_str(&format!(
+                "; next start_line: {}",
+                last_served.saturating_add(1)
+            ));
+        }
+        footer.push_str("]\n");
+        numbered.push_str(&footer);
     }
     let marker = match (window.byte_capped, window.line_capped) {
         (true, true) => Some("[truncated at 64 KiB and 400 lines]\n"),
@@ -947,7 +1003,30 @@ fn render_read_window(window: &ReadWindow<'_>, start: u32, ranged: bool) -> Tool
         } else {
             Some((start, last_served))
         },
+        past_eof: false,
     }
+}
+
+/// Source lines: `split('\n')` plus optional CR strip. A
+/// terminating newline does not add a phantom empty line
+/// (`"a\nb\n"` is two lines). Empty input is zero lines.
+fn source_lines(text: &str) -> impl Iterator<Item = &str> {
+    let is_empty = text.is_empty();
+    let skip_trailing_empty = text.ends_with('\n');
+    let mut parts = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .peekable();
+    std::iter::from_fn(move || {
+        if is_empty {
+            return None;
+        }
+        let line = parts.next()?;
+        if skip_trailing_empty && parts.peek().is_none() && line.is_empty() {
+            return None;
+        }
+        Some(line)
+    })
 }
 
 fn is_secret_search_prefix(prefix: &str) -> bool {
