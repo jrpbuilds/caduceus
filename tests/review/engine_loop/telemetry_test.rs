@@ -902,6 +902,10 @@ async fn e16_tool_rounds_and_batch_saving_fold() {
     .expect("engine run");
     let stats = lane_stats(&capture, "correctness");
     assert_eq!(stats.tool_rounds, 2, "both rounds executed tools");
+    assert_eq!(
+        stats.max_batch_width, 3,
+        "widest reply was the 3-call round"
+    );
     assert_eq!(stats.rounds_run, 3, "two tool rounds + final findings send");
     let saving = stats.batch_saving_ms.expect("saving echoed");
     let exec = stats.tool_exec_ms.expect("tool exec echoed");

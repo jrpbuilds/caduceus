@@ -112,6 +112,13 @@ calibration strata will show.
   lines inside the diff and describe the observed missing check in
   `body`, or omit the standalone `tests` finding.
 
+## Tool strategy
+
+Batch independent `read_file`, `file_diff`, and `search` calls in one
+turn; do not re-read files already served in this conversation. Once
+enough evidence is gathered to confirm or rule out defects in your
+lane, emit findings directly.
+
 ## Confidence guidance
 
 Give an honest 0–100 self-assessment per finding. Plain words at

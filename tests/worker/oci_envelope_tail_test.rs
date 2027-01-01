@@ -228,6 +228,7 @@ fn loop_stats() -> CaptureLaneLoopStats {
         model_send_ms: None,
         batch_saving_ms: None,
         tool_rounds: 0,
+        max_batch_width: 0,
         system_message_sha256: String::new(),
     }
 }

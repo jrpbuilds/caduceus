@@ -359,11 +359,11 @@ fn usd_pricing_lookup_true_does_not_rescue_invalid_ceiling() {
 }
 
 #[test]
-fn tool_batching_defaults_to_false_when_omitted() {
+fn tool_batching_defaults_to_true_when_omitted() {
     let cfg = load(&format!("{}review: {{}}\n", sandbox_base())).expect("config loads");
     let ar = cfg.review().expect("block present");
-    assert!(!ar.tool_batching);
-    assert!(!caduceus::infra::config::tool_batching(&cfg));
+    assert!(ar.tool_batching);
+    assert!(caduceus::infra::config::tool_batching(&cfg));
 }
 
 #[test]

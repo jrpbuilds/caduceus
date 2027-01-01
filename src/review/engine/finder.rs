@@ -259,6 +259,8 @@ pub struct FinderLoopStats {
     pub model_send_ms: Option<u64>,
     pub batch_saving_ms: Option<u64>,
     pub tool_rounds: u32,
+    /// Widest tool-call vector observed on a tool round.
+    pub max_batch_width: u32,
     /// Sha256 hex over core pack + lane-focus segment + schema
     /// section exactly as assembled; operator instruction
     /// excluded. Empty on synthetic rows that never built a prime.

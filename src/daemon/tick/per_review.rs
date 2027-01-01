@@ -2098,6 +2098,7 @@ async fn run_review_claim_oci_binary(
         &input_envelope.verifier_model,
         crate::infra::config::coverage_token_nudge(&cfg),
         crate::infra::config::saturation_clean_exit_guard(&cfg),
+        crate::infra::config::tool_batching(&cfg),
         host_gate_mode.as_str(),
     );
     match crate::executor::oci_tail::persist_envelope_capture(

@@ -642,8 +642,10 @@ fn config_posture_binds_the_gate_mode() {
     let root = tempdir("gate-mode-posture");
     let mut cfg = Config::test_defaults(&root);
     cfg.apply_gate_mode(GateMode::SeverityVerdict);
-    let sv = config_posture_sha256_for_config(&cfg, "m", "v", false, false, "severity_verdict");
-    let cb = config_posture_sha256_for_config(&cfg, "m", "v", false, false, "confidence_bands");
+    let sv =
+        config_posture_sha256_for_config(&cfg, "m", "v", false, false, false, "severity_verdict");
+    let cb =
+        config_posture_sha256_for_config(&cfg, "m", "v", false, false, false, "confidence_bands");
     assert_eq!(sv.len(), 64, "sha256 hex");
     assert_ne!(sv, cb, "posture hash binds the gate signal");
 }

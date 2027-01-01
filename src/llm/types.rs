@@ -233,9 +233,9 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDef>,
-    /// Always serialised; one call at a time (`false`).
-    #[serde(default)]
-    pub parallel_tool_calls: bool,
+    /// Present only on tool-bearing sends so tool-less calls omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,7 +254,7 @@ impl ChatRequest {
             model: model.into(),
             messages,
             tools: Vec::new(),
-            parallel_tool_calls: false,
+            parallel_tool_calls: None,
             reasoning_effort: Some(ReasoningEffort::Medium),
             response_format: None,
             tool_choice: None,

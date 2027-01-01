@@ -218,6 +218,8 @@ fn finder_pack_pins_reportability_rules() {
          anchor `path` and `evidence` pointers to the risky changed lines inside the
          diff and describe the observed missing check in `body`, or omit the
          standalone `tests` finding.",
+        "Batch independent `read_file`, `file_diff`, and `search` calls in one
+         turn; do not re-read files already served in this conversation.",
     ] {
         assert!(
             finder.contains(&normalised(rule)),

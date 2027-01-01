@@ -298,13 +298,19 @@ pub async fn run_engine<C: ChatClient>(
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(lanes::LANES.len()));
     // One run-owned tool executor + execution semaphore per run,
     // from a single tools clone; lanes draw execution permits per
-    // launch. Width is the TOOL_BATCH_WIDTH placeholder for now.
+    // launch. Width is TOOL_BATCH_WIDTH.
     let tool_executor = std::sync::Arc::new(tool_exec::RepoToolExecutor {
         tools: tools.clone(),
     });
     let tool_batch_sema =
         std::sync::Arc::new(tokio::sync::Semaphore::new(tool_exec::TOOL_BATCH_WIDTH));
     let tool_batching = crate::infra::config::tool_batching(inputs.voice_cfg);
+    // OR: worker rebuilds budgets from the envelope under
+    // Config::test_defaults (flag off), so a plain assignment
+    // would clobber the host-resolved envelope; host config
+    // still decides on the trusted-host path (tiered budgets
+    // arrive false).
+    let effective_tool_batching = inputs.budgets.tool_batching || tool_batching;
     let coverage_token_nudge = crate::infra::config::coverage_token_nudge(inputs.voice_cfg);
     let saturation_clean_exit_guard =
         crate::infra::config::saturation_clean_exit_guard(inputs.voice_cfg);
@@ -388,16 +394,9 @@ pub async fn run_engine<C: ChatClient>(
                     // the ceiling as its wall.
                     let mut lane_budgets = inputs.budgets;
                     // Resolved once per run; lane copies carry it verbatim.
-                    lane_budgets.tool_batching = tool_batching;
-                    // OR semantics (unlike tool_batching's
-                    // host assignment above): the worker path
-                    // rebuilds budgets from the envelope under
-                    // a test-defaults voice config, so a plain
-                    // assignment would clobber the envelope's
-                    // host-resolved posture; OR keeps lab and
-                    // envelope opt-ins while host config still
-                    // decides on the trusted-host path (tiered
-                    // budgets arrive false).
+                    lane_budgets.tool_batching = effective_tool_batching;
+                    // Same OR as tool_batching: lab and envelope
+                    // opt-ins survive worker test-defaults.
                     lane_budgets.coverage_token_nudge |= coverage_token_nudge;
                     lane_budgets.saturation_clean_exit_guard |= saturation_clean_exit_guard;
                     lane_budgets.max_tokens = effective_wall;
@@ -414,7 +413,7 @@ pub async fn run_engine<C: ChatClient>(
                             lane_index,
                             pool_inner.as_deref(),
                             &*tool_executor,
-                            tool_batching.then_some(&batch_ctx),
+                            effective_tool_batching.then_some(&batch_ctx),
                             None,
                         )
                         .await
@@ -1270,6 +1269,7 @@ pub async fn run_engine<C: ChatClient>(
         &inputs.verifier_model,
         inputs.budgets.coverage_token_nudge || coverage_token_nudge,
         inputs.budgets.saturation_clean_exit_guard || saturation_clean_exit_guard,
+        effective_tool_batching,
         gate_mode.as_str(),
     );
     let capture = capture::assemble_capture(capture::CaptureAssembly {

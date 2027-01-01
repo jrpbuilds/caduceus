@@ -116,7 +116,10 @@ async fn success_parses_content_usage_and_sends_safe_request_shape() {
         .expect("auth is text");
     assert_eq!(auth, format!("Bearer {SECRET}"));
     let body: Value = serde_json::from_slice(&sent.body).expect("request json");
-    assert_eq!(body["parallel_tool_calls"], json!(false));
+    assert!(
+        body.get("parallel_tool_calls").is_none(),
+        "tool-less complete omits parallel_tool_calls"
+    );
     assert_eq!(body["reasoning_effort"], json!("medium"));
     assert_eq!(body["model"], json!("test-model"));
 }
