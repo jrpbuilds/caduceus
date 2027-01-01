@@ -838,6 +838,19 @@ fn prime_path_class(path: &str) -> u8 {
     0
 }
 
+fn prime_trim_range_note(file: &super::prep::ChangedFile) -> String {
+    let ranges = super::prep::diff_line_ranges(file);
+    let Some(lo) = ranges.iter().map(|(start, _)| *start).min() else {
+        return " ".to_string();
+    };
+    let hi = ranges.iter().map(|(_, end)| *end).max().unwrap_or(lo);
+    if lo == hi {
+        format!(" lines {lo}; ")
+    } else {
+        format!(" lines {lo}-{hi}; ")
+    }
+}
+
 /// Turn-1 file sections that survived intact in the final user
 /// message. Stubbed, omitted, and ceiling-sliced sections are absent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -964,10 +977,11 @@ pub fn build_messages(
         {
             trim_exhausted = true;
             let stub_body = format!(
-                "[prime trimmed (large-diff candidate): {} added line(s), {} diff bytes; \
-                 use read_file/file_diff tools for the full diff]",
+                "[prime trimmed (large-diff candidate): {} added line(s), {} diff bytes;{}\
+use read_file(path, start_line, end_line)/file_diff for the full diff]",
                 file.added_lines.len(),
-                file.diff.len()
+                file.diff.len(),
+                prime_trim_range_note(file),
             );
             let stub = untrusted_block(&heading, &stub_body, secret);
             user.push_str("\n\n");

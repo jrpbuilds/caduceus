@@ -319,6 +319,7 @@ impl ToolExecutor for DelayedExecutor {
                 text,
                 truncated: false,
                 withheld: false,
+                served_span: None,
             })
         })
     }

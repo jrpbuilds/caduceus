@@ -38,12 +38,22 @@ pub const MAX_READ_FILE_LINES: usize = 400;
 pub const MAX_READ_LINES_COLLECTED: usize = 512;
 /// `search` hit cap per call.
 pub const MAX_SEARCH_HITS: usize = 100;
+/// Rendered `search` output cap: 100 hits × 5 context lines
+/// must not dump tens of KiB into append-only history.
+pub const MAX_SEARCH_OUTPUT_BYTES: usize = 32 * 1024;
+/// Default `search` context lines on each side of a match.
+pub const DEFAULT_SEARCH_CONTEXT_LINES: u32 = 2;
+/// Hard cap on `search` context lines (schema has no maximum).
+pub const MAX_SEARCH_CONTEXT_LINES: u32 = 5;
 /// `list_files` entry cap per call.
 pub const MAX_LIST_FILES: usize = 500;
 /// `file_diff` output cap in bytes.
 pub const MAX_FILE_DIFF_BYTES: usize = 256 * 1024;
 const MAX_SEARCH_PATTERN_BYTES: usize = 512;
 const MAX_HIT_TEXT_CHARS: usize = 300;
+/// Directory components that must never be a `search` path prefix
+/// (parent or exact): hits would otherwise walk credential stores.
+const SECRET_SEARCH_DIRS: &[&str] = &[".gnupg", ".ssh", ".aws", ".kube", ".docker"];
 /// Total byte bound for the shared blob cache: on
 /// overflow the cache flushes whole (waste-only — correctness
 /// never depends on retention). Sized at 4x the largest blob
@@ -62,6 +72,9 @@ pub struct ToolResult {
     pub text: String,
     pub truncated: bool,
     pub withheld: bool,
+    /// 1-based inclusive window actually served by `read_file`;
+    /// `None` for non-reads, binary stubs, empty files, and past-EOF.
+    pub served_span: Option<(u32, u32)>,
 }
 
 /// Closed failure class for a classified span read (capture
@@ -259,19 +272,21 @@ impl RepoTools {
         &self.head_sha
     }
 
-    /// Tool schemas offered to the finder. Each takes exactly one
-    /// string argument (`path` or `pattern`); `list_files` takes
-    /// an optional `prefix`.
+    /// Tool schemas offered to the finder. `read_file` and `search`
+    /// take optional range/scope integers; bounds live in Rust,
+    /// never in JSON Schema (`minimum`/`maximum` reject on Anthropic).
     pub fn tool_defs() -> Vec<ToolDef> {
         vec![
             ToolDef {
                 name: "read_file".to_string(),
-                description: "Read a text file at PR head. Line-numbered output (line|content), capped at 64 KiB / 400 lines."
+                description: "Read a text file at PR head. Line-numbered output (line|content), capped at 64 KiB / 400 lines per call. Optional start_line/end_line paginate."
                     .to_string(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Repo-relative path, e.g. src/main.rs"}
+                        "path": {"type": "string", "description": "Repo-relative path, e.g. src/main.rs"},
+                        "start_line": {"type": "integer", "description": "1-based inclusive start line (default 1)"},
+                        "end_line": {"type": "integer", "description": "1-based inclusive end line (capped at 400 lines / 64 KiB per call)"}
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -291,12 +306,14 @@ impl RepoTools {
             },
             ToolDef {
                 name: "search".to_string(),
-                description: "Fixed-string search over file contents at PR head. Returns path:line:text hits, capped at 100."
+                description: "Fixed-string search over file contents at PR head. Returns path:line:text hits, capped at 100. Optional path prefix and context_lines (default 2, max 5)."
                     .to_string(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "pattern": {"type": "string", "description": "Literal text to find (not a regex)"}
+                        "pattern": {"type": "string", "description": "Literal text to find (not a regex)"},
+                        "path": {"type": "string", "description": "Optional repo-relative file or directory prefix, e.g. src/review/"},
+                        "context_lines": {"type": "integer", "description": "Optional context lines before and after each match (default 2, max 5)"}
                     },
                     "required": ["pattern"],
                     "additionalProperties": false
@@ -345,6 +362,15 @@ impl RepoTools {
         if self.renamed_from_secret.contains(path) {
             return Err(CaduceusError::Other(format!(
                 "rejected path {path:?}: renamed from a secret file"
+            )));
+        }
+        Ok(())
+    }
+
+    fn deny_secret_search_prefix(&self, prefix: &str) -> CaduceusResult<()> {
+        if is_secret_search_prefix(prefix) {
+            return Err(CaduceusError::Other(format!(
+                "rejected path {prefix:?}: secret files are never readable"
             )));
         }
         Ok(())
@@ -399,60 +425,70 @@ impl RepoTools {
     /// yields its link text (the listing's blob is read by OID;
     /// targets are never followed).
     pub async fn read_file(&self, path: &str) -> CaduceusResult<ToolResult> {
+        self.read_file_range(path, None, None).await
+    }
+
+    /// Like [`Self::read_file`], serving `start_line..=end_line`
+    /// (1-based, inclusive). Caps still bind per call (400 lines /
+    /// 64 KiB). `None` start defaults to 1; `None` end runs until a
+    /// cap or EOF. Past-EOF requests return a notice and do not
+    /// credit evidence.
+    pub async fn read_file_range(
+        &self,
+        path: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> CaduceusResult<ToolResult> {
         Self::validate_path(path)?;
         self.deny_renamed_secret(path)?;
-        let key = format!("read_file\0{path}");
+        if start_line == Some(0) {
+            return Err(CaduceusError::Other(
+                "start_line must be a 1-based line number".to_string(),
+            ));
+        }
+        let start = start_line.unwrap_or(1);
+        if let Some(end) = end_line {
+            if end < start {
+                return Err(CaduceusError::Other(
+                    "end_line must be >= start_line".to_string(),
+                ));
+            }
+        }
+        let end_key = end_line.map(|end| end.to_string()).unwrap_or_default();
+        let key = format!("read_file\0{path}\0{start}\0{end_key}");
         if let Some(cached) = self.cache_get(&key) {
             return Ok(cached);
         }
-        // Through the shared blob cache: a path already
-        // fetched for evidence or another lane's reads serves
-        // here without a fresh subprocess. Served bytes are
-        // identical either way (same pinned blob).
+        // Through the shared blob cache: pagination reuses the
+        // same pinned blob, so later windows cost no extra git.
         let bytes = self.blob_bytes(path).await?;
         let result = if bytes.contains(&0) {
             ToolResult {
                 text: format!("[binary file: {} bytes, content omitted]", bytes.len()),
                 truncated: false,
                 withheld: false,
+                served_span: None,
             }
         } else {
-            let total = bytes.len();
-            let window = &bytes[..total.min(MAX_READ_FILE_BYTES)];
-            let raw = String::from_utf8_lossy(window);
-            // Cap served lines as well as bytes, so many tiny
-            // lines cannot inflate the numbered output unboundedly.
-            let line_count = raw.lines().count();
-            // Mask credential shapes before the text reaches the
-            // model, matching file_diff/search: the all-pattern
-            // redactor is secret-independent, so it covers OCI
-            // runs (secret absent) as well as in-process ones.
-            // Line-cap accounting above stays on the raw window,
-            // so truncation markers are unchanged by masking.
-            let text = redact_all_credential_patterns(&raw);
-            let byte_capped = total > MAX_READ_FILE_BYTES;
-            let line_capped = line_count > MAX_READ_FILE_LINES;
-            let truncated = byte_capped || line_capped;
-            let mut numbered = String::with_capacity(text.len());
-            for (index, line) in text.lines().take(MAX_READ_FILE_LINES).enumerate() {
-                numbered.push_str(&format!("{:>6}| {}\n", index + 1, line));
-            }
-            // The marker names the cap that actually binds. line_count
-            // is window-based, so a file can exceed 400 lines in total
-            // yet byte-cap alone.
-            let marker = match (byte_capped, line_capped) {
-                (true, true) => Some("[truncated at 64 KiB and 400 lines]\n"),
-                (true, false) => Some("[truncated at 64 KiB]\n"),
-                (false, true) => Some("[truncated at 400 lines]\n"),
-                (false, false) => None,
+            let raw = String::from_utf8_lossy(&bytes);
+            let window = collect_read_window(&raw, start, end_line);
+            let past_eof = if window.total_lines == 0 {
+                start > 1
+            } else {
+                start > window.total_lines
             };
-            if let Some(marker) = marker {
-                numbered.push_str(marker);
-            }
-            ToolResult {
-                text: numbered,
-                truncated,
-                withheld: false,
+            if past_eof {
+                ToolResult {
+                    text: format!(
+                        "[file has {} lines; requested start_line {start} is past EOF]",
+                        window.total_lines
+                    ),
+                    truncated: false,
+                    withheld: false,
+                    served_span: None,
+                }
+            } else {
+                render_read_window(&window, start, start_line.is_some() || end_line.is_some())
             }
         };
         self.cache_put(key, &result);
@@ -562,6 +598,7 @@ impl RepoTools {
             text,
             truncated: truncated || self.tree_listing_truncated,
             withheld: false,
+            served_span: None,
         };
         self.cache_put(key, &result);
         Ok(result)
@@ -570,9 +607,23 @@ impl RepoTools {
     /// Fixed-string search. Hits in secret files are filtered
     /// out after the git-side cap (a `.env` match never reaches
     /// the model, and the slot it consumed is not backfilled —
-    /// the cap is a budget, not a quota).
+    /// the cap is a budget, not a quota). Default context is
+    /// [`DEFAULT_SEARCH_CONTEXT_LINES`].
     pub async fn search(&self, pattern: &str) -> CaduceusResult<ToolResult> {
-        self.search_with_grep_output_cap(pattern, MAX_GREP_OUTPUT_BYTES)
+        self.search_scoped(pattern, None, DEFAULT_SEARCH_CONTEXT_LINES)
+            .await
+    }
+
+    /// Like [`Self::search`], with an optional path prefix and
+    /// explicit context width. `context_lines` above
+    /// [`MAX_SEARCH_CONTEXT_LINES`] is rejected.
+    pub async fn search_scoped(
+        &self,
+        pattern: &str,
+        path: Option<&str>,
+        context_lines: u32,
+    ) -> CaduceusResult<ToolResult> {
+        self.search_with_options(pattern, path, context_lines, MAX_GREP_OUTPUT_BYTES)
             .await
     }
 
@@ -587,6 +638,17 @@ impl RepoTools {
         pattern: &str,
         cap_bytes: usize,
     ) -> CaduceusResult<ToolResult> {
+        self.search_with_options(pattern, None, DEFAULT_SEARCH_CONTEXT_LINES, cap_bytes)
+            .await
+    }
+
+    async fn search_with_options(
+        &self,
+        pattern: &str,
+        path: Option<&str>,
+        context_lines: u32,
+        cap_bytes: usize,
+    ) -> CaduceusResult<ToolResult> {
         if pattern.is_empty() {
             return Err(CaduceusError::Other(
                 "pattern must not be empty".to_string(),
@@ -597,18 +659,34 @@ impl RepoTools {
                 "pattern exceeds the maximum length".to_string(),
             ));
         }
-        let key = format!("search\0{cap_bytes}\0{pattern}");
+        if context_lines > MAX_SEARCH_CONTEXT_LINES {
+            return Err(CaduceusError::Other(
+                "context_lines exceeds the maximum".to_string(),
+            ));
+        }
+        let prefix = path.map(|p| p.trim_end_matches('/'));
+        if let Some(prefix) = prefix {
+            if !prefix.is_empty() {
+                Self::validate_path(prefix)?;
+                self.deny_renamed_secret(prefix)?;
+                self.deny_secret_search_prefix(prefix)?;
+            }
+        }
+        let prefix_key = prefix.unwrap_or("");
+        let key = format!("search\0{cap_bytes}\0{pattern}\0{prefix_key}\0{context_lines}");
         if let Some(cached) = self.cache_get(&key) {
             return Ok(cached);
         }
+        let pathspec = prefix.filter(|p| !p.is_empty());
         let (raw, byte_truncated) = self
             .mirror
-            .grep_with_truncation(
+            .grep_with_truncation_pathspec(
                 &self.runner,
                 &self.head_sha,
                 pattern,
                 MAX_SEARCH_HITS + 1,
                 cap_bytes,
+                pathspec,
             )
             .await?;
         let mut visible: Vec<_> = raw
@@ -625,25 +703,94 @@ impl RepoTools {
         let long_hit = visible
             .iter()
             .any(|hit| hit.text.chars().count() > MAX_HIT_TEXT_CHARS);
-        let truncated = hits_truncated || byte_truncated || long_hit;
         let mut text = String::new();
-        for hit in &visible {
-            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
-            let line = redact_all_credential_patterns(&capped);
-            text.push_str(&format!(
-                "{}:{}: {}\n",
-                redact_all_credential_patterns(&hit.path),
-                hit.line,
-                line
-            ));
+        let mut output_capped = false;
+        for (idx, hit) in visible.iter().enumerate() {
+            let block = self
+                .render_search_hit(hit, context_lines, idx + 1 < visible.len())
+                .await;
+            if text.len().saturating_add(block.len()) > MAX_SEARCH_OUTPUT_BYTES {
+                output_capped = true;
+                if text.is_empty() {
+                    let mut cut = MAX_SEARCH_OUTPUT_BYTES.min(block.len());
+                    while cut > 0 && !block.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    text.push_str(&block[..cut]);
+                }
+                break;
+            }
+            text.push_str(&block);
         }
+        if output_capped {
+            text.push_str("[truncated at 32 KiB]\n");
+        }
+        let truncated = hits_truncated || byte_truncated || long_hit || output_capped;
         let result = ToolResult {
             text,
             truncated,
             withheld: false,
+            served_span: None,
         };
         self.cache_put(key, &result);
         Ok(result)
+    }
+
+    async fn render_search_hit(
+        &self,
+        hit: &crate::repo::mirror::GrepHit,
+        context_lines: u32,
+        more_hits: bool,
+    ) -> String {
+        let path_shown = redact_all_credential_patterns(&hit.path);
+        if context_lines == 0 {
+            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
+            let line = redact_all_credential_patterns(&capped);
+            return format!("{path_shown}:{}: {line}\n", hit.line);
+        }
+        let Ok(bytes) = self.blob_bytes(&hit.path).await else {
+            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
+            let line = redact_all_credential_patterns(&capped);
+            return format!("{path_shown}:{}: {line}\n", hit.line);
+        };
+        if bytes.contains(&0) {
+            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
+            let line = redact_all_credential_patterns(&capped);
+            return format!("{path_shown}:{}: {line}\n", hit.line);
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let start = hit.line.saturating_sub(context_lines).max(1);
+        let end = hit.line.saturating_add(context_lines);
+        let mut window: Vec<&str> = Vec::new();
+        let mut n = 0u32;
+        for line in raw.lines() {
+            n += 1;
+            if n >= start && n <= end {
+                window.push(line);
+            }
+            if n >= end {
+                break;
+            }
+        }
+        if window.is_empty() {
+            let capped: String = hit.text.chars().take(MAX_HIT_TEXT_CHARS).collect();
+            let line = redact_all_credential_patterns(&capped);
+            return format!("{path_shown}:{}: {line}\n", hit.line);
+        }
+        // Redact the whole context window once so a credential
+        // split across a match and its neighbours still masks.
+        let redacted = redact_all_credential_patterns(&window.join("\n"));
+        let mut out = String::new();
+        for (idx, line) in redacted.lines().enumerate() {
+            let lineno = start.saturating_add(idx as u32);
+            let capped: String = line.chars().take(MAX_HIT_TEXT_CHARS).collect();
+            let sep = if lineno == hit.line { ':' } else { '-' };
+            out.push_str(&format!("{path_shown}:{lineno}{sep} {capped}\n"));
+        }
+        if more_hits {
+            out.push_str("--\n");
+        }
+        out
     }
 
     /// Unified diff for one path between the pinned endpoints.
@@ -669,6 +816,7 @@ impl RepoTools {
                 ),
                 truncated: false,
                 withheld: true,
+                served_span: None,
             }
         } else {
             let bytes = self
@@ -683,6 +831,7 @@ impl RepoTools {
                     ),
                     truncated: false,
                     withheld: false,
+                    served_span: None,
                 }
             } else {
                 let total = bytes.len();
@@ -702,10 +851,111 @@ impl RepoTools {
                     text,
                     truncated,
                     withheld: false,
+                    served_span: None,
                 }
             }
         };
         self.cache_put(key, &result);
         Ok(result)
     }
+}
+
+struct ReadWindow<'a> {
+    lines: Vec<&'a str>,
+    total_lines: u32,
+    byte_capped: bool,
+    line_capped: bool,
+}
+
+fn collect_read_window(text: &str, start: u32, end_line: Option<u32>) -> ReadWindow<'_> {
+    let mut lines = Vec::new();
+    let mut total_lines = 0u32;
+    let mut window_bytes = 0usize;
+    let mut byte_capped = false;
+    let mut line_capped = false;
+    for line in text.lines() {
+        total_lines = total_lines.saturating_add(1);
+        let in_range = total_lines >= start && end_line.is_none_or(|end| total_lines <= end);
+        if !in_range {
+            continue;
+        }
+        if byte_capped || line_capped {
+            continue;
+        }
+        if lines.len() >= MAX_READ_FILE_LINES {
+            line_capped = true;
+            continue;
+        }
+        let add = line.len().saturating_add(1);
+        if window_bytes.saturating_add(add) > MAX_READ_FILE_BYTES {
+            if lines.is_empty() {
+                lines.push(line);
+                window_bytes = window_bytes.saturating_add(add);
+            }
+            byte_capped = true;
+            continue;
+        }
+        lines.push(line);
+        window_bytes = window_bytes.saturating_add(add);
+    }
+    ReadWindow {
+        lines,
+        total_lines,
+        byte_capped,
+        line_capped,
+    }
+}
+
+fn render_read_window(window: &ReadWindow<'_>, start: u32, ranged: bool) -> ToolResult {
+    // Redact the raw window once so a credential spanning
+    // adjacent served lines still masks, then number from
+    // the original 1-based start.
+    let redacted = redact_all_credential_patterns(&window.lines.join("\n"));
+    let mut numbered = String::new();
+    for (idx, line) in redacted.lines().enumerate() {
+        numbered.push_str(&format!("{:>6}| {}\n", start as usize + idx, line));
+    }
+    let last_served = if window.lines.is_empty() {
+        start.saturating_sub(1)
+    } else {
+        start.saturating_add(window.lines.len() as u32 - 1)
+    };
+    let truncated = window.byte_capped || window.line_capped;
+    let show_bounds = truncated || ranged || last_served < window.total_lines || start > 1;
+    if show_bounds && !window.lines.is_empty() {
+        let next = last_served.saturating_add(1);
+        numbered.push_str(&format!(
+            "[showing lines {start}-{last_served} of {}; next start_line: {next}]\n",
+            window.total_lines
+        ));
+    }
+    let marker = match (window.byte_capped, window.line_capped) {
+        (true, true) => Some("[truncated at 64 KiB and 400 lines]\n"),
+        (true, false) => Some("[truncated at 64 KiB]\n"),
+        (false, true) => Some("[truncated at 400 lines]\n"),
+        (false, false) => None,
+    };
+    if let Some(marker) = marker {
+        numbered.push_str(marker);
+    }
+    ToolResult {
+        text: numbered,
+        truncated,
+        withheld: false,
+        served_span: if window.lines.is_empty() {
+            None
+        } else {
+            Some((start, last_served))
+        },
+    }
+}
+
+fn is_secret_search_prefix(prefix: &str) -> bool {
+    if is_secret_path(prefix) {
+        return true;
+    }
+    let lower = prefix.replace('\\', "/").to_lowercase();
+    lower
+        .split('/')
+        .any(|component| SECRET_SEARCH_DIRS.contains(&component))
 }

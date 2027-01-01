@@ -327,3 +327,81 @@ async fn list_files_non_string_prefix_is_per_call_error() {
         .expect("per-call type error fed back");
     assert!(err_text.contains("list_files"), "{err_text}");
 }
+
+#[tokio::test]
+async fn read_file_non_integer_start_line_is_per_call_error() {
+    let root = tempdir("loop-start-line-type");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response(
+                "c1",
+                "read_file",
+                r#"{"path":"src/main.rs","start_line":1.5}"#,
+            ),
+            json_response(r#"{"findings":[]}"#),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("float start_line degrades per-call");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    let requests = client.requests.lock().expect("lock");
+    let err_text = requests
+        .iter()
+        .flat_map(|r| r.messages.iter())
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("invalid arguments"))
+        .expect("per-call type error fed back");
+    assert!(
+        err_text.contains("start_line"),
+        "error names the field: {err_text}"
+    );
+}
+
+#[tokio::test]
+async fn search_context_lines_over_max_is_per_call_error() {
+    let root = tempdir("loop-context-max");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "search", r#"{"pattern":"println","context_lines":6}"#),
+            json_response(r#"{"findings":[]}"#),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let (result, _capture) = run_engine(
+        &client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, LoopBudgets::default()),
+    )
+    .await
+    .expect("over-max context degrades per-call");
+    let review = result.review.expect("review");
+    assert!(review.findings.is_empty());
+    let requests = client.requests.lock().expect("lock");
+    let err_text = requests
+        .iter()
+        .flat_map(|r| r.messages.iter())
+        .filter_map(|m| m.content.as_deref())
+        .find(|c| c.contains("invalid arguments"))
+        .expect("per-call bound error fed back");
+    assert!(
+        err_text.contains("context_lines"),
+        "error names the field: {err_text}"
+    );
+}

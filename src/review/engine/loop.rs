@@ -1144,11 +1144,11 @@ fn completion_tokens_u32(usage: &Option<TokenUsage>) -> Option<u32> {
 /// read/diff path, or a search/list that returned content.
 /// Errors evidence nothing. Keys are the tool name plus its
 /// principal argument, so growth means *new* ground covered,
-/// never the same ground re-served. Range/scope args are
-/// deliberately not keyed: the tool schemas
-/// advertise no range parameters (`additionalProperties:
-/// false`) and execution ignores them, so keying on them
-/// would register fresh evidence for identical serves.
+/// never the same ground re-served. Ranged `read_file` keys
+/// the clamped served window so 1–400 then 401–800 is new
+/// evidence; `search` keys `(pattern, path_prefix)` so a
+/// directory-narrowed search does not collide with a repo-wide
+/// one. Past-EOF reads credit nothing.
 /// Returns whether an evidence key was recorded (the
 /// serve-miss tap).
 fn record_evidence(
@@ -1161,12 +1161,16 @@ fn record_evidence(
         return false;
     };
     let key = match call.name.as_str() {
-        "read_file" | "file_diff" => {
-            string_arg(args, "path").map(|path| format!("{}:{path}", call.name))
-        }
-        "search" if !out.text.is_empty() => {
-            string_arg(args, "pattern").map(|pattern| format!("search:{pattern}"))
-        }
+        "read_file" if is_past_eof_read(out) => None,
+        "read_file" => string_arg(args, "path").map(|path| match out.served_span {
+            Some((start, end)) => format!("read_file:{path}:{start}-{end}"),
+            None => format!("read_file:{path}"),
+        }),
+        "file_diff" => string_arg(args, "path").map(|path| format!("file_diff:{path}")),
+        "search" if !out.text.is_empty() => string_arg(args, "pattern").map(|pattern| {
+            let prefix = string_arg(args, "path").unwrap_or_default();
+            format!("search:{pattern}:{prefix}")
+        }),
         "list_files" if !out.text.is_empty() => Some(format!(
             "list:{}",
             string_arg(args, "prefix").unwrap_or_default()
@@ -1178,6 +1182,10 @@ fn record_evidence(
         return true;
     }
     false
+}
+
+fn is_past_eof_read(out: &ToolResult) -> bool {
+    out.text.starts_with("[file has ") && out.text.contains(" is past EOF]")
 }
 
 /// Mutable finder-loop state one served call updates. The
@@ -1231,7 +1239,8 @@ fn apply_served(
         }
         if result.is_ok() && matches!(call.name.as_str(), "read_file" | "file_diff") {
             let withheld = matches!(result, Ok(out) if out.withheld);
-            if !withheld {
+            let past_eof = matches!(result, Ok(out) if is_past_eof_read(out));
+            if !withheld && !past_eof {
                 if let Some(path) = string_arg(args, "path") {
                     let credited = state
                         .prep

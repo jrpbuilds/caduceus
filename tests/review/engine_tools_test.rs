@@ -3,7 +3,10 @@
 
 use caduceus::config::Config;
 use caduceus::repo::mirror::BareMirror;
-use caduceus::review::engine::tools::{ReadLinesError, RepoTools, SpanReadFailure};
+use caduceus::review::engine::tools::{
+    ReadLinesError, RepoTools, SpanReadFailure, DEFAULT_SEARCH_CONTEXT_LINES,
+    MAX_SEARCH_CONTEXT_LINES, MAX_SEARCH_OUTPUT_BYTES,
+};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
@@ -226,12 +229,15 @@ async fn read_file_marker_names_the_cap_that_binds() {
         "line-only marker must not claim the byte cap"
     );
 
-    // 1000 lines of ~100 bytes: both caps bind inside the window.
+    // 1000 lines of ~100 bytes: the 400-line cap binds first (~40 KiB),
+    // before the 64 KiB byte cap. Combined marker is reserved for a
+    // window that hits both limits in one call.
     let both = tools.read_file("both-caps.txt").await.expect("both caps");
-    assert!(both.truncated, "both-cap truncation must flag");
+    assert!(both.truncated, "line-cap truncation must flag");
     assert!(
-        both.text.ends_with("[truncated at 64 KiB and 400 lines]\n"),
-        "both-bind marker must name both caps"
+        both.text.ends_with("[truncated at 400 lines]\n"),
+        "400-line cap binds before 64 KiB on this fixture: {}",
+        both.text
     );
 
     // Window semantics ("within the byte cap"): 500 long lines
@@ -434,7 +440,7 @@ async fn search_exactly_100_hits_is_not_truncated() {
     let (tools, _base, _head) = setup_tools(&root).await;
 
     let hits = tools
-        .search("cad57-century-")
+        .search_scoped("cad57-century-", None, 0)
         .await
         .expect("search century");
     assert!(!hits.truncated, "exactly-100 complete hits must not flag");
@@ -447,7 +453,7 @@ async fn search_101_hits_flags_and_serves_100() {
     let (tools, _base, _head) = setup_tools(&root).await;
 
     let hits = tools
-        .search("cad57-centuryplus-")
+        .search_scoped("cad57-centuryplus-", None, 0)
         .await
         .expect("search centuryplus");
     assert!(hits.truncated, "101 raw hits must flag");
@@ -506,7 +512,7 @@ async fn search_long_hit_flags_truncated() {
     // text is the 300-char prefix (no needle), but the flag must
     // report the per-hit cap (S2b, flag-only).
     let hits = tools
-        .search("cad57longneedle")
+        .search_scoped("cad57longneedle", None, 0)
         .await
         .expect("search long hit");
     assert!(hits.truncated, "a >300-char hit must flag");
@@ -1178,14 +1184,332 @@ async fn repeated_reads_serve_byte_identical_results() {
 /// updates these constants in the same commit and records the
 /// byte diff in the PR body.
 const TOOL_DEFS_GOLDEN_SHA256: &str =
-    "3c8661096436ab77cda58532d74a7f141fde154823ea4839799c9612a021a242";
-const TOOL_DEFS_GOLDEN_BYTES: usize = 1249;
+    "c3dc72d4818373d7a335549dd14d7f9f9202d904b6b02bb9f538fd3215dbd51f";
+const TOOL_DEFS_GOLDEN_BYTES: usize = 1786;
 
 #[test]
 fn tool_defs_serialized_bytes_are_stable() {
     let bytes = serde_json::to_vec(&RepoTools::tool_defs()).expect("serialize tool defs");
     assert_eq!(fixtures::sha256_hex(&bytes), TOOL_DEFS_GOLDEN_SHA256);
     assert_eq!(bytes.len(), TOOL_DEFS_GOLDEN_BYTES);
+}
+
+fn assert_no_numeric_bounds(value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                assert!(
+                    key != "minimum" && key != "maximum",
+                    "tool schema must not carry numeric bound {key:?}"
+                );
+                assert_no_numeric_bounds(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                assert_no_numeric_bounds(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn tool_defs_have_no_numeric_bounds() {
+    for def in RepoTools::tool_defs() {
+        assert_no_numeric_bounds(&def.parameters);
+    }
+}
+
+#[tokio::test]
+async fn read_file_range_windows_past_line_400() {
+    let root = tempdir("tools-read-range");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let page = tools
+        .read_file_range("many-lines.txt", Some(401), Some(800))
+        .await
+        .expect("window 401-800");
+    assert!(!page.truncated, "requested 400-line window is complete");
+    assert!(
+        page.text.contains("   401| cad57-many-0401"),
+        "window starts at requested line: {}",
+        page.text
+    );
+    assert!(
+        page.text.contains("   800| cad57-many-0800"),
+        "window includes end line: {}",
+        page.text
+    );
+    assert!(
+        !page.text.contains("   400|"),
+        "previous page must not leak into this window"
+    );
+    assert!(
+        !page.text.contains("   801|"),
+        "next page must not leak into this window"
+    );
+    assert!(
+        page.text
+            .contains("[showing lines 401-800 of 2000; next start_line: 801]"),
+        "pagination footer names bounds: {}",
+        page.text
+    );
+    assert_eq!(page.served_span, Some((401, 800)));
+
+    let first = tools
+        .read_file_range("many-lines.txt", Some(1), Some(400))
+        .await
+        .expect("window 1-400");
+    assert!(
+        first
+            .text
+            .contains("[showing lines 1-400 of 2000; next start_line: 401]"),
+        "first page footer: {}",
+        first.text
+    );
+    // 1..=400 is the requested window; no leftover in-range lines, so
+    // the per-call line cap does not flag truncation.
+    assert!(
+        !first.truncated,
+        "serving the exact requested 400-line window is complete"
+    );
+
+    let defaulted = tools.read_file("many-lines.txt").await.expect("default");
+    assert!(defaulted.truncated);
+    assert!(
+        defaulted.text.contains(
+            "[showing lines 1-400 of 2000; next start_line: 401]\n[truncated at 400 lines]\n"
+        ),
+        "footer precedes the cap marker: {}",
+        defaulted.text
+    );
+    assert_eq!(defaulted.served_span, Some((1, 400)));
+}
+
+#[tokio::test]
+async fn read_file_range_rejects_zero_and_inverted_bounds() {
+    let root = tempdir("tools-read-range-bad");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let zero = tools
+        .read_file_range("src/main.rs", Some(0), None)
+        .await
+        .expect_err("start_line 0");
+    assert!(zero.to_string().contains("1-based"), "zero start: {zero}");
+
+    let inverted = tools
+        .read_file_range("src/main.rs", Some(5), Some(2))
+        .await
+        .expect_err("end < start");
+    assert!(
+        inverted.to_string().contains("end_line"),
+        "inverted: {inverted}"
+    );
+}
+
+#[tokio::test]
+async fn read_file_range_past_eof_is_a_notice_not_content() {
+    let root = tempdir("tools-read-range-eof");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let past = tools
+        .read_file_range("src/main.rs", Some(99), None)
+        .await
+        .expect("past eof");
+    assert!(
+        past.text.contains("requested start_line 99 is past EOF"),
+        "notice: {}",
+        past.text
+    );
+    assert!(!past.truncated);
+    assert!(!past.withheld);
+    assert_eq!(past.served_span, None);
+    assert!(
+        !past.text.contains('|'),
+        "past-EOF must not number phantom lines: {}",
+        past.text
+    );
+}
+
+#[tokio::test]
+async fn read_file_range_redacts_multiline_credentials() {
+    let root = tempdir("tools-read-range-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let split = tools
+        .read_file_range("split-credential.txt", Some(1), Some(3))
+        .await
+        .expect("ranged split");
+    assert!(
+        !split.text.contains("abcdefgh12345678"),
+        "window redaction missed split bearer: {}",
+        split.text
+    );
+    assert!(
+        split.text.contains("3| after"),
+        "line numbers shifted after multi-line match: {}",
+        split.text
+    );
+}
+
+#[tokio::test]
+async fn read_file_range_byte_cap_in_window() {
+    let root = tempdir("tools-read-range-bytes");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let windowed = tools
+        .read_file_range("long-lines.txt", Some(10), None)
+        .await
+        .expect("byte-capped window");
+    assert!(windowed.truncated, "64 KiB still binds inside a range");
+    assert!(
+        windowed.text.contains("[truncated at 64 KiB]\n"),
+        "byte-only marker: {}",
+        windowed.text
+    );
+    assert!(
+        windowed.text.contains("[showing lines 10-"),
+        "footer starts at requested start: {}",
+        windowed.text
+    );
+    assert_eq!(windowed.served_span.map(|(s, _)| s), Some(10));
+}
+
+#[tokio::test]
+async fn search_path_prefix_scopes_hits() {
+    let root = tempdir("tools-search-prefix");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let scoped = tools
+        .search_scoped("world", Some("src/"), DEFAULT_SEARCH_CONTEXT_LINES)
+        .await
+        .expect("src prefix");
+    assert!(
+        scoped.text.contains("src/main.rs"),
+        "src prefix missed main: {}",
+        scoped.text
+    );
+    assert!(
+        !scoped.text.contains("dir with space"),
+        "src prefix leaked other dir: {}",
+        scoped.text
+    );
+
+    let file = tools
+        .search_scoped("world", Some("src/main.rs"), 0)
+        .await
+        .expect("file prefix");
+    assert!(file.text.contains("src/main.rs:2:"));
+    assert!(!file.text.contains("dir with space"));
+
+    let spaced = tools
+        .search_scoped("world again", Some("dir with space"), 0)
+        .await
+        .expect("literal spaced prefix");
+    assert!(
+        spaced.text.contains("dir with space/a file.txt"),
+        "literal pathspec missed spaced dir: {}",
+        spaced.text
+    );
+
+    tools
+        .search_scoped("world", Some("../etc"), 0)
+        .await
+        .expect_err("traversal prefix");
+    tools
+        .search_scoped("world", Some(".ssh"), 0)
+        .await
+        .expect_err("secret dir prefix");
+    tools
+        .search_scoped("world", Some(".gnupg"), 0)
+        .await
+        .expect_err("gnupg prefix");
+    tools
+        .search_scoped("world", Some(".aws"), 0)
+        .await
+        .expect_err("aws prefix");
+}
+
+#[tokio::test]
+async fn search_context_lines_default_and_bounds() {
+    let root = tempdir("tools-search-context");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let defaulted = tools.search("world").await.expect("default context");
+    assert!(
+        defaulted.text.contains("src/main.rs:1-") || defaulted.text.contains("src/main.rs:1:"),
+        "default context includes neighbours: {}",
+        defaulted.text
+    );
+    assert!(defaulted.text.contains("src/main.rs:2:"));
+
+    let none = tools
+        .search_scoped("world", Some("src/main.rs"), 0)
+        .await
+        .expect("zero context");
+    assert!(none.text.contains("src/main.rs:2:"));
+    assert!(
+        !none.text.contains("src/main.rs:1-"),
+        "zero context must not emit neighbour rows: {}",
+        none.text
+    );
+
+    let wide = tools
+        .search_scoped("world", Some("src/main.rs"), MAX_SEARCH_CONTEXT_LINES)
+        .await
+        .expect("max context");
+    assert!(wide.text.contains("src/main.rs:2:"));
+
+    tools
+        .search_scoped("world", None, MAX_SEARCH_CONTEXT_LINES + 1)
+        .await
+        .expect_err("context > 5");
+}
+
+#[tokio::test]
+async fn search_context_lines_redact_neighbours() {
+    let root = tempdir("tools-search-context-redact");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    // Line above the canary in notes.txt is ordinary prose; searching
+    // that prose with context 1 must still mask the token on the
+    // neighbour line.
+    let hits = tools
+        .search_scoped("example config notes", Some("notes.txt"), 1)
+        .await
+        .expect("context redaction");
+    assert!(
+        !hits.text.contains("sk-1234567890abcdef"),
+        "credential leaked via search context: {}",
+        hits.text
+    );
+    assert!(hits.text.contains("«redacted»") || hits.text.contains("example config notes"));
+}
+
+#[tokio::test]
+async fn search_rendered_output_caps_at_32kib() {
+    let root = tempdir("tools-search-32k");
+    let (tools, _base, _head) = setup_tools(&root).await;
+
+    let hits = tools
+        .search_scoped("cad57-century-", None, MAX_SEARCH_CONTEXT_LINES)
+        .await
+        .expect("wide context century");
+    assert!(
+        hits.truncated,
+        "100 hits × 5 context lines must hit the render cap"
+    );
+    assert!(
+        hits.text.contains("[truncated at 32 KiB]"),
+        "render-cap footer missing: {}",
+        hits.text
+    );
+    assert!(
+        hits.text.len() <= MAX_SEARCH_OUTPUT_BYTES + 64,
+        "served search output {} exceeded slack around the 32 KiB cap",
+        hits.text.len()
+    );
 }
 
 /// Custom-repo setup over a real bare mirror: base files, head

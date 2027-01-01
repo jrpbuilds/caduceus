@@ -326,6 +326,36 @@ fn prime_trim_orders_source_tests_fixture_tiers() {
 }
 
 #[test]
+fn prime_trim_stubs_include_hunk_line_ranges() {
+    let files = vec![
+        changed("src/f0.rs", diff_with_marker("MARKER0", 300 * 1024), 1400),
+        ChangedFile {
+            path: "src/f1.rs".to_string(),
+            orig_path: None,
+            status: 'M',
+            diff: "@@ -786,10 +786,163 @@\n+added\n".to_string(),
+            added_lines: (786..=948)
+                .map(|line| AddedLine {
+                    line,
+                    text: String::new(),
+                })
+                .collect(),
+        },
+    ];
+    let user = user_of(&bundle(files));
+    assert!(user.contains("MARKER0"), "first file verbatim");
+    assert!(!user.contains("@@ -786,10 +786,163 @@"), "f1 diff stubbed");
+    assert!(
+        user.contains("lines 786-948"),
+        "stub names the changed hunk window"
+    );
+    assert!(
+        user.contains("read_file(path, start_line, end_line)"),
+        "stub points at ranged read_file"
+    );
+}
+
+#[test]
 fn prime_trim_within_class_prep_order_deletions_last() {
     // Within one class the secondary invariants hold under
     // the trim (churn edge): prep order preserved between
