@@ -144,9 +144,9 @@ fn prime_trim_active_by_churn_alone() {
 }
 
 #[test]
-fn prime_trim_first_file_always_verbatim() {
-    // First file larger than the whole budget still rides
-    // verbatim (diet-style newest exemption); later files stub.
+fn prime_trim_stubs_oversized_first_file() {
+    // An oversized first file still stubs so total fenced diff
+    // bytes strictly honor the active prime trim budget.
     let mut files = vec![changed(
         "src/f0.rs",
         diff_with_marker("MARKERBIG", 300 * 1024),
@@ -160,7 +160,11 @@ fn prime_trim_first_file_always_verbatim() {
         ));
     }
     let user = user_of(&bundle(files));
-    assert!(user.contains("MARKERBIG"), "oversized first file kept");
+    assert!(!user.contains("MARKERBIG"), "oversized first file stubbed");
+    assert!(
+        user.contains("diff for src/f0.rs"),
+        "first stub heading present"
+    );
     assert!(!user.contains("MARKER19"), "tail files stubbed");
     assert!(
         user.contains("diff for src/f19.rs"),
@@ -328,12 +332,12 @@ fn prime_trim_orders_source_tests_fixture_tiers() {
 #[test]
 fn prime_trim_stubs_include_hunk_line_ranges() {
     let files = vec![
-        changed("src/f0.rs", diff_with_marker("MARKER0", 300 * 1024), 1400),
+        changed("src/f0.rs", diff_with_marker("MARKER0", 250 * 1024), 1400),
         ChangedFile {
             path: "src/f1.rs".to_string(),
             orig_path: None,
             status: 'M',
-            diff: "@@ -786,10 +786,163 @@\n+added\n".to_string(),
+            diff: format!("@@ -786,10 +786,163 @@\n+added\n+{}", "p".repeat(10 * 1024)),
             added_lines: (786..=948)
                 .map(|line| AddedLine {
                     line,

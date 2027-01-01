@@ -58,6 +58,7 @@ fn budgets_wire() -> WorkerBudgetsWire {
         max_calls: 120,
         max_tool_bytes: 2_000_000,
         max_tokens: 5_000_000,
+        max_prompt_tokens: None,
         diet_retain_keys: 8,
         diet_retain_bytes: None,
         deadline_secs: Some(3600),
@@ -1020,7 +1021,7 @@ async fn binary_worker_run_applies_review_token_ceiling_and_refuses_zero() {
     mount_empty_findings(&server).await;
     let mut envelope = real_envelope(&base, &head);
     envelope.verifier_model = envelope.model.clone();
-    for (ceiling, expected) in [(None, 6_000_000), (Some(10_000_000), 10_000_000)] {
+    for (ceiling, expected) in [(None, 20_000_000), (Some(10_000_000), 10_000_000)] {
         envelope.budgets.review_token_ceiling = ceiling;
         let result_path = root.join(format!("result-{expected}.json"));
         let mut envs = base_env(&root, &bare, &envelope, &result_path);

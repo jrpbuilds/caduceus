@@ -275,6 +275,7 @@ async fn pool_drain_stop_labels_pool_and_preserves_run() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -367,6 +368,7 @@ async fn pool_drain_stop_bounds_pooled_spend_in_flight_and_final() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -436,6 +438,7 @@ async fn pool_nudge_silent_below_three_quarters_of_pool() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -509,6 +512,7 @@ async fn pool_nudge_fires_once_per_lane() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -584,6 +588,7 @@ async fn pool_disabled_at_zero_ceiling_never_nudges() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -611,7 +616,10 @@ async fn cached_input_reaches_bucket_wall_without_a_max_rate_usd_clamp() {
         usd824_card(300_000_000, 6_000_000, 1_200_000_000),
     );
     let prep = prep_for(&h).await;
-    let budgets = LoopBudgets::tiered(5, 250);
+    let mut budgets = LoopBudgets::tiered(5, 250);
+    // Synthetic prompt_tokens (1.3M) model cumulative cached-input billing,
+    // not a 128k context-window prompt.
+    budgets.max_prompt_tokens = 0;
     // The first round alone exceeds the 1.25M tokens that $1.50 would buy as output.
     let mut first = tool_response("c1", "search", r#"{"pattern":"alpha"}"#);
     first.usage = Some(full824_usage(100_000, 1_200_000, 0, 0, 0));
@@ -673,6 +681,7 @@ async fn shared_usd_nudge_fires_at_three_quarters_with_token_headroom() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
@@ -722,6 +731,7 @@ async fn shared_pool_usd_ceiling_stops_parallel_lanes_in_loop() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))

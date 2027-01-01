@@ -396,11 +396,11 @@ fn tool_batching_absent_block_resolves_false() {
 }
 
 #[test]
-fn coverage_token_nudge_defaults_to_false_when_omitted() {
+fn coverage_token_nudge_defaults_to_true_when_omitted() {
     let cfg = load(&format!("{}review: {{}}\n", sandbox_base())).expect("config loads");
     let ar = cfg.review().expect("block present");
-    assert!(!ar.coverage_token_nudge);
-    assert!(!caduceus::infra::config::coverage_token_nudge(&cfg));
+    assert!(ar.coverage_token_nudge);
+    assert!(caduceus::infra::config::coverage_token_nudge(&cfg));
 }
 
 #[test]
@@ -542,7 +542,7 @@ fn token_ceiling_defaults_to_six_million_when_omitted() {
     let cfg = load(&format!("{}review: {{}}\n", sandbox_base())).expect("config loads");
     assert_eq!(
         cfg.review().expect("block present").token_ceiling,
-        6_000_000
+        20_000_000
     );
 }
 
@@ -570,13 +570,13 @@ fn token_ceiling_zero_is_rejected() {
 #[test]
 fn review_token_ceiling_absent_block_resolves_default() {
     // Distinct from absent=off: a missing block (e.g.
-    // Config::test_defaults) still resolves the 6M ceiling,
+    // Config::test_defaults) still resolves the 20M ceiling,
     // so engine launch checks always see the production bound.
     let cfg = load(&sandbox_base()).expect("no block = disabled");
     assert!(cfg.review.is_none());
     assert_eq!(
         caduceus::infra::config::review_token_ceiling(&cfg),
-        6_000_000
+        20_000_000
     );
 }
 
@@ -662,19 +662,19 @@ fn max_changed_files_null_is_rejected() {
 #[test]
 fn budget_preset_defaults_to_recommended() {
     // Behaviour-neutral at the default preset: resolved config is
-    // exactly the pre-preset shape (6M ceiling, no expert limits).
+    // 20M ceiling, no expert limits.
     let cfg = load(&format!("{}review: {{}}\n", sandbox_base())).expect("config loads");
     let ar = cfg.review().expect("block present");
     assert_eq!(
         ar.budget_preset,
         caduceus::infra::config::BudgetPreset::Recommended
     );
-    assert_eq!(ar.token_ceiling, 6_000_000);
+    assert_eq!(ar.token_ceiling, 20_000_000);
     assert_eq!(ar.limits, caduceus::infra::config::ExpertLimits::default());
 }
 
 #[test]
-fn budget_preset_frugal_defaults_ceiling_to_three_million() {
+fn budget_preset_frugal_defaults_ceiling_to_ten_million() {
     let cfg = load(&format!(
         "{}review:\n  budget_preset: frugal\n",
         sandbox_base()
@@ -685,7 +685,7 @@ fn budget_preset_frugal_defaults_ceiling_to_three_million() {
         ar.budget_preset,
         caduceus::infra::config::BudgetPreset::Frugal
     );
-    assert_eq!(ar.token_ceiling, 3_000_000);
+    assert_eq!(ar.token_ceiling, 10_000_000);
 }
 
 #[test]
@@ -724,7 +724,7 @@ fn expert_limits_resolve_when_expert() {
         ar.budget_preset,
         caduceus::infra::config::BudgetPreset::Expert
     );
-    assert_eq!(ar.token_ceiling, 6_000_000);
+    assert_eq!(ar.token_ceiling, 20_000_000);
     assert_eq!(ar.limits.rounds, Some(7));
     assert_eq!(ar.limits.tokens, Some(123456));
     assert_eq!(ar.limits.calls, None);

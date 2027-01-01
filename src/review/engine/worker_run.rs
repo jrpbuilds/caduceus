@@ -60,6 +60,10 @@ pub struct WorkerBudgetsWire {
     pub max_calls: u64,
     pub max_tool_bytes: u64,
     pub max_tokens: u64,
+    /// Optional per-send prompt-token limit override; absent uses
+    /// `DEFAULT_MAX_PROMPT_TOKENS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prompt_tokens: Option<u64>,
     pub diet_retain_keys: u64,
     /// Optional override for the cumulative verbatim tool-result byte
     /// budget; absent derives the bucket default from `diet_retain_keys`.
@@ -136,6 +140,9 @@ impl WorkerBudgetsWire {
             max_calls: conv(self.max_calls, "max_calls")?,
             max_tool_bytes: conv(self.max_tool_bytes, "max_tool_bytes")?,
             max_tokens: self.max_tokens,
+            max_prompt_tokens: self
+                .max_prompt_tokens
+                .unwrap_or(crate::review::engine::finder::DEFAULT_MAX_PROMPT_TOKENS),
             diet_retain_keys,
             diet_retain_bytes,
             coverage_token_nudge: self.coverage_token_nudge,

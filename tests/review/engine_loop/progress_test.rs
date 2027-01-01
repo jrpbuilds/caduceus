@@ -1228,6 +1228,7 @@ async fn loop_stats_token_break_taps_final_completion() {
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 500_000,
+        max_prompt_tokens: 0,
         ..LoopBudgets::default()
     };
     let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))

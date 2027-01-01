@@ -130,7 +130,7 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `gate_mode` | `severity_verdict` | Verifier gate regime (see below). |
 | `instruction` | `""` | Operator text in the review prompt. |
 | `budget_preset` | `recommended` | `recommended`, `frugal`, or `expert`. |
-| `token_ceiling` | `6000000` | Per-review token ceiling. |
+| `token_ceiling` | `20000000` | Per-review token ceiling. |
 | `max_changed_files` | `300` | Prep non-deleted file cap (`1..=1000`). |
 | `limits` | — | Expert overrides (see below). |
 | `fork_policy.allow_fork_prs` | `[]` (off) | Repos opted into fork-PR review. |
@@ -145,13 +145,13 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `min_display_confidence` | `40` | Collapse low-confidence findings. |
 | `merge_poll_interval_seconds` | `30` | In-flight merge watcher cadence. |
 | `tool_batching` | `true` | Batched tool-call path; width `6`. Set `false` for serial. |
-| `coverage_token_nudge` | `false` | Nudge only on unseen files under half tool-read. |
+| `coverage_token_nudge` | `true` | Nudge only on unseen files under half tool-read. |
 | `saturation_clean_exit_guard` | `false` | Block clean exit on unseen files under half read. |
 | `usd_ceiling` | unset | Per-review USD ceiling. |
 | `usd_rates` | auto | Per-model rate-card override. |
 | `usd_pricing_lookup` | follows ceiling | Automatic rates sourcing on/off. |
 
-- `budget_preset`: `frugal` scales walls, halves default ceiling (`3000000`); `expert` keeps
+- `budget_preset`: `frugal` scales walls, halves default ceiling (`10000000`); `expert` keeps
   recommended walls + `limits:` (`rounds`/`calls`/`tokens`/`tool_bytes`); explicit ceiling wins.
 - `max_changed_files`: raising the file cap does not by itself cover unseen files; expect
   to raise `token_ceiling` alongside it (raw changed-file listing stays hard-capped at `1000`).

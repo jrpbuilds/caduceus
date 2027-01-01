@@ -591,7 +591,9 @@ async fn diet_byte_bound_bites_at_append_at_b3_keys() {
         .chain(std::iter::once(json_response(FINDING_JSON)))
         .collect();
     let client = FakeClient::laned(queue, vec![], vec![], vec![verifier_confirmed()]);
-    let budgets = LoopBudgets::tiered(500, 50_000);
+    let mut budgets = LoopBudgets::tiered(500, 50_000);
+    // Unclamped to pin the B3 256 KiB bucket cap rather than the 128k clamp.
+    budgets.max_prompt_tokens = 0;
     assert_eq!(budgets.diet_retain_keys, 12);
     assert_eq!(budgets.diet_retain_bytes, 256 * 1024);
     let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
