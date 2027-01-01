@@ -543,7 +543,7 @@ pub async fn finalize_review(
             PUBLISH_ERROR_NO_PUBLISHABLE_RESULT,
             now,
         )?;
-        let seed = LaneSeed::execution_error(result.meta.started_at);
+        let seed = LaneSeed::execution_error(result.meta.started_at, result.meta.finished_at);
         run_lane_pass_after_sticky(
             client,
             cfg,
@@ -624,6 +624,7 @@ pub async fn finalize_review(
     let lane_seed = LaneSeed {
         derived: Some((outcome, has_fail)),
         started_at: result.meta.started_at,
+        finished_at: result.meta.finished_at,
         finding_lines: render_finding_lines(review),
         spend_footer: seed_spend_footer(&meta, input.show_spend),
         context_block: seed_check_context(review, &result.meta),

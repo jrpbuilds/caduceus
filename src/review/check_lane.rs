@@ -21,7 +21,8 @@ use tracing::{info, warn};
 
 use crate::github::check_run::{
     complete_check_run, create_or_adopt, get_check_run, list_adopt, supersede_complete,
-    AdoptOutcome, CheckClientError, CheckRunOutput, CreateOutcome, CHECK_OUTPUT_MAX_BYTES,
+    AdoptOutcome, CheckClientError, CheckRunOutput, CheckRunTimestamps, CreateOutcome,
+    CHECK_OUTPUT_MAX_BYTES,
 };
 use crate::github::{poll_pr_head_fork_status, Client, PrHeadForkStatus};
 use crate::infra::config::token::AuthResolution;
@@ -240,9 +241,12 @@ pub fn resolve_lane_context(cfg: &Config, cancellation: CancellationToken) -> La
 pub struct LaneSeed {
     /// `(outcome, has_fail)` when a review payload exists.
     pub derived: Option<(CheckOutcome, bool)>,
-    /// Run start for the deadline predicate (v1 rows: `None` =
-    /// never exceeded).
+    /// Run start for the deadline predicate and check-run
+    /// back-dating (v1 rows: `None` = never exceeded / omitted).
     pub started_at: Option<DateTime<Utc>>,
+    /// Run finish for check-run `completed_at` back-dating
+    /// (`None` omits the wire key).
+    pub finished_at: Option<DateTime<Utc>>,
     /// Pre-rendered finding blocks in sticky severity order.
     pub finding_lines: Vec<String>,
     /// Pre-rendered spend block for the summary footer
@@ -255,10 +259,14 @@ pub struct LaneSeed {
 
 impl LaneSeed {
     /// Well-formed no-review row seed.
-    pub fn execution_error(started_at: Option<DateTime<Utc>>) -> Self {
+    pub fn execution_error(
+        started_at: Option<DateTime<Utc>>,
+        finished_at: Option<DateTime<Utc>>,
+    ) -> Self {
         Self {
             derived: None,
             started_at,
+            finished_at,
             finding_lines: Vec::new(),
             spend_footer: None,
             context_block: None,
@@ -960,11 +968,11 @@ async fn lane_pass_inner(
     // Ensure-create, then complete.
     if fields.check_state == crate::review::CheckState::Queued {
         match ensure_create_and_bind(
-            client, cfg, store, repository, pr, &fields, head_sha, generation, now, ctx,
+            client, cfg, store, repository, pr, &fields, head_sha, generation, seed, now, ctx,
         )
         .await
         {
-            Some(bound) => fields = bound,
+            Some((bound, _upstream_started_at)) => fields = bound,
             None => return,
         }
     }
@@ -1339,21 +1347,35 @@ async fn ensure_create_and_bind(
     fields: &CheckFields,
     head_sha: &str,
     generation: u64,
+    seed: &LaneSeed,
     now: DateTime<Utc>,
     ctx: &LaneContext,
-) -> Option<CheckFields> {
+) -> Option<(CheckFields, Option<DateTime<Utc>>)> {
     let owner = repository.owner.as_str();
     let repo_name = repository.repo.as_str();
-    match create_or_adopt(client, owner, repo_name, head_sha, own_app_id(cfg)).await {
+    let create_started_at =
+        CheckRunTimestamps::sanitize(seed.started_at, seed.finished_at, now).started_at;
+    match create_or_adopt(
+        client,
+        owner,
+        repo_name,
+        head_sha,
+        own_app_id(cfg),
+        create_started_at,
+    )
+    .await
+    {
         Ok(CreateOutcome::Created(detail)) => match detail.require_id() {
             Ok(run_id) => bind_create(
                 store, repository, pr, fields, run_id, false, head_sha, generation, ctx,
-            ),
+            )
+            .map(|bound| (bound, detail.started_at)),
             Err(_) => None,
         },
         Ok(CreateOutcome::Adopted(detail)) => bind_from_detail(
             store, repository, pr, fields, &detail, head_sha, generation, ctx,
-        ),
+        )
+        .map(|bound| (bound, detail.started_at)),
         Err(CheckClientError::Ambiguous(rows)) => {
             // Supersede every candidate except the newest (rows
             // arrive id-ascending), then re-adopt once.
@@ -1409,7 +1431,16 @@ async fn ensure_create_and_bind(
                     }
                 }
             }
-            match create_or_adopt(client, owner, repo_name, head_sha, own_app_id(cfg)).await {
+            match create_or_adopt(
+                client,
+                owner,
+                repo_name,
+                head_sha,
+                own_app_id(cfg),
+                create_started_at,
+            )
+            .await
+            {
                 Ok(detail) => bind_from_outcome(
                     store, repository, pr, fields, detail, head_sha, generation, ctx,
                 ),
@@ -1450,7 +1481,16 @@ async fn ensure_create_and_bind(
             if !saved {
                 return None;
             }
-            match create_or_adopt(client, owner, repo_name, head_sha, own_app_id(cfg)).await {
+            match create_or_adopt(
+                client,
+                owner,
+                repo_name,
+                head_sha,
+                own_app_id(cfg),
+                create_started_at,
+            )
+            .await
+            {
                 Ok(outcome) => bind_from_outcome(
                     store, repository, pr, &f1, outcome, head_sha, generation, ctx,
                 ),
@@ -1528,17 +1568,19 @@ fn bind_from_outcome(
     head_sha: &str,
     generation: u64,
     ctx: &LaneContext,
-) -> Option<CheckFields> {
+) -> Option<(CheckFields, Option<DateTime<Utc>>)> {
     match outcome {
         CreateOutcome::Created(detail) => match detail.require_id() {
             Ok(run_id) => bind_create(
                 store, repository, pr, fields, run_id, false, head_sha, generation, ctx,
-            ),
+            )
+            .map(|bound| (bound, detail.started_at)),
             Err(_) => None,
         },
         CreateOutcome::Adopted(detail) => bind_from_detail(
             store, repository, pr, fields, &detail, head_sha, generation, ctx,
-        ),
+        )
+        .map(|bound| (bound, detail.started_at)),
     }
 }
 
@@ -1564,6 +1606,7 @@ async fn patch_complete(
     conclusion: CheckConclusion,
     title: &str,
     seed: &LaneSeed,
+    timestamps: CheckRunTimestamps,
 ) -> Result<(), CheckClientError> {
     let output = CheckRunOutput {
         title: title.to_string(),
@@ -1583,6 +1626,7 @@ async fn patch_complete(
         run_id,
         conclusion,
         &output,
+        timestamps,
     )
     .await
     .map(|_| ())
@@ -1607,6 +1651,7 @@ async fn handle_complete_patch_error(
     err: CheckClientError,
     generation: u64,
     seed: &LaneSeed,
+    timestamps: CheckRunTimestamps,
     now: DateTime<Utc>,
     ctx: &LaneContext,
 ) {
@@ -1693,7 +1738,11 @@ async fn handle_complete_patch_error(
             // consumed its internal 401 replay; re-PATCH is the
             // lane-level refresh execution; the re-adopt rule does
             // not apply to a bound-id PATCH).
-            match patch_complete(client, cfg, repository, run_id, conclusion, title, seed).await {
+            match patch_complete(
+                client, cfg, repository, run_id, conclusion, title, seed, timestamps,
+            )
+            .await
+            {
                 Ok(()) => {
                     let (next, _effect) = complete_transition(&f1, seed, generation, now, &map);
                     if persist_or_abort(
@@ -1788,7 +1837,8 @@ async fn complete_running(
     };
     let map = review_conclusion_map(cfg);
 
-    // 1. Deadline overrides every outcome.
+    // 1. Deadline overrides every outcome; upstream started_at is
+    // unread here, so omit timestamps rather than risking a 422.
     if deadline_exceeded(seed, cfg, now) {
         let (next, effect) = transition(
             fields,
@@ -1799,7 +1849,12 @@ async fn complete_running(
             CheckEffect::CompletePatch { conclusion, title } => (conclusion, title),
             _ => (CheckConclusion::TimedOut, "Timed out".to_string()),
         };
-        match patch_complete(client, cfg, repository, run_id, conclusion, &title, seed).await {
+        let timestamps = CheckRunTimestamps::default();
+        match patch_complete(
+            client, cfg, repository, run_id, conclusion, &title, seed, timestamps,
+        )
+        .await
+        {
             Ok(()) => {
                 if persist_or_abort(store, repository, pr, generation, &next, "deadline persist") {
                     ctx.counters.inc_completed();
@@ -1808,7 +1863,7 @@ async fn complete_running(
             Err(err) => {
                 handle_complete_patch_error(
                     client, cfg, store, repository, pr, fields, run_id, conclusion, &title, err,
-                    generation, seed, now, ctx,
+                    generation, seed, timestamps, now, ctx,
                 )
                 .await;
             }
@@ -1816,14 +1871,20 @@ async fn complete_running(
         return;
     }
 
-    // 2. Operator cancel observed between create and complete.
+    // 2. Operator cancel observed between create and complete; omit
+    // timestamps because upstream started_at has not been read back.
     if ctx.cancellation.is_cancelled() {
         let (next, effect) = transition(fields, &CheckEvent::OperatorCancel { generation }, &map);
         let (conclusion, title) = match effect {
             CheckEffect::CompletePatch { conclusion, title } => (conclusion, title),
             _ => (CheckConclusion::Cancelled, "Cancelled".to_string()),
         };
-        match patch_complete(client, cfg, repository, run_id, conclusion, &title, seed).await {
+        let timestamps = CheckRunTimestamps::default();
+        match patch_complete(
+            client, cfg, repository, run_id, conclusion, &title, seed, timestamps,
+        )
+        .await
+        {
             Ok(()) => {
                 if persist_or_abort(store, repository, pr, generation, &next, "cancel persist") {
                     ctx.counters.inc_completed();
@@ -1832,7 +1893,7 @@ async fn complete_running(
             Err(err) => {
                 handle_complete_patch_error(
                     client, cfg, store, repository, pr, fields, run_id, conclusion, &title, err,
-                    generation, seed, now, ctx,
+                    generation, seed, timestamps, now, ctx,
                 )
                 .await;
             }
@@ -1874,6 +1935,8 @@ async fn complete_running(
                 }
                 return;
             }
+            let timestamps = CheckRunTimestamps::sanitize(seed.started_at, seed.finished_at, now)
+                .for_existing_start(detail.started_at);
             patch_derived(
                 client,
                 cfg,
@@ -1887,12 +1950,15 @@ async fn complete_running(
                 &title,
                 generation,
                 seed,
+                timestamps,
                 now,
                 ctx,
             )
             .await;
         }
-        Some(_) => {
+        Some(detail) => {
+            let timestamps = CheckRunTimestamps::sanitize(seed.started_at, seed.finished_at, now)
+                .for_existing_start(detail.started_at);
             patch_derived(
                 client,
                 cfg,
@@ -1906,6 +1972,7 @@ async fn complete_running(
                 &title,
                 generation,
                 seed,
+                timestamps,
                 now,
                 ctx,
             )
@@ -2013,10 +2080,15 @@ async fn patch_derived(
     title: &str,
     generation: u64,
     seed: &LaneSeed,
+    timestamps: CheckRunTimestamps,
     now: DateTime<Utc>,
     ctx: &LaneContext,
 ) {
-    match patch_complete(client, cfg, repository, run_id, conclusion, title, seed).await {
+    match patch_complete(
+        client, cfg, repository, run_id, conclusion, title, seed, timestamps,
+    )
+    .await
+    {
         Ok(()) => {
             if persist_or_abort(
                 store,
@@ -2052,6 +2124,7 @@ async fn patch_derived(
                 err,
                 generation,
                 seed,
+                timestamps,
                 now,
                 ctx,
             )
@@ -2101,8 +2174,10 @@ async fn adopt_recovery(
     let owner = repository.owner.as_str();
     let repo_name = repository.repo.as_str();
     let map = review_conclusion_map(cfg);
-    let adopted_id = match list_adopt(client, owner, repo_name, head_sha, own_app_id(cfg)).await {
-        Ok(AdoptOutcome::Adopted(detail)) => detail.require_id().ok(),
+    let adopted = match list_adopt(client, owner, repo_name, head_sha, own_app_id(cfg)).await {
+        Ok(AdoptOutcome::Adopted(detail)) => {
+            detail.require_id().ok().map(|id| (id, detail.started_at))
+        }
         Ok(AdoptOutcome::Ambiguous(rows)) => {
             // Bind the newest; supersede the extras first.
             let conclusion = map.superseded_running;
@@ -2122,7 +2197,7 @@ async fn adopt_recovery(
                             .await;
                         }
                     }
-                    newest.require_id().ok()
+                    newest.require_id().ok().map(|id| (id, newest.started_at))
                 }
                 None => None,
             }
@@ -2145,7 +2220,7 @@ async fn adopt_recovery(
             return;
         }
     };
-    if let Some(new_run_id) = adopted_id {
+    if let Some((new_run_id, existing_started_at)) = adopted {
         // Direct rebind (no FSM rebind event exists): state
         // stays Running, run id replaced, budget continuity kept.
         let mut rebound = f1.clone();
@@ -2165,6 +2240,8 @@ async fn adopt_recovery(
             CheckEffect::CompletePatch { conclusion, title } => (*conclusion, title.clone()),
             _ => return,
         };
+        let timestamps = CheckRunTimestamps::sanitize(seed.started_at, seed.finished_at, now)
+            .for_existing_start(existing_started_at);
         patch_derived(
             client,
             cfg,
@@ -2178,6 +2255,7 @@ async fn adopt_recovery(
             &title,
             generation,
             seed,
+            timestamps,
             now,
             ctx,
         )
@@ -2211,8 +2289,8 @@ async fn adopt_recovery(
         return;
     }
     // Recreate once (absence just proven by the adopt above).
-    if let Some(bound) = ensure_create_and_bind(
-        client, cfg, store, repository, pr, &f2, head_sha, generation, now, ctx,
+    if let Some((bound, upstream_started_at)) = ensure_create_and_bind(
+        client, cfg, store, repository, pr, &f2, head_sha, generation, seed, now, ctx,
     )
     .await
     {
@@ -2222,6 +2300,8 @@ async fn adopt_recovery(
             _ => return,
         };
         if let Some(new_run_id) = bound.check_run_id {
+            let timestamps = CheckRunTimestamps::sanitize(seed.started_at, seed.finished_at, now)
+                .for_existing_start(upstream_started_at);
             patch_derived(
                 client,
                 cfg,
@@ -2235,6 +2315,7 @@ async fn adopt_recovery(
                 &title,
                 generation,
                 seed,
+                timestamps,
                 now,
                 ctx,
             )
@@ -2271,11 +2352,12 @@ fn build_seed_from_history(
                 &parsed.meta,
             )),
             started_at: parsed.meta.started_at,
+            finished_at: parsed.meta.finished_at,
             finding_lines: render_finding_lines(review),
             spend_footer: seed_spend_footer(&parsed.meta, crate::infra::config::show_spend(cfg)),
             context_block: seed_check_context(review, &parsed.meta),
         },
-        None => LaneSeed::execution_error(parsed.meta.started_at),
+        None => LaneSeed::execution_error(parsed.meta.started_at, parsed.meta.finished_at),
     }))
 }
 
@@ -2323,7 +2405,7 @@ pub async fn run_due_check_lane_pass(
         ) {
             Ok(Some(seed)) => (seed, false),
             // Missing history row: gone-state disposition.
-            Ok(None) => (LaneSeed::execution_error(None), true),
+            Ok(None) => (LaneSeed::execution_error(None, None), true),
             Err(err) => {
                 warn!(
                     target: "caduceus",
