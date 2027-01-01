@@ -1362,3 +1362,201 @@ async fn synthetic_b2_and_b3_batched_loops_clean_under_128k_and_200k() {
         );
     }
 }
+
+/// Sum of per-message content/tool-call/extra bytes plus the
+/// serialised tool-schema bytes — mirrors the loop's
+/// `send_bytes` computation (`prompt_part_bytes` over all
+/// messages + `schema_bytes`) so tests can assert against the
+/// same projection input the loop sees.
+fn request_send_bytes(request: &ChatRequest) -> u64 {
+    let msg_bytes: usize = request
+        .messages
+        .iter()
+        .map(|m| {
+            let mut b = m.content.as_deref().map_or(0, str::len);
+            if let Some(calls) = &m.tool_calls {
+                for call in calls {
+                    b = b
+                        .saturating_add(call.id.len())
+                        .saturating_add(call.name.len())
+                        .saturating_add(call.arguments.len());
+                }
+            }
+            if !m.extra.is_empty() {
+                b = b.saturating_add(serde_json::to_string(&m.extra).map_or(0, |s| s.len()));
+            }
+            b
+        })
+        .sum();
+    let schema_bytes = serde_json::to_vec(&request.tools).map_or(0, |v| v.len());
+    u64::try_from(msg_bytes.saturating_add(schema_bytes)).unwrap_or(u64::MAX)
+}
+
+/// Extend `prep` with `count` synthetic single-line changed
+/// files whose diffs are `diff_bytes` each. Keeps the file
+/// count and churn under the prime-trim bucket edges so the
+/// prime carries every diff verbatim.
+fn extend_prep_with_bulk_diffs(prep: &mut PrepBundle, count: usize, diff_bytes: usize) {
+    use caduceus::review::engine::prep::AddedLine;
+    for i in 0..count {
+        prep.changed_files.push(ChangedFile {
+            path: format!("src/bulk{i}.rs"),
+            orig_path: None,
+            status: 'M',
+            diff: format!("@@ -1 +1 @@\n+{}", "x".repeat(diff_bytes)),
+            added_lines: vec![AddedLine {
+                line: 1,
+                text: String::new(),
+            }],
+        });
+    }
+}
+
+#[test]
+fn project_prompt_tokens_calibrates_and_clamps_observed_ratio() {
+    use caduceus::review::engine::r#loop::project_prompt_tokens;
+
+    // No prior observation: fall back to the static 3 B/tok estimate.
+    assert_eq!(project_prompt_tokens(30_001, 0, 0), 10_001);
+    // Degenerate zero observed bytes also falls back.
+    assert_eq!(project_prompt_tokens(30_001, 50_000, 0), 10_001);
+    // Code-heavy ~4 B/tok prior: delta extrapolates at the observed density.
+    assert_eq!(project_prompt_tokens(332_000, 80_000, 320_000), 83_000);
+    // Fractional ~3.7 B/tok prior.
+    assert_eq!(project_prompt_tokens(373_700, 100_000, 370_000), 101_000);
+    // Unusually loose prior (10 B/tok) clamps at 4 B/tok.
+    assert_eq!(project_prompt_tokens(865_536, 80_000, 800_000), 96_384);
+    // Dense prior (2 B/tok, CJK/symbols).
+    assert_eq!(project_prompt_tokens(120_000, 50_000, 100_000), 60_000);
+    // Synthetic hyper-dense (obs_tokens > obs_bytes) clamps at 1 B/tok.
+    assert_eq!(project_prompt_tokens(3_000, 50_000, 1_000), 52_000);
+    // Equal or shrunk send_bytes returns the prior observation.
+    assert_eq!(project_prompt_tokens(320_000, 80_000, 320_000), 80_000);
+    assert_eq!(project_prompt_tokens(100_000, 80_000, 320_000), 80_000);
+    // Overflow saturates rather than wrapping.
+    assert_eq!(project_prompt_tokens(u64::MAX, u64::MAX - 10, 1), u64::MAX);
+    assert_eq!(
+        project_prompt_tokens(u64::MAX, u64::MAX - 10, u64::MAX / 2),
+        u64::MAX
+    );
+}
+
+#[tokio::test]
+async fn calibrated_context_window_admits_code_heavy_payload_past_naive_byte_limit() {
+    use caduceus::review::engine::finder::{DEFAULT_MAX_PROMPT_TOKENS, PROMPT_BYTES_PER_TOKEN};
+
+    let root = tempdir("loop-calibrated-admits");
+    let h = harness_with_big_files_inner(&root, false, 400, 110, false).await;
+    let mut prep = prep_for(&h).await;
+    extend_prep_with_bulk_diffs(&mut prep, 10, 25 * 1024);
+    assert!(
+        prep.changed_files.len() <= 15 && prep.reviewable_churn() <= 1500,
+        "prime trim must stay inactive: {} files, {} churn",
+        prep.changed_files.len(),
+        prep.reviewable_churn()
+    );
+
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage(
+                "c1",
+                "read_file",
+                r#"{"path":"src/big0.txt","start_line":1,"end_line":400}"#,
+                66_000,
+            ),
+            tool_response_with_usage("c2", "read_file", r#"{"path":"src/main.rs"}"#, 81_500),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 1_000_000,
+        max_prompt_tokens: DEFAULT_MAX_PROMPT_TOKENS,
+        diet_retain_bytes: 256 * 1024,
+        ..LoopBudgets::default()
+    };
+
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("calibrated lane completes clean");
+    let review = result.review.expect("review");
+
+    // The Round-2 send carries the ~60 KiB big0.txt result on top
+    // of the ~265 KiB prime: its raw bytes exceed the naive
+    // 3 B/tok byte ceiling, which is the pre-fix trip condition.
+    let lane_reqs = correctness_lane_requests(&client);
+    assert_eq!(lane_reqs.len(), 3, "three tool-round sends");
+    let round2_bytes = request_send_bytes(&lane_reqs[1]);
+    let naive_byte_ceiling = DEFAULT_MAX_PROMPT_TOKENS * PROMPT_BYTES_PER_TOKEN as u64;
+    assert!(
+        round2_bytes > naive_byte_ceiling,
+        "round-2 send bytes {round2_bytes} must exceed naive ceiling {naive_byte_ceiling}"
+    );
+
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+    assert!(!stats.final_pass_ran, "clean exit never enters final pass");
+    assert_eq!(stats.rounds_run, 3);
+    assert_eq!(stats.peak_prompt_tokens, 81_500);
+    assert_eq!(review.findings.len(), 1);
+}
+
+#[tokio::test]
+async fn calibrated_context_window_breaks_on_sudden_large_append() {
+    use caduceus::review::engine::finder::effective_prompt_limit;
+
+    let root = tempdir("loop-calibrated-breaks");
+    let h = harness_with_big_files_inner(&root, false, 400, 110, false).await;
+    let mut prep = prep_for(&h).await;
+    extend_prep_with_bulk_diffs(&mut prep, 10, 25 * 1024);
+
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage(
+                "c1",
+                "read_file",
+                r#"{"path":"src/big0.txt","start_line":1,"end_line":400}"#,
+                66_000,
+            ),
+            tool_response_with_usage(
+                "c2",
+                "read_file",
+                r#"{"path":"src/big1.txt","start_line":1,"end_line":400}"#,
+                90_000,
+            ),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 1_000_000,
+        max_prompt_tokens: effective_prompt_limit(128_000),
+        diet_retain_bytes: 256 * 1024,
+        ..LoopBudgets::default()
+    };
+
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("calibrated lane breaks to forced-final");
+    let review = result.review.expect("review");
+
+    let stats = correctness_stats(&capture);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::ContextWindow);
+    assert!(stats.final_pass_ran);
+    assert_eq!(stats.rounds_run, 2);
+    assert_eq!(stats.peak_prompt_tokens, 90_000);
+    assert_eq!(review.findings.len(), 1);
+    assert!(
+        review
+            .summary
+            .contains("context window prompt limit reached"),
+        "summary names context window guard: {}",
+        review.summary
+    );
+}
