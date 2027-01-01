@@ -212,13 +212,12 @@ Each finder lane selects a budget bucket by diff size (reviewable files and chur
   `budget_preset: expert`). An explicit `token_ceiling` always overrides the preset default.
 - **Ceiling and exhaustion behaviour:** `token_ceiling` is enforced at stage launch points. If
   cumulative spend reaches it, verifier and synth stages are skipped and the review publishes
-  partial coverage rather than hard-failing. A lane that hits any loop wall runs one forced-final
-  pass over gathered evidence; that single forced-final pass is intentionally outside the loop
-  token/USD ceiling (so cumulative spend may overshoot by at most one forced-final call per
-  exhausted lane, still bounded by the wall-clock deadline and per-request `max_tokens`).
-  Production stage requests set output-token caps (`16,384` for finder/verifier, `4,096` for
-  synthesis). Responses that omit usage are bounded per lane and verifier stage under active
-  ceilings with a disclosure so blind gateways cannot bypass token or USD ceilings.
+  partial coverage rather than hard-failing. Exhausted lanes run a two-tier forced-final pass
+  outside the ceiling (Tier 1 keeps tools with `tool_choice: "none"` and one transient retry;
+  optional single Tier 2 strict fallback runs on HTTP 400, spurious tool calls, empty content, or
+  decode failure), bounded by deadline and `max_tokens`. Output caps are `16,384` (finder/verifier)
+  and `4,096` (synthesis). Responses omitting usage are bounded per lane and verifier stage under
+  active ceilings with a disclosure so blind gateways cannot bypass token or USD ceilings.
 - **Prep inclusion cap (`review.max_changed_files`, default `300`, range `1..=1000`):** bounds
   non-deleted files included in prep (deleted files are slot-free; raw diff listing stays capped at
   `1000`). Clean scope needs every diff in turn 1 or a tool read; unseen files mark partial.

@@ -3107,6 +3107,7 @@ fn absent_key_review_config() -> ReviewConfig {
         require_ci_pass: true,
         cancel_if_merged: DEFAULT_CANCEL_IF_MERGED,
         show_spend: false,
+        // Intentionally false so OCI review.tool_batching: false rollback works under ||.
         tool_batching: false,
         coverage_token_nudge: false,
         saturation_clean_exit_guard: false,

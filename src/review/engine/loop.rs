@@ -29,12 +29,15 @@
 //! prototype is the sole rounds-keyed exception; see
 //! `coverage_nudge_should_fire`.) Termination is otherwise
 //! purely model-volunteered and exhaustion becomes the
-//! common path at quadratic resend cost. On exhaustion
-//! exactly one forced final no-tools call asks for findings
-//! from gathered evidence, retried once on transient
-//! failure; if that cannot be decoded the finder degrades
-//! to an empty, explicitly-incomplete outcome — the run
-//! never hangs and never silently drops the review. Only
+//! common path at quadratic resend cost. On exhaustion a
+//! two-tier forced-final pass asks for findings from
+//! gathered evidence: Tier 1 keeps the tool-round prefix
+//! with `tool_choice: "none"` (retried once on transient
+//! failure), and an optional single Tier 2 strict fallback
+//! runs on HTTP 400, spurious tool calls, empty content, or
+//! decode failure. If decoding still fails, the finder
+//! degrades to an empty, explicitly-incomplete outcome — the
+//! run never hangs and never silently drops the review. Only
 //! cancellation propagates.
 
 use std::collections::{HashMap, HashSet};
@@ -669,7 +672,9 @@ impl FinderPool {
     /// before this lane's first check can still draw
     /// borrowable to zero, so a lane can pool-break at
     /// round 0 (overshoot past the line is bounded by one
-    /// in-flight plus one forced-final response per lane).
+    /// in-flight response plus the two-tier forced-final
+    /// pass per lane — Tier 1, plus optional single Tier 2
+    /// fallback).
     pub fn drained_for(&self, lane: usize) -> bool {
         self.cap > 0 && self.borrowable_for(lane) == 0
     }
@@ -1005,6 +1010,7 @@ struct LoopTaps {
     coverage_token_nudge_35_fired: bool,
     coverage_token_nudge_65_fired: bool,
     saturation_guard_fired: bool,
+    forced_final_fallback_used: bool,
     // Per-lane system-message stamp, seeded once at
     // prime-build (right after `build_messages`) and folded
     // verbatim into every stats row this lane emits.
@@ -1112,6 +1118,7 @@ impl LoopTaps {
             coverage_token_nudge_65_fired: self.coverage_token_nudge_65_fired,
             saturation_guard_fired: self.saturation_guard_fired,
             final_pass_ran,
+            forced_final_fallback_used: self.forced_final_fallback_used,
             final_pass_completion_tokens,
             tool_exec_ms: Some(self.tool_exec_ms),
             model_send_ms: Some(self.model_send_ms),
@@ -2659,8 +2666,12 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         }
     };
 
-    // B9: one forced final no-tools call (inside the deadline,
-    // outside the tool budget). Past the deadline or cancelled,
+    // Forced-final synthesis keeps the tool-round request shape in Tier 1
+    // (tools, parallel_tool_calls, reasoning_effort=low, no response_format)
+    // with only tool_choice="none" and the appended prompt so prefix caching
+    // holds. Tier 2 (strict schema, no tools, no tool_choice, reasoning off)
+    // runs at most once if Tier 1 hits HTTP 400, emits spurious tool calls or
+    // empty content, or fails to decode. Past the deadline or cancelled,
     // degrade immediately — never hang.
     if cancelled(inputs) {
         return Err(super::LaneFailure::new(
@@ -2702,15 +2713,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
          to you. {} If you have no supported findings, reply {{\"findings\":[]}}.",
         scaffold_inventory(&paths_read, searches_run, candidates_emitted)
     )));
-    // One bounded retry on transient failure
-    // (the empty-PASS tail where the final synthesis call failed):
-    // a second identical send before degrading. Terminal
-    // errors (auth/not-configured class) degrade at once with
-    // the cause named; cancellation still propagates
-    // immediately. Double failure keeps the empty degraded
-    // shape below.
-    let mut final_response: Option<ChatResponse> = None;
+    // Tier 1 allows one bounded retry on transient transport errors; terminal
+    // errors degrade at once except HTTP 400, which falls through to Tier 2.
+    let mut tier1_response: Option<ChatResponse> = None;
     let mut final_cause: Option<String> = None;
+    let mut tier1_http_400 = false;
     for _attempt in 0..2 {
         if cancelled(inputs) {
             return Err(super::LaneFailure::new(
@@ -2726,15 +2733,11 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             break;
         }
         let mut final_request = ChatRequest::new(model, messages.clone());
-        // Import here to keep the strict-schema builder next to its use.
-        final_request.response_format = Some(super::finder::strict_response_format());
+        final_request.tools = RepoTools::tool_defs();
+        final_request.parallel_tool_calls = Some(budgets.tool_batching);
         final_request.tool_choice = Some("none".to_string());
-        // Forced-final findings emission is single-shot strict
-        // JSON: reasoning_effort=none (see finder_request).
-        final_request.reasoning_effort = Some(ReasoningEffort::None);
+        final_request.reasoning_effort = Some(ReasoningEffort::Low);
         final_request.max_tokens = Some(super::finder::FINDER_MAX_OUTPUT_TOKENS);
-        // Each forced-final send times into
-        // `model_send_ms`, transient retries included (real sends).
         let final_send_start = Instant::now();
         let final_outcome = super::finder::complete_with_deadline(
             client,
@@ -2748,7 +2751,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             .saturating_add(elapsed_ms(final_send_start));
         match final_outcome {
             Ok(response) => {
-                final_response = Some(response);
+                tier1_response = Some(response);
                 break;
             }
             Err(CaduceusError::Cancelled) => {
@@ -2763,6 +2766,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             }
             Err(err) => {
                 let transient = super::verifier::is_transient(&err);
+                tier1_http_400 = matches!(err, CaduceusError::LlmApi { status: 400, .. });
                 final_cause = Some(final_failure_cause(&err));
                 if !transient {
                     break;
@@ -2770,10 +2774,73 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             }
         }
     }
-    let Some(final_response) = final_response else {
-        // Final-call failure degrades instead of hard-aborting,
-        // naming the last failure cause
-        // when one was observed.
+    let mut final_parsed = None;
+    let mut tier1_decode_fallback = false;
+    let mut fallback_completion: Option<u32> = None;
+    if let Some(response) = tier1_response {
+        // Record Tier 1 usage before checking refusal/fallback so neither
+        // tier's spend is dropped or double-counted.
+        if !response.model.is_empty() {
+            model_used = truncate_bytes(&response.model, MAX_MODEL_NAME_BYTES);
+        }
+        usage_responses.push(stamp_send_telemetry(
+            &response.usage,
+            response.tool_calls.len(),
+            &messages,
+            prime_len,
+            schema_bytes,
+            false,
+            response.http_attempts,
+            response.retry_sleep_ms,
+        ));
+        if let Some(pool) = pool {
+            if let Some(usage) = &response.usage {
+                pool.add_spent(weighted_countable_tokens(
+                    usage,
+                    inputs.leg_weights.finder_read_milli,
+                    inputs.leg_weights.finder_write_milli,
+                ));
+                let (judged_micro, _, _) = super::usd::judge_response(Some(usage), finder_rates);
+                pool.add_spent_usd(judged_micro);
+            }
+        }
+        if let Some(error) = response.refusal_error(inputs.secret.as_deref()) {
+            // Deterministic refusal degrades immediately without falling through.
+            return Ok(FinderOutcome {
+                captures: salvage_captures,
+                drops: salvage_drops,
+                usage_responses,
+                model_used,
+                tool_calls: executed_calls,
+                degraded: Some(format!("{reason}; final synthesis refused: {error}")),
+                suspect_decode_failures: salvage_suspects,
+                loop_stats: Some(taps.finish(
+                    &evidence,
+                    &pair_seen,
+                    &paths_read,
+                    executed_calls,
+                    break_reason,
+                    StallNudgeOutcome::LaneEndedOther,
+                    token_nudged_50,
+                    token_nudged_80,
+                    pool_nudged,
+                    true,
+                    None,
+                )),
+            });
+        }
+        let tier1_completion = completion_tokens_u32(&response.usage);
+        let content = response.content.clone().unwrap_or_default();
+        if response.tool_calls.is_empty() && !content.trim().is_empty() {
+            if let Ok(parsed) = parse_candidates(&content) {
+                final_parsed = Some((parsed, tier1_completion));
+            }
+        }
+        if final_parsed.is_none() {
+            tier1_decode_fallback = true;
+            fallback_completion = tier1_completion;
+        }
+    } else if !tier1_http_400 {
         let cause_suffix = match &final_cause {
             Some(cause) => format!(" ({cause})"),
             None => String::new(),
@@ -2802,69 +2869,168 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 None,
             )),
         });
-    };
-    if !final_response.model.is_empty() {
-        model_used = truncate_bytes(&final_response.model, MAX_MODEL_NAME_BYTES);
     }
-    // Final-pass hooks: no tools are sent on this call
-    // (schema bytes 0) and no diet pass precedes it.
-    usage_responses.push(stamp_send_telemetry(
-        &final_response.usage,
-        final_response.tool_calls.len(),
-        &messages,
-        prime_len,
-        0,
-        false,
-        final_response.http_attempts,
-        final_response.retry_sleep_ms,
-    ));
-    // The forced-final response is a finder
-    // call like any other — feed its countable tokens into
-    // the shared pool so siblings still looping see the
-    // true pooled spend, not the pre-forced-final total.
-    if let Some(pool) = pool {
-        if let Some(usage) = &final_response.usage {
-            pool.add_spent(weighted_countable_tokens(
-                usage,
-                inputs.leg_weights.finder_read_milli,
-                inputs.leg_weights.finder_write_milli,
-            ));
-            let (judged_micro, _, _) = super::usd::judge_response(Some(usage), finder_rates);
-            pool.add_spent_usd(judged_micro);
-        }
-    }
-    if let Some(error) = final_response.refusal_error(inputs.secret.as_deref()) {
-        // Final-pass refusal degrades like a final-call failure:
-        // the review publishes incomplete with the
-        // refusal reason named, never a silent empty result.
-        return Ok(FinderOutcome {
-            captures: salvage_captures,
-            drops: salvage_drops,
-            usage_responses,
-            model_used,
-            tool_calls: executed_calls,
-            degraded: Some(format!("{reason}; final synthesis refused: {error}")),
-            suspect_decode_failures: salvage_suspects,
-            loop_stats: Some(taps.finish(
-                &evidence,
-                &pair_seen,
-                &paths_read,
-                executed_calls,
-                break_reason,
-                StallNudgeOutcome::LaneEndedOther,
-                token_nudged_50,
-                token_nudged_80,
-                pool_nudged,
-                true,
-                None,
-            )),
-        });
-    }
-    let final_completion = completion_tokens_u32(&final_response.usage);
 
-    let content = final_response.content.clone().unwrap_or_default();
-    match parse_candidates(&content) {
-        Ok(parsed) => {
+    let (parsed_outcome, final_completion) = match final_parsed {
+        Some((parsed, completion)) => (Some(parsed), completion),
+        None => {
+            if cancelled(inputs) {
+                return Err(super::LaneFailure::new(
+                    CaduceusError::Cancelled,
+                    usage_responses,
+                    executed_calls,
+                    salvage_captures,
+                    salvage_drops,
+                    salvage_suspects,
+                ));
+            }
+            if past_deadline(&budgets) {
+                let degraded = if tier1_decode_fallback {
+                    format!("{reason}; final synthesis could not be decoded")
+                } else {
+                    let cause_suffix = match &final_cause {
+                        Some(cause) => format!(" ({cause})"),
+                        None => String::new(),
+                    };
+                    format!("{reason}; final synthesis call failed{cause_suffix}")
+                };
+                return Ok(FinderOutcome {
+                    captures: salvage_captures,
+                    drops: salvage_drops,
+                    usage_responses,
+                    model_used,
+                    tool_calls: executed_calls,
+                    degraded: Some(degraded),
+                    suspect_decode_failures: salvage_suspects,
+                    loop_stats: Some(taps.finish(
+                        &evidence,
+                        &pair_seen,
+                        &paths_read,
+                        executed_calls,
+                        break_reason,
+                        StallNudgeOutcome::LaneEndedOther,
+                        token_nudged_50,
+                        token_nudged_80,
+                        pool_nudged,
+                        true,
+                        fallback_completion,
+                    )),
+                });
+            }
+            taps.forced_final_fallback_used = true;
+            let mut fallback_request = ChatRequest::new(model, messages.clone());
+            fallback_request.response_format = Some(super::finder::strict_response_format());
+            // Strict proxies reject tool_choice: "none" when tools is empty.
+            fallback_request.tool_choice = None;
+            fallback_request.reasoning_effort = Some(ReasoningEffort::None);
+            fallback_request.max_tokens = Some(super::finder::FINDER_MAX_OUTPUT_TOKENS);
+            let fallback_send_start = Instant::now();
+            let fallback_outcome = super::finder::complete_with_deadline(
+                client,
+                fallback_request,
+                inputs.cancel.clone(),
+                budgets.deadline,
+            )
+            .await;
+            taps.model_send_ms = taps
+                .model_send_ms
+                .saturating_add(elapsed_ms(fallback_send_start));
+            let fallback_response = match fallback_outcome {
+                Ok(response) => response,
+                Err(CaduceusError::Cancelled) => {
+                    return Err(super::LaneFailure::new(
+                        CaduceusError::Cancelled,
+                        usage_responses,
+                        executed_calls,
+                        salvage_captures,
+                        salvage_drops,
+                        salvage_suspects,
+                    ));
+                }
+                Err(err) => {
+                    let cause = final_failure_cause(&err);
+                    return Ok(FinderOutcome {
+                        captures: salvage_captures,
+                        drops: salvage_drops,
+                        usage_responses,
+                        model_used,
+                        tool_calls: executed_calls,
+                        degraded: Some(format!("{reason}; final synthesis call failed ({cause})")),
+                        suspect_decode_failures: salvage_suspects,
+                        loop_stats: Some(taps.finish(
+                            &evidence,
+                            &pair_seen,
+                            &paths_read,
+                            executed_calls,
+                            break_reason,
+                            StallNudgeOutcome::LaneEndedOther,
+                            token_nudged_50,
+                            token_nudged_80,
+                            pool_nudged,
+                            true,
+                            fallback_completion,
+                        )),
+                    });
+                }
+            };
+            if !fallback_response.model.is_empty() {
+                model_used = truncate_bytes(&fallback_response.model, MAX_MODEL_NAME_BYTES);
+            }
+            // Tier 2 sends no tools (schema bytes 0) and no diet pass precedes it.
+            usage_responses.push(stamp_send_telemetry(
+                &fallback_response.usage,
+                fallback_response.tool_calls.len(),
+                &messages,
+                prime_len,
+                0,
+                false,
+                fallback_response.http_attempts,
+                fallback_response.retry_sleep_ms,
+            ));
+            if let Some(pool) = pool {
+                if let Some(usage) = &fallback_response.usage {
+                    pool.add_spent(weighted_countable_tokens(
+                        usage,
+                        inputs.leg_weights.finder_read_milli,
+                        inputs.leg_weights.finder_write_milli,
+                    ));
+                    let (judged_micro, _, _) =
+                        super::usd::judge_response(Some(usage), finder_rates);
+                    pool.add_spent_usd(judged_micro);
+                }
+            }
+            if let Some(error) = fallback_response.refusal_error(inputs.secret.as_deref()) {
+                return Ok(FinderOutcome {
+                    captures: salvage_captures,
+                    drops: salvage_drops,
+                    usage_responses,
+                    model_used,
+                    tool_calls: executed_calls,
+                    degraded: Some(format!("{reason}; final synthesis refused: {error}")),
+                    suspect_decode_failures: salvage_suspects,
+                    loop_stats: Some(taps.finish(
+                        &evidence,
+                        &pair_seen,
+                        &paths_read,
+                        executed_calls,
+                        break_reason,
+                        StallNudgeOutcome::LaneEndedOther,
+                        token_nudged_50,
+                        token_nudged_80,
+                        pool_nudged,
+                        true,
+                        None,
+                    )),
+                });
+            }
+            let completion = completion_tokens_u32(&fallback_response.usage);
+            let content = fallback_response.content.clone().unwrap_or_default();
+            (parse_candidates(&content).ok(), completion)
+        }
+    };
+
+    match parsed_outcome {
+        Some(parsed) => {
             let (captures, mut drops) = match resolve_candidates(
                 parsed.candidates,
                 tools,
@@ -2918,7 +3084,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 )),
             })
         }
-        Err(_) => Ok(FinderOutcome {
+        None => Ok(FinderOutcome {
             captures: salvage_captures,
             drops: salvage_drops,
             usage_responses,

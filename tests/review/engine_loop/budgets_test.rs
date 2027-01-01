@@ -41,11 +41,19 @@ async fn call_budget_exhaustion_degrades_with_incomplete_summary() {
         .iter()
         .find(|r| r.tool_choice.as_deref() == Some("none"))
         .expect("final request");
+    assert!(
+        !final_req.tools.is_empty(),
+        "Tier 1 forced-final keeps tools for prefix caching"
+    );
     assert_eq!(final_req.tool_choice.as_deref(), Some("none"));
     assert_eq!(
         final_req.reasoning_effort,
-        Some(caduceus::llm::types::ReasoningEffort::None),
-        "forced-final sends reasoning_effort none"
+        Some(caduceus::llm::types::ReasoningEffort::Low),
+        "Tier 1 forced-final keeps reasoning_effort low"
+    );
+    assert!(
+        final_req.response_format.is_none(),
+        "Tier 1 forced-final omits response_format to match tool rounds"
     );
     let answers: Vec<(&str, &str)> = final_req
         .messages
@@ -854,4 +862,77 @@ async fn tool_bytes_exhaustion_keeps_final_findings() {
     );
     assert_eq!(review.findings.len(), 1, "final-pass finding kept");
     assert_eq!(result.meta.tool_calls, 1);
+}
+
+#[tokio::test]
+async fn forced_final_tier1_matches_preceding_tool_round_prefix() {
+    let root = tempdir("loop-final-tier1-prefix");
+    let h = harness(&root).await;
+    let prep = prep_for(&h).await;
+    let client = FakeClient::laned(
+        vec![
+            tool_response("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 1,
+        tool_batching: true,
+        ..LoopBudgets::default()
+    };
+
+    let (result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("Tier 1 forced-final completes");
+    assert_eq!(result.review.expect("review").findings.len(), 1);
+    let stats = correctness_stats(&capture);
+    assert!(stats.final_pass_ran);
+    assert!(!stats.forced_final_fallback_used);
+
+    let requests = client.requests.lock().expect("lock");
+    let lane_reqs: Vec<&ChatRequest> = requests
+        .iter()
+        .filter(|r| client.route(r).finder_index() == Some(0))
+        .collect();
+    assert_eq!(
+        lane_reqs.len(),
+        2,
+        "one tool round plus Tier 1 forced final"
+    );
+    let tool_req = lane_reqs[0];
+    let final_req = lane_reqs[1];
+    assert_eq!(tool_req.tool_choice.as_deref(), Some("auto"));
+    assert_eq!(final_req.tool_choice.as_deref(), Some("none"));
+    assert_eq!(
+        serde_json::to_value(&final_req.tools).expect("final tools"),
+        serde_json::to_value(&tool_req.tools).expect("tool round tools"),
+        "Tier 1 tool definitions match preceding tool round"
+    );
+    assert_eq!(final_req.parallel_tool_calls, tool_req.parallel_tool_calls);
+    assert_eq!(final_req.reasoning_effort, tool_req.reasoning_effort);
+    assert_eq!(
+        final_req.response_format.is_none(),
+        tool_req.response_format.is_none()
+    );
+    assert_eq!(final_req.max_tokens, tool_req.max_tokens);
+    assert!(
+        final_req.messages.len() > tool_req.messages.len(),
+        "forced-final appends tool outputs and user prompt"
+    );
+    for (before, after) in tool_req.messages.iter().zip(final_req.messages.iter()) {
+        assert_eq!(before.role, after.role);
+        assert_eq!(before.content, after.content);
+        assert_eq!(before.tool_call_id, after.tool_call_id);
+    }
+    let last_msg = final_req.messages.last().expect("appended prompt");
+    assert!(
+        last_msg
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("Tool budget exhausted. Emit your findings now")),
+        "appended prompt requests final findings"
+    );
 }

@@ -457,6 +457,8 @@ pub struct CaptureLaneLoopStats {
     #[serde(default)]
     pub saturation_guard_fired: bool,
     pub final_pass_ran: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forced_final_fallback_used: bool,
     pub final_pass_completion_tokens: Option<u32>,
     /// Countable finder tokens for this lane, filled at assembly
     /// (`from_tap` leaves 0: taps carry no usage).
@@ -497,6 +499,10 @@ pub struct CaptureLaneLoopStats {
     /// Empty = unstamped (`hash_unavailable`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system_message_sha256: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn u32_is_zero(value: &u32) -> bool {
@@ -556,6 +562,7 @@ impl CaptureLaneLoopStats {
             coverage_token_nudge_65_fired: stats.coverage_token_nudge_65_fired,
             saturation_guard_fired: stats.saturation_guard_fired,
             final_pass_ran: stats.final_pass_ran,
+            forced_final_fallback_used: stats.forced_final_fallback_used,
             final_pass_completion_tokens: stats.final_pass_completion_tokens,
             finder_tokens: 0,
             examined_priority_count: 0,
