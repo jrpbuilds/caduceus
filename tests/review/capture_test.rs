@@ -3765,6 +3765,35 @@ fn max_batch_width_omitted_when_zero_and_echoed_when_set() {
     );
 }
 
+#[test]
+fn duplicate_reads_stubbed_omitted_when_zero_and_echoed_when_set() {
+    let zero = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats::default(),
+    );
+    let zero_text = serde_json::to_string(&zero).expect("serialise zero row");
+    assert!(
+        !zero_text.contains("duplicate_reads_stubbed"),
+        "zero count must omit the key: {zero_text}"
+    );
+    let parsed_legacy: CaptureLaneLoopStats =
+        serde_json::from_str(&zero_text).expect("legacy row without key deserialises");
+    assert_eq!(parsed_legacy.duplicate_reads_stubbed, 0);
+
+    let set = CaptureLaneLoopStats::from_tap(
+        "core/correctness",
+        &caduceus::review::engine::finder::FinderLoopStats {
+            duplicate_reads_stubbed: 3,
+            ..caduceus::review::engine::finder::FinderLoopStats::default()
+        },
+    );
+    let set_text = serde_json::to_string(&set).expect("serialise set row");
+    assert!(
+        set_text.contains("\"duplicate_reads_stubbed\":3"),
+        "non-zero count must ride the wire: {set_text}"
+    );
+}
+
 /// E20 (J-7d): both hash stamps populate on stamped captures —
 /// the run-level template stamp from assembly (completed and
 /// partial paths alike), the per-lane message stamp via the

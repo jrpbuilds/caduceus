@@ -494,6 +494,9 @@ pub struct CaptureLaneLoopStats {
     /// Widest tool-call vector observed on a tool round; `0` omitted.
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub max_batch_width: u32,
+    /// Repeated calls replaced with a duplicate-read stub; `0` omitted.
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub duplicate_reads_stubbed: u32,
     /// Per-lane system-message stamp: sha256 over core pack +
     /// lane-focus segment + schema (operator instruction excluded).
     /// Empty = unstamped (`hash_unavailable`).
@@ -573,6 +576,7 @@ impl CaptureLaneLoopStats {
             batch_saving_ms: stats.batch_saving_ms,
             tool_rounds: stats.tool_rounds,
             max_batch_width: stats.max_batch_width,
+            duplicate_reads_stubbed: stats.duplicate_reads_stubbed,
             system_message_sha256: stats.system_message_sha256.clone(),
         }
     }

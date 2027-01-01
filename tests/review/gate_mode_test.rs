@@ -659,6 +659,7 @@ fn budgets_wire() -> WorkerBudgetsWire {
         max_tool_bytes: 2_000_000,
         max_tokens: 5_000_000,
         diet_retain_keys: 8,
+        diet_retain_bytes: None,
         deadline_secs: Some(3600),
         review_token_ceiling: None,
         usd_ceiling_micro: None,

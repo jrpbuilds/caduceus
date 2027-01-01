@@ -239,6 +239,9 @@ pub struct FinderLoopStats {
     pub results_empty_or_error: u32,
     /// Executed calls whose result was truncated by a tool cap.
     pub results_truncated: u32,
+    /// Repeated tool calls replaced with a duplicate-read stub pointing
+    /// to an earlier verbatim serve.
+    pub duplicate_reads_stubbed: u32,
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
     /// The shared-pool 75% nudge fired for this lane.
