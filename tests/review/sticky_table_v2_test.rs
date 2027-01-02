@@ -158,7 +158,9 @@ fn table_row_and_details_block_render_together() {
     let m = meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("<details open>\n<summary><h3>🔴 Blocking · hardcoded secret</h3></summary>"),
+        a.contains(
+            "<details open>\n<summary>🔴 <strong>Blocking · hardcoded secret</strong> · <code>src/main.rs:12</code></summary>"
+        ),
         "card heading: {a}"
     );
     assert!(
@@ -265,7 +267,7 @@ fn overflow_drops_whole_units_and_stays_under_cap() {
     );
     let marker = marker_for_generation(1);
     let cards = a
-        .matches("<details open>\n<summary><h3>🟠 Warning · ")
+        .matches("<details>\n<summary>🟠 <strong>Warning · ")
         .count();
     assert!(cards > 0 && cards < 40, "cards dropped whole: {cards}");
     assert!(a.trim_end().ends_with(&marker));
@@ -312,13 +314,13 @@ fn all_rows_render_contiguously_before_any_details() {
     let m = meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     let first = a
-        .find("<details open>\n<summary><h3>🔴 Blocking · first bug</h3></summary>")
+        .find("<details open>\n<summary>🔴 <strong>Blocking · first bug</strong> · <code>src/main.rs:12</code></summary>")
         .expect("blocking card");
     let second = a
-        .find("<details open>\n<summary><h3>🟠 Warning · second bug</h3></summary>")
+        .find("<details open>\n<summary>🟠 <strong>Warning · second bug</strong> · <code>src/main.rs:12</code></summary>")
         .expect("warning card");
     assert!(first < second, "blocking card precedes warning:\n{a}");
-    assert_eq!(a.matches("<details open>\n<summary><h3>").count(), 2);
+    assert_eq!(a.matches("<details open>\n<summary>").count(), 4);
 }
 
 #[test]
@@ -985,7 +987,7 @@ fn summary_anchor_and_finding_label_structure() {
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment(&inp);
     assert!(
-        a.contains("<summary><h3>🔴 Blocking · hardcoded secret</h3></summary>"),
+        a.contains("<summary>🔴 <strong>Blocking · hardcoded secret</strong> · <code>src/main.rs:12</code></summary>"),
         "card summary heading:\n{a}"
     );
     assert!(
@@ -1017,13 +1019,14 @@ fn details_blocks_have_no_thematic_break_separators() {
     let m = meta();
     let a = render_sticky_comment(&input(&rev, Some(&m)));
     assert_eq!(
-        a.matches("<details open>\n<summary><h3>").count(),
+        a.matches("<details>\n<summary>🟠 <strong>Warning · ")
+            .count(),
         3,
-        "all cards render"
+        "3+ warnings collapse"
     );
     assert!(
-        a.contains("</details>\n\n---\n\n<details open>\n<summary><h3>🟠 Warning · two</h3>"),
-        "horizontal rule separates cards:\n{a}"
+        a.contains("</details>\n\n<details>\n<summary>🟠 <strong>Warning · two</strong> · <code>src/main.rs:12</code></summary>"),
+        "no horizontal rule between cards:\n{a}"
     );
 }
 
@@ -1188,7 +1191,7 @@ fn all_below_threshold_keeps_collapsed_heading_visible() {
         "verdict header still renders: {out}"
     );
     assert!(
-        !out.contains("<details open>\n<summary><h3>"),
+        !out.contains("<summary>🔴 <strong>") && !out.contains("<summary>🟠 <strong>"),
         "no above-threshold cards: {out}"
     );
     assert!(
@@ -1391,7 +1394,7 @@ one blocking issue
 ---
 
 <details open>
-<summary><h3>🔴 Blocking · hardcoded secret</h3></summary>
+<summary>🔴 <strong>Blocking · hardcoded secret</strong> · <code>src/main.rs:12</code></summary>
 
 body text
 
@@ -1445,7 +1448,7 @@ one blocking issue
 ---
 
 <details open>
-<summary><h3>🔴 Blocking · hardcoded secret</h3></summary>
+<summary>🔴 <strong>Blocking · hardcoded secret</strong> · <code>src/main.rs:12</code></summary>
 
 body text
 
@@ -2152,8 +2155,8 @@ fn blocking_and_warning_open_suggestions_grouped_collapsed_with_h4() {
     ]);
     let m = meta();
     let out = render_sticky_comment(&input(&rev, Some(&m)));
-    assert!(out.contains("<details open>\n<summary><h3>🔴 Blocking · b1</h3></summary>"));
-    assert!(out.contains("<details open>\n<summary><h3>🟠 Warning · w1</h3></summary>"));
+    assert!(out.contains("<details open>\n<summary>🔴 <strong>Blocking · b1</strong> · <code>src/auth.rs:42-46</code></summary>"));
+    assert!(out.contains("<details open>\n<summary>🟠 <strong>Warning · w1</strong> · <code>src/auth.rs:42-46</code></summary>"));
     assert!(out.contains("<details>\n<summary><strong>🟡 Suggestions (2)</strong></summary>"));
     assert!(out.contains("<h4>s1</h4>"));
     assert!(out.contains("<h4>s2</h4>"));
@@ -2891,4 +2894,285 @@ fn degraded_and_partial_zero_finding_runs_never_claim_full_clean_pass() {
     ] {
         assert!(!text.contains('\u{2014}'), "em-dash leaked in {name}");
     }
+}
+
+#[test]
+fn primary_cards_use_inline_summary_without_h3_and_handle_missing_path() {
+    let long_title = "Very long finding title describing an invariant violation across \
+                      multiple modules that used to wrap below the disclosure arrow";
+    let mut with_loc = clean_finding(long_title, Severity::Blocking, Category::Correctness, 95);
+    with_loc.path = Some("src/foo.rs".to_string());
+    with_loc.line = Some(12);
+    with_loc.line_end = Some(15);
+
+    let mut without_loc = clean_finding("no path", Severity::Warning, Category::Docs, 80);
+    without_loc.path = None;
+    without_loc.line = None;
+    without_loc.line_end = None;
+    without_loc.evidence.clear();
+
+    let rev = review(vec![with_loc, without_loc]);
+    let m = meta();
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(
+        out.contains(&format!(
+            "<details open>\n<summary>🔴 <strong>Blocking · {long_title}</strong> · \
+             <code>src/foo.rs:12-15</code></summary>"
+        )),
+        "inline summary with location:\n{out}"
+    );
+    assert!(
+        out.contains("<details open>\n<summary>🟠 <strong>Warning · no path</strong></summary>"),
+        "inline summary without location omits code pill:\n{out}"
+    );
+    assert!(
+        !out.contains("<summary><h3>") && !out.contains("</h3></summary>"),
+        "no h3 inside summary:\n{out}"
+    );
+}
+
+#[test]
+fn section_only_dividers_with_multiple_primary_cards_and_suggestions() {
+    let rev = Review {
+        verdict: Verdict::Fail,
+        summary: "summary prose".to_string(),
+        findings: vec![
+            clean_finding("b1", Severity::Blocking, Category::Correctness, 95),
+            clean_finding("w1", Severity::Warning, Category::Performance, 80),
+            clean_finding("w2", Severity::Warning, Category::Security, 75),
+            clean_finding("s1", Severity::Suggestion, Category::Style, 70),
+            clean_finding("s2", Severity::Suggestion, Category::Docs, 60),
+        ],
+    };
+    let mut m = meta();
+    m.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 2,
+        diffs_seen: 2,
+        unseen: 0,
+        deep_read_reviewable: 2,
+        examined_paths: 2,
+        partial_reason: None,
+        unseen_paths: vec![],
+    });
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+
+    let findings_start = out
+        .find("<details open>\n<summary>🔴 <strong>Blocking · b1</strong>")
+        .expect("blocking card");
+    let suggestions_start = out
+        .find("<details>\n<summary><strong>🟡 Suggestions (2)</strong></summary>")
+        .expect("suggestions drawer");
+    let details_start = out
+        .find("<details>\n<summary>Review details & coverage</summary>")
+        .expect("details drawer");
+    let footer_start = out
+        .find("<sub>`caduceus-engine-1`")
+        .expect("provenance footer");
+
+    let before_findings = &out[..findings_start];
+    let primary_region = &out[findings_start..suggestions_start];
+    let suggestions_region = &out[suggestions_start..details_start];
+    let bottom_region = &out[details_start..footer_start];
+
+    assert_eq!(
+        before_findings.lines().filter(|&l| l == "---").count(),
+        1,
+        "one divider before findings:\n{before_findings}"
+    );
+    assert_eq!(
+        primary_region.lines().filter(|&l| l == "---").count(),
+        0,
+        "no dividers between primary cards or before suggestions:\n{primary_region}"
+    );
+    assert_eq!(
+        suggestions_region.lines().filter(|&l| l == "---").count(),
+        2,
+        "one divider between suggestion items and one before details drawer:\n{suggestions_region}"
+    );
+    assert_eq!(
+        bottom_region.lines().filter(|&l| l == "---").count(),
+        1,
+        "one divider before provenance footer:\n{bottom_region}"
+    );
+}
+
+#[test]
+fn smart_auto_collapse_for_warnings_and_blocking() {
+    let m = meta();
+
+    let two_warnings = review(vec![
+        clean_finding("w1", Severity::Warning, Category::Correctness, 80),
+        clean_finding("w2", Severity::Warning, Category::Security, 80),
+    ]);
+    let out_2w = render_sticky_comment(&input(&two_warnings, Some(&m)));
+    assert_eq!(
+        out_2w
+            .matches("<details open>\n<summary>🟠 <strong>Warning · ")
+            .count(),
+        2,
+        "2 warnings stay open:\n{out_2w}"
+    );
+
+    let one_b_two_w = review(vec![
+        clean_finding("b1", Severity::Blocking, Category::Correctness, 90),
+        clean_finding("w1", Severity::Warning, Category::Correctness, 80),
+        clean_finding("w2", Severity::Warning, Category::Security, 80),
+    ]);
+    let out_1b2w = render_sticky_comment(&input(&one_b_two_w, Some(&m)));
+    assert_eq!(
+        out_1b2w
+            .matches("<details open>\n<summary>🔴 <strong>Blocking · ")
+            .count(),
+        1,
+        "blocking stays open at primary.len() == 3:\n{out_1b2w}"
+    );
+    assert_eq!(
+        out_1b2w
+            .matches("<details>\n<summary>🟠 <strong>Warning · ")
+            .count(),
+        2,
+        "warnings collapse at primary.len() == 3:\n{out_1b2w}"
+    );
+
+    let three_warnings = review(vec![
+        clean_finding("w1", Severity::Warning, Category::Correctness, 80),
+        clean_finding("w2", Severity::Warning, Category::Security, 80),
+        clean_finding("w3", Severity::Warning, Category::Performance, 80),
+    ]);
+    let out_3w = render_sticky_comment(&input(&three_warnings, Some(&m)));
+    assert_eq!(
+        out_3w
+            .matches("<details>\n<summary>🟠 <strong>Warning · ")
+            .count(),
+        3,
+        "all 3 warnings collapse:\n{out_3w}"
+    );
+
+    let three_blocking = review(vec![
+        clean_finding("b1", Severity::Blocking, Category::Correctness, 90),
+        clean_finding("b2", Severity::Blocking, Category::Security, 90),
+        clean_finding("b3", Severity::Blocking, Category::Performance, 90),
+    ]);
+    let out_3b = render_sticky_comment(&input(&three_blocking, Some(&m)));
+    assert_eq!(
+        out_3b
+            .matches("<details open>\n<summary>🔴 <strong>Blocking · ")
+            .count(),
+        3,
+        "all 3 blocking stay open:\n{out_3b}"
+    );
+}
+
+#[test]
+fn em_dash_normalised_in_prose_and_title_but_not_code_fences() {
+    let mut f = clean_finding(
+        "Unchecked input \u{2014} possible panic",
+        Severity::Blocking,
+        Category::Correctness,
+        95,
+    );
+    f.evidence[0].snippet = "let msg = \"keep \u{2014} snippet\";".to_string();
+    let rev = Review {
+        verdict: Verdict::Fail,
+        summary: "Prose intro \u{2014} check carefully.\n\n\
+```rust\n\
+// code comment \u{2014} untouched\n\
+```\n\n\
+~~~text\n\
+tilde fence \u{2014} untouched\n\
+~~~\n\n\
+Closing prose \u{2014} done."
+            .to_string(),
+        findings: vec![f],
+    };
+    let m = meta();
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(
+        out.contains("Prose intro - check carefully."),
+        "prose em-dash normalised:\n{out}"
+    );
+    assert!(
+        out.contains("Closing prose - done."),
+        "trailing prose em-dash normalised:\n{out}"
+    );
+    assert!(
+        out.contains("<strong>Blocking · Unchecked input - possible panic</strong>"),
+        "title em-dash normalised:\n{out}"
+    );
+    assert!(
+        out.contains("// code comment \u{2014} untouched"),
+        "backtick fence preserved:\n{out}"
+    );
+    assert!(
+        out.contains("tilde fence \u{2014} untouched"),
+        "tilde fence preserved:\n{out}"
+    );
+    assert!(
+        out.contains("let msg = \"keep \u{2014} snippet\";"),
+        "evidence snippet preserved:\n{out}"
+    );
+}
+
+#[test]
+fn byte_budget_truncation_with_section_only_dividers() {
+    let m = meta();
+    let mut findings = Vec::new();
+    for i in 0..30 {
+        let mut f = finding(&format!("primary-{i}"), Severity::Warning);
+        f.id = format!("p_{i:032}");
+        f.body = "x".repeat(4_096);
+        findings.push(f);
+    }
+    for i in 0..5 {
+        let mut f = finding_at(&format!("low-{i}"), Severity::Warning, 20);
+        f.id = format!("l_{i:032}");
+        f.body = "y".repeat(2_048);
+        findings.push(f);
+    }
+    let rev = Review {
+        verdict: Verdict::Pass,
+        summary: "overflow test".to_string(),
+        findings,
+    };
+    let mut inp = input(&rev, Some(&m));
+    inp.min_display_confidence = Some(40);
+    let out = render_sticky_comment(&inp);
+    assert!(out.len() <= STICKY_COMMENT_MAX_BYTES, "len {}", out.len());
+    assert!(
+        out.contains("_Additional findings truncated to fit the comment size limit._"),
+        "truncation notice present"
+    );
+    let first_primary = out
+        .find("<details>\n<summary>🟠 <strong>Warning · primary-0</strong>")
+        .expect("at least one primary card");
+    let below_start = out
+        .find("<details>\n<summary><strong>5 findings below 40% confidence")
+        .expect("below drawer");
+    assert_eq!(
+        out[..first_primary].lines().filter(|&l| l == "---").count(),
+        1,
+        "single divider before findings"
+    );
+    assert_eq!(
+        out[first_primary..below_start]
+            .lines()
+            .filter(|&l| l == "---")
+            .count(),
+        0,
+        "no divider between primary cards or before below drawer"
+    );
+
+    // Below-threshold-only drawer still emits its single leading divider.
+    let only_low = review(vec![finding_at("low-only", Severity::Warning, 20)]);
+    let mut low_inp = input(&only_low, Some(&m));
+    low_inp.min_display_confidence = Some(40);
+    let low_out = render_sticky_comment(&low_inp);
+    let low_start = low_out
+        .find("<details>\n<summary><strong>1 finding below 40% confidence")
+        .expect("below drawer");
+    assert_eq!(
+        low_out[..low_start].lines().filter(|&l| l == "---").count(),
+        1,
+        "below-only drawer keeps one leading divider:\n{low_out}"
+    );
 }

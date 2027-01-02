@@ -291,8 +291,7 @@ Execution status and verdict are distinct fields in state and CLI output ([cli.m
 
 ### Sticky comment layout
 
-The canonical v3 sticky comment (hard-capped at 65,536 bytes with a truncation notice if exceeded)
-contains:
+The canonical v3 sticky comment (65,536-byte cap, truncation notice if exceeded) contains:
 
 1. Hidden marker `<!-- caduceus-auto-review gen=N -->` and, on generation `≥ 2` in `update` or
    `update_notify_on_change` mode, a `> [!IMPORTANT]` updated-commit banner.
@@ -300,10 +299,11 @@ contains:
    `## ⚠️ Auto review: Incomplete`, `## ⏭️ Auto review: SKIPPED`, or `## ❌ Auto review: FAIL`) above
    a `<sub>` subtitle with linked short SHA, severity counts, diffs reviewed, and stopped lanes
    when present, plus stale-head or degraded alerts as needed.
-3. Executive summary prose (telemetry split out), `<details open>` cards for `Blocking` and
-   `Warning` (native permalinks on non-fork PRs, fenced fallbacks for forks or redacted secrets,
-   remediation/repro blockquotes, warm confidence notes), and collapsed `🟡 Suggestions (N)` plus
-   below-threshold `review.min_display_confidence` drawers (`40` default, `70` High; display-only).
+3. Executive prose (telemetry split out), section-only `---` dividers, inline `<summary>`
+   `<details>` cards (`Blocking` open; `Warning` open for ≤2 primary, collapsed for 3+) with
+   `file:line`, native permalinks (non-fork), fenced fallbacks (forks or redacted secrets),
+   remediation/repro blockquotes, and warm confidence notes, plus collapsed `🟡 Suggestions (N)`
+   and `review.min_display_confidence` drawers (`40` default, `70` High; display-only).
 4. Collapsed `Review details & coverage` drawer (files checked, completion, skipped files,
    filtered out, and ceiling notes).
 5. **Spend drawer (opt-in):** only when `review.show_spend: true` (default `false`), collapsed with

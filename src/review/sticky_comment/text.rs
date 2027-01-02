@@ -356,9 +356,25 @@ fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
     }
 }
 
+fn finding_safe_location(finding: &Finding) -> Option<String> {
+    let path = finding.path.as_deref()?;
+    let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(path);
+    let loc_text = format!("{redacted}{}", location_line_suffix(finding));
+    Some(escape_html_text(
+        &neutralise_model_text(&loc_text)
+            .replace('`', "'")
+            .replace(['\n', '\r'], " ")
+            .replace('\u{2014}', "-"),
+    ))
+}
+
 fn safe_html_title(title: &str) -> String {
     let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(title);
-    escape_html_text(&neutralise_model_text(&redacted).replace(['\n', '\r'], " "))
+    escape_html_text(
+        &neutralise_model_text(&redacted)
+            .replace(['\n', '\r'], " ")
+            .replace('\u{2014}', "-"),
+    )
 }
 
 fn render_evidence_card(
@@ -409,14 +425,7 @@ fn render_finding_meta_line(finding: &Finding, ctx: &CardRenderContext<'_>) -> S
         category_display_name(finding.category).to_string(),
         confidence_display(finding.confidence),
     ];
-    if let Some(path) = finding.path.as_deref() {
-        let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(path);
-        let loc_text = format!("{redacted}{}", location_line_suffix(finding));
-        let safe_loc = escape_html_text(
-            &neutralise_model_text(&loc_text)
-                .replace('`', "'")
-                .replace(['\n', '\r'], " "),
-        );
+    if let Some(safe_loc) = finding_safe_location(finding) {
         let rendered_loc = if !ctx.is_fork {
             match ctx
                 .repo_full_name
@@ -455,13 +464,22 @@ fn render_finding_body_sections(out: &mut String, finding: &Finding, ctx: &CardR
     out.push_str(&render_finding_meta_line(finding, ctx));
 }
 
-pub(super) fn render_primary_card(finding: &Finding, ctx: &CardRenderContext<'_>) -> String {
-    let mut out = format!(
-        "<details open>\n<summary><h3>{} {} · {}</h3></summary>\n\n",
-        severity_emoji(finding.severity),
-        severity_label(finding.severity),
-        safe_html_title(&finding.title),
-    );
+pub(super) fn render_primary_card(
+    finding: &Finding,
+    ctx: &CardRenderContext<'_>,
+    open: bool,
+) -> String {
+    let open_tag = if open { "<details open>" } else { "<details>" };
+    let emoji = severity_emoji(finding.severity);
+    let label = severity_label(finding.severity);
+    let title = safe_html_title(&finding.title);
+    let summary = match finding_safe_location(finding) {
+        Some(safe_loc) => {
+            format!("{emoji} <strong>{label} · {title}</strong> · <code>{safe_loc}</code>")
+        }
+        None => format!("{emoji} <strong>{label} · {title}</strong>"),
+    };
+    let mut out = format!("{open_tag}\n<summary>{summary}</summary>\n\n");
     render_finding_body_sections(&mut out, finding, ctx);
     out.push_str("</details>\n\n");
     out

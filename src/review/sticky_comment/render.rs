@@ -72,6 +72,37 @@ fn push_char_bounded(out: &mut String, text: &str, max_bytes: usize) {
     out.push_str(&text[..keep]);
 }
 
+fn normalise_prose_em_dashes(text: &str) -> String {
+    if !text.contains('\u{2014}') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<(u8, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        let trimmed = content.trim_start();
+        if let Some((marker, min_len)) = fence {
+            out.push_str(line);
+            let run = trimmed.bytes().take_while(|&b| b == marker).count();
+            if run >= min_len && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker @ (b'`' | b'~')) = trimmed.as_bytes().first().copied() {
+            let run = trimmed.bytes().take_while(|&b| b == marker).count();
+            if run >= 3 && !(marker == b'`' && trimmed[run..].contains('`')) {
+                fence = Some((marker, run));
+                out.push_str(line);
+                continue;
+            }
+        }
+        out.push_str(&line.replace('\u{2014}', "-"));
+    }
+    out
+}
+
 fn short_sha(sha: &str) -> &str {
     if sha.len() > 12 && sha.is_char_boundary(12) {
         &sha[..12]
@@ -477,7 +508,7 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     let prose = if parsed.executive_prose.is_empty() {
         default_clean_pass_prose(review, input.meta, &parsed).unwrap_or_default()
     } else {
-        parsed.executive_prose.clone()
+        normalise_prose_em_dashes(&parsed.executive_prose)
     };
 
     let mut out = String::with_capacity(head.len() + prose.len());
@@ -501,17 +532,22 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
         }
     }
 
+    let mut findings_started = false;
     let mut dropped = false;
+    let collapse_warnings = primary.len() >= 3;
     for finding in primary {
-        let card = render_primary_card(finding, &card_ctx);
-        let cost = CARD_SEP.len() + card.len();
+        let open = finding.severity == Severity::Blocking || !collapse_warnings;
+        let card = render_primary_card(finding, &card_ctx, open);
+        let sep = if findings_started { "" } else { CARD_SEP };
+        let cost = sep.len() + card.len();
         if cost > remaining {
             dropped = true;
             break;
         }
-        out.push_str(CARD_SEP);
+        out.push_str(sep);
         out.push_str(&card);
         remaining -= cost;
+        findings_started = true;
     }
 
     if !dropped && !suggestions.is_empty() {
@@ -519,7 +555,8 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
             "<details>\n<summary><strong>🟡 Suggestions ({})</strong></summary>\n\n",
             suggestions.len()
         );
-        let wrapper_cost = CARD_SEP.len() + suggestions_open.len() + COLLAPSED_CLOSE.len();
+        let sep = if findings_started { "" } else { CARD_SEP };
+        let wrapper_cost = sep.len() + suggestions_open.len() + COLLAPSED_CLOSE.len();
         let mut admitted_items: Vec<String> = Vec::new();
         for finding in suggestions {
             let item = render_drawer_finding_item(finding, &card_ctx, false);
@@ -536,7 +573,7 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
             remaining -= need;
         }
         if !admitted_items.is_empty() {
-            out.push_str(CARD_SEP);
+            out.push_str(sep);
             out.push_str(&suggestions_open);
             for (idx, item) in admitted_items.iter().enumerate() {
                 if idx > 0 {
@@ -545,11 +582,14 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
                 out.push_str(item);
             }
             out.push_str(COLLAPSED_CLOSE);
+            findings_started = true;
         }
     }
 
     if let Some(open) = &below_open {
-        out.push_str(CARD_SEP);
+        if !findings_started {
+            out.push_str(CARD_SEP);
+        }
         out.push_str(open);
         let mut admitted = 0usize;
         for finding in &below {
