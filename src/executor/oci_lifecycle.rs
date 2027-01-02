@@ -487,11 +487,28 @@ async fn run_lifecycle_core(
     // exit status was dropped here and the failure surfaced later
     // as a bare missing-result error with no cause. Name it now:
     // status/flags + bounded engine-log tail, with the retained
-    // per-run engine.log (and acquisition provenance beside it) as
-    // the durable artefact. Logs-first by design: `oci_runs` rows
+    // per-run engine.log as the durable artefact. A cancelled run
+    // is operator-intended rather than a failure: it logs at info
+    // and drops an empty engine.log, keeping only a non-empty
+    // pre-cancel capture. Logs-first by design: `oci_runs` rows
     // stay lifecycle-only (crash-recovery state, retention-swept);
     // a persisted error column is a separate schema slice.
-    if outcome.status != 0 || outcome.signaled {
+    let engine_log = run_dir.join("engine.log");
+    if outcome.cancelled {
+        let removed_empty = std::fs::symlink_metadata(&engine_log)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+            && std::fs::remove_file(&engine_log).is_ok();
+        let engine_log_retained = !removed_empty
+            && std::fs::symlink_metadata(&engine_log).is_ok_and(|meta| meta.is_file());
+        tracing::info!(
+            run_id = %input.run_id,
+            status = outcome.status,
+            signaled = outcome.signaled,
+            cancelled = outcome.cancelled,
+            engine_log_retained,
+            "OCI run cancelled"
+        );
+    } else if outcome.status != 0 || outcome.signaled {
         tracing::warn!(
             run_id = %input.run_id,
             status = outcome.status,
@@ -499,7 +516,7 @@ async fn run_lifecycle_core(
             timed_out = outcome.timed_out,
             cancelled = outcome.cancelled,
             disk_pressure = outcome.disk_pressure,
-            engine_log = %run_dir.join("engine.log").display(),
+            engine_log = %engine_log.display(),
             diagnostic_tail = tail_for_log.as_deref().unwrap_or(""),
             "OCI run ended abnormally; retaining engine log for diagnosis"
         );

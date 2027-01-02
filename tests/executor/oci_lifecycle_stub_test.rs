@@ -862,6 +862,161 @@ async fn shutdown_cancellation_falls_through_cleanup_and_reports_cancelled() {
     );
 }
 
+/// A cancelled run is operator-intended, not a failure: it logs at
+/// info (never the abnormal-exit warning) and drops an empty
+/// engine.log so cancellation leaves no misleading artefact.
+#[tokio::test]
+#[serial]
+async fn cancelled_run_logs_info_and_drops_empty_engine_log() {
+    let root = tempdir("oci-cancel-empty-log");
+    let cfg = Config::test_defaults(&root);
+    let stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_SLEEP", "10");
+    std::env::set_var("STUB_LOG_BYTES", "0");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-cancel-empty-log");
+    let cancel = CancellationToken::new();
+
+    let capture_path = root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture_path)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(1);
+    let lifecycle = tokio::spawn({
+        let cfg = cfg.clone();
+        let state = Arc::clone(&state);
+        let cancel = cancel.clone();
+        let spec = spec.clone();
+        async move {
+            let outcome = run_lifecycle(&cfg, &spec, state, cancel, CancellationToken::new()).await;
+            let _ = result_tx.send(format!("{outcome:?}")).await;
+            outcome
+        }
+    });
+
+    wait_for_marker(&stub.started, Duration::from_secs(10), &mut result_rx).await;
+    cancel.cancel();
+    let outcome = lifecycle
+        .await
+        .expect("lifecycle task joins")
+        .expect("cancelled cleanup completes");
+    assert!(
+        outcome.cancelled && outcome.status == 130 && outcome.signaled,
+        "unexpected outcome: {outcome:?}"
+    );
+    assert!(
+        !engine_log_path(&cfg, &spec.run_id).exists(),
+        "empty engine.log must be dropped on cancellation"
+    );
+    let body = std::fs::read_to_string(&capture_path).expect("read capture");
+    assert!(
+        body.contains("OCI run cancelled"),
+        "cancelled info line missing: {body}"
+    );
+    assert!(
+        body.contains("\"level\":\"INFO\""),
+        "expected an INFO-level line: {body}"
+    );
+    assert!(
+        body.contains("\"engine_log_retained\":false"),
+        "dropped empty engine.log must record engine_log_retained=false: {body}"
+    );
+    assert!(
+        !body.contains("OCI run ended abnormally"),
+        "cancelled run must not warn: {body}"
+    );
+    assert!(
+        !body.contains("\"level\":\"WARN\""),
+        "cancelled run must not emit WARN lines: {body}"
+    );
+}
+
+/// A cancelled run that emitted engine output before the cancel
+/// keeps that capture: the pre-cancel log is real diagnostic
+/// material, and the run still logs at info without warning.
+#[tokio::test]
+#[serial]
+async fn cancelled_run_retains_non_empty_engine_log_without_warning() {
+    let root = tempdir("oci-cancel-kept-log");
+    let cfg = Config::test_defaults(&root);
+    let stub = StubEngine::new();
+    std::env::set_var("STUB_WAIT_SLEEP", "10");
+    std::env::set_var("STUB_LOG_TEXT", "pre-cancel-line");
+    let state = Arc::new(FakeOciRunState::new());
+    let spec = test_spec("stub-cancel-kept-log");
+    let cancel = CancellationToken::new();
+
+    let capture_path = root.join("events.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&capture_path)
+        .expect("open capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(1);
+    let lifecycle = tokio::spawn({
+        let cfg = cfg.clone();
+        let state = Arc::clone(&state);
+        let cancel = cancel.clone();
+        let spec = spec.clone();
+        async move {
+            let outcome = run_lifecycle(&cfg, &spec, state, cancel, CancellationToken::new()).await;
+            let _ = result_tx.send(format!("{outcome:?}")).await;
+            outcome
+        }
+    });
+
+    wait_for_marker(&stub.started, Duration::from_secs(10), &mut result_rx).await;
+    cancel.cancel();
+    let outcome = lifecycle
+        .await
+        .expect("lifecycle task joins")
+        .expect("cancelled cleanup completes");
+    assert!(
+        outcome.cancelled && outcome.status == 130 && outcome.signaled,
+        "unexpected outcome: {outcome:?}"
+    );
+
+    let engine_log = engine_log_path(&cfg, &spec.run_id);
+    assert!(
+        engine_log.exists(),
+        "non-empty pre-cancel engine.log must be retained"
+    );
+    let log_body = std::fs::read_to_string(&engine_log).expect("read engine.log");
+    assert!(
+        log_body.contains("pre-cancel-line"),
+        "retained engine.log must keep the pre-cancel output: {log_body}"
+    );
+    let body = std::fs::read_to_string(&capture_path).expect("read capture");
+    assert!(
+        body.contains("OCI run cancelled"),
+        "cancelled info line missing: {body}"
+    );
+    assert!(
+        body.contains("\"level\":\"INFO\""),
+        "expected an INFO-level line: {body}"
+    );
+    assert!(
+        body.contains("\"engine_log_retained\":true"),
+        "retained engine.log must record engine_log_retained=true: {body}"
+    );
+    assert!(
+        !body.contains("OCI run ended abnormally"),
+        "cancelled run must not warn: {body}"
+    );
+    assert!(
+        !body.contains("\"level\":\"WARN\""),
+        "cancelled run must not emit WARN lines: {body}"
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn worker_timeout_reports_timed_out_after_cleanup() {
