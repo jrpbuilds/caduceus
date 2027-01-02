@@ -169,6 +169,8 @@ fn rendered_body() -> String {
         repo_full_name: Some(&repo_full),
         show_spend: false,
         min_display_confidence: None,
+        is_fork: true,
+        rerun_command: None,
     })
 }
 
@@ -1053,7 +1055,7 @@ async fn v1_row_publishes_via_canonical_v3_and_unknown_version_refused() {
         "migrated rows are not provisional"
     );
     assert!(
-        body.contains("Engine `legacy-v1-migration`"),
+        body.contains("`legacy-v1-migration`"),
         "synthesised engine label"
     );
     assert!(
@@ -2108,7 +2110,7 @@ async fn oci_binary_run_publishes_suffixed_engine_provenance() {
 
     let body = posted_comment_body(&gh).await;
     assert!(
-        body.contains("Engine `caduceus-engine-3-oci`"),
+        body.contains("`caduceus-engine-3-oci`"),
         "OCI execution stamps the -oci provenance suffix:\n{body}"
     );
 
@@ -2155,13 +2157,180 @@ async fn in_process_run_keeps_bare_engine_provenance() {
 
     let body = posted_comment_body(&gh).await;
     assert!(
-        body.contains("Engine `caduceus-engine-3`"),
+        body.contains("`caduceus-engine-3`"),
         "in-process execution keeps the bare engine identifier:\n{body}"
     );
     assert!(
         !body.contains("caduceus-engine-3-oci"),
         "no -oci suffix for in-process runs:\n{body}"
     );
+}
+
+fn finding_history_row() -> ReviewHistoryRow {
+    let mut row = v3_history_row("caduceus-engine-3");
+    let mut v3: caduceus::review::ReviewResult =
+        serde_json::from_str(&row.result_json).expect("v3 row parses");
+    v3.review = Some(caduceus::review::Review {
+        verdict: Verdict::Fail,
+        summary: "Short executive takeaway.".to_string(),
+        findings: vec![caduceus::review::Finding {
+            id: "f_0123456789abcdef0123456789abcdef".to_string(),
+            severity: caduceus::review::Severity::Blocking,
+            category: caduceus::review::Category::Correctness,
+            confidence: 92,
+            title: "Unchecked slice".to_string(),
+            body: "May panic on short input.".to_string(),
+            path: Some("src/auth.rs".to_string()),
+            line: Some(42),
+            line_end: Some(46),
+            symbol: None,
+            evidence: vec![caduceus::review::Evidence {
+                path: "src/auth.rs".to_string(),
+                line_start: 42,
+                line_end: 46,
+                snippet: "let token = &header[7..];".to_string(),
+            }],
+            repro: None,
+            remediation: Some("Use strip_prefix.".to_string()),
+            source_finder: "core".to_string(),
+            verifier: None,
+            legacy: false,
+            finder_confidence: Some(92),
+            proposed_severity: None,
+            gate: None,
+        }],
+    });
+    row.result_json = serde_json::to_string(&v3).expect("v3 row serializes");
+    row
+}
+
+#[tokio::test]
+async fn finalize_same_repo_pr_emits_bare_permalink_with_single_pr_get() {
+    let gh = MockGitHub::start().await;
+    let pr_path = format!("/repos/{OWNER}/{REPO}/pulls/{PR}");
+    gh.mount(
+        "GET",
+        &pr_path,
+        serde_json::json!({
+            "state": "open",
+            "merged": false,
+            "head": {"sha": SHA, "repo": {"full_name": format!("{}/{}", OWNER.to_uppercase(), REPO.to_uppercase())}},
+            "base": {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "repo": {"full_name": format!("{OWNER}/{REPO}")}}
+        }),
+    )
+    .await;
+    gh.mount_paged(
+        &format!("/repos/{OWNER}/{REPO}/issues/{PR}/comments"),
+        vec![serde_json::json!([])],
+    )
+    .await;
+    gh.mount_status(
+        "POST",
+        &format!("/repos/{OWNER}/{REPO}/issues/{PR}/comments"),
+        201,
+        serde_json::json!({ "id": 901, "body": "ok" }),
+    )
+    .await;
+
+    let (client, cfg) = mock_client(&gh);
+    let (store, _dir) = seeded_store("fin-same-repo", 1, PublicationState::Pending);
+    store
+        .append_history(finding_history_row())
+        .expect("seed finding row");
+
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+
+    let body = posted_comment_body(&gh).await;
+    let url = format!("https://github.com/{OWNER}/{REPO}/blob/{SHA}/src/auth.rs#L42-L46");
+    assert!(
+        body.contains(&format!("\n\n{url}\n\n</details>")),
+        "same-repo PR renders bare permalink card:\n{body}"
+    );
+    assert!(!body.contains("```rust"), "no fenced fallback:\n{body}");
+    let pr_gets = gh
+        .received_requests()
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" && r.url.path() == pr_path)
+        .count();
+    assert_eq!(pr_gets, 1, "lifecycle and fork posture come from one GET");
+}
+
+#[tokio::test]
+async fn finalize_fork_pr_falls_back_to_fenced_code_with_single_pr_get() {
+    let gh = MockGitHub::start().await;
+    let pr_path = format!("/repos/{OWNER}/{REPO}/pulls/{PR}");
+    gh.mount(
+        "GET",
+        &pr_path,
+        serde_json::json!({
+            "state": "open",
+            "merged": false,
+            "head": {"sha": SHA, "repo": {"full_name": "external-user/fork"}},
+            "base": {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "repo": {"full_name": format!("{OWNER}/{REPO}")}}
+        }),
+    )
+    .await;
+    gh.mount_paged(
+        &format!("/repos/{OWNER}/{REPO}/issues/{PR}/comments"),
+        vec![serde_json::json!([])],
+    )
+    .await;
+    gh.mount_status(
+        "POST",
+        &format!("/repos/{OWNER}/{REPO}/issues/{PR}/comments"),
+        201,
+        serde_json::json!({ "id": 902, "body": "ok" }),
+    )
+    .await;
+
+    let (client, cfg) = mock_client(&gh);
+    let (store, _dir) = seeded_store("fin-fork-pr", 1, PublicationState::Pending);
+    store
+        .append_history(finding_history_row())
+        .expect("seed finding row");
+
+    let outcome = finalize_review(
+        &client,
+        &cfg,
+        &store,
+        &due(1),
+        now(),
+        &caduceus::review::check_lane::LaneContext::disabled_for_tests(),
+    )
+    .await
+    .expect("finalize succeeds");
+    assert_eq!(outcome, FinalizeOutcome::Published);
+
+    let body = posted_comment_body(&gh).await;
+    let url = format!("https://github.com/{OWNER}/{REPO}/blob/{SHA}/src/auth.rs#L42-L46");
+    assert!(
+        !body.contains(&url),
+        "fork PR must not emit bare permalink URL:\n{body}"
+    );
+    assert!(
+        body.contains("```rust\nlet token = &header[7..];\n```"),
+        "fork PR renders language-tagged fenced fallback:\n{body}"
+    );
+    assert!(
+        !body.contains("Snippet redacted for safety"),
+        "fork fallback has no redaction caption:\n{body}"
+    );
+    let pr_gets = gh
+        .received_requests()
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" && r.url.path() == pr_path)
+        .count();
+    assert_eq!(pr_gets, 1, "lifecycle and fork posture come from one GET");
 }
 
 // ---------------------------------------------------------------------------

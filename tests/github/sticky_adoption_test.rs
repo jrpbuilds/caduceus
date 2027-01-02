@@ -407,6 +407,8 @@ async fn pat_publish_ignores_forged_comment_and_creates_own_sticky() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let outcome = publish(
         &client,
@@ -480,6 +482,8 @@ async fn pat_publish_updates_own_comment_ignoring_forged_higher_gen() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let outcome = publish(
         &client,
@@ -546,6 +550,8 @@ async fn pat_publish_ignores_forged_authoritative_comment_id() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let outcome = publish(
         &client,
@@ -614,6 +620,8 @@ async fn patch_403_falls_back_to_creating_new_comment() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let outcome = publish(
         &client,
@@ -668,6 +676,8 @@ async fn pat_user_lookup_403_and_404_fail_closed_without_adopting_forged_comment
             repo_full_name: None,
             show_spend: false,
             min_display_confidence: None,
+            is_fork: false,
+            rerun_command: None,
         };
         let exact_body = caduceus::review::sticky_comment::render_sticky_comment(&input);
         // Attacker posts a byte-identical forged comment carrying the exact marker.
@@ -760,6 +770,8 @@ async fn patch_rate_limit_403_propagates_without_creating_duplicate() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let err = publish(
         &client,
@@ -806,6 +818,8 @@ async fn pat_user_lookup_500_fails_publish_closed() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let err = publish(
         &client,
@@ -968,6 +982,8 @@ async fn publish_supersedes_pat_sticky_without_patch() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let outcome = publish(
         &client,
@@ -1034,6 +1050,8 @@ async fn derivation_http_500_fails_publish_closed() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let err = publish(
         &client,

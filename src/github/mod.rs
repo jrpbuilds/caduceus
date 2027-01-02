@@ -45,8 +45,9 @@ pub use crate::github::fork_gate::{
 };
 pub use crate::github::issue::{IssueComment, IssueDetail, IssueEvent, IssueKey};
 pub use crate::github::merge_detect::{
-    poll_pr_head_fork_status, poll_pr_merge_status, poll_pr_merge_status_with_accept, MergeStatus,
-    PrHeadForkStatus, MERGE_DETECT_ACCEPT, MERGE_WATCH_ACCEPT,
+    poll_pr_head_fork_status, poll_pr_lifecycle, poll_pr_merge_status,
+    poll_pr_merge_status_with_accept, MergeStatus, PrHeadForkStatus, PrLifecyclePoll,
+    MERGE_DETECT_ACCEPT, MERGE_WATCH_ACCEPT,
 };
 pub use crate::github::poll::discover_watched_repos;
 pub use crate::github::pr::{

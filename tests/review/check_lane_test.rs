@@ -518,6 +518,8 @@ async fn w_a1_happy_path_sticky_then_check_order() {
         repo_full_name: Some(&repo_full),
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     });
     let sticky_req = log
         .iter()
@@ -2840,6 +2842,8 @@ async fn w_f_b1_happy_path_summary_carries_spend_footer() {
         repo_full_name: Some(&repo_full),
         show_spend: true,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: Some("/caduceus review"),
     });
     assert_eq!(sticky_body(&gh), expected_sticky);
     let log = gh.received_requests();
@@ -2882,7 +2886,7 @@ async fn w_f_b2_spend_off_summary_matches_day_one() {
         "spend off sticky: {sticky}"
     );
     assert!(
-        sticky.contains("Engine `caduceus-engine-1`"),
+        sticky.contains("`caduceus-engine-1`"),
         "provenance: {sticky}"
     );
 }
@@ -2971,7 +2975,7 @@ async fn w_f_b5_meta_fuzz_shapes_no_panic() {
     let (title, summary) = patch_summary(&gh, 7);
     assert_eq!(summary, summary_with_context(title, &spend_block(&meta)));
     assert!(
-        summary.contains("| Finder | — | — | — |"),
+        summary.contains("| Finder | - | - | - |"),
         "absent legs: {summary}"
     );
     assert!(summary.len() <= SUMMARY_CAP);
@@ -3296,9 +3300,14 @@ async fn w_f_d1_checks_off_sticky_keeps_spend() {
             .expect("finalize ok");
     assert_eq!(outcome, FinalizeOutcome::Published);
     assert!(requests_to(&gh, "check-runs").is_empty(), "zero check HTTP");
+    let sticky = sticky_body(&gh);
+    let block = spend_block(&meta);
+    let table_and_summary = block
+        .strip_prefix("### 💰 Spend & tokens\n\n")
+        .expect("spend heading prefix");
     assert!(
-        sticky_body(&gh).contains(&spend_block(&meta)),
-        "sticky surface independent: spend block present"
+        sticky.contains("<summary>Spend & tokens") && sticky.contains(table_and_summary),
+        "sticky surface independent: spend drawer present:\n{sticky}"
     );
 }
 

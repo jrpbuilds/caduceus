@@ -555,9 +555,11 @@ pub fn lane_failure_records(
 /// One tool-less `Low` attempt on the primary model. Gated
 /// findings travel in the untrusted fence; no diet enters.
 pub const SYNTH_INSTRUCTION: &str = "You are the synthesis stage of a code-review daemon. \
-Write a concise summary of the gated findings listed in the untrusted block below. \
-Use only those findings; do not invent counts or new findings (daemon counts are \
-appended separately). Call no tools. Reply with plain summary text only.";
+Write 1 to 2 warm, concise executive sentences summarizing the overall takeaway of the \
+gated findings listed in the untrusted block below. Do not re-list individual findings \
+as bullets, do not repeat counts or invent new findings (finding cards and counts are \
+rendered separately), and do not use em-dashes (use a plain hyphen '-' if needed). \
+Call no tools. Reply with plain prose only.";
 
 /// Cap on the rendered body; see [`build_synth_input`].
 pub const MAX_SYNTH_INPUT_BYTES: usize = 32 * 1024;
@@ -661,7 +663,7 @@ fn synth_finding_line(finding: &Finding) -> String {
         None => String::new(),
     };
     format!(
-        "- {severity} {} confidence={} at {location}{verifier} — {}",
+        "- {severity} {} confidence={} at {location}{verifier} - {}",
         category_wire_name(finding.category),
         finding.confidence,
         finding.title

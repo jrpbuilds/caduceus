@@ -105,6 +105,8 @@ fn render_input<'a>(r: &'a Review) -> RenderInput<'a> {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     }
 }
 
@@ -120,6 +122,8 @@ fn render_input_gen<'a>(r: &'a Review, generation: u64) -> RenderInput<'a> {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     }
 }
 
@@ -135,6 +139,8 @@ fn nc_render_input<'a>(r: &'a Review, generation: u64) -> RenderInput<'a> {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     }
 }
 
