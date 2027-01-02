@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use caduceus::store::{
-    checkpoint_wal, incremental_vacuum, open, open_in, store_report, DB_FILENAME, SCHEMA_VERSION,
+    checkpoint_wal, checkpoint_wal_with_busy_timeout_for_tests, incremental_vacuum, open, open_in,
+    store_report, DB_FILENAME, SCHEMA_VERSION,
 };
 use rusqlite::{params, Connection};
 
@@ -361,7 +362,8 @@ fn checkpoint_wal_busy_reader_is_ok() {
         .expect("reader snapshot query");
     assert_eq!(seen, 1);
 
-    checkpoint_wal(&dir).expect("busy checkpoint is Ok, not an error");
+    checkpoint_wal_with_busy_timeout_for_tests(&dir, 50)
+        .expect("busy checkpoint is Ok, not an error");
 
     reader.execute_batch("ROLLBACK").expect("release reader");
     drop(reader);

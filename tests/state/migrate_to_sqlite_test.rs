@@ -1,8 +1,9 @@
 //! Unit-level tests for the `migrate-state --to-sqlite` path.
 
 use caduceus::migrate_to_sqlite::{
-    full_vacuum, migrate_to_sqlite, rebuild_incremental_vacuum, LockPolicy, SqliteMigrationOutcome,
-    VacuumRebuildOutcome,
+    full_vacuum, full_vacuum_with_busy_timeout_for_tests, migrate_to_sqlite,
+    rebuild_incremental_vacuum, rebuild_incremental_vacuum_with_busy_timeout_for_tests, LockPolicy,
+    SqliteMigrationOutcome, VacuumRebuildOutcome,
 };
 use caduceus::store;
 use caduceus::DaemonLock;
@@ -567,7 +568,7 @@ fn rebuild_refuses_when_wal_checkpoint_is_busy() {
         )
         .expect("writer row lands in WAL");
 
-    let err = rebuild_incremental_vacuum(&dir, false)
+    let err = rebuild_incremental_vacuum_with_busy_timeout_for_tests(&dir, false, 50)
         .expect_err("rebuild must refuse while WAL truncation is busy");
     let msg = format!("{err:?}");
     assert!(msg.contains("WAL checkpoint incomplete"), "got: {msg}");
@@ -661,7 +662,8 @@ fn full_vacuum_refuses_when_wal_checkpoint_is_busy() {
     let dir = seeded_sqlite_store();
     let (reader, writer) = hold_wal_reader(&dir);
 
-    let err = full_vacuum(&dir, false).expect_err("full vacuum must refuse on busy WAL");
+    let err = full_vacuum_with_busy_timeout_for_tests(&dir, false, 50)
+        .expect_err("full vacuum must refuse on busy WAL");
     assert!(
         format!("{err:?}").contains("WAL checkpoint incomplete"),
         "got: {err:?}"

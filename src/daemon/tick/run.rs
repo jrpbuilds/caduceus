@@ -283,6 +283,30 @@ pub async fn run_with_config_and_clock(
     long_lived: bool,
     clock: Arc<dyn crate::daemon::orchestration::Clock>,
 ) -> CaduceusResult<TickOutcome> {
+    run_with_config_inner(cfg, pool, cancellation, long_lived, clock, None).await
+}
+
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub async fn run_with_config_and_clock_paced(
+    cfg: Config,
+    pool: Arc<Pool>,
+    cancellation: CancellationToken,
+    long_lived: bool,
+    clock: Arc<dyn crate::daemon::orchestration::Clock>,
+    pace: std::time::Duration,
+) -> CaduceusResult<TickOutcome> {
+    run_with_config_inner(cfg, pool, cancellation, long_lived, clock, Some(pace)).await
+}
+
+async fn run_with_config_inner(
+    cfg: Config,
+    pool: Arc<Pool>,
+    cancellation: CancellationToken,
+    long_lived: bool,
+    clock: Arc<dyn crate::daemon::orchestration::Clock>,
+    pace_override: Option<std::time::Duration>,
+) -> CaduceusResult<TickOutcome> {
     let client = Arc::new(Client::with_config(&cfg)?);
     let git = GitRunner::with_client(&cfg, &client);
     let disk = Arc::new(crate::infra::disk::DiskPressureGuard::from_config(&cfg));
@@ -396,7 +420,8 @@ pub async fn run_with_config_and_clock(
         // sleep would land the next precheck inside the window and
         // skip every other iteration. Cancellation-aware so
         // shutdown is not delayed by a full poll interval.
-        let pace = std::time::Duration::from_secs(cfg.poll_interval_seconds.max(1));
+        let pace = pace_override
+            .unwrap_or_else(|| std::time::Duration::from_secs(cfg.poll_interval_seconds.max(1)));
         tokio::select! {
             _ = tokio::time::sleep(pace) => {}
             _ = cancellation.cancelled() => break Ok(TickOutcome::Cancelled),

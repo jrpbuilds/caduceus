@@ -731,9 +731,9 @@ fn verify_rebuilt_store(
 // unlinks `-wal`, so any frame still in the WAL at that point
 // would be lost — including from the preserved backup if a
 // later verification failure restores it.
-fn checkpoint_truncate_complete(state_dir: &Path) -> CaduceusResult<()> {
+fn checkpoint_truncate_complete(state_dir: &Path, busy_timeout_ms: u32) -> CaduceusResult<()> {
     let db_path = state_dir.join(store::DB_FILENAME);
-    let conn = store::open_in(state_dir)?;
+    let conn = store::open_in_with_busy_timeout_ms(state_dir, busy_timeout_ms)?;
     let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -780,6 +780,24 @@ fn checkpoint_truncate_complete(state_dir: &Path) -> CaduceusResult<()> {
 pub fn rebuild_incremental_vacuum(
     state_dir: &Path,
     dry_run: bool,
+) -> CaduceusResult<VacuumRebuildReport> {
+    rebuild_incremental_vacuum_inner(state_dir, dry_run, store::DEFAULT_BUSY_TIMEOUT_MS)
+}
+
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn rebuild_incremental_vacuum_with_busy_timeout_for_tests(
+    state_dir: &Path,
+    dry_run: bool,
+    busy_timeout_ms: u32,
+) -> CaduceusResult<VacuumRebuildReport> {
+    rebuild_incremental_vacuum_inner(state_dir, dry_run, busy_timeout_ms)
+}
+
+fn rebuild_incremental_vacuum_inner(
+    state_dir: &Path,
+    dry_run: bool,
+    busy_timeout_ms: u32,
 ) -> CaduceusResult<VacuumRebuildReport> {
     let db_path = require_store(state_dir, "rebuild")?;
 
@@ -841,7 +859,7 @@ pub fn rebuild_incremental_vacuum(
     // Release the source connection, then fold the WAL fully
     // into the main file before the hard-link/swap below.
     drop(conn);
-    if let Err(e) = checkpoint_truncate_complete(state_dir) {
+    if let Err(e) = checkpoint_truncate_complete(state_dir, busy_timeout_ms) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -945,6 +963,24 @@ pub fn rebuild_incremental_vacuum(
 /// locks free (see [`vacuum_lock`]), like
 /// [`rebuild_incremental_vacuum`].
 pub fn full_vacuum(state_dir: &Path, dry_run: bool) -> CaduceusResult<FullVacuumReport> {
+    full_vacuum_inner(state_dir, dry_run, store::DEFAULT_BUSY_TIMEOUT_MS)
+}
+
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn full_vacuum_with_busy_timeout_for_tests(
+    state_dir: &Path,
+    dry_run: bool,
+    busy_timeout_ms: u32,
+) -> CaduceusResult<FullVacuumReport> {
+    full_vacuum_inner(state_dir, dry_run, busy_timeout_ms)
+}
+
+fn full_vacuum_inner(
+    state_dir: &Path,
+    dry_run: bool,
+    busy_timeout_ms: u32,
+) -> CaduceusResult<FullVacuumReport> {
     let db_path = require_store(state_dir, "vacuum")?;
     // Dry-run takes the same locks as the real vacuum (see rebuild).
     let _lock = vacuum_lock(state_dir, "full-vacuum")?;
@@ -959,7 +995,7 @@ pub fn full_vacuum(state_dir: &Path, dry_run: bool) -> CaduceusResult<FullVacuum
         });
     }
 
-    checkpoint_truncate_complete(state_dir)?;
+    checkpoint_truncate_complete(state_dir, busy_timeout_ms)?;
     let conn = store::open_in(state_dir)?;
     conn.execute_batch("VACUUM; PRAGMA optimize;")
         .map_err(|e| CaduceusError::StateCorrupt {

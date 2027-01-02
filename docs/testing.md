@@ -14,10 +14,11 @@ email address outside this checkout.
 ## Rust test gates
 
 [Linux CI](../.github/workflows/ci.yml) and [macOS CI](../.github/workflows/macos.yml) retry
-failed nextest cases up to twice. The [release workflow](../.github/workflows/release.yml)
-disables retries and runs a parallel libtest smoke check. Its six threads share process state
-within each test binary, exposing interference through environment variables, caches and
-file size limits.
+failed nextest cases twice. On `main` pushes, macOS checks all targets and runs a scoped subset;
+weekly/manual runs execute the full gate. Label `repro-attribution` triggers
+[repro-attribution](../.github/workflows/repro-attribution.yml). The
+[release workflow](../.github/workflows/release.yml) disables retries and runs six shared-process
+threads, exposing interference via env, caches and file size limits.
 
 Check the job summary for first-attempt failures, retries and final outcomes. The
 `nextest-<OS>` artifact lists every affected case, including those that passed on retry.
@@ -46,12 +47,11 @@ output with `--list`.
 )
 ```
 
-Linux and macOS CI compare Cargo targets with compiled listings, including ignored tests.
-For a missing target or unowned file, check its registration and module path. For a repeated
-declaration, follow the reported file and line back to each importing harness. Equal names
-in different files are valid. Check warnings against the relevant platform's listing,
-especially for gated or generated tests. A clean check cannot prove every case in a
-covered file was collected.
+Linux CI and scheduled/manual macOS CI compare Cargo targets with compiled listings, including
+ignored tests. For a missing target or unowned file, check registration and module path. For a
+repeated declaration, trace the file and line back to each importing harness. Equal names in
+different files are valid. Check warnings against the platform's listing, especially for gated
+or generated tests. A clean check cannot prove every case in a covered file was collected.
 
 Link platform-specific files directly with `mod`, `#[path]` or `include!` at module scope.
 The checker skips macro bodies, so a file loaded only through a wrapper macro can appear

@@ -1,4 +1,5 @@
-# Head-first failure attribution for pull requests.
+# Head-first failure attribution for pull requests, run on demand
+# when the `repro-attribution` label is applied to a PR.
 #
 # Runs the full test suite at PR head in a pinned container first. If
 # head passes, the merge-base leg is skipped completely. If head has
@@ -28,7 +29,7 @@ name: repro-attribution
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [labeled]
     paths-ignore:
       - '**.md'
       - '.github/ISSUE_TEMPLATE/**'
@@ -39,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: repro-${{ github.event.pull_request.number }}
+  group: repro-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 defaults:
@@ -54,9 +55,8 @@ env:
 jobs:
   resolve:
     name: resolve merge-base
-    # Draft guard: skip uncached container test builds on draft PRs.
-    # ready_for_review still reports draft=true in the event payload.
-    if: github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
+    # Label guard: run attribution on demand when `repro-attribution` is applied.
+    if: github.event.label.name == 'repro-attribution'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -98,7 +98,7 @@ jobs:
   test-head:
     name: test (head)
     needs: resolve
-    if: github.event.pull_request.draft == false || github.event.action == 'ready_for_review'
+    if: github.event.label.name == 'repro-attribution'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -413,7 +413,7 @@ jobs:
   test-base:
     name: test (base subset)
     needs: [resolve, test-head]
-    if: ${{ needs.test-head.outputs.has_failures == 'true' && (github.event.pull_request.draft == false || github.event.action == 'ready_for_review') }}
+    if: ${{ needs.test-head.outputs.has_failures == 'true' && github.event.label.name == 'repro-attribution' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -913,7 +913,7 @@ jobs:
   compare:
     name: attribution
     needs: [resolve, test-head, test-base]
-    if: ${{ always() && needs.resolve.result == 'success' && needs.test-head.result != 'cancelled' && needs.test-base.result != 'cancelled' && (github.event.pull_request.draft == false || github.event.action == 'ready_for_review') }}
+    if: ${{ always() && needs.resolve.result == 'success' && needs.test-head.result != 'cancelled' && needs.test-base.result != 'cancelled' && github.event.label.name == 'repro-attribution' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

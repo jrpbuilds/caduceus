@@ -62,7 +62,7 @@ async fn read_capped(
 /// (`timeout * attempts + backoff sum`) so retries cannot multiply
 /// worst-case start delay. Only transient failures retry.
 const FETCH_MAX_ATTEMPTS: usize = 3;
-const FETCH_RETRY_BACKOFF_SECS: &[u64] = &[1, 2];
+const FETCH_RETRY_BACKOFFS: &[Duration] = &[Duration::from_secs(1), Duration::from_secs(2)];
 
 /// GET the catalog with the chat client's discipline: same Bearer
 /// key (scrub-registered here; idempotent), redirects never
@@ -72,6 +72,26 @@ pub async fn fetch_pricing_cards(
     base_url: &str,
     api_key: Option<&str>,
     timeout: Duration,
+) -> CaduceusResult<BTreeMap<String, UsdRates>> {
+    fetch_pricing_cards_with_backoffs(base_url, api_key, timeout, FETCH_RETRY_BACKOFFS).await
+}
+
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub async fn fetch_pricing_cards_with_backoffs_for_tests(
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+    backoffs: &[Duration],
+) -> CaduceusResult<BTreeMap<String, UsdRates>> {
+    fetch_pricing_cards_with_backoffs(base_url, api_key, timeout, backoffs).await
+}
+
+async fn fetch_pricing_cards_with_backoffs(
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+    backoffs: &[Duration],
 ) -> CaduceusResult<BTreeMap<String, UsdRates>> {
     // Never attach the Bearer key to a base URL the gateway policy
     // would refuse; reasons stay static (no raw input echoed).
@@ -83,11 +103,7 @@ pub async fn fetch_pricing_cards(
     if let Some(key) = api_key {
         crate::infra::error::register_secret_value(key);
     }
-    let backoff_total: Duration = FETCH_RETRY_BACKOFF_SECS
-        .iter()
-        .copied()
-        .map(Duration::from_secs)
-        .sum();
+    let backoff_total: Duration = backoffs.iter().copied().sum();
     let total_budget = timeout * FETCH_MAX_ATTEMPTS as u32 + backoff_total;
     let deadline = Instant::now() + total_budget;
     let mut last_err: Option<FetchAttemptError> = None;
@@ -107,9 +123,9 @@ pub async fn fetch_pricing_cards(
                 if exhausted {
                     break;
                 }
-                let backoff = Duration::from_secs(
-                    FETCH_RETRY_BACKOFF_SECS[attempt.min(FETCH_RETRY_BACKOFF_SECS.len() - 1)],
-                );
+                let Some(&backoff) = backoffs.get(attempt).or_else(|| backoffs.last()) else {
+                    break;
+                };
                 if deadline.saturating_duration_since(Instant::now()) <= backoff {
                     break;
                 }

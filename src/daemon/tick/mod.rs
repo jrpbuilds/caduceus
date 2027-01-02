@@ -78,7 +78,7 @@ pub use self::awaiting_review::{
     outcome_for_fold_for_tests,
 };
 #[cfg(feature = "test-seams")]
-pub use self::run::fold_joined_for_tests;
+pub use self::run::{fold_joined_for_tests, run_with_config_and_clock_paced};
 
 /// Recovery hint persisted for the terminal/unknown
 /// NeedsAttention fallbacks (issue router, review router,
