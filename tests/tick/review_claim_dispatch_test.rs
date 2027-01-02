@@ -927,6 +927,94 @@ async fn missing_result_retries_with_budget() {
     );
 }
 
+/// A worker that exits non-zero without writing its result must
+/// surface the exit status and the retained engine log in the
+/// recorded error — not a bare read failure mislabeled as a
+/// configuration error.
+#[tokio::test]
+#[serial_test::serial]
+async fn nonzero_exit_without_result_reports_status_and_engine_log() {
+    let (remote_dir, base_sha, _mid, head_sha) = fresh_remote("claim-nonzero-exit-git");
+    let fixture = claim_fixture(
+        "claim-nonzero-exit",
+        remote_dir,
+        base_sha,
+        head_sha.clone(),
+        pr_row_open(&head_sha),
+    )
+    .await;
+    let state_dir = fixture.cfg.state_dir.clone();
+    let seen_result_path = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    let seen = Arc::clone(&seen_result_path);
+    let mock: Arc<dyn Executor> = Arc::new(MockExecutor {
+        f: move |spec: &ExecutorSpec| {
+            // The engine log survives for diagnosis; the worker
+            // result file is never written.
+            let run_dir = state_dir.join("oci-runs").join(&spec.run_id);
+            std::fs::create_dir_all(&run_dir).expect("create run dir");
+            std::fs::write(run_dir.join("engine.log"), "worker boom\n").expect("engine log");
+            let result_path = spec.worktree.join("worker-result.json");
+            *seen.lock().expect("result path lock") = Some(result_path.clone());
+            ExecutorOutcome {
+                outcome: SupervisorOutcome {
+                    status: 1,
+                    signaled: false,
+                    timed_out: false,
+                    cancelled: false,
+                    disk_pressure: false,
+                },
+                result_path,
+                image_digest: None,
+                image_repo_digest: None,
+                image_pin_digest: None,
+            }
+        },
+    });
+    let mut guard = fixture.new_guard();
+    let engine_log = fixture
+        .cfg
+        .state_dir
+        .join("oci-runs")
+        .join(guard.run_id())
+        .join("engine.log");
+
+    let outcome = run_claim_for(&fixture, &mut guard, mock)
+        .await
+        .expect("claim runs");
+    assert_eq!(outcome, TickOutcome::Processed);
+
+    let entry = queue_entry(&fixture.store);
+    assert_eq!(entry.phase, ReviewPhase::Queued);
+    assert_eq!(entry.attempts, 1);
+    let last_error = entry.last_error.as_deref().unwrap_or_default();
+    assert!(last_error.contains("status 1"), "got: {last_error}");
+    assert!(
+        last_error.contains("worker-result.json"),
+        "got: {last_error}"
+    );
+    assert!(
+        last_error.contains(&engine_log.display().to_string()),
+        "engine log path missing: {last_error}"
+    );
+    assert!(
+        !last_error.contains("configuration error"),
+        "got: {last_error}"
+    );
+    let result_path = seen_result_path
+        .lock()
+        .expect("result path lock")
+        .clone()
+        .expect("mock ran");
+    assert_eq!(
+        last_error
+            .matches(&result_path.display().to_string())
+            .count(),
+        1,
+        "result path must appear exactly once: {last_error}"
+    );
+    assert_eq!(history_rows(&fixture.store).len(), 0);
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn invalid_result_retries_with_budget() {
@@ -2421,6 +2509,94 @@ async fn llm_circuit_worker_envelope_decode_spends_only_a_worker_attempt() {
         "malformed envelope JSON",
         &store,
         &before,
+    );
+    assert!(history_rows(&fixture.store).is_empty());
+}
+
+/// A signaled binary-worker exit without a result envelope must
+/// route as a Worker retry that names the exit status and signal —
+/// with no engine log to point at and no configuration-error
+/// mislabel — and must leave the LLM circuit untouched.
+#[tokio::test]
+#[serial_test::serial]
+async fn binary_oci_signaled_exit_without_result_reports_status_without_config_error() {
+    use caduceus::executor::oci_tail::oci_run_output_dir;
+    use caduceus::executor::sandbox_spec::WORKER_LLM_API_KEY_ENV;
+
+    let (remote, base, _, head) = fresh_remote("claim-signaled-exit-git");
+    let mut fixture = claim_fixture(
+        "claim-signaled-exit",
+        remote,
+        base,
+        head.clone(),
+        pr_row_open(&head),
+    )
+    .await;
+    fixture.cfg.llm.base_url = Some(format!("{}/v1", fixture.server.uri()));
+    fixture.cfg.llm.model = Some("fake-model".into());
+    let sandbox = fixture.cfg.sandbox.as_mut().unwrap();
+    sandbox.model = fixture.cfg.llm.model.clone();
+    sandbox.pass_env = vec![WORKER_LLM_API_KEY_ENV.into()];
+    let (store, origin) = llm_circuit_parts(&fixture);
+    seed_llm_failures(&store, &origin, 2);
+    let before = llm_row(&store, &origin);
+
+    let state_dir = fixture.cfg.state_dir.clone();
+    let seen_result_path = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    let seen = Arc::clone(&seen_result_path);
+    let executor = Arc::new(MockExecutor {
+        f: move |spec: &ExecutorSpec| {
+            // Killed by signal mid-run: no result envelope, no
+            // engine log retained.
+            let path = oci_run_output_dir(&state_dir, &spec.run_id).join("worker-result.json");
+            *seen.lock().expect("result path lock") = Some(path.clone());
+            ExecutorOutcome {
+                outcome: SupervisorOutcome {
+                    status: 137,
+                    signaled: true,
+                    timed_out: false,
+                    cancelled: false,
+                    disk_pressure: false,
+                },
+                result_path: path,
+                image_digest: None,
+                image_repo_digest: None,
+                image_pin_digest: None,
+            }
+        },
+    });
+    let outcome = run_bound_claim(
+        &fixture,
+        &mut fixture.new_guard(),
+        llm_binding(&store, &origin, None),
+        executor,
+    )
+    .await
+    .expect("claim routes a missing envelope");
+    assert_worker_retry(&fixture, outcome, "status 137", &store, &before);
+
+    let entry = queue_entry(&fixture.store);
+    let last_error = entry.last_error.as_deref().unwrap_or_default();
+    assert!(last_error.contains("signaled"), "got: {last_error}");
+    assert!(
+        !last_error.contains("engine.log"),
+        "no engine log was retained: {last_error}"
+    );
+    assert!(
+        !last_error.contains("configuration error"),
+        "got: {last_error}"
+    );
+    let result_path = seen_result_path
+        .lock()
+        .expect("result path lock")
+        .clone()
+        .expect("mock ran");
+    assert_eq!(
+        last_error
+            .matches(&result_path.display().to_string())
+            .count(),
+        1,
+        "result path must appear exactly once: {last_error}"
     );
     assert!(history_rows(&fixture.store).is_empty());
 }

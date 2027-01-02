@@ -462,10 +462,19 @@ fn file_io_failure_is_worker_read_context() {
     let root = tempdir("read-context");
     let path = root.join("does-not-exist.json");
     let err = parse_result_file(&path, &sample_issue()).expect_err("missing");
+    assert!(
+        !err.to_string().contains("configuration error"),
+        "a missing result file is a worker read failure, not a config error: {err}"
+    );
     match err {
         CaduceusError::Worker { context, stderr } => {
             assert_eq!(context, "read", "got: {stderr}");
             assert!(stderr.contains("does-not-exist.json"), "got: {stderr}");
+            assert_eq!(
+                stderr.matches(&path.display().to_string()).count(),
+                1,
+                "path must appear exactly once: {stderr}"
+            );
         }
         other => panic!("expected Worker; got: {other:?}"),
     }

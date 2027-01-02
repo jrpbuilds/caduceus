@@ -342,23 +342,24 @@ fn validate_artifacts(artifacts: &BTreeMap<String, serde_json::Value>) -> Caduce
 /// daemon tick would wedge in `open` holding its lock.
 /// Once fstat proves a regular file, `O_NONBLOCK` is cleared
 /// (it is a no-op on regular files) before reading.
-/// Read-side failures are `CaduceusError::Config` (callers map them
-/// to their own stage-labelled error).
+/// Read-side failures return plain `std::io::Error` without
+/// repeating `path`, so callers wrap them in their own
+/// stage-labelled `Worker` error.
 #[allow(unsafe_code)]
-pub(crate) fn read_capped_file(path: &Path, cap: u64) -> CaduceusResult<Vec<u8>> {
+pub(crate) fn read_capped_file(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|err| CaduceusError::Config(format!("open {}: {err}", path.display())))?;
+        .map_err(|err| std::io::Error::new(err.kind(), format!("open: {err}")))?;
     let meta = file
         .metadata()
-        .map_err(|err| CaduceusError::Config(format!("stat {}: {err}", path.display())))?;
+        .map_err(|err| std::io::Error::new(err.kind(), format!("stat: {err}")))?;
     if !meta.is_file() {
-        return Err(CaduceusError::Config(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
     }
     // Proven regular: restore blocking reads for the capped
     // read (regular files ignore `O_NONBLOCK`, but keep the
@@ -368,23 +369,22 @@ pub(crate) fn read_capped_file(path: &Path, cap: u64) -> CaduceusResult<Vec<u8>>
     // only reads flags and F_SETFL only toggles `O_NONBLOCK`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
-        return Err(CaduceusError::Config(format!(
-            "clear O_NONBLOCK {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        )));
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("clear O_NONBLOCK: {err}"),
+        ));
     }
     if meta.len() > cap {
-        return Err(CaduceusError::Config(format!(
-            "{} exceeds cap of {cap} bytes (got {})",
-            path.display(),
-            meta.len()
-        )));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("exceeds cap of {cap} bytes (got {})", meta.len()),
+        ));
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
     let mut handle = file.take(cap);
     handle
         .read_to_end(&mut buf)
-        .map_err(|err| CaduceusError::Config(format!("read {}: {err}", path.display())))?;
+        .map_err(|err| std::io::Error::new(err.kind(), format!("read: {err}")))?;
     Ok(buf)
 }
