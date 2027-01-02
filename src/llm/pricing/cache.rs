@@ -8,11 +8,14 @@ use serde::{Deserialize, Serialize};
 use super::fetch::refresh_throttled;
 use crate::infra::config::{UsdContextTier, UsdLongContextRates, UsdRates};
 use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::review::engine::finder::MIN_RESERVED_CONTEXT_WINDOW_TOKENS;
 
 pub const PRICING_CACHE_FILE: &str = "pricing-cache.json";
+pub const CONTEXT_WINDOW_CACHE_FILE: &str = "context-window-cache.json";
 
 /// Freshness window: younger reads fresh, older stale — stale still binds.
 pub const PRICING_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
+pub const CONTEXT_WINDOW_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// Schema version: absent (pre-versioning files) reads as 0. A
 /// future version reads as absent, never salvaged: its leg meanings
@@ -21,6 +24,134 @@ pub const PRICING_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 /// a binary that cannot read tiers refuses tiered files instead
 /// of dropping tiers.
 pub const PRICING_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const CONTEXT_WINDOW_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedContextWindows {
+    #[serde(default)]
+    pub schema_version: u32,
+    pub fetched_at_unix: i64,
+    pub models: BTreeMap<String, u64>,
+}
+
+impl CachedContextWindows {
+    pub fn new(fetched_at_unix: i64, models: BTreeMap<String, u64>) -> Self {
+        Self {
+            schema_version: CONTEXT_WINDOW_CACHE_SCHEMA_VERSION,
+            fetched_at_unix,
+            models,
+        }
+    }
+
+    pub fn is_fresh(&self, now_unix: i64) -> bool {
+        now_unix.saturating_sub(self.fetched_at_unix) <= CONTEXT_WINDOW_CACHE_TTL_SECS
+    }
+}
+
+pub fn context_window_cache_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(CONTEXT_WINDOW_CACHE_FILE)
+}
+
+/// Load cached gateway context windows; `NotFound` returns `None` silently.
+/// Future schema versions are refused and invalid entries skipped individually.
+pub fn load_context_window_cache(state_dir: &Path) -> Option<CachedContextWindows> {
+    let path = context_window_cache_path(state_dir);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(
+                event = "context_window_cache_unreadable",
+                path = %path.display(),
+                error = %err,
+                "context window cache unreadable; treating as absent"
+            );
+            return None;
+        }
+    };
+    let root: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(
+                event = "context_window_cache_corrupt",
+                path = %path.display(),
+                error = %err,
+                "context window cache corrupt; treating as absent"
+            );
+            return None;
+        }
+    };
+    let Some(obj) = root.as_object() else {
+        tracing::warn!(
+            event = "context_window_cache_corrupt",
+            path = %path.display(),
+            "context window cache root is not an object; treating as absent"
+        );
+        return None;
+    };
+    let schema_version = obj
+        .get("schema_version")
+        .and_then(|v| v.as_u64())
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        .unwrap_or(0);
+    if schema_version > CONTEXT_WINDOW_CACHE_SCHEMA_VERSION {
+        tracing::warn!(
+            event = "context_window_cache_future_version",
+            path = %path.display(),
+            version = schema_version,
+            supported = CONTEXT_WINDOW_CACHE_SCHEMA_VERSION,
+            "context window cache schema is newer than this binary; treating as absent"
+        );
+        return None;
+    }
+    let Some(models_obj) = obj.get("models").and_then(|v| v.as_object()) else {
+        tracing::warn!(
+            event = "context_window_cache_corrupt",
+            path = %path.display(),
+            "context window cache has no models object; treating as absent"
+        );
+        return None;
+    };
+    let fetched_at_unix = obj
+        .get("fetched_at_unix")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let mut models = BTreeMap::new();
+    let mut skipped = 0usize;
+    for (model, entry) in models_obj {
+        match entry
+            .as_u64()
+            .filter(|&n| n > MIN_RESERVED_CONTEXT_WINDOW_TOKENS)
+        {
+            Some(window) => {
+                models.insert(model.clone(), window);
+            }
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            event = "context_window_cache_entries_skipped",
+            path = %path.display(),
+            skipped = skipped,
+            "context window cache entries skipped (non-integer or below reserved minimum)"
+        );
+    }
+    Some(CachedContextWindows {
+        schema_version,
+        fetched_at_unix,
+        models,
+    })
+}
+
+pub fn store_context_window_cache(
+    state_dir: &Path,
+    cache: &CachedContextWindows,
+) -> CaduceusResult<()> {
+    let body = serde_json::to_vec_pretty(cache)
+        .map_err(|err| CaduceusError::Other(format!("serialize context window cache: {err}")))?;
+    crate::infra::install::atomic_write_0600(&context_window_cache_path(state_dir), &body)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedPricing {

@@ -62,8 +62,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::config::{ReviewConfig, UsdContextTier, UsdRateSource, UsdRates};
+use crate::infra::config::{
+    ContextWindowSource, ReviewConfig, UsdContextTier, UsdRateSource, UsdRates,
+};
 use crate::infra::error::{CaduceusError, CaduceusResult};
+use crate::review::engine::finder::MIN_RESERVED_CONTEXT_WINDOW_TOKENS;
 
 /// Registry catalog endpoint (keyless public GET).
 pub const REGISTRY_URL: &str = "https://models.dev/api.json";
@@ -71,11 +74,11 @@ pub const REGISTRY_URL: &str = "https://models.dev/api.json";
 /// Cache file name inside the state dir.
 pub const REGISTRY_CACHE_FILE: &str = "registry-pricing-cache.json";
 
-/// On-disk schema version of the registry cache. Born
-/// versioned: a future incompatible shape
-/// bumps this and old files read as absent, never as
-/// silently-wrong cards.
-pub const REGISTRY_CACHE_VERSION: u32 = 1;
+/// On-disk schema version of the registry cache. Version 2 adds
+/// optional `context_window` and allows cost-less entries; v1 files
+/// still decode cleanly for pricing while triggering a v2 refresh
+/// when context windows are needed.
+pub const REGISTRY_CACHE_VERSION: u32 = 2;
 
 /// Registry freshness window: a registry cache younger than
 /// this resolves as `Registry`; older is treated as absent
@@ -111,14 +114,17 @@ const REGISTRY_RETRY_NOT_BEFORE_SECS: u64 = 3600;
 static REGISTRY_LAST_FAILED_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// One registry entry as persisted + indexed: the provider-
-/// qualified model key, its canonical id when the registry
-/// carries one, and the resolved rate card.
+/// qualified model key, optional canonical id, optional rate card,
+/// and optional context window length.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RegistryEntry {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_model_id: Option<String>,
-    pub card: UsdRates,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<UsdRates>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 /// On-disk registry cache: schema version, fetch stamp, and
@@ -179,14 +185,18 @@ pub fn load_registry_cache(state_dir: &Path) -> Option<RegistryCacheFile> {
         }
     };
     let version = value.get("schema_version").and_then(|v| v.as_u64());
-    if version != Some(u64::from(REGISTRY_CACHE_VERSION)) {
-        tracing::warn!(
-            event = "usd_registry_cache_corrupt",
-            path = %path.display(),
-            "registry pricing cache schema version unsupported; treating as absent"
-        );
-        return None;
-    }
+    let schema_version = match version {
+        Some(1) => 1,
+        Some(2) => 2,
+        _ => {
+            tracing::warn!(
+                event = "usd_registry_cache_corrupt",
+                path = %path.display(),
+                "registry pricing cache schema version unsupported; treating as absent"
+            );
+            return None;
+        }
+    };
     let fetched_at_unix = value
         .get("fetched_at_unix")
         .and_then(|v| v.as_i64())
@@ -194,15 +204,19 @@ pub fn load_registry_cache(state_dir: &Path) -> Option<RegistryCacheFile> {
     let mut entries = Vec::new();
     if let Some(items) = value.get("entries").and_then(|v| v.as_array()) {
         for item in items {
-            if let Ok(entry) = serde_json::from_value::<RegistryEntry>(item.clone()) {
-                if !entry.key.is_empty() {
+            if let Ok(mut entry) = serde_json::from_value::<RegistryEntry>(item.clone()) {
+                entry.context_window = entry
+                    .context_window
+                    .filter(|&n| n > MIN_RESERVED_CONTEXT_WINDOW_TOKENS);
+                if !entry.key.is_empty() && (entry.card.is_some() || entry.context_window.is_some())
+                {
                     entries.push(entry);
                 }
             }
         }
     }
     Some(RegistryCacheFile {
-        schema_version: REGISTRY_CACHE_VERSION,
+        schema_version,
         fetched_at_unix,
         entries,
     })
@@ -276,7 +290,15 @@ struct RegistryModel {
     #[serde(default)]
     cost: Option<RegistryCost>,
     #[serde(default)]
+    limit: Option<RegistryLimit>,
+    #[serde(default)]
     canonical_model_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RegistryLimit {
+    #[serde(default)]
+    context: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -446,13 +468,9 @@ fn context_tiers_of(cost: &RegistryCost) -> Vec<UsdContextTier> {
     deduped
 }
 
-/// Parse one registry model into a persisted entry. `None`
-/// (skip) when the entry carries no cost or any required leg
-/// (`input`, `output`, `cache_read`) is missing/malformed —
-/// gateway parity: a required unknown leg is never free and
-/// one bad entry never poisons the fetch. `cache_write` is
-/// the optional exception (unset, priced as `input`
-/// downstream).
+/// Parse one registry model into a persisted entry. Malformed
+/// required price legs drop only the card while preserving a valid
+/// `limit.context`; entries with neither are skipped.
 fn parse_registry_entry(
     provider_id: &str,
     key: &str,
@@ -467,15 +485,32 @@ fn parse_registry_entry(
     } else {
         format!("{provider_id}/{key}")
     };
-    let cost = model.cost.as_ref()?;
-    // Required legs: absent OR malformed both skip the entry
-    // (unknown is never free). `cache_write` is the optional
-    // exception: absent/malformed reads unset (priced as
-    // `input` downstream), gateway parity.
-    let input_nano = leg_value(&cost.legs.input)??;
-    let output_nano = leg_value(&cost.legs.output)??;
-    let cache_read_nano = leg_value(&cost.legs.cache_read)??;
-    let cache_write_nano = leg_value(&cost.legs.cache_write).flatten();
+    let card = model.cost.as_ref().and_then(|cost| {
+        // Required legs: absent OR malformed both skip the card
+        // (unknown is never free). `cache_write` is optional.
+        let input_nano = leg_value(&cost.legs.input)??;
+        let output_nano = leg_value(&cost.legs.output)??;
+        let cache_read_nano = leg_value(&cost.legs.cache_read)??;
+        let cache_write_nano = leg_value(&cost.legs.cache_write).flatten();
+        Some(UsdRates {
+            input_nano,
+            cache_read_nano,
+            cache_write_nano,
+            output_nano,
+            reasoning_nano: None,
+            long_context: None,
+            context_tiers: context_tiers_of(cost),
+        })
+    });
+    let context_window = model
+        .limit
+        .as_ref()
+        .and_then(|limit| limit.context.as_ref())
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > MIN_RESERVED_CONTEXT_WINDOW_TOKENS);
+    if card.is_none() && context_window.is_none() {
+        return None;
+    }
     Some(RegistryEntry {
         key: qualified_key,
         canonical_model_id: model
@@ -484,15 +519,8 @@ fn parse_registry_entry(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string),
-        card: UsdRates {
-            input_nano,
-            cache_read_nano,
-            cache_write_nano,
-            output_nano,
-            reasoning_nano: None,
-            long_context: None,
-            context_tiers: context_tiers_of(cost),
-        },
+        card,
+        context_window,
     })
 }
 
@@ -586,106 +614,119 @@ impl RegistryIndex {
         self.entries.is_empty()
     }
 
-    /// Resolve a configured model id per the alias rule set:
-    /// exact (raw, then normalised) → vendor-scoped → bare
-    /// with distinct-price uniqueness → miss/ambiguous.
-    pub fn lookup(&self, configured_id: &str) -> RegistryLookup {
+    fn matched_entries<'a>(
+        &'a self,
+        configured_id: &str,
+        eligible: impl Fn(&RegistryEntry) -> bool,
+    ) -> Vec<&'a RegistryEntry> {
         let id = configured_id.trim();
         if id.is_empty() {
-            return RegistryLookup::Miss;
+            return Vec::new();
         }
-        // 1. Exact raw match on key or canonical id.
-        let exact: Vec<&UsdRates> = self
-            .entries
-            .iter()
-            .filter(|e| e.key == id || e.canonical_model_id.as_deref().is_some_and(|c| c == id))
-            .map(|e| &e.card)
-            .collect();
-        if !exact.is_empty() {
-            return resolve_distinct(exact);
-        }
-        let normalized = normalize_id(id);
-        // 2. Normalised exact (case-fold + `:free` strip).
-        let folded: Vec<&UsdRates> = self
+        let exact: Vec<&RegistryEntry> = self
             .entries
             .iter()
             .filter(|e| {
-                normalize_id(&e.key) == normalized
-                    || e.canonical_model_id
-                        .as_deref()
-                        .is_some_and(|c| normalize_id(c) == normalized)
+                eligible(e)
+                    && (e.key == id || e.canonical_model_id.as_deref().is_some_and(|c| c == id))
             })
-            .map(|e| &e.card)
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let normalized = normalize_id(id);
+        let folded: Vec<&RegistryEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                eligible(e)
+                    && (normalize_id(&e.key) == normalized
+                        || e.canonical_model_id
+                            .as_deref()
+                            .is_some_and(|c| normalize_id(c) == normalized))
+            })
             .collect();
         if !folded.is_empty() {
-            return resolve_distinct(folded);
+            return folded;
         }
-        // 3. Vendor-scoped: `vendor/model` configured ids
-        //    match entries under that vendor prefix whose
-        //    bare segment equals the configured suffix.
         if let Some((vendor, _rest)) = normalized.split_once('/') {
             let suffix = bare_segment(&normalized);
-            let scoped: Vec<&UsdRates> = self
+            let vendor_prefix = format!("{vendor}/");
+            let scoped: Vec<&RegistryEntry> = self
                 .entries
                 .iter()
                 .filter(|e| {
+                    if !eligible(e) {
+                        return false;
+                    }
                     let key = normalize_id(&e.key);
                     let canonical = e.canonical_model_id.as_deref().map(normalize_id);
-                    let under_vendor = key.starts_with(&format!("{vendor}/"))
+                    let under_vendor = key.starts_with(&vendor_prefix)
                         || canonical
                             .as_deref()
-                            .is_some_and(|c| c.starts_with(&format!("{vendor}/")));
+                            .is_some_and(|c| c.starts_with(&vendor_prefix));
                     under_vendor
                         && (bare_segment(&key) == suffix
                             || canonical
                                 .as_deref()
                                 .is_some_and(|c| bare_segment(c) == suffix))
                 })
-                .map(|e| &e.card)
                 .collect();
             if !scoped.is_empty() {
-                return resolve_distinct(scoped);
+                return scoped;
             }
         }
-        // 3b. Explicit deployment alias: a configured bare id
-        //     listed in REGISTRY_ALIASES rewrites to its
-        //     canonical registry id, resolved with the same
-        //     distinct-price uniqueness as the bare step. An
-        //     alias whose target is absent falls through.
-        let bare_for_alias = bare_segment(&normalized);
+        let bare = bare_segment(&normalized);
         for (alias, canonical) in REGISTRY_ALIASES {
-            if bare_for_alias == *alias {
-                let targets: Vec<&UsdRates> = self
+            if bare == *alias {
+                let targets: Vec<&RegistryEntry> = self
                     .entries
                     .iter()
                     .filter(|e| {
-                        bare_segment(&normalize_id(&e.key)) == *canonical
-                            || e.canonical_model_id
-                                .as_deref()
-                                .is_some_and(|c| bare_segment(&normalize_id(c)) == *canonical)
+                        eligible(e)
+                            && (bare_segment(&normalize_id(&e.key)) == *canonical
+                                || e.canonical_model_id
+                                    .as_deref()
+                                    .is_some_and(|c| bare_segment(&normalize_id(c)) == *canonical))
                     })
-                    .map(|e| &e.card)
                     .collect();
                 if !targets.is_empty() {
-                    return resolve_distinct(targets);
+                    return targets;
                 }
             }
         }
-        // 4. Bare id: single distinct price across every
-        //    provider carrying it, or ambiguous.
-        let bare = bare_segment(&normalized);
-        let bare_hits: Vec<&UsdRates> = self
-            .entries
+        self.entries
             .iter()
             .filter(|e| {
-                bare_segment(&normalize_id(&e.key)) == bare
-                    || e.canonical_model_id
-                        .as_deref()
-                        .is_some_and(|c| bare_segment(&normalize_id(c)) == bare)
+                eligible(e)
+                    && (bare_segment(&normalize_id(&e.key)) == bare
+                        || e.canonical_model_id
+                            .as_deref()
+                            .is_some_and(|c| bare_segment(&normalize_id(c)) == bare))
             })
-            .map(|e| &e.card)
+            .collect()
+    }
+
+    /// Resolve a configured model id per the alias rule set:
+    /// exact (raw, then normalised) → vendor-scoped → alias → bare
+    /// with distinct-price uniqueness → miss/ambiguous.
+    /// Cost-less entries are excluded so pricing remains fail-closed.
+    pub fn lookup(&self, configured_id: &str) -> RegistryLookup {
+        let cards: Vec<&UsdRates> = self
+            .matched_entries(configured_id, |e| e.card.is_some())
+            .into_iter()
+            .filter_map(|e| e.card.as_ref())
             .collect();
-        resolve_distinct(bare_hits)
+        resolve_distinct(cards)
+    }
+
+    /// Resolve a context window using the same hierarchy as [`Self::lookup`],
+    /// taking the conservative minimum when a step matches multiple entries.
+    pub fn lookup_context_window(&self, configured_id: &str) -> Option<u64> {
+        self.matched_entries(configured_id, |e| e.context_window.is_some())
+            .into_iter()
+            .filter_map(|e| e.context_window)
+            .min()
     }
 }
 
@@ -741,6 +782,43 @@ pub fn maybe_apply_registry_cache(
         apply_registry_index(ar, &cache.index(), cache.fetched_at_unix, wanted)
     } else {
         Vec::new()
+    }
+}
+
+/// Apply registry context windows for `wanted` models when no override or
+/// fresh gateway entry is already recorded.
+pub fn apply_registry_context_windows(
+    ar: &mut ReviewConfig,
+    index: &RegistryIndex,
+    fetched_at_unix: i64,
+    wanted: &[String],
+) {
+    if ar.context_window_tokens.is_some() {
+        return;
+    }
+    let source = ContextWindowSource::Registry { fetched_at_unix };
+    for model in wanted {
+        if matches!(
+            ar.discovered_context_window_sources.get(model),
+            Some(ContextWindowSource::Override) | Some(ContextWindowSource::Gateway { .. })
+        ) {
+            continue;
+        }
+        if let Some(window) = index.lookup_context_window(model) {
+            ar.discovered_context_windows.insert(model.clone(), window);
+            ar.discovered_context_window_sources
+                .insert(model.clone(), source);
+        }
+    }
+}
+
+pub fn maybe_apply_registry_context_windows(
+    ar: &mut ReviewConfig,
+    cache: &RegistryCacheFile,
+    wanted: &[String],
+) {
+    if cache.is_fresh(chrono::Utc::now().timestamp()) {
+        apply_registry_context_windows(ar, &cache.index(), cache.fetched_at_unix, wanted);
     }
 }
 

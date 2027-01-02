@@ -218,12 +218,14 @@ Each finder lane selects a budget bucket by diff size (reviewable files and chur
   decode failure), bounded by deadline and `max_tokens`. Output caps are `16,384` (finder/verifier)
   and `4,096` (synthesis). Responses omitting usage are bounded per lane and verifier stage under
   active ceilings with a disclosure so blind gateways cannot bypass token or USD ceilings.
-- **Prep inclusion cap (`review.max_changed_files`, default `300`, range `1..=1000`):** bounds
-  non-deleted files included in prep (deleted files are slot-free; raw diff listing stays capped at
-  `1000`). Clean scope needs every diff in turn 1 or a tool read; unseen files mark partial.
-- **Tool batching (`review.tool_batching`, default `true`):** routes multi-tool finder replies
-  through the batched execution path (ordering, dedupe, freeze accounting) in `in_process` and
-  `oci` (`caduceus worker-run`); shipped batch width is 6. Set `false` to roll back to serial.
+- **Prep inclusion cap (`review.max_changed_files`, default `300`, `1..=1000`):** bounds non-deleted
+  prep files (deleted slot-free; raw diff cap `1000`); clean scope needs every diff in turn 1 or a
+  tool read (unseen files mark partial).
+- **Tool batching (`review.tool_batching`, default `true`):** batched path (ordering, dedupe, freeze
+  accounting; width `6`) in `in_process` and `oci` (`caduceus worker-run`); `false` rolls back.
+- **Context-window guard (`review.context_window_tokens`):** auto-discovers finder window (override
+  > gateway `/models` > models.dev > `200,000` fallback; `0` disables); nudges once at ~80%, breaks
+  at 100%, and compacts pair-safely on context-length 400s.
 
 ### USD ceiling and rate sourcing
 

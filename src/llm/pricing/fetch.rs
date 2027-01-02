@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::catalog::{models_url, parse_pricing_cards};
+use super::catalog::{models_url, parse_gateway_catalog, GatewayCatalog};
 use crate::infra::config::UsdRates;
 use crate::infra::error::{CaduceusError, CaduceusResult};
 
@@ -73,7 +73,17 @@ pub async fn fetch_pricing_cards(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> CaduceusResult<BTreeMap<String, UsdRates>> {
-    fetch_pricing_cards_with_backoffs(base_url, api_key, timeout, FETCH_RETRY_BACKOFFS).await
+    fetch_gateway_catalog_with_backoffs(base_url, api_key, timeout, FETCH_RETRY_BACKOFFS)
+        .await
+        .map(|catalog| catalog.pricing)
+}
+
+pub async fn fetch_gateway_catalog(
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> CaduceusResult<GatewayCatalog> {
+    fetch_gateway_catalog_with_backoffs(base_url, api_key, timeout, FETCH_RETRY_BACKOFFS).await
 }
 
 #[cfg(feature = "test-seams")]
@@ -84,15 +94,17 @@ pub async fn fetch_pricing_cards_with_backoffs_for_tests(
     timeout: Duration,
     backoffs: &[Duration],
 ) -> CaduceusResult<BTreeMap<String, UsdRates>> {
-    fetch_pricing_cards_with_backoffs(base_url, api_key, timeout, backoffs).await
+    fetch_gateway_catalog_with_backoffs(base_url, api_key, timeout, backoffs)
+        .await
+        .map(|catalog| catalog.pricing)
 }
 
-async fn fetch_pricing_cards_with_backoffs(
+async fn fetch_gateway_catalog_with_backoffs(
     base_url: &str,
     api_key: Option<&str>,
     timeout: Duration,
     backoffs: &[Duration],
-) -> CaduceusResult<BTreeMap<String, UsdRates>> {
+) -> CaduceusResult<GatewayCatalog> {
     // Never attach the Bearer key to a base URL the gateway policy
     // would refuse; reasons stay static (no raw input echoed).
     crate::llm::client::validate_gateway_base_url(base_url).map_err(|reason| {
@@ -112,8 +124,8 @@ async fn fetch_pricing_cards_with_backoffs(
         if remaining.is_zero() {
             break;
         }
-        match fetch_pricing_cards_once(base_url, api_key, timeout.min(remaining)).await {
-            Ok(cards) => return Ok(cards),
+        match fetch_gateway_catalog_once(base_url, api_key, timeout.min(remaining)).await {
+            Ok(catalog) => return Ok(catalog),
             Err(FetchAttemptError::Fatal(msg)) => {
                 return Err(CaduceusError::Other(msg));
             }
@@ -138,11 +150,11 @@ async fn fetch_pricing_cards_with_backoffs(
         .unwrap_or_else(|| CaduceusError::Other("pricing fetch: attempts exhausted".to_string())))
 }
 
-async fn fetch_pricing_cards_once(
+async fn fetch_gateway_catalog_once(
     base_url: &str,
     api_key: Option<&str>,
     timeout: Duration,
-) -> Result<BTreeMap<String, UsdRates>, FetchAttemptError> {
+) -> Result<GatewayCatalog, FetchAttemptError> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(
             crate::github::client::http_helpers::CONNECT_TIMEOUT_SECONDS,
@@ -172,7 +184,7 @@ async fn fetch_pricing_cards_once(
     let body = read_capped(response, MAX_CATALOG_BYTES).await?;
     let payload: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|err| FetchAttemptError::Fatal(format!("pricing fetch parse: {err}")))?;
-    Ok(parse_pricing_cards(&payload))
+    Ok(parse_gateway_catalog(&payload))
 }
 
 pub(crate) fn refresh_throttled() -> bool {
@@ -216,6 +228,15 @@ pub fn fetch_pricing_cards_sync_with_timeout(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> CaduceusResult<BTreeMap<String, UsdRates>> {
+    fetch_gateway_catalog_sync_with_timeout(base_url, api_key, timeout)
+        .map(|catalog| catalog.pricing)
+}
+
+pub fn fetch_gateway_catalog_sync_with_timeout(
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> CaduceusResult<GatewayCatalog> {
     let base_url = base_url.to_string();
     let api_key = api_key.map(str::to_string);
     std::thread::scope(|scope| {
@@ -224,7 +245,11 @@ pub fn fetch_pricing_cards_sync_with_timeout(
                 .enable_all()
                 .build()
                 .map_err(|err| CaduceusError::Other(format!("pricing fetch runtime: {err}")))?;
-            runtime.block_on(fetch_pricing_cards(&base_url, api_key.as_deref(), timeout))
+            runtime.block_on(fetch_gateway_catalog(
+                &base_url,
+                api_key.as_deref(),
+                timeout,
+            ))
         });
         handle
             .join()

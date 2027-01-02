@@ -38,7 +38,7 @@ fn registry() -> BTreeMap<(String, String), bool> {
         (
             (
                 "src/llm/pricing/fetch.rs".into(),
-                "fetch_pricing_cards_once".into(),
+                "fetch_gateway_catalog_once".into(),
             ),
             true,
         ),

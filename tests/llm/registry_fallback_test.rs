@@ -376,7 +376,8 @@ fn reg_entry(key: &str, card: UsdRates) -> RegistryEntry {
     RegistryEntry {
         key: key.to_string(),
         canonical_model_id: None,
-        card,
+        card: Some(card),
+        context_window: None,
     }
 }
 
@@ -973,4 +974,210 @@ async fn tick_refresh_fetches_when_lookup_on_without_ceiling() {
         Some(&card(400_000_000, 7_000_000, 1_300_000_000)),
         "lookup on without a ceiling: tick fetches and applies pricing"
     );
+}
+
+#[test]
+fn registry_limit_context_parsing_and_fail_closed_pricing() {
+    let payload = serde_json::json!({
+        "openai": { "models": {
+            "priced-with-ctx": {
+                "cost": { "input": 1, "output": 2, "cache_read": 0.5 },
+                "limit": { "context": 200_000 }
+            },
+            "priced-bad-ctx": {
+                "cost": { "input": 1, "output": 2, "cache_read": 0.5 },
+                "limit": { "context": "invalid" }
+            },
+            "ctx-only": {
+                "limit": { "context": 128_000 }
+            },
+            "bad-cost-good-ctx": {
+                "cost": { "input": "bad", "output": 2, "cache_read": 0.5 },
+                "limit": { "context": 131_072 }
+            },
+            "ctx-too-small": {
+                "limit": { "context": 24_576 }
+            }
+        } },
+        "acme": { "models": {
+            "shared-ctx": { "limit": { "context": 256_000 } },
+            "ctx-only": { "limit": { "context": 100_000 } },
+            "vendor-ctx": { "limit": { "context": 196_608 } },
+            "alias-test": {
+                "canonical_model_id": "acme/deepseek-v4-flash",
+                "limit": { "context": 163_840 }
+            }
+        } },
+        "globex": { "models": {
+            "shared-ctx": { "limit": { "context": 128_000 } },
+            "vendor-ctx": { "limit": { "context": 65_536 } }
+        } }
+    });
+    let entries = parse_registry_payload(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    let index = caduceus::llm::registry::RegistryIndex::from_entries(entries);
+
+    // Malformed limit.context preserves valid pricing.
+    assert_eq!(
+        index.lookup("openai/priced-bad-ctx"),
+        RegistryLookup::Hit(card(1_000_000_000, 500_000_000, 2_000_000_000))
+    );
+    assert_eq!(index.lookup_context_window("openai/priced-bad-ctx"), None);
+
+    // Cost-less entries are invisible to USD pricing lookup.
+    assert_eq!(index.lookup("openai/ctx-only"), RegistryLookup::Miss);
+    assert_eq!(
+        index.lookup("openai/bad-cost-good-ctx"),
+        RegistryLookup::Miss
+    );
+    assert_eq!(
+        index.lookup_context_window("openai/ctx-only"),
+        Some(128_000)
+    );
+    assert_eq!(
+        index.lookup_context_window("openai/ctx-only:free"),
+        Some(128_000)
+    );
+    assert_eq!(
+        index.lookup_context_window("openai/bad-cost-good-ctx"),
+        Some(131_072)
+    );
+    assert_eq!(index.lookup_context_window("openai/ctx-too-small"), None);
+
+    // Vendor-scoped hit does not mix with other vendor's window.
+    assert_eq!(
+        index.lookup_context_window("acme/vendor-ctx"),
+        Some(196_608)
+    );
+    // Bare id with differing windows returns conservative min.
+    assert_eq!(index.lookup_context_window("shared-ctx"), Some(128_000));
+    // Explicit alias resolves context window.
+    assert_eq!(
+        index.lookup_context_window("deepseek-flash-latest"),
+        Some(163_840)
+    );
+}
+
+#[test]
+fn registry_cache_v1_decodes_preserving_version_and_v2_round_trips() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let v1_entry = serde_json::json!({
+        "key": "openai/gpt-4o-mini",
+        "card": {
+            "input_nano": 150_000_000,
+            "cache_read_nano": 75_000_000,
+            "output_nano": 600_000_000
+        }
+    });
+    let v1_json = serde_json::json!({
+        "schema_version": 1,
+        "fetched_at_unix": 500,
+        "entries": [v1_entry]
+    });
+    std::fs::write(
+        registry_cache_path(dir.path()),
+        serde_json::to_vec(&v1_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_v1 = load_registry_cache(dir.path()).expect("v1 loads");
+    assert_eq!(loaded_v1.schema_version, 1);
+    assert_eq!(loaded_v1.entries.len(), 1);
+    assert_eq!(loaded_v1.entries[0].context_window, None);
+
+    let v2_cache = RegistryCacheFile::new(
+        600,
+        vec![RegistryEntry {
+            key: "acme/ctx-only".to_string(),
+            canonical_model_id: None,
+            card: None,
+            context_window: Some(200_000),
+        }],
+    );
+    assert_eq!(v2_cache.schema_version, 2);
+    store_registry_cache(dir.path(), &v2_cache).expect("store v2");
+    let loaded_v2 = load_registry_cache(dir.path()).expect("v2 loads");
+    assert_eq!(loaded_v2, v2_cache);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn maybe_refresh_model_catalog_skips_registry_when_gateway_has_window() {
+    use caduceus::infra::config::{resolve_finder_max_prompt_tokens, ContextWindowSource};
+    use caduceus::llm::pricing::maybe_refresh_model_catalog;
+    use caduceus::review::engine::finder::effective_prompt_limit;
+
+    reset_refresh_throttle_for_tests();
+    reset_registry_refresh_throttle_for_tests();
+
+    let reg_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "openai": { "models": {
+                "reg-only": { "limit": { "context": 160_000 } }
+            } }
+        })))
+        .mount(&reg_server)
+        .await;
+    std::env::set_var(
+        "CADUCEUS_MODELS_DEV_URL",
+        format!("{}/api.json", reg_server.uri()),
+    );
+
+    // Gateway supplies window -> models.dev is NOT fetched.
+    let gw_with_ctx = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "gw-model", "context_length": 200_000 }]
+        })))
+        .mount(&gw_with_ctx)
+        .await;
+
+    let mut cfg = load_with_caches(
+        "  usd_pricing_lookup: false\n",
+        Some("gw-model"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    cfg.llm.base_url = Some(gw_with_ctx.uri());
+    maybe_refresh_model_catalog(&mut cfg).await;
+    assert!(
+        reg_server.received_requests().await.unwrap().is_empty(),
+        "models.dev must be skipped when gateway reported finder window"
+    );
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&cfg, "gw-model").0,
+        effective_prompt_limit(200_000)
+    );
+
+    // Gateway omits window -> models.dev IS fetched and applied.
+    reset_refresh_throttle_for_tests();
+    reset_registry_refresh_throttle_for_tests();
+    let gw_no_ctx = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "reg-only" }]
+        })))
+        .mount(&gw_no_ctx)
+        .await;
+
+    let mut cfg2 = load_with_caches(
+        "  usd_pricing_lookup: false\n",
+        Some("reg-only"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    cfg2.llm.base_url = Some(gw_no_ctx.uri());
+    maybe_refresh_model_catalog(&mut cfg2).await;
+    std::env::remove_var("CADUCEUS_MODELS_DEV_URL");
+
+    assert_eq!(reg_server.received_requests().await.unwrap().len(), 1);
+    let (limit, src) = resolve_finder_max_prompt_tokens(&cfg2, "reg-only");
+    assert_eq!(limit, effective_prompt_limit(160_000));
+    assert!(matches!(src, ContextWindowSource::Registry { .. }));
 }

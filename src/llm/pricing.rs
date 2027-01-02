@@ -17,16 +17,24 @@ mod fetch;
 mod refresh;
 
 pub use self::cache::{
-    load_pricing_cache, pricing_cache_path, store_pricing_cache, CachedPricing, PRICING_CACHE_FILE,
-    PRICING_CACHE_SCHEMA_VERSION, PRICING_CACHE_TTL_SECS,
+    context_window_cache_path, load_context_window_cache, load_pricing_cache, pricing_cache_path,
+    store_context_window_cache, store_pricing_cache, CachedContextWindows, CachedPricing,
+    CONTEXT_WINDOW_CACHE_FILE, CONTEXT_WINDOW_CACHE_SCHEMA_VERSION, CONTEXT_WINDOW_CACHE_TTL_SECS,
+    PRICING_CACHE_FILE, PRICING_CACHE_SCHEMA_VERSION, PRICING_CACHE_TTL_SECS,
 };
-pub use self::catalog::{models_url, parse_pricing_cards};
+pub use self::catalog::{
+    models_url, parse_context_windows, parse_gateway_catalog, parse_pricing_cards, GatewayCatalog,
+};
 pub use self::fetch::{
-    fetch_pricing_cards, fetch_pricing_cards_sync, fetch_pricing_cards_sync_with_timeout,
+    fetch_gateway_catalog, fetch_gateway_catalog_sync_with_timeout, fetch_pricing_cards,
+    fetch_pricing_cards_sync, fetch_pricing_cards_sync_with_timeout,
 };
 #[cfg(feature = "test-seams")]
 pub use self::fetch::{
     fetch_pricing_cards_with_backoffs_for_tests, reset_refresh_throttle_for_tests,
 };
 pub(crate) use self::fetch::{note_failed_attempt, refresh_throttled};
-pub use self::refresh::{apply_pricing_cache, maybe_refresh_pricing_cache};
+pub use self::refresh::{
+    apply_context_window_cache, apply_pricing_cache, maybe_refresh_model_catalog,
+    maybe_refresh_pricing_cache,
+};

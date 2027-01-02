@@ -30,16 +30,20 @@ use crate::review::{
 /// Output-token cap for finder stage requests (single-shot, tool loop,
 /// and forced-final emission).
 pub const FINDER_MAX_OUTPUT_TOKENS: u32 = 16_384;
-/// Conservative context window assumed when the active model's window
-/// is not configured.
-pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+/// Default context window assumed when discovery finds none and no
+/// override is configured.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
 /// Prompt-token headroom reserved alongside [`FINDER_MAX_OUTPUT_TOKENS`]
 /// for framing and tokenizer drift.
 pub const PROMPT_SAFETY_MARGIN_TOKENS: u64 = 8_192;
-/// Default effective prompt-token limit for a 128k-class model
-/// (`128_000 - 16_384 - 8_192 = 103_424`).
+/// Minimum context window tokens reserved for output and safety margin;
+/// non-zero discovered or configured windows must exceed this value.
+pub const MIN_RESERVED_CONTEXT_WINDOW_TOKENS: u64 =
+    FINDER_MAX_OUTPUT_TOKENS as u64 + PROMPT_SAFETY_MARGIN_TOKENS;
+/// Default effective prompt-token limit for a 200k-class model
+/// (`200_000 - 16_384 - 8_192 = 175_424`).
 pub const DEFAULT_MAX_PROMPT_TOKENS: u64 =
-    DEFAULT_CONTEXT_WINDOW_TOKENS - FINDER_MAX_OUTPUT_TOKENS as u64 - PROMPT_SAFETY_MARGIN_TOKENS;
+    DEFAULT_CONTEXT_WINDOW_TOKENS - MIN_RESERVED_CONTEXT_WINDOW_TOKENS;
 /// Conservative bytes-per-token conversion for prompt byte budgets.
 pub const PROMPT_BYTES_PER_TOKEN: usize = 3;
 /// Hard prompt budget; tail file sections drop first.
@@ -307,6 +311,8 @@ pub struct FinderLoopStats {
     pub duplicate_reads_stubbed: u32,
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
+    /// One-shot ~80% prompt-window wrap-up nudge fired.
+    pub context_window_nudge_fired: bool,
     /// The shared-pool 75% nudge fired for this lane.
     pub pool_nudge_fired: bool,
     /// Token-keyed coverage inventory nudges fired

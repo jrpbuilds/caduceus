@@ -1689,3 +1689,21 @@ async fn binary_worker_run_propagates_usd_pricing_lookup_without_ceiling() {
         "missing-coverage note must stay ceiling-gated: {degraded}"
     );
 }
+
+#[test]
+fn budgets_wire_rebuild_max_prompt_tokens_matrix() {
+    use caduceus::review::engine::finder::DEFAULT_MAX_PROMPT_TOKENS;
+
+    let now = Instant::now();
+    for (wire_val, expected) in [
+        (Some(0), 0),
+        (Some(DEFAULT_MAX_PROMPT_TOKENS), DEFAULT_MAX_PROMPT_TOKENS),
+        (Some(103_424), 103_424),
+        (None, DEFAULT_MAX_PROMPT_TOKENS),
+    ] {
+        let mut wire = budgets_wire();
+        wire.max_prompt_tokens = wire_val;
+        let rebuilt = wire.rebuild(now).expect("rebuild");
+        assert_eq!(rebuilt.max_prompt_tokens, expected);
+    }
+}

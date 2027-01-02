@@ -4136,3 +4136,30 @@ fn capture_join_uses_representative_identity_on_fingerprint_collision() {
         "must join lane B's evidence_resolved flag"
     );
 }
+
+#[test]
+fn context_window_nudge_fired_omits_when_false_and_defaults_on_decode() {
+    let stats = caduceus::review::engine::finder::FinderLoopStats::default();
+    let row = CaptureLaneLoopStats::from_tap("core", &stats);
+    let json = serde_json::to_value(&row).expect("serialize");
+    assert!(
+        json.get("context_window_nudge_fired").is_none(),
+        "false must be omitted for wire compat"
+    );
+    let decoded: CaptureLaneLoopStats = serde_json::from_value(json).expect("decode legacy");
+    assert!(!decoded.context_window_nudge_fired);
+
+    let fired_stats = caduceus::review::engine::finder::FinderLoopStats {
+        context_window_nudge_fired: true,
+        ..Default::default()
+    };
+    let fired_row = CaptureLaneLoopStats::from_tap("core", &fired_stats);
+    let fired_json = serde_json::to_value(&fired_row).expect("serialize fired");
+    assert_eq!(
+        fired_json.get("context_window_nudge_fired"),
+        Some(&serde_json::json!(true))
+    );
+    let decoded_fired: CaptureLaneLoopStats =
+        serde_json::from_value(fired_json).expect("decode fired");
+    assert!(decoded_fired.context_window_nudge_fired);
+}
