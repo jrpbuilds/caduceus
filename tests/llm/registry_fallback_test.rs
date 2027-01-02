@@ -1048,13 +1048,71 @@ fn registry_limit_context_parsing_and_fail_closed_pricing() {
         index.lookup_context_window("acme/vendor-ctx"),
         Some(196_608)
     );
-    // Bare id with differing windows returns conservative min.
+    // Bare id with differing windows: 2-entry lower median equals min.
     assert_eq!(index.lookup_context_window("shared-ctx"), Some(128_000));
     // Explicit alias resolves context window.
     assert_eq!(
         index.lookup_context_window("deepseek-flash-latest"),
         Some(163_840)
     );
+}
+
+fn ctx_entry(key: &str, canonical: Option<&str>, context_window: u64) -> RegistryEntry {
+    RegistryEntry {
+        key: key.to_string(),
+        canonical_model_id: canonical.map(str::to_string),
+        card: None,
+        context_window: Some(context_window),
+    }
+}
+
+#[test]
+fn context_window_prefers_canonical_first_party_entry() {
+    let index = caduceus::llm::registry::RegistryIndex::from_entries(vec![
+        ctx_entry(
+            "deepseek/deepseek-v4-flash",
+            Some("deepseek/deepseek-v4-flash"),
+            1_000_000,
+        ),
+        ctx_entry(
+            "qvac/deepseek-v4-flash",
+            Some("deepseek/deepseek-v4-flash"),
+            32_768,
+        ),
+    ]);
+    assert_eq!(
+        index.lookup_context_window("deepseek-v4-flash"),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        index.lookup_context_window("deepseek-flash-latest"),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        index.lookup_context_window("qvac/deepseek-v4-flash"),
+        Some(32_768)
+    );
+}
+
+#[test]
+fn context_window_lower_median_resists_single_outlier_without_canonical() {
+    let windows = [32_768, 256_000, 1_000_000, 1_000_000, 1_048_576];
+    let entries: Vec<RegistryEntry> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, &cw)| ctx_entry(&format!("reseller{i}/model-x"), Some("vendor/model-x"), cw))
+        .collect();
+    let index = caduceus::llm::registry::RegistryIndex::from_entries(entries);
+    assert_eq!(index.lookup_context_window("model-x"), Some(1_000_000));
+}
+
+#[test]
+fn context_window_two_way_noncanonical_split_takes_lower() {
+    let index = caduceus::llm::registry::RegistryIndex::from_entries(vec![
+        ctx_entry("vendor-a/model-y", Some("vendor/model-y"), 128_000),
+        ctx_entry("vendor-b/model-y", Some("vendor/model-y"), 200_000),
+    ]);
+    assert_eq!(index.lookup_context_window("model-y"), Some(128_000));
 }
 
 #[test]

@@ -1047,15 +1047,15 @@ fn resolved_loop_budgets_for_review(
     budgets.max_prompt_tokens = max_prompt_tokens;
     if matches!(source, crate::infra::config::ContextWindowSource::Default) {
         tracing::info!(
-            event = "context_window_resolved",
+            event = "finder_context_window_resolved",
             model = %model,
             max_prompt_tokens,
             ?source,
             "using default context window fallback for finder prompt limit"
         );
     } else {
-        tracing::debug!(
-            event = "context_window_resolved",
+        tracing::info!(
+            event = "finder_context_window_resolved",
             model = %model,
             max_prompt_tokens,
             ?source,
