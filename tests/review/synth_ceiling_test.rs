@@ -2481,3 +2481,112 @@ fn scope_zero_summary_names_skipped_verdict_scope() {
         "scope-zero never claims a clean examined set: {summary}"
     );
 }
+
+#[test]
+fn coverage_report_failed_and_skipped_lanes_render_in_lane_stops_with_unavailable_reason() {
+    let prep = sampled_coverage_prep(1);
+    let seen: std::collections::HashSet<String> = prep
+        .changed_files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Partial failure.
+    let partial_fail_stops = [
+        ("core/correctness".to_string(), "clean"),
+        ("core/security".to_string(), "failed"),
+        ("core/performance".to_string(), "clean"),
+    ];
+    let report = CoverageReport::new(&prep, &seen, &empty, &partial_fail_stops, false, 2, true, 0);
+    assert_eq!(report.partial_reason, Some("lane unavailable"));
+    let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
+    assert!(
+        summary.contains("**Lane stops:** core/security failed"),
+        "{summary}"
+    );
+    assert!(!summary.contains("**Lane stops:** none"), "{summary}");
+    assert!(
+        summary.contains("**Verdict scope:** partial (lane unavailable)"),
+        "{summary}"
+    );
+
+    // Partial skip.
+    let partial_skip_stops = [
+        ("core/correctness".to_string(), "clean"),
+        ("core/security".to_string(), "skipped_deadline"),
+    ];
+    let report = CoverageReport::new(&prep, &seen, &empty, &partial_skip_stops, false, 1, true, 0);
+    assert_eq!(report.partial_reason, Some("lane unavailable"));
+    let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
+    assert!(
+        summary.contains("**Lane stops:** core/security skipped_deadline"),
+        "{summary}"
+    );
+    assert!(!summary.contains("**Lane stops:** none"), "{summary}");
+
+    // Total failure.
+    let all_failed = [
+        ("core/correctness".to_string(), "failed"),
+        ("core/security".to_string(), "failed"),
+        ("core/performance".to_string(), "failed"),
+    ];
+    let report = CoverageReport::new(&prep, &seen, &empty, &all_failed, false, 0, true, 0);
+    assert_eq!(report.partial_reason, Some("no finder lane ran"));
+    let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
+    assert!(
+        summary.contains(
+            "**Lane stops:** core/correctness failed, core/security failed, core/performance failed"
+        ),
+        "{summary}"
+    );
+    assert!(!summary.contains("**Lane stops:** none"), "{summary}");
+
+    // Total skip.
+    let all_skipped = [
+        ("core/correctness".to_string(), "skipped_deadline"),
+        ("core/security".to_string(), "skipped_deadline"),
+        ("core/performance".to_string(), "skipped_deadline"),
+    ];
+    let report = CoverageReport::new(&prep, &seen, &empty, &all_skipped, false, 0, true, 0);
+    assert_eq!(report.partial_reason, Some("no finder lane ran"));
+    let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
+    assert!(
+        summary.contains(
+            "**Lane stops:** core/correctness skipped_deadline, core/security skipped_deadline, core/performance skipped_deadline"
+        ),
+        "{summary}"
+    );
+    assert!(!summary.contains("**Lane stops:** none"), "{summary}");
+
+    // Precedence: budget stop beats unavailable.
+    let budget_and_fail = [
+        ("core/correctness".to_string(), "rounds"),
+        ("core/security".to_string(), "failed"),
+    ];
+    let report = CoverageReport::new(&prep, &seen, &empty, &budget_and_fail, false, 1, true, 0);
+    assert_eq!(report.partial_reason, Some("lane budget stop"));
+
+    // Precedence: non-convergence beats unavailable and both stops render.
+    let decode_and_fail = [
+        ("core/correctness".to_string(), "decode"),
+        ("core/security".to_string(), "failed"),
+    ];
+    let report = CoverageReport::new(&prep, &seen, &empty, &decode_and_fail, false, 1, true, 0);
+    assert_eq!(report.partial_reason, Some("lane did not converge"));
+    let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
+    assert!(
+        summary.contains("**Lane stops:** core/correctness decode, core/security failed"),
+        "{summary}"
+    );
+
+    // Defensive fallback when lane_stops is empty but lane_unavailable is true.
+    let report = CoverageReport::new(&prep, &seen, &empty, &[], false, 2, true, 0);
+    assert_eq!(report.partial_reason, Some("lane unavailable"));
+    let summary = build_summary(&prep, &[], &[], None, false, 0, &report);
+    assert!(!summary.contains("**Lane stops:** none"), "{summary}");
+    assert!(
+        summary.contains("**Lane stops:** lane unavailable"),
+        "{summary}"
+    );
+}
