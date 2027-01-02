@@ -59,6 +59,7 @@ impl Drop for VarGuard {
 // ---------------------------------------------------------------------------
 
 /// Denied name with the variable PRESENT in the daemon env — refused.
+#[serial_test::serial]
 #[test]
 fn denied_name_rejected_with_env_present() {
     // Set the variable so the "present" half of the presence matrix
@@ -74,6 +75,7 @@ fn denied_name_rejected_with_env_present() {
 
 /// Denied name with the variable ABSENT from the daemon env —
 /// still refused.
+#[serial_test::serial]
 #[test]
 fn denied_name_rejected_with_env_absent() {
     // Ensure the variable really is absent (presence-independent).

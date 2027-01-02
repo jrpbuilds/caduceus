@@ -21,8 +21,7 @@
 use caduceus::config::Config;
 use caduceus::infra::error::CaduceusError;
 
-#[path = "../fixtures/config_support.rs"]
-mod config_support;
+use crate::config_support;
 use config_support::load;
 
 const VALID_IMAGE: &str =

@@ -1,15 +1,13 @@
 //! Prep-bundle tests: classification, skip
 //! manifest, and added-line parsing.
 
+use crate::fixtures;
+use crate::git_commit;
 use caduceus::review::engine::prep::{
     classify_path_skip, count_deleted_lines, is_secret_path, parse_added_lines,
     sort_changed_files_by_priority, AddedLine, ChangedFile, PrepBundle, SkipReason, SkippedFile,
 };
 use caduceus::review::{RepositoryId, ReviewTarget};
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
 
 use fixtures::tempdir;
 use git_commit::{commit_all, run_command};

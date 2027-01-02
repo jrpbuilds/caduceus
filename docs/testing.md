@@ -14,9 +14,9 @@ email address outside this checkout.
 ## Rust test gates
 
 [Linux CI](../.github/workflows/ci.yml) and [macOS CI](../.github/workflows/macos.yml) retry
-failed nextest cases twice. On `main` pushes, macOS checks all targets and runs a scoped subset;
-weekly/manual runs execute the full gate. Label `repro-attribution` triggers
-[repro-attribution](../.github/workflows/repro-attribution.yml). The
+failed nextest cases twice. On `main` pushes, macOS compiles all 29 test binaries and runs the
+OS-portability subset; weekly/manual runs execute the full gate. Label `repro-attribution`
+triggers [repro-attribution](../.github/workflows/repro-attribution.yml). The
 [release workflow](../.github/workflows/release.yml) disables retries and runs six shared-process
 threads, exposing interference via env, caches and file size limits.
 
@@ -50,8 +50,7 @@ output with `--list`.
 Linux CI and scheduled/manual macOS CI compare Cargo targets with compiled listings, including
 ignored tests. For a missing target or unowned file, check registration and module path. For a
 repeated declaration, trace the file and line back to each importing harness. Equal names in
-different files are valid. Check warnings against the platform's listing, especially for gated
-or generated tests. A clean check cannot prove every case in a covered file was collected.
+different files are valid. A clean check cannot prove every case in a covered file was collected.
 
 Link platform-specific files directly with `mod`, `#[path]` or `include!` at module scope.
 The checker skips macro bodies, so a file loaded only through a wrapper macro can appear
@@ -59,18 +58,20 @@ unowned on platforms where that macro is inactive.
 
 On manual runs the macOS workflow adds `--inventory` to compare the JSON listing with
 `--list` and `--list --ignored`, then uploads the inventory. To compare locally, append
-`--inventory "$inventory/inventory.json"` to the checker command. The output file must
-be new and Git must track the listed sources. Look under the intended binary's key for
-each new or moved case, its ignore flag and its source location.
+`--inventory "$inventory/inventory.json"` to the checker command. The output must be new
+and Git must track the listed sources.
 
 ## Suite scope and fakes
 
+Integration tests consolidate into 29 binaries: 19 pinned standalone targets plus 10 domain
+harnesses (`tests/<domain>_suite_test.rs`) that load submodules via `#[path]`.
+
 | Surface | Test home | Transport / boundary |
 |---|---|---|
-| Review engine (finders, verifier, dedupe, wiring) | `tests/review/*_test.rs`, `tests/eval/lab_taps_test.rs` | `tests/fixtures/fake_llm.rs` (`FakeClient`): in-process queue, no socket/HTTP client |
-| LLM HTTP wire contract | `tests/llm/chat_client_test.rs` (`chat_client_test`) | Wiremock HTTP server against real `ReqwestChatClient` |
+| Review engine (finders, verifier, dedupe, wiring) | `tests/review_suite_test.rs`, `tests/eval/lab_taps_test.rs` | `tests/fixtures/fake_llm.rs` (`FakeClient`): in-process queue, no socket/HTTP client |
+| LLM HTTP wire contract | `tests/llm_worker_suite_test.rs` (`chat_client_test` module) | Wiremock HTTP server against real `ReqwestChatClient` |
 | PR review lifecycle | `tests/review/lifecycle_test.rs` (`lifecycle_test`) | Real daemon store/dispatch/finalizer + local bare git; wiremock GitHub + in-process `FakeExecutor` |
-| Pure OCI policy & argv | `tests/executor/policy_test.rs`, `sandbox_renderer_test.rs`, `oci_args_test.rs` | Pure `SandboxSpec` resolution and renderer; no container engine |
+| Pure OCI policy & argv | `tests/executor_suite_test.rs` (`policy_test`, `sandbox_renderer_test`, `oci_args_test` modules) | Pure `SandboxSpec` resolution and renderer; no container engine |
 | Live OCI isolation & env | `tests/executor/oci_isolation_live_test.rs`, `tests/integration/oci_env_live_test.rs` | Real Docker/Podman engine, ignored by default |
 | Live OCI image acquisition | `tests/oci_image_live_test.rs` | Real Docker/Podman engine, ignored by default (opt-in) |
 | Reference image contract smoke | `tests/oci_reference_image_smoke_test.rs` | Real Docker daemon, ignored by default |
@@ -82,12 +83,12 @@ The [tool-loop harness](../tests/review/engine_loop_test.rs) loads
 
 `FakeClient` implements `ChatClient` purely in-process over per-lane `VecDeque` queues keyed by
 the system message's `## Lane focus` section (or a single queue for verifier-only suites). It has
-no transport: no socket, HTTP client, model endpoint, or provider-key read exists in the fixture,
-and it performs no retry, repair, or decode logic of its own.
+no transport: no socket, HTTP client, model endpoint, or provider-key read exists in the fixture.
 
-Wire-level HTTP coverage lives in `tests/llm/chat_client_test.rs` (`chat_client_test`), which
-drives `ReqwestChatClient` against a local wiremock server to test request payloads, retries, 401
-terminal handling, structured-output downgrade, secret redaction, and the 2 MiB response cap.
+Wire-level HTTP coverage lives in the `chat_client_test` module of
+`tests/llm_worker_suite_test.rs`, which drives `ReqwestChatClient` against a local wiremock
+server to test request payloads, retries, 401 terminal handling, structured-output downgrade,
+secret redaction, and the 2 MiB response cap.
 
 ### In-process lifecycle harness (`tests/review/lifecycle_test.rs`)
 

@@ -5,6 +5,8 @@
 //! schema bump — producers exist here, the bump does not land
 //! with them.
 
+use crate::fixtures;
+use crate::review_support;
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::llm::client::ChatClient;
@@ -23,10 +25,6 @@ use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{GateStratum, RepositoryId, ReviewTarget, TokenUsage, Verification};
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/review_support.rs"]
-pub mod review_support;
 
 use fixtures::{tempdir, FakeClient};
 use std::collections::VecDeque;

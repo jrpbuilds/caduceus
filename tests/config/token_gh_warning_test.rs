@@ -22,8 +22,7 @@ use caduceus::error::CaduceusError;
 use caduceus::infra::logging::build_test_subscriber;
 use serial_test::serial;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::tempdir;
 

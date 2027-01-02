@@ -2,14 +2,12 @@
 //!
 //! Tests cover: lifecycle, failure reuse refused, cleanup.
 
+use crate::fixtures;
+use crate::git_refs;
 use caduceus::config::Config;
 use caduceus::repo::BareMirror;
 use caduceus::worktree::GitRunner;
 use caduceus::RepoWorktree;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_refs.rs"]
-pub mod git_refs;
 
 use fixtures::tempdir;
 use git_refs::init_bare_remote;

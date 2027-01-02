@@ -1,8 +1,7 @@
 //! Integration tests for `repo::Storage` — symlink rejection, mode validation.
 
+use crate::fixtures;
 use caduceus::repo::Storage;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 

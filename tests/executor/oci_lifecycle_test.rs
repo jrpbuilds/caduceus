@@ -10,9 +10,8 @@ use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 
-#[path = "../fixtures/script.rs"]
-mod script;
-mod support;
+use crate::fixtures::write_executable_script;
+use crate::support;
 
 struct FakeOciRunState {
     rows: Mutex<Vec<ContainerRunRow>>,
@@ -96,7 +95,7 @@ async fn failed_launch(engine: SandboxEngine, failure: LaunchFailure) -> Contain
             (binary, missing.to_string())
         }
         LaunchFailure::DeniedCreate | LaunchFailure::PreCancelled => {
-            let binary = script::write_executable_script(
+            let binary = write_executable_script(
                 root.path(),
                 engine.binary_name(),
                 r#"#!/bin/sh

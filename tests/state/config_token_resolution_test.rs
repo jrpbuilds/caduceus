@@ -3,12 +3,11 @@
 //! a stub `TokenEnv` (so tests do not mutate the process environment)
 //! and a stub `GhRunner` where needed.
 
+use crate::fixtures;
 use caduceus::config::{
     Config, GhRunner, GhRunnerOutput, TokenEnv, GITHUB_TOKEN_RUNG_REMOVED_MESSAGE,
 };
 use serial_test::serial;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::collections::HashMap;

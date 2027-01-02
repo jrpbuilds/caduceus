@@ -17,7 +17,7 @@ use caduceus::github::issue::IssueKey;
 use caduceus::infra::config::{Config, OciPullPolicy};
 use caduceus::infra::error::CaduceusError;
 
-mod support;
+use crate::support;
 
 /// Build a config and worktree path under its `workdir_base`.
 /// `resolve` does no I/O, so the paths never need to exist and the
@@ -249,6 +249,7 @@ fn resolves_canonical_container_paths() {
 /// name ABSENT fails the run with a typed error naming the variable
 /// (never warn-and-skip). The full resolution matrix lives in
 /// `sandbox_spec_env_test.rs`.
+#[serial_test::serial]
 #[test]
 fn pass_env_filtering() {
     struct EnvGuard(&'static str);

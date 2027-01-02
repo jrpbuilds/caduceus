@@ -112,9 +112,11 @@ remains covered or explain why it no longer applies.
 
 - Put tests in `tests/` as `<subject>_test.rs` or `<subject>_test.py`. Keep inline tests
   out of `src/`.
-- Register nested standalone Rust tests as `[[test]]` targets in `Cargo.toml`. Cargo discovers
-  top-level `tests/*.rs` files. A module loaded with `#[path]` already belongs to its parent
-  harness and needs no separate target.
+- Register new integration tests as `#[path = "..."] mod <name>;` in the matching
+  `tests/<domain>_suite_test.rs` harness rather than creating a new `[[test]]` binary.
+  `autotests = false` is set in `Cargo.toml`; only the 19 pinned standalone targets and
+  10 domain harnesses have `[[test]]` entries. Add a standalone binary only when a
+  CI or release gate requires one.
 - Keep tests out of shared fixtures. Each importing harness registers them again.
   Put fixture checks in [fixtures_self_test](tests/architecture/fixtures_self_test.rs).
 - Verify [Rust test discovery](docs/testing.md#rust-test-discovery) after changing test

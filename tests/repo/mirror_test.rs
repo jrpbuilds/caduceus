@@ -3,15 +3,13 @@
 //! Tests cover: creation, fetch, idempotency, mode 0700, and the git
 //! argv guards (ref / object-id validation before any fetch).
 
+use crate::fixtures;
+use crate::git_refs;
 use caduceus::config::Config;
 use caduceus::error::CaduceusError;
 use caduceus::repo::BareMirror;
 use caduceus::review::RepositoryId;
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_refs.rs"]
-pub mod git_refs;
 
 use fixtures::tempdir;
 use git_refs::{init_bare_remote, init_bare_remote_with_feature, run_command, sorted_show_refs};

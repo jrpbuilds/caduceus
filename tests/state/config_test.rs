@@ -4,14 +4,13 @@
 //! env-aware resolution chain is the responsibility of Task 1.3 —
 //! end of the loader.
 
+use crate::fixtures;
 use caduceus::config::{
     expand_leading_tilde, is_valid_repo_slug, Config, LoadContext, RawConfig, RawEnv, ReviewEngine,
     DEFAULT_API_BASE, DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_MAX_BYTES,
     DEFAULT_MAX_REVIEWS_PER_TICK_MULTIPLIER, DEFAULT_WORKER_PARALLELISM, MAX_LOG_KEEP_FILES,
     MIN_LOG_MAX_BYTES,
 };
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 
@@ -208,6 +207,7 @@ fn explicit_lists_replace_defaults_not_append() {
 
 // Leading-tilde expansion
 
+#[serial_test::serial]
 #[test]
 fn leading_tilde_expands_to_home_directory() {
     let home = tempdir("tilde-home").join("realhome");

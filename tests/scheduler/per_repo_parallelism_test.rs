@@ -27,8 +27,7 @@ use caduceus::infra::error::CaduceusError;
 use caduceus::scheduler::{DrainConfig, LeaseStore, Pool, PoolState};
 use caduceus::state::store;
 
-#[path = "../fixtures/config_support.rs"]
-mod config_support;
+use crate::config_support;
 use config_support::load as load_config;
 
 fn drain_config() -> DrainConfig {

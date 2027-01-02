@@ -38,8 +38,7 @@ use caduceus::state::review::ReviewStore;
 use caduceus::worktree::GitRunner;
 use chrono::{Duration, Utc};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, test_private_key_pem};
 

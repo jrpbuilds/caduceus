@@ -19,8 +19,7 @@ use chrono::{DateTime, Utc};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, MockGitHub};
 

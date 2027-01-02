@@ -32,8 +32,7 @@ use caduceus::github::{
 };
 use chrono::{TimeZone, Utc};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, test_private_key_pem};
 

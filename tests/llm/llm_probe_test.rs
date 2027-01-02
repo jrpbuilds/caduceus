@@ -2746,6 +2746,7 @@ impl Drop for EnvGuard {
     }
 }
 
+#[serial_test::serial]
 #[tokio::test]
 async fn s6_probe_request_bodies_are_exact_synthetic_constants() {
     let server = MockServer::start().await;

@@ -4,6 +4,7 @@
 //! construct bytes in memory so the schema assertions stay
 //! fast and deterministic.
 
+use crate::fixtures;
 use caduceus::error::CaduceusError;
 use caduceus::issue::IssueKey;
 use caduceus::worker::{
@@ -11,8 +12,6 @@ use caduceus::worker::{
     WorkerStatus, MAX_ARTIFACTS, MAX_ARTIFACT_KEY_LEN, MAX_PULL_REQUEST_TITLE_CHARS,
     MAX_RESULT_FILE_BYTES, MAX_SUMMARY_BYTES,
 };
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::collections::BTreeMap;

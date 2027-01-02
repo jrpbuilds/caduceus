@@ -2,14 +2,14 @@
 #
 # Companion to ci.yml, running on macos-latest so portability
 # regressions surface on main instead of being found by users.
-# Push-to-main runs compile-check all targets plus a scoped subset of
-# platform-sensitive test binaries (no fmt, clippy, or discovery).
-# Scheduled weekly runs and workflow_dispatch run the full Rust gate
-# (fmt, clippy, all-targets nextest, and Rust test discovery). The Linux
-# runner cannot cross-compile x86_64-apple-darwin
-# because rusqlite (bundled C) and rustls (C deps) need a darwin C
-# cross-toolchain, which rustup does not provide. macOS runners are
-# free for public repos; cost is zero for this project.
+# Push-to-main compiles all 29 test binaries and runs the OS-portability
+# subset (no fmt, clippy, or discovery). Scheduled weekly runs and
+# workflow_dispatch run the full Rust gate (fmt, clippy, all-targets
+# nextest, and Rust test discovery). The Linux runner cannot
+# cross-compile x86_64-apple-darwin because rusqlite (bundled C) and
+# rustls (C deps) need a darwin C cross-toolchain, which rustup does
+# not provide. macOS runners are free for public repos; cost is zero
+# for this project.
 #
 # Mirrors ci.yml structure (Swatinem/rust-cache keyed on Cargo.lock,
 # configure git identity for tests, timeout-minutes: 30 job, 15-min
@@ -96,88 +96,9 @@ jobs:
       - name: clippy
         if: github.event_name != 'push'
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: check all targets (push)
-        if: github.event_name == 'push'
-        run: cargo check --locked --all-targets
-      - name: resolve macOS push test targets
-        if: github.event_name == 'push'
-        run: |
-          set -euo pipefail
-          cargo metadata --locked --no-deps --format-version 1 \
-            > "$RUNNER_TEMP/cargo-metadata.json"
-          python3 -I - "$PWD" "$RUNNER_TEMP/macos-push-targets.txt" \
-            "$RUNNER_TEMP/cargo-metadata.json" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
-
-          root = Path(sys.argv[1]).resolve()
-          out_path = Path(sys.argv[2])
-          prefixes = (
-              "tests/worktree/",
-              "tests/repo/",
-              "tests/runtime/",
-              "tests/executor/",
-              "tests/state/",
-              "tests/cli/",
-              "tests/architecture/",
-              "tests/integration/",
-          )
-          explicit = {
-              "migrate_to_sqlite_backend_test",
-              "migrate_to_sqlite_lock_race_test",
-              "readiness_test",
-              "repro_signature_test",
-              "process_identity_test",
-              "worker_result_test",
-              "daemon_lock_test",
-              "runtime_path_test",
-              "signal_test",
-              "cross_process_lease_test",
-              "disk_test",
-              "install_test",
-              "token_resolution_test",
-          }
-
-          metadata = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
-          all_tests = []
-          selected = []
-          for pkg in metadata["packages"]:
-              for target in pkg["targets"]:
-                  if target.get("kind") != ["test"] or not target.get("test", True):
-                      continue
-                  name = target["name"]
-                  all_tests.append(name)
-                  if name.endswith(("_live_test", "_smoke_test")):
-                      continue
-                  rel = Path(target["src_path"]).resolve().relative_to(root).as_posix()
-                  if rel.startswith(prefixes) or name in explicit:
-                      selected.append(name)
-
-          missing = sorted(explicit - set(selected))
-          if missing:
-              raise SystemExit(f"Missing explicit macOS push test target(s): {', '.join(missing)}")
-          if not selected:
-              raise SystemExit("No test targets selected for macOS push")
-
-          selected = sorted(set(selected))
-          out_path.write_text("\n".join(selected) + "\n", encoding="utf-8")
-          print(f"Selected {len(selected)}/{len(all_tests)} test targets for macOS push")
-          PY
       - name: build tests
         timeout-minutes: 15
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            args=()
-            while IFS= read -r target || [ -n "$target" ]; do
-              [ -n "$target" ] && args+=(--test "$target")
-            done < "$RUNNER_TEMP/macos-push-targets.txt"
-            [ "${#args[@]}" -gt 0 ]
-            cargo nextest run --no-run --locked --profile ci "${args[@]}"
-          else
-            cargo nextest run --no-run --locked --all-targets --profile ci
-          fi
+        run: cargo nextest run --no-run --locked --all-targets --profile ci
       - name: test
         id: suite
         timeout-minutes: 15
@@ -185,12 +106,8 @@ jobs:
           set -euo pipefail
           rm -f target/nextest/ci/junit.xml
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            args=()
-            while IFS= read -r target || [ -n "$target" ]; do
-              [ -n "$target" ] && args+=(--test "$target")
-            done < "$RUNNER_TEMP/macos-push-targets.txt"
-            [ "${#args[@]}" -gt 0 ]
-            env -u GITHUB_TOKEN cargo nextest run --locked --retries 2 --profile ci "${args[@]}"
+            env -u GITHUB_TOKEN cargo nextest run --locked --retries 2 --profile ci \
+              -E 'kind(lib) | binary(executor_suite_test) | binary(repo_suite_test) | binary(state_suite_test) | binary(cli_suite_test) | binary(runtime_integration_suite_test) | binary(worktree_create_test) | binary(git_runner_test) | binary(fixtures_self_test) | binary(git_daemon_reap_test) | binary(logging_test) | binary(token_resolution_test) | binary(certification_mapping_test) | (binary(llm_worker_suite_test) & test(/^worker_result_test::/)) | (binary(daemon_suite_test) & (test(/^cross_process_lease_test::/) | test(/^runtime_path_test::/))) | (binary(infra_misc_suite_test) & test(/^repro_signature_test::/))'
           else
             env -u GITHUB_TOKEN cargo nextest run --locked --all-targets --retries 2 --profile ci
           fi
@@ -213,8 +130,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: check Rust test discovery
-        id: discovery
         if: github.event_name != 'push'
+        id: discovery
         run: |
           set -euo pipefail
           unset GITHUB_TOKEN GH_TOKEN
@@ -237,17 +154,3 @@ jobs:
           path: ${{ steps.discovery.outputs.path }}
           retention-days: 3
           if-no-files-found: error
-
-
-
-
-
-
-
-
-
-
-
-
-
-

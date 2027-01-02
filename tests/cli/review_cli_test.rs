@@ -26,8 +26,7 @@ use caduceus::review::{
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 use fixtures::tempdir;
 
 const OWNER_A: &str = "Owner";

@@ -39,12 +39,9 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_remote.rs"]
-pub mod git_remote;
-#[path = "../fixtures/review_support.rs"]
-pub mod review_support;
+use crate::fixtures;
+use crate::git_remote;
+use crate::review_support;
 
 use fixtures::tempdir;
 use git_remote::init_bare_remote_with_feature;

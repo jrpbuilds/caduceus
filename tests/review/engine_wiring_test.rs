@@ -3,6 +3,7 @@
 //! join, capture recompute, and the stamp arms.
 //! Every assert message is static text by repo rule.
 
+use crate::fixtures;
 use caduceus::config::GateMode;
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusError;
@@ -23,8 +24,6 @@ use caduceus::review::{
     VerifierOutcome,
 };
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use fixtures::{tool_response, FakeClient, FakeStep as Step};

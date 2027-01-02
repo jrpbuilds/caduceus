@@ -42,8 +42,7 @@ use caduceus::review::sticky_comment::{
 };
 use caduceus::review::RepositoryId;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, test_private_key_pem};
 

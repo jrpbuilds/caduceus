@@ -25,8 +25,7 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use caduceus::review::sticky_comment::{
     marker_for_generation, render_sticky_comment, RenderInput, STICKY_COMMENT_MAX_BYTES,

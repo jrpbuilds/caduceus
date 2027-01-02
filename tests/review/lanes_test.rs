@@ -8,6 +8,7 @@
 //! lane-focus prompt order. Every assert message is static
 //! text by repo rule.
 
+use crate::fixtures;
 use caduceus::daemon::orchestration::{classify_error, FailureClass};
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
@@ -27,8 +28,6 @@ use caduceus::review::{
     validate_review_result, Category, GateStratum, RepositoryId, ReviewTarget, Severity, TokenUsage,
 };
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use fixtures::{FakeClient, FakeStep};

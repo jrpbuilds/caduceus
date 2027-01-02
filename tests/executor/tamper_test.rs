@@ -11,7 +11,7 @@ use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusError;
 use caduceus::infra::logging;
 
-mod support;
+use crate::support;
 
 fn default_cfg() -> Config {
     let tmp = tempfile::tempdir().expect("tempdir");

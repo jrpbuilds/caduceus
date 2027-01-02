@@ -31,10 +31,8 @@ use caduceus::review::gate::VerifierHalf;
 use caduceus::review::{Category, Evidence, Finding, RepositoryId, ReviewTarget, Severity};
 use caduceus::worktree::GitRunner;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
+use crate::fixtures;
+use crate::git_commit;
 
 use fixtures::tempdir;
 use git_commit::{commit_eval as commit_all, run_eval_command as run_command};

@@ -2,13 +2,11 @@
 //! (tree listing, OID blob reads, fixed-string grep, two-endpoint
 //! diff files).
 
+use crate::fixtures;
+use crate::git_commit;
 use caduceus::config::Config;
 use caduceus::repo::mirror::BareMirror;
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
 
 use fixtures::tempdir;
 use git_commit::run_command;

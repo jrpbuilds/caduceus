@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::fixtures;
+use crate::review_support;
 use caduceus::infra::config::{Config, UsdLongContextRates, UsdRates};
 use caduceus::infra::error::CaduceusResult;
 use caduceus::llm::client::ChatClient;
@@ -22,10 +24,6 @@ use caduceus::review::engine::usd::{
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{RepositoryId, ReviewTarget, TokenUsage};
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/review_support.rs"]
-pub mod review_support;
 
 use fixtures::tempdir;
 

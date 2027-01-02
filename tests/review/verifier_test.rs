@@ -5,6 +5,7 @@
 //! threading, redact-before-truncate bounds, strict decode,
 //! repair-once no-echo, taxonomy, batch accounting).
 
+use crate::fixtures;
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusError;
 use caduceus::infra::error::CaduceusResult;
@@ -21,8 +22,6 @@ use caduceus::review::{
     Category, Evidence, Finding, RepositoryId, Repro, ReproKind, ReviewTarget, Severity, TokenUsage,
 };
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::refusal_response;
 use fixtures::tempdir;

@@ -11,14 +11,13 @@
 //! process environment is never touched except by the env-scoping
 //! helper (which restores every variable it touched).
 
+use crate::fixtures;
 use caduceus::config::{
     resolve_auth_plan, AuthResolution, Config, GhRunner, GhRunnerOutput, GitHubAppConfig, OsEnv,
     ResolvedToken, TokenEnv, TokenSource,
 };
 use caduceus::error::CaduceusError;
 use serial_test::serial;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::collections::HashMap;

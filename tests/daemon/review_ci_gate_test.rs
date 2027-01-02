@@ -26,12 +26,9 @@ use std::process::Command;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[path = "../review/event_capture.rs"]
-mod event_capture;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/review_support.rs"]
-pub mod review_support;
+use crate::event_capture;
+use crate::fixtures;
+use crate::review_support;
 
 use fixtures::{tempdir, FakeClock};
 

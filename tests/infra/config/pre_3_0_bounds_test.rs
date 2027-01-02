@@ -2,8 +2,7 @@
 //! presence-based removed keys, sandbox ceilings, allowlist shape,
 //! and reserved-key validation.
 
-#[path = "../../fixtures/config_support.rs"]
-mod config_support;
+use crate::config_support;
 use config_support::load;
 
 const VALID_IMAGE: &str =

@@ -5,10 +5,9 @@
 //! truncation flag reports it. Read-then-classify callers
 //! cannot pass this: pre-fix the runner stored everything.
 
+use crate::fixtures;
 use caduceus::config::Config;
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::path::Path;

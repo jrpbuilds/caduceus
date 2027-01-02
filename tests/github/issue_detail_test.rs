@@ -9,14 +9,13 @@
 //!   three concurrent requests trips the rate-limit).
 //! - `Serialize` round-trip for context construction.
 
+use crate::fixtures;
 use caduceus::config::Config;
 use caduceus::github::{Client, HttpCache, ACCEPT_VALUE};
 use caduceus::issue::{fetch_issue_detail, IssueComment, IssueDetail, IssueEvent, IssueKey};
 use chrono::{TimeZone, Utc};
 use wiremock::matchers::{method, path, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 

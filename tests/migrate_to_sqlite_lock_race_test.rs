@@ -7,9 +7,8 @@
 //! lock guard covers the migration I/O, then kills the child and
 //! verifies the exit signal semantics.
 
+use crate::fixtures;
 use caduceus::DaemonLock;
-#[path = "fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::fs;

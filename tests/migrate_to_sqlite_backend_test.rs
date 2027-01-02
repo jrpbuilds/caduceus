@@ -3,11 +3,10 @@
 //! preserves the originals as backups, and writes the
 //! `state_backend` config flag.
 
+use crate::fixtures;
 use caduceus::config::Config;
 use caduceus::meta::{MetaStore, TickOutcome};
 use caduceus::migrate_to_sqlite::{migrate_to_sqlite, LockPolicy, SqliteMigrationOutcome};
-#[path = "fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::fs;

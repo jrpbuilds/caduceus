@@ -11,8 +11,7 @@ use caduceus::config::Config;
 use caduceus::github::pr::{list_pull_requests, PullRequestDetail};
 use caduceus::github::{Client, HttpCache};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::tempdir;
 

@@ -30,10 +30,7 @@ use caduceus::meta::TickOutcome;
 use caduceus::review::{PublicationState, Verdict};
 use caduceus::state::review::{ReviewPhase, ReviewQueueEntry};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../review/lifecycle_harness.rs"]
-mod harness;
+use crate::harness;
 
 use harness::{Backend, LifecycleHarness, STICKY_COMMENT_ID};
 

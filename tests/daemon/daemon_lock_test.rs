@@ -14,9 +14,8 @@
 
 #![allow(unused_variables, unused_imports)]
 
+use crate::fixtures;
 use caduceus::DaemonLock;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::fs;

@@ -1,6 +1,7 @@
 //! RepoTools tests: path safety, secret denial,
 //! caps, symlink handling, search/list/diff over a real mirror.
 
+use crate::fixtures;
 use caduceus::config::Config;
 use caduceus::repo::mirror::BareMirror;
 use caduceus::review::engine::tools::{
@@ -8,8 +9,6 @@ use caduceus::review::engine::tools::{
     MAX_SEARCH_CONTEXT_LINES, MAX_SEARCH_OUTPUT_BYTES,
 };
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::path::Path;

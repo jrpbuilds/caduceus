@@ -34,8 +34,7 @@ use caduceus::state::review::{
 };
 use caduceus::worktree::GitRunner;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 use fixtures::tempdir;
 
 const OWNER: &str = "octocat";

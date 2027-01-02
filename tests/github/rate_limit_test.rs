@@ -24,9 +24,8 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
 
+use crate::fixtures;
 use fixtures::MockGitHub;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::path::Path;

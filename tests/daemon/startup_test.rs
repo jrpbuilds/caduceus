@@ -1,9 +1,8 @@
 //! Integration tests for daemon startup — storage tree init, idempotent restart.
 
+use crate::fixtures;
 use caduceus::config::Config;
 use caduceus::repo::Storage;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::path::Path;

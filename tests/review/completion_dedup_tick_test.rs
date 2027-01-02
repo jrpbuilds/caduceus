@@ -32,10 +32,8 @@ use caduceus::infra::logging::build_test_subscriber;
 use caduceus::review::PublicationState;
 use caduceus::state::review::ReviewPhase;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "lifecycle_harness.rs"]
-mod harness;
+use crate::fixtures;
+use crate::harness;
 use harness::git_remote::run_git;
 
 use fixtures::GitDaemon;

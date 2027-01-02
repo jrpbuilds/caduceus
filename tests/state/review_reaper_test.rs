@@ -22,8 +22,7 @@ use caduceus::state::review::{
 };
 use chrono::{Duration, Utc};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 use fixtures::tempdir;
 
 const OWNER: &str = "octocat";

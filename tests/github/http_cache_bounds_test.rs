@@ -3,9 +3,8 @@
 
 use caduceus::github::{cache_key, CacheEntry, HttpCache, ACCEPT_VALUE};
 
+use crate::fixtures;
 use fixtures::tempdir;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 fn entry(etag: &str, body: &[u8]) -> CacheEntry {
     CacheEntry {

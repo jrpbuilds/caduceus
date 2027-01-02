@@ -28,12 +28,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
-#[allow(dead_code)]
-#[path = "../replay/stats.rs"]
-mod stats;
+use crate::stats;
 
 use fixtures::{canonical_bytes, canonical_cases_bytes, sha256_hex, CanonError};
 
@@ -2226,6 +2223,7 @@ async fn harness_fake_zero_live_sends_and_no_repair_consumption_f1() {
     client.assert_exhausted();
 }
 
+#[serial_test::serial]
 #[test]
 fn harness_env_resolver_reads_override_first() {
     let repo = fixtures::tempdir("eval-env-resolver");

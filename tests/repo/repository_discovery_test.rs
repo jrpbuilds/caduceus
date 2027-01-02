@@ -23,19 +23,17 @@
 
 #![allow(unused_variables, unused_imports)]
 
+use crate::fixtures;
+use crate::git_refs;
 use caduceus::config::Config;
 use caduceus::error::CaduceusError;
 use caduceus::issue::IssueKey;
 use caduceus::worktree::{
     find_main_clone, parse_origin, validate_origin_host, GitOutput, GitRunner, RepositoryInfo,
 };
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_command.rs"]
-mod git_command;
 
 use fixtures::tempdir;
-use git_command::run_command;
+use git_refs::run_command;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -604,6 +602,7 @@ async fn git_runner_sets_git_terminal_prompt_zero_on_child() {
     );
 }
 
+#[serial_test::serial]
 #[tokio::test]
 async fn git_runner_does_not_inherit_github_token() {
     let root = tempdir("token-scrub");

@@ -1,6 +1,7 @@
 //! Two-tier coverage: turn-1 visibility, deleted/rename
 //! accounting, and genuine Partial scope.
 
+use crate::fixtures;
 use caduceus::infra::config::Config;
 use caduceus::llm::types::{ChatResponse, ToolCall};
 use caduceus::repo::mirror::BareMirror;
@@ -13,8 +14,6 @@ use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{validate_review_result, RepositoryId, ReviewTarget, RunMeta};
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use fixtures::FakeClient;

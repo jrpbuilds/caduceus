@@ -20,6 +20,8 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::fixtures;
+use crate::git_refs;
 use caduceus::config::Config;
 use caduceus::error::CaduceusError;
 use caduceus::repo::review_integrity::{
@@ -32,10 +34,6 @@ use caduceus::review::ReviewTarget;
 use caduceus::state::review::{review_queue_key, ReviewPhase, ReviewStore};
 use caduceus::worktree::GitRunner;
 use chrono::Utc;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_refs.rs"]
-pub mod git_refs;
 
 use fixtures::tempdir;
 use git_refs::{git_out, run_command};

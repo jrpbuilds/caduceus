@@ -15,7 +15,7 @@ use caduceus::executor::sandbox_renderer::render;
 use caduceus::executor::sandbox_spec::{resolve, NetworkMode, SandboxEngine, SandboxSpec};
 use caduceus::infra::config::Config;
 
-mod support;
+use crate::support;
 
 fn resolve_from(cfg: &Config) -> SandboxSpec {
     let worktree = cfg.workdir_base.join("owner").join("repo").join("run-001");

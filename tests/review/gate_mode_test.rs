@@ -24,8 +24,7 @@ use caduceus::review::{
     Category, Evidence, Finding, GateStratum, Review, RunMeta, Severity, Verdict, Verification,
 };
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::tempdir;
 

@@ -9,8 +9,7 @@ use caduceus::github::poll::discover_watched_repos;
 use caduceus::github::pr::list_pull_requests;
 use caduceus::github::{Client, HttpCache, MAX_BODY_BYTES};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, test_private_key_pem};
 

@@ -35,8 +35,7 @@ use caduceus::review::{
 };
 use caduceus::review::{RepositoryId, ReviewTarget};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 use fixtures::tempdir;
 
 const HOST_RUN_ID: &str = "01J00000000000000000000010";

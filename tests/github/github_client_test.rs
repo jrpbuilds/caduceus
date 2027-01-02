@@ -28,9 +28,8 @@ use caduceus::github::{
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Match, Mock, Request, ResponseTemplate};
 
+use crate::fixtures;
 use fixtures::MockGitHub;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::path::{Path, PathBuf};

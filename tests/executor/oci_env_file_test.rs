@@ -23,8 +23,7 @@ use std::time::Duration;
 use serial_test::serial;
 use tokio_util::sync::CancellationToken;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use caduceus::executor::oci_env_file::OciEnvFile;
 use caduceus::executor::oci_lifecycle;
@@ -36,7 +35,7 @@ use caduceus::infra::error::{CaduceusError, CaduceusResult};
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 use fixtures::write_executable_script;
 
-mod support;
+use crate::support;
 
 fn env_map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
     entries

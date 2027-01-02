@@ -25,18 +25,16 @@
 
 #![allow(unused_variables)]
 
+use crate::fixtures;
+use crate::git_refs;
 use caduceus::config::Config;
 use caduceus::issue::IssueKey;
 use caduceus::worktree::{
     create as create_worktree, remove as remove_worktree, GitRunner, RepositoryInfo, Worktree,
 };
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_command.rs"]
-mod git_command;
 
 use fixtures::tempdir;
-use git_command::run_command;
+use git_refs::run_command;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};

@@ -5,8 +5,7 @@
 //! under test is the sibling module included below (repo
 //! `#[path]` precedent from `tests/replay/stats.rs`).
 
-#[path = "h0_aggregator.rs"]
-mod h0_aggregator;
+use crate::h0_aggregator;
 
 use std::path::{Path, PathBuf};
 

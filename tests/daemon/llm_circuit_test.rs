@@ -18,8 +18,7 @@ use caduceus::daemon::tick::llm_circuit::{
 use caduceus::llm::capabilities::normalise_origin;
 use caduceus::scheduler::circuit::{CircuitConfig, CircuitState, CircuitStore};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::FakeClock;
 

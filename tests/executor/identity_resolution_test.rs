@@ -15,7 +15,7 @@ use caduceus::executor::sandbox_spec::{resolve, EngineMode, SandboxEngine};
 use caduceus::infra::config::Config;
 use caduceus::infra::error::CaduceusError;
 
-mod support;
+use crate::support;
 
 /// A config with the given engine, plus the resolved spec + rendered
 /// argv for the default fixture facts (owner `4242:4242`).
