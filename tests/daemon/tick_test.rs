@@ -1110,6 +1110,51 @@ async fn tick_ignores_foreign_worktrees_under_workdir_base_without_log_spam() {
     assert!(saw_review_gc, "review worktree gc must run on the tick");
 }
 
+#[tokio::test]
+async fn ci_rejection_retention_sweep_on_tick() {
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-ci-retention-")
+        .tempdir()
+        .expect("base");
+    let cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    std::fs::create_dir_all(&cfg.state_dir).expect("mkdir state");
+
+    // Default run_retention_days is 30: a rejection last checked
+    // 40 days ago prunes on the tick; yesterday's survives.
+    let repo = caduceus::review::RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    let store =
+        caduceus::state::review::ReviewStore::open(&cfg.state_dir).expect("review store opens");
+    let now = Utc::now();
+    store
+        .record_ci_rejection_at(&repo, 7, "old-head", now - chrono::Duration::days(40))
+        .expect("seed old rejection");
+    store
+        .record_ci_rejection_at(&repo, 7, "fresh-head", now - chrono::Duration::days(1))
+        .expect("seed fresh rejection");
+    drop(store);
+
+    let server = MockServer::start().await;
+    let outcome = run_tick(cfg.clone(), &server).await.expect("tick");
+    assert_eq!(outcome, TickOutcome::IdleEmpty);
+
+    let store =
+        caduceus::state::review::ReviewStore::open(&cfg.state_dir).expect("review store reopens");
+    assert!(
+        store.ci_rejection(&repo, 7, "old-head").unwrap().is_none(),
+        "expired CI rejection pruned by the tick"
+    );
+    assert!(
+        store
+            .ci_rejection(&repo, 7, "fresh-head")
+            .unwrap()
+            .is_some(),
+        "fresh CI rejection survives the sweep"
+    );
+}
+
 fn read_state_meta(state_dir: &std::path::Path) -> caduceus::meta::StateMeta {
     caduceus::meta::load(state_dir).expect("state meta loads")
 }

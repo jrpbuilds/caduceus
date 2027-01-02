@@ -107,6 +107,12 @@ fn pr_row(pr: u64, head: &str, base: &str) -> serde_json::Value {
     })
 }
 
+fn pr_row_with_updated_at(pr: u64, head: &str, base: &str, updated_at: &str) -> serde_json::Value {
+    let mut row = pr_row(pr, head, base);
+    row["updated_at"] = serde_json::json!(updated_at);
+    row
+}
+
 fn fork_pr_row(pr: u64, head: &str, base: &str) -> serde_json::Value {
     let mut row = pr_row(pr, head, base);
     row["head"]["repo"] = serde_json::json!({"full_name": "forkuser/r"});
@@ -337,7 +343,7 @@ fn ci_failed_event_emits_structured_line() {
 
 #[tokio::test]
 async fn failure_persists_then_rechecks_and_retains() {
-    // First Failure records a 5-minute backoff. A poll before
+    // First Failure records a 2-minute backoff. A poll before
     // `next_recheck_at` skips without CI HTTP. After the clock
     // passes that instant the gate re-fetches; still red retains
     // the record and bumps the schedule.
@@ -384,7 +390,7 @@ async fn failure_persists_then_rechecks_and_retains() {
         .expect("retained");
     assert_eq!(held.recheck_count, 0, "suppressed poll must not bump");
 
-    clock.advance(5 * 60 + 1);
+    clock.advance(2 * 60 + 1);
     let stats3 = h.poll_at(&clock).await;
     assert_eq!(
         stats3.skipped_ci_failed, 1,
@@ -429,7 +435,7 @@ async fn rejected_head_rerun_green_clears_and_admits() {
         .await;
     let (st, ck) = green_ci();
     h.mount_ci(&h.tip_sha, st, ck).await;
-    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 5 * 60 + 1);
+    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 2 * 60 + 30);
     let stats = h.poll_at(&clock).await;
     assert_eq!(stats.admitted, 1, "green rerun of rejected SHA admits");
     assert_eq!(stats.skipped_ci_failed, 0);
@@ -878,7 +884,7 @@ async fn rejected_fork_head_green_recheck_clears_and_admits() {
     let remote = h.remote_url();
     let fork_remote = h.remote_url();
     let log = event_capture::Capture::start();
-    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 5 * 60 + 1);
+    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 2 * 60 + 30);
     let mut cache = PrListCache::new();
     let stats = poll_review_step_for_tests_with_surface(
         &["owner/r".to_string()],
@@ -938,7 +944,7 @@ async fn unknown_and_retryable_do_not_bump_backoff() {
     let st = serde_json::json!({"state": "pending", "total_count": 0, "statuses": []});
     let ck = serde_json::json!({"total_count": 2, "check_runs": []});
     h.mount_ci(&h.tip_sha, st, ck).await;
-    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 5 * 60 + 1);
+    let clock = FakeClock::at(chrono::Utc::now().timestamp() + 2 * 60 + 30);
     let stats = h.poll_at(&clock).await;
     assert_eq!(stats.ci_lookup_failed, 1);
     let row = h
@@ -1069,5 +1075,375 @@ async fn admit_fork_honours_ci_backoff() {
         h.ci_gets().await,
         ci_after_first,
         "AdmitFork recheck is suppressed while backoff is active"
+    );
+}
+
+#[tokio::test]
+async fn pr_updated_at_advance_triggers_immediate_recheck_and_admits_quick_green_rerun() {
+    let h = GateHarness::start("ci-updated-green").await;
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    let t0_ts = chrono::Utc::now().timestamp();
+    let t0 = chrono::DateTime::from_timestamp(t0_ts, 0).expect("t0");
+    let updated1 = t0.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let updated2 = (t0 + chrono::Duration::seconds(60))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let clock = FakeClock::at(t0_ts);
+
+    h.mount_pulls(vec![pr_row_with_updated_at(
+        7,
+        &h.tip_sha,
+        &h.base_sha,
+        &updated1,
+    )])
+    .await;
+    let (st, ck) = failed_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let stats = h.poll_at(&clock).await;
+    assert_eq!(stats.skipped_ci_failed, 1);
+    assert_eq!(stats.admitted, 0);
+    let rejected = h
+        .store
+        .ci_rejection(&repo, 7, &h.tip_sha)
+        .unwrap()
+        .expect("rejection recorded");
+    assert_eq!(rejected.pr_updated_at, Some(t0));
+    assert_eq!(rejected.recheck_count, 0);
+
+    // Same fake instant (backoff still active) but PR updated_at
+    // advanced and CI reran green: recheck now, clear, admit.
+    h.server.reset().await;
+    h.mount_pulls(vec![pr_row_with_updated_at(
+        7,
+        &h.tip_sha,
+        &h.base_sha,
+        &updated2,
+    )])
+    .await;
+    let (st, ck) = green_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let stats2 = h.poll_at(&clock).await;
+    assert_eq!(stats2.admitted, 1);
+    assert_eq!(stats2.skipped_ci_failed, 0);
+    assert!(
+        h.store.ci_rejected_head_shas(&repo, 7).unwrap().is_empty(),
+        "green recheck clears the rejection"
+    );
+}
+
+#[tokio::test]
+async fn pr_updated_at_advance_while_still_red_rechecks_once_then_obeys_backoff() {
+    let h = GateHarness::start("ci-updated-red").await;
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    let t0_ts = chrono::Utc::now().timestamp();
+    let t0 = chrono::DateTime::from_timestamp(t0_ts, 0).expect("t0");
+    let updated1 = t0.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let t1 = t0 + chrono::Duration::seconds(60);
+    let updated2 = t1.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let clock = FakeClock::at(t0_ts);
+
+    h.mount_pulls(vec![pr_row_with_updated_at(
+        7,
+        &h.tip_sha,
+        &h.base_sha,
+        &updated1,
+    )])
+    .await;
+    let (st, ck) = failed_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let stats = h.poll_at(&clock).await;
+    assert_eq!(stats.skipped_ci_failed, 1);
+    let ci_after_first = h.ci_gets().await;
+    assert!(ci_after_first > 0);
+
+    h.server.reset().await;
+    h.mount_pulls(vec![pr_row_with_updated_at(
+        7,
+        &h.tip_sha,
+        &h.base_sha,
+        &updated2,
+    )])
+    .await;
+    let (st, ck) = failed_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    // server.reset() cleared the request log, so counts restart at 0.
+    assert_eq!(h.ci_gets().await, 0);
+    let _ = ci_after_first;
+    let stats2 = h.poll_at(&clock).await;
+    assert_eq!(stats2.skipped_ci_failed, 1);
+    assert_eq!(stats2.admitted, 0);
+    assert!(
+        h.ci_gets().await > 0,
+        "updated_at advance rechecks once despite active backoff"
+    );
+    let bumped = h
+        .store
+        .ci_rejection(&repo, 7, &h.tip_sha)
+        .unwrap()
+        .expect("retained");
+    assert_eq!(bumped.recheck_count, 1);
+    assert_eq!(bumped.pr_updated_at, Some(t1));
+    assert_eq!(
+        bumped.next_recheck_at,
+        Some(t0 + chrono::Duration::minutes(5))
+    );
+    let ci_after_second = h.ci_gets().await;
+
+    let stats3 = h.poll_at(&clock).await;
+    assert_eq!(stats3.skipped_ci_failed, 1);
+    assert_eq!(
+        h.ci_gets().await,
+        ci_after_second,
+        "unchanged updated_at obeys the bumped backoff"
+    );
+    let held = h
+        .store
+        .ci_rejection(&repo, 7, &h.tip_sha)
+        .unwrap()
+        .expect("retained");
+    assert_eq!(held.recheck_count, 1);
+}
+
+#[tokio::test]
+async fn discovery_prunes_closed_and_superseded_rejections_json_and_sqlite() {
+    for sqlite in [false, true] {
+        let label = if sqlite {
+            "ci-prune-sqlite"
+        } else {
+            "ci-prune-json"
+        };
+        let mut h = GateHarness::start(label).await;
+        if sqlite {
+            h.store = ReviewStore::open_sqlite(&h.cfg.state_dir).expect("sqlite store");
+        }
+        let repo = RepositoryId {
+            owner: "owner".to_string(),
+            repo: "r".to_string(),
+        };
+        let other = RepositoryId {
+            owner: "other".to_string(),
+            repo: "x".to_string(),
+        };
+        h.store
+            .record_ci_rejection(&repo, 7, &h.tip_sha)
+            .expect("seed open head");
+        h.store
+            .record_ci_rejection(&repo, 7, &h.base_sha)
+            .expect("seed superseded head");
+        h.store
+            .record_ci_rejection(&repo, 8, &h.tip_sha)
+            .expect("seed closed PR");
+        h.store
+            .record_ci_rejection(&other, 7, &h.tip_sha)
+            .expect("seed other repo");
+
+        h.mount_pulls(vec![pr_row(7, &h.tip_sha, &h.base_sha)])
+            .await;
+        let (st, ck) = green_ci();
+        h.mount_ci(&h.tip_sha, st, ck).await;
+        let clock = FakeClock::at(chrono::Utc::now().timestamp() + 2 * 60 + 30);
+        let stats = h.poll_at(&clock).await;
+        assert_eq!(stats.pruned_ci_rejections, 2, "{label}");
+        assert_eq!(stats.admitted, 1, "{label}");
+        assert!(
+            h.store
+                .ci_rejection(&repo, 7, &h.base_sha)
+                .unwrap()
+                .is_none(),
+            "{label}: superseded head pruned"
+        );
+        assert!(
+            h.store
+                .ci_rejection(&repo, 8, &h.tip_sha)
+                .unwrap()
+                .is_none(),
+            "{label}: closed PR rejection pruned"
+        );
+        assert!(
+            h.store
+                .ci_rejection(&other, 7, &h.tip_sha)
+                .unwrap()
+                .is_some(),
+            "{label}: other repo rejection retained"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_poll_and_budget_exhausted_do_not_prune_open_rejections() {
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+
+    // Failed transient poll: no successful list, no prune.
+    let h = GateHarness::start("ci-prune-failed-poll").await;
+    h.store
+        .record_ci_rejection(&repo, 8, &h.tip_sha)
+        .expect("seed");
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&h.server)
+        .await;
+    let clock = FakeClock::at(chrono::Utc::now().timestamp());
+    let stats = h.poll_at(&clock).await;
+    assert_eq!(stats.pruned_ci_rejections, 0);
+    assert_eq!(stats.failed_repos, 1);
+    assert!(
+        h.store
+            .ci_rejection(&repo, 8, &h.tip_sha)
+            .unwrap()
+            .is_some(),
+        "failed poll retains rejections"
+    );
+
+    // Rate-limit budget exhausted: discovery is shed before any
+    // list call, so no prune runs.
+    let h = GateHarness::start("ci-prune-budget").await;
+    h.store
+        .record_ci_rejection(&repo, 8, &h.tip_sha)
+        .expect("seed");
+    let client = h.client();
+    let reset = (chrono::Utc::now().timestamp() + 600).to_string();
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset)
+                .set_body_json(serde_json::json!({"full_name": "owner/r"})),
+        )
+        .mount(&h.server)
+        .await;
+    client
+        .get("/repos/owner/r", caduceus::github::ACCEPT_VALUE)
+        .await
+        .expect("budget probe");
+    let clock = FakeClock::at(chrono::Utc::now().timestamp());
+    assert_eq!(
+        client.rate_limit_budget_tier("owner", "r", clock.now()),
+        caduceus::github::RateLimitBudgetTier::Exhausted
+    );
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<serde_json::Value>::new()))
+        .expect(0)
+        .mount(&h.server)
+        .await;
+    let remote = h.remote_url();
+    let mut cache = PrListCache::new();
+    let err = poll_review_step_for_tests_with_surface(
+        &["owner/r".to_string()],
+        &client,
+        &h.cfg,
+        &h.store,
+        &GitRunner::new(&h.cfg),
+        &move |_o, _r| Ok(remote.clone()),
+        &|_repository: &RepositoryId, _head_repo: &str| {
+            Box::pin(async { None })
+                as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+        },
+        None,
+        &clock,
+        &mut cache,
+    )
+    .await
+    .expect_err("exhausted single repo is step-level rate limited");
+    assert!(matches!(err, CaduceusError::RateLimited { .. }), "{err:?}");
+    assert!(
+        h.store
+            .ci_rejection(&repo, 8, &h.tip_sha)
+            .unwrap()
+            .is_some(),
+        "budget-exhausted shed retains rejections"
+    );
+
+    // Admission budget exhausted mid-poll: discovery still prunes
+    // from the successful list (closed PR #9) before the row loop,
+    // while the open PR #8 rejection survives untouched because
+    // its row is never classified once the budget is spent on PR #7.
+    let mut h = GateHarness::start("ci-prune-admission-budget").await;
+    h.cfg.max_reviews_per_tick = 1;
+    h.store
+        .record_ci_rejection(&repo, 8, &h.tip2_sha)
+        .expect("seed open PR8 rejection");
+    h.store
+        .record_ci_rejection(&repo, 9, &h.tip_sha)
+        .expect("seed closed PR9 rejection");
+    h.mount_pulls(vec![
+        pr_row(7, &h.tip_sha, &h.base_sha),
+        pr_row(8, &h.tip2_sha, &h.base_sha),
+    ])
+    .await;
+    let (st, ck) = green_ci();
+    h.mount_ci(&h.tip_sha, st, ck).await;
+    let clock = FakeClock::at(chrono::Utc::now().timestamp());
+    let stats = h.poll_at(&clock).await;
+    assert!(
+        stats.budget_exhausted,
+        "second row hits the admission budget"
+    );
+    assert_eq!(stats.admitted, 1);
+    assert_eq!(stats.pruned_ci_rejections, 1);
+    assert!(
+        h.store
+            .ci_rejection(&repo, 8, &h.tip2_sha)
+            .unwrap()
+            .is_some(),
+        "open PR8 rejection retained when its row is budget-deferred"
+    );
+    assert!(
+        h.store
+            .ci_rejection(&repo, 9, &h.tip_sha)
+            .unwrap()
+            .is_none(),
+        "closed PR9 rejection pruned from the successful list"
+    );
+}
+
+#[tokio::test]
+async fn discovery_retains_rejection_when_open_head_sha_is_empty() {
+    let h = GateHarness::start("ci-prune-empty-head").await;
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    h.store
+        .record_ci_rejection(&repo, 7, &h.tip_sha)
+        .expect("seed open PR7 rejection");
+    h.store
+        .record_ci_rejection(&repo, 8, &h.tip_sha)
+        .expect("seed closed PR8 rejection");
+    let mut row = pr_row(7, &h.tip_sha, &h.base_sha);
+    row["head"]["sha"] = serde_json::json!("");
+    h.mount_pulls(vec![row]).await;
+    let clock = FakeClock::at(chrono::Utc::now().timestamp());
+    let stats = h.poll_at(&clock).await;
+    assert_eq!(stats.malformed, 1);
+    assert_eq!(
+        stats.pruned_ci_rejections, 1,
+        "only the closed PR8 rejection prunes"
+    );
+    assert!(
+        h.store
+            .ci_rejection(&repo, 7, &h.tip_sha)
+            .unwrap()
+            .is_some(),
+        "empty open head SHA retains the live rejection"
+    );
+    assert!(
+        h.store
+            .ci_rejection(&repo, 8, &h.tip_sha)
+            .unwrap()
+            .is_none(),
+        "closed PR8 rejection pruned"
     );
 }

@@ -440,7 +440,7 @@ impl ReviewStore {
         })
     }
 
-    /// Record a CI-failed head SHA. First Failure stamps a 5-minute
+    /// Record a CI-failed head SHA. First Failure stamps a 2-minute
     /// backoff; a later Failure on the same key bumps the schedule.
     /// Persist happens inside the exclusive section before the
     /// caller emits the skip event.
@@ -450,7 +450,7 @@ impl ReviewStore {
         pr: u64,
         head_sha: &str,
     ) -> CaduceusResult<()> {
-        self.record_ci_rejection_at(repo, pr, head_sha, Utc::now())
+        self.record_ci_rejection_with_pr_updated_at(repo, pr, head_sha, Utc::now(), None)
     }
 
     /// [`Self::record_ci_rejection`] at a caller-supplied instant so
@@ -461,6 +461,17 @@ impl ReviewStore {
         pr: u64,
         head_sha: &str,
         now: DateTime<Utc>,
+    ) -> CaduceusResult<()> {
+        self.record_ci_rejection_with_pr_updated_at(repo, pr, head_sha, now, None)
+    }
+
+    pub fn record_ci_rejection_with_pr_updated_at(
+        &self,
+        repo: &RepositoryId,
+        pr: u64,
+        head_sha: &str,
+        now: DateTime<Utc>,
+        pr_updated_at: Option<DateTime<Utc>>,
     ) -> CaduceusResult<()> {
         // Persist owner/repo in the same lowercase form as
         // `review_state_key` so JSON and SQLite agree.
@@ -475,6 +486,7 @@ impl ReviewStore {
             last_checked_at: None,
             recheck_count: 0,
             next_recheck_at: None,
+            pr_updated_at,
         };
         validate_ci_rejection(&rejection)?;
         self.with_exclusive(|store, conn| {
@@ -517,6 +529,49 @@ impl ReviewStore {
                 store.persist_ci_rejections(conn, &file)?;
             }
             Ok(())
+        })
+    }
+
+    pub fn prune_ci_rejections_for_repo(
+        &self,
+        repo: &RepositoryId,
+        open_pr_heads: &BTreeMap<u64, Option<String>>,
+        allow_prune_missing_prs: bool,
+    ) -> CaduceusResult<usize> {
+        // Shared pre-check: idle polls with nothing stale must not
+        // take the exclusive lock (or a SQLite write transaction).
+        let would_prune = self.with_shared(|store, conn| {
+            let mut file = store.load_ci_rejections(conn)?;
+            Ok(file.prune_for_repo_open_prs(repo, open_pr_heads, allow_prune_missing_prs))
+        })?;
+        if would_prune == 0 {
+            return Ok(0);
+        }
+        self.with_exclusive(|store, conn| {
+            let mut file = store.load_ci_rejections(conn)?;
+            let pruned = file.prune_for_repo_open_prs(repo, open_pr_heads, allow_prune_missing_prs);
+            if pruned > 0 {
+                store.persist_ci_rejections(conn, &file)?;
+            }
+            Ok(pruned)
+        })
+    }
+
+    pub fn prune_expired_ci_rejections(&self, cutoff: DateTime<Utc>) -> CaduceusResult<usize> {
+        let would_prune = self.with_shared(|store, conn| {
+            let mut file = store.load_ci_rejections(conn)?;
+            Ok(file.prune_expired(cutoff))
+        })?;
+        if would_prune == 0 {
+            return Ok(0);
+        }
+        self.with_exclusive(|store, conn| {
+            let mut file = store.load_ci_rejections(conn)?;
+            let pruned = file.prune_expired(cutoff);
+            if pruned > 0 {
+                store.persist_ci_rejections(conn, &file)?;
+            }
+            Ok(pruned)
         })
     }
 
@@ -2732,6 +2787,110 @@ pub fn prune_expired_review_history(
     }
 }
 
+pub fn prune_expired_ci_rejections(
+    state_dir: &Path,
+    now: DateTime<Utc>,
+    retention_days: u64,
+    use_sqlite: bool,
+) -> CaduceusResult<u64> {
+    if retention_days > 36_500 {
+        return Ok(0);
+    }
+    let backing = if use_sqlite {
+        state_dir.join(crate::state::store::DB_FILENAME)
+    } else {
+        state_dir.join(REVIEW_CI_REJECTIONS_FILENAME)
+    };
+    if !backing.exists() {
+        return Ok(0);
+    }
+    let cutoff = now - chrono::TimeDelta::days(retention_days as i64);
+    if use_sqlite {
+        prune_expired_ci_rejections_sqlite(state_dir, cutoff)
+    } else {
+        prune_expired_ci_rejections_json(state_dir, cutoff)
+    }
+}
+
+fn prune_expired_ci_rejections_sqlite(
+    state_dir: &Path,
+    cutoff: DateTime<Utc>,
+) -> CaduceusResult<u64> {
+    let db_path = state_dir.join(crate::state::store::DB_FILENAME);
+    let conn = crate::state::store::open_in(state_dir)?;
+    // Read-only pre-check: an idle tick with nothing expired must
+    // not start a write transaction.
+    let mut probe = load_ci_rejections_sqlite(&conn, state_dir)?;
+    if probe.prune_expired(cutoff) == 0 {
+        return Ok(0);
+    }
+    conn.execute("BEGIN IMMEDIATE", [])
+        .map_err(|e| CaduceusError::StateCorrupt {
+            path: db_path.clone(),
+            message: format!("cannot begin CI rejection retention transaction: {e}"),
+        })?;
+    let result = (|| {
+        let mut file = load_ci_rejections_sqlite(&conn, state_dir)?;
+        let pruned = file.prune_expired(cutoff);
+        if pruned > 0 {
+            persist_ci_rejections_sqlite(&conn, &file)?;
+        }
+        Ok::<u64, CaduceusError>(pruned as u64)
+    })();
+    match &result {
+        Ok(_) => conn
+            .execute("COMMIT", [])
+            .map_err(|e| CaduceusError::StateCorrupt {
+                path: db_path,
+                message: format!("cannot commit CI rejection retention: {e}"),
+            })
+            .map(|_| result.unwrap_or(0)),
+        Err(_) => {
+            let _ = conn.execute("ROLLBACK", []);
+            result
+        }
+    }
+}
+
+fn prune_expired_ci_rejections_json(
+    state_dir: &Path,
+    cutoff: DateTime<Utc>,
+) -> CaduceusResult<u64> {
+    // Same exclusive flock discipline as the history JSON leg: the
+    // load-prune-rewrite must be atomic against concurrent appends.
+    let lock_path = state_dir.join(REVIEW_LOCK_FILENAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock_exclusive().map_err(into_lock_error)?;
+    let result = prune_expired_ci_rejections_json_locked(state_dir, cutoff);
+    if let Err(err) = file.unlock() {
+        tracing::debug!(
+            error = %scrub(&format!("{err:?}")),
+            "ci rejection retention unlock"
+        );
+    }
+    result
+}
+
+fn prune_expired_ci_rejections_json_locked(
+    state_dir: &Path,
+    cutoff: DateTime<Utc>,
+) -> CaduceusResult<u64> {
+    let path = state_dir.join(REVIEW_CI_REJECTIONS_FILENAME);
+    let mut file = load_ci_rejections_json(&path)?;
+    let pruned = file.prune_expired(cutoff);
+    if pruned > 0 {
+        let body = serialize_review_ci_rejections(&file)?;
+        atomic_write(&path, body.as_bytes())?;
+        sync_dir(state_dir)?;
+    }
+    Ok(pruned as u64)
+}
+
 fn prune_expired_review_history_sqlite(
     state_dir: &Path,
     cutoff_rfc3339: &str,
@@ -2874,7 +3033,8 @@ fn load_ci_rejections_sqlite(
     let mut stmt = conn
         .prepare(
             "SELECT owner, repo, pull_request, head_sha,
-                    first_rejected_at, last_checked_at, recheck_count, next_recheck_at
+                    first_rejected_at, last_checked_at, recheck_count, next_recheck_at,
+                    pr_updated_at
              FROM review_ci_rejections
              ORDER BY owner, repo, pull_request, head_sha",
         )
@@ -2895,6 +3055,7 @@ fn load_ci_rejections_sqlite(
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, i64>(6)?,
                 row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })
         .map_err(|e| corrupt(&db_path, format!("cannot read review_ci_rejections: {e}")))?;
@@ -2909,6 +3070,7 @@ fn load_ci_rejections_sqlite(
             last_checked_at,
             recheck_count,
             next_recheck_at,
+            pr_updated_at,
         ) = row.map_err(|e| corrupt(&db_path, format!("cannot read rejection row: {e}")))?;
         let rejection = CiRejection {
             repository: repository_from_columns(&owner, &repo),
@@ -2930,6 +3092,7 @@ fn load_ci_rejections_sqlite(
                 "next_recheck_at",
                 &db_path,
             )?,
+            pr_updated_at: parse_optional_timestamp(pr_updated_at, "pr_updated_at", &db_path)?,
         };
         validate_ci_rejection(&rejection).map_err(|e| corrupt(&db_path, e.to_string()))?;
         out.push(rejection);
@@ -2992,8 +3155,9 @@ pub(crate) fn persist_ci_rejections_sqlite(
         conn.execute(
             "INSERT INTO review_ci_rejections (
                 owner, repo, pull_request, head_sha,
-                first_rejected_at, last_checked_at, recheck_count, next_recheck_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                first_rejected_at, last_checked_at, recheck_count, next_recheck_at,
+                pr_updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 row.repository.owner.to_lowercase(),
                 row.repository.repo.to_lowercase(),
@@ -3003,6 +3167,7 @@ pub(crate) fn persist_ci_rejections_sqlite(
                 row.last_checked_at.map(|dt| dt.to_rfc3339()),
                 row.recheck_count as i64,
                 row.next_recheck_at.map(|dt| dt.to_rfc3339()),
+                row.pr_updated_at.map(|dt| dt.to_rfc3339()),
             ],
         )
         .map_err(|e| {

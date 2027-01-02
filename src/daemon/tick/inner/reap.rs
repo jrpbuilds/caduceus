@@ -288,6 +288,20 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         ),
     }
 
+    match crate::state::review::prune_expired_ci_rejections(
+        state_dir,
+        services.clock.now(),
+        cfg.run_retention_days,
+        use_sqlite,
+    ) {
+        Ok(0) => {}
+        Ok(pruned) => info!(pruned, "ci rejection retention sweep completed"),
+        Err(err) => tracing::warn!(
+            error = %err,
+            "ci rejection retention sweep failed; continuing tick"
+        ),
+    }
+
     // Return freed pages to the OS on INCREMENTAL stores
     // (retention deletions above and in earlier ticks leave
     // them on the freelist) and refresh planner statistics.

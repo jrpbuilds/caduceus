@@ -31,6 +31,7 @@ fn review_prompt_with_diff(diff: &str) -> String {
         state: Some("open".to_string()),
         merged: Some(false),
         merged_at: None,
+        updated_at: None,
         base: None,
         head: None,
     };

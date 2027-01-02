@@ -81,10 +81,11 @@ reports `Unavailable` — verify that path with `--config-check` and
   `worktree_gc_disabled: true` turns both the tick sweep and the
   manual command off.
 - Retention sweeps run on the tick: `run_retention_days` (default 30)
-  removes old run artifacts and the daemon's timestamped backups;
-  `review_history_retention_days` (default 90) prunes history rows, always
-  keeping the newest per `(repo, pr, head_sha)`. Byte ceilings bound
-  `runs/`, `capture/`, and `oci-runs/`.
+  removes old run artifacts, expired CI rejections, and the daemon's
+  timestamped backups; `review_history_retention_days` (default 90)
+  prunes history rows, always keeping the newest per
+  `(repo, pr, head_sha)`. Byte ceilings bound `runs/`, `capture/`, and
+  `oci-runs/`.
 - `caduceus migrate-state --to-sqlite` moves the review store into
   `state.db`; `--rebuild-incremental-vacuum` and `--full-vacuum` reclaim
   SQLite space. Sequencing and rollback are in [recovery.md](recovery.md).
@@ -109,9 +110,12 @@ reports `Unavailable` — verify that path with `--config-check` and
 - `last_publish_error: merged` on a `Done` row is the default
   `cancel_if_merged` behaviour, not a failure.
 - A red-CI head is skipped (default `require_ci_pass`). Later polls
-  re-check the recorded rejection after a 5/15/30/60 minute failure
-  backoff: once the same SHA's CI is no longer failing it is
+  re-check the recorded rejection after a 2/5/15/30 minute failure
+  backoff — or sooner when PR `updated_at` advances under healthy
+  quota: once the same SHA's CI is no longer failing it is
   auto-admitted — no new head or `/caduceus review` comment is needed.
+  Closed, merged, superseded, and aged rejections are pruned
+  automatically.
 
 Terminal reviews that need a nudge: `caduceus review reset` retries the
 same generation, `review reprocess` starts a fresh one, `review remove`

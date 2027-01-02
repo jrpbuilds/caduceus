@@ -87,4 +87,5 @@ pub struct ReviewDiscoveryStats {
     /// new per-tick failure.
     pub repos_circuit_open: u32,
     pub budget_exhausted: bool,
+    pub pruned_ci_rejections: u32,
 }

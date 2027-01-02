@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS review_ci_rejections (
     last_checked_at TEXT,
     recheck_count INTEGER NOT NULL DEFAULT 0,
     next_recheck_at TEXT,
+    pr_updated_at TEXT,
     PRIMARY KEY (owner, repo, pull_request, head_sha)
 );
 CREATE INDEX IF NOT EXISTS idx_review_ci_rejections_pr
@@ -363,6 +364,7 @@ fn ensure_review_ci_rejection_columns(conn: &Connection, db_path: &Path) -> Cadu
         ("last_checked_at", "TEXT"),
         ("recheck_count", "INTEGER NOT NULL DEFAULT 0"),
         ("next_recheck_at", "TEXT"),
+        ("pr_updated_at", "TEXT"),
     ];
     for (name, decl) in COLUMNS {
         if present.contains(*name) {

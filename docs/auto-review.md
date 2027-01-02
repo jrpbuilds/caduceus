@@ -144,9 +144,9 @@ runs on the **watched base repo**:
 
 - **Known-red CI:** recorded as a durable CI rejection and skipped (`review_skipped_ci_failed`).
   Optional check failures also count as failures.
-- **Auto-readmission on rerun:** later polls re-check recorded CI rejections after a failure-only
-  backoff (5 / 15 / 30 / 60 minutes). Once the same head SHA's CI is no longer failing, the
-  rejection is cleared and the SHA is admitted — no new commit or `/caduceus review` is needed.
+- **Auto-readmission on rerun:** later polls re-check recorded rejections on a 2 / 5 / 15 / 30
+  minute backoff — or sooner when PR `updated_at` advances under healthy quota — and admit once
+  CI clears. Closed, merged, superseded, and aged rejections are pruned automatically.
 - **Pending or absent CI:** admitted immediately so fast-merged PRs are not missed. Fork CI that
   exists only on the fork repo appears absent on the base repo and admits immediately.
 - **Ambiguous CI payloads:** unrecognized states or incomplete rollups defer fail-closed and

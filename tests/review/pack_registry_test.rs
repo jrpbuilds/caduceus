@@ -240,6 +240,7 @@ fn legacy_prompt_path_does_not_include_pack_text() {
         state: Some("open".to_string()),
         merged: Some(false),
         merged_at: None,
+        updated_at: None,
         base: None,
         head: None,
     };

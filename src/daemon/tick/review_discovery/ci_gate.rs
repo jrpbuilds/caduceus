@@ -53,6 +53,7 @@ pub(super) async fn apply_ci_gate(
     head_sha: &str,
     ci_recheck: bool,
     now: DateTime<Utc>,
+    pr_updated_at: Option<DateTime<Utc>>,
     stats: &mut ReviewDiscoveryStats,
 ) -> CaduceusResult<CiGateOutcome> {
     if !ar.require_ci_pass {
@@ -89,7 +90,13 @@ pub(super) async fn apply_ci_gate(
             // is step-level and must not look like a durable
             // skip. Recheck Failures bump the backoff; Unknown
             // and Retryable never reach this arm.
-            review_store.record_ci_rejection_at(&repository, pr_number, head_sha, now)?;
+            review_store.record_ci_rejection_with_pr_updated_at(
+                &repository,
+                pr_number,
+                head_sha,
+                now,
+                pr_updated_at,
+            )?;
             emit_skipped_ci_failed(repo, pr_number, head_sha);
             stats.skipped_ci_failed += 1;
             Ok(CiGateOutcome::Skipped)
