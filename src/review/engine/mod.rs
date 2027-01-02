@@ -522,10 +522,12 @@ pub async fn run_engine<C: ChatClient>(
                 if matches!(failure.error, CaduceusError::Cancelled) {
                     saw_cancelled = true;
                 } else {
+                    lane_stops.push((lane.id.to_string(), "failed"));
                     failures.push((lane, failure));
                 }
             }
             LaneResult::Skipped(skip) => {
+                lane_stops.push((lane.id.to_string(), skip.as_str()));
                 lane_skips.push(capture::CaptureLaneSkip {
                     lane: lane.id.to_string(),
                     reason: skip.as_str().to_string(),

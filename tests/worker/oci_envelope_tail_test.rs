@@ -1890,3 +1890,355 @@ fn coverage_unseen_paths_dropped_when_post_scrub_invalid() {
         "post-scrub invalid unseen path must be dropped: {meta_paths:?}"
     );
 }
+
+#[test]
+fn identical_fingerprint_members_in_persisted_and_dropped_pass_coherence() {
+    use caduceus::review::engine::capture::{
+        assemble_capture, CaptureAssembly, CapturePrepFacts, LegWeightStamp,
+    };
+    use caduceus::review::engine::dedupe::dedupe_findings;
+    use caduceus::review::engine::finder::FinderOutcome;
+    use caduceus::review::engine::verifier::VerifiedCluster;
+    use caduceus::review::finding_fingerprint;
+    use caduceus::review::gate::{
+        gate, GateEvidence, GateInput, PreGate, VerifierHalf, PRODUCTION_BANDS,
+    };
+
+    let mk = |id: &str, path: &str, line: u32, conf: u8, title: &str, lane: &str| Finding {
+        id: id.to_string(),
+        severity: Severity::Warning,
+        category: Category::Correctness,
+        confidence: conf,
+        title: title.to_string(),
+        body: format!("body of {title}"),
+        path: Some(path.to_string()),
+        line: Some(line),
+        line_end: Some(line),
+        symbol: None,
+        evidence: vec![Evidence {
+            path: path.to_string(),
+            line_start: line,
+            line_end: line,
+            snippet: "let x = 1;".to_string(),
+        }],
+        repro: None,
+        remediation: None,
+        source_finder: lane.to_string(),
+        verifier: None,
+        legacy: false,
+        finder_confidence: Some(conf),
+        proposed_severity: None,
+        gate: None,
+    };
+
+    let p_rep_id = finding_fingerprint(
+        Category::Correctness,
+        Some("src/persist.rs"),
+        Some(10),
+        None,
+        "persisted defect",
+    );
+    let p_sib_id = finding_fingerprint(
+        Category::Correctness,
+        Some("src/persist.rs"),
+        Some(12),
+        None,
+        "persisted sibling",
+    );
+    let d_rep_id = finding_fingerprint(
+        Category::Correctness,
+        Some("src/drop.rs"),
+        Some(20),
+        None,
+        "dropped defect",
+    );
+    let d_sib_id = finding_fingerprint(
+        Category::Correctness,
+        Some("src/drop.rs"),
+        Some(22),
+        None,
+        "dropped sibling",
+    );
+
+    let deduped = dedupe_findings(vec![
+        mk(
+            &p_rep_id,
+            "src/persist.rs",
+            10,
+            90,
+            "persisted defect",
+            "core/correctness",
+        ),
+        mk(
+            &p_rep_id,
+            "src/persist.rs",
+            10,
+            85,
+            "persisted defect dup",
+            "core/security",
+        ),
+        mk(
+            &p_sib_id,
+            "src/persist.rs",
+            12,
+            80,
+            "persisted sibling",
+            "core/correctness",
+        ),
+        mk(
+            &p_sib_id,
+            "src/persist.rs",
+            12,
+            75,
+            "persisted sibling dup",
+            "core/performance",
+        ),
+        mk(
+            &d_rep_id,
+            "src/drop.rs",
+            20,
+            90,
+            "dropped defect",
+            "core/correctness",
+        ),
+        mk(
+            &d_rep_id,
+            "src/drop.rs",
+            20,
+            85,
+            "dropped defect dup",
+            "core/security",
+        ),
+        mk(
+            &d_sib_id,
+            "src/drop.rs",
+            22,
+            80,
+            "dropped sibling",
+            "core/correctness",
+        ),
+        mk(
+            &d_sib_id,
+            "src/drop.rs",
+            22,
+            75,
+            "dropped sibling dup",
+            "core/performance",
+        ),
+    ]);
+    assert_eq!(deduped.clusters.len(), 2);
+
+    let verified: Vec<VerifiedCluster> = deduped
+        .clusters
+        .iter()
+        .map(|cluster| {
+            let is_persisted = cluster.representative.id == p_rep_id;
+            let (verdict, confidence) = if is_persisted {
+                (caduceus::review::Verification::Confirmed, 90)
+            } else {
+                (caduceus::review::Verification::Refuted, 95)
+            };
+            VerifiedCluster {
+                half: VerifierHalf::Outcome {
+                    verdict,
+                    confidence,
+                    category_agrees: true,
+                },
+                outcome: Some(caduceus::review::VerifierOutcome {
+                    verdict,
+                    confidence,
+                    rationale: "test verdict".to_string(),
+                    category_agrees: true,
+                }),
+                attempts: 1,
+                sends: 1,
+                usage: Vec::new(),
+                model_reported: None,
+                span_read: SpanReadOutcome::NotAttempted,
+                effort: None,
+            }
+        })
+        .collect();
+    let decisions: Vec<_> = deduped
+        .clusters
+        .iter()
+        .zip(&verified)
+        .map(|(cluster, ver)| {
+            let is_persisted = cluster.representative.id == p_rep_id;
+            gate(
+                &GateInput {
+                    pre: PreGate::Verifiable,
+                    effective_severity: cluster.representative.severity,
+                    finder_confidence: cluster.representative.confidence,
+                    verifier: Some(ver.half),
+                    evidence: GateEvidence {
+                        representative_resolved: is_persisted,
+                        union_n: 1,
+                    },
+                    category: cluster.representative.category,
+                },
+                PRODUCTION_BANDS,
+            )
+        })
+        .collect();
+
+    let mut stamp = meta();
+    stamp.lane_failures = Vec::new();
+    let finder = FinderOutcome {
+        captures: Vec::new(),
+        drops: Vec::new(),
+        usage_responses: Vec::new(),
+        model_used: "finder-model".to_string(),
+        tool_calls: 0,
+        degraded: None,
+        suspect_decode_failures: 0,
+        loop_stats: None,
+    };
+    let assembled = assemble_capture(CaptureAssembly {
+        run_id: CAPTURE_RUN_ID.to_string(),
+        meta_stamp: &stamp,
+        degraded: false,
+        degraded_reason: None,
+        finder_outcome: &finder,
+        clusters: &deduped.clusters,
+        verified: &verified,
+        decisions: &decisions,
+        truncated: &deduped.truncated,
+        suspect_decode_failures: 0,
+        secret: None,
+        lane_usage: &[],
+        lane_failures: &[],
+        lane_skips: &[],
+        lane_loop_stats: &[],
+        review_token_ceiling: 0,
+        bucket_token_wall: 0,
+        synth_outcome: Some("accepted".to_string()),
+        synth_attempts: 1,
+        ceiling_pre_gate: false,
+        review_usd_ceiling_micro: 0,
+        pooled_judged_micro_usd: 0,
+        usd_unavailable_n: 0,
+        prep_facts: CapturePrepFacts::default(),
+        leg_weight_stage: String::new(),
+        leg_weight_stamp: LegWeightStamp::default(),
+        synth_usage_responses: Vec::new(),
+        budget_preset: String::new(),
+        pull_request: 0,
+        head_sha: String::new(),
+        merge_base_sha: String::new(),
+        prep_timings: None,
+        verifier_ms: None,
+        synth_ms: None,
+        route_class: String::new(),
+        repository: String::new(),
+        config_posture_sha256: String::new(),
+        gate_signal: None,
+        coverage: None,
+    });
+    assert_eq!(assembled.clusters.len(), 1);
+    assert_eq!(assembled.dropped.len(), 1);
+    assert_eq!(
+        assembled.clusters[0].members.len(),
+        3,
+        "persisted cluster retains corroborating members"
+    );
+    assert_eq!(
+        assembled.dropped[0].absorbed_members.len(),
+        3,
+        "dropped row retains corroborating absorbed members"
+    );
+
+    let persisted_finding = deduped
+        .clusters
+        .iter()
+        .find(|cluster| cluster.representative.id == p_rep_id)
+        .expect("persisted cluster")
+        .representative
+        .clone();
+    let res = ReviewResult {
+        schema_version: 3,
+        status: ExecutionStatus::Success,
+        review: Some(Review {
+            verdict: Verdict::Pass,
+            summary: "ok".to_string(),
+            findings: vec![persisted_finding],
+        }),
+        meta: stamp,
+    };
+    validate_capture_coherence(&res, &assembled)
+        .expect("same-cluster corroborating ids pass coherence");
+}
+
+#[test]
+fn cross_cluster_finding_id_collisions_and_member_only_publish_reject() {
+    use caduceus::review::engine::capture::CaptureMember;
+
+    let member = |id: &str| CaptureMember {
+        finding_id: id.to_string(),
+        source_finder: "core/security".to_string(),
+        category: "correctness".to_string(),
+        severity: Severity::Warning,
+        confidence: 80,
+        static_tier: None,
+    };
+
+    // Duplicate representative ID across two persisted clusters.
+    let mut dup_persisted = capture();
+    let second = dup_persisted.clusters[0].clone();
+    dup_persisted.clusters.push(second);
+    let err = validate_capture_coherence(&result(), &dup_persisted)
+        .expect_err("duplicate persisted representative must reject");
+    assert!(
+        err.to_string().contains("more than one cluster"),
+        "err: {err}"
+    );
+
+    // Duplicate representative ID across two dropped rows.
+    let mut dup_dropped = capture();
+    let mut dropped_row = capture_row();
+    dropped_row.finding_id = "f_dropped".to_string();
+    dropped_row.gate_action = "drop".to_string();
+    dropped_row.gate_reason = "drop".to_string();
+    dropped_row.persisted_severity = None;
+    dropped_row.persisted_confidence = None;
+    dup_dropped.dropped = vec![dropped_row.clone(), dropped_row];
+    let err = validate_capture_coherence(&result(), &dup_dropped)
+        .expect_err("duplicate dropped representative must reject");
+    assert!(
+        err.to_string().contains("more than one cluster"),
+        "err: {err}"
+    );
+
+    // Cross-cluster member collision across persisted clusters.
+    let mut cross_member = capture();
+    let mut c2 = cross_member.clusters[0].clone();
+    c2.representative.finding_id = "f_second".to_string();
+    cross_member.clusters[0].members = vec![member("f_shared_member")];
+    c2.members = vec![member("f_shared_member")];
+    cross_member.clusters.push(c2);
+    let err = validate_capture_coherence(&result(), &cross_member)
+        .expect_err("cross-cluster member collision must reject");
+    assert!(
+        err.to_string().contains("more than one cluster"),
+        "err: {err}"
+    );
+
+    // Published finding ID appearing only in clusters[0].members (not a rep).
+    let mut member_only_cap = capture();
+    member_only_cap.clusters[0].members = vec![member("f_member_only")];
+    let mut member_only_res = result();
+    let mut f = finding();
+    f.id = "f_member_only".to_string();
+    member_only_res
+        .review
+        .as_mut()
+        .expect("review")
+        .findings
+        .push(f);
+    let err = validate_capture_coherence(&member_only_res, &member_only_cap)
+        .expect_err("published member-only finding must reject");
+    assert!(
+        err.to_string().contains("absent from capture accounting"),
+        "err: {err}"
+    );
+}

@@ -1808,6 +1808,109 @@ async fn w_a14c_second_404_cycle_abandons() {
 }
 
 #[tokio::test]
+async fn w_a14d_adopt_rebind_and_complete_clears_not_found_error() {
+    // (1) 404 -> adopt replacement -> PATCH 200 -> Completed clears both error fields.
+    let gh = MockGitHub::start().await;
+    mount_pulls_open(&gh).await;
+    mount_get_run(&gh, 7, 404, serde_json::json!({ "message": "Not Found" })).await;
+    mount_check_list(&gh, SHA, vec![check_run_json(9, SHA, "in_progress", None)]).await;
+    mount_patch_run(
+        &gh,
+        9,
+        200,
+        check_run_json(9, SHA, "completed", Some("success")),
+    )
+    .await;
+    let (client, cfg) = mock_client(&gh);
+    let blob = blob_v3(Some(review_v3(vec![])), meta());
+    let (store, _dir) = published_seed(
+        "a14d-clean",
+        &intent_fields(CheckState::Running, Some(7)),
+        &blob,
+        SHA,
+    );
+    let ctx = LaneContext::enabled_for_tests();
+    run_due_check_lane_pass(&client, &cfg, &store, now(), &ctx).await;
+    let fields = check_fields_of(&load_state(&store));
+    assert_eq!(fields.check_run_id, Some(9));
+    assert_eq!(fields.check_state, CheckState::Completed);
+    assert_eq!(fields.check_last_error, None);
+    assert_eq!(fields.check_last_error_class, None);
+
+    // (2) 404 -> adopt replacement -> PATCH 500 Retryable replaces stale NotFound,
+    // then retry GET 200 + PATCH 200 -> Completed clears both fields.
+    let gh2 = MockGitHub::start().await;
+    mount_pulls_open(&gh2).await;
+    mount_get_run(&gh2, 7, 404, serde_json::json!({ "message": "Not Found" })).await;
+    mount_get_run(&gh2, 9, 200, check_run_json(9, SHA, "in_progress", None)).await;
+    mount_check_list(&gh2, SHA, vec![check_run_json(9, SHA, "in_progress", None)]).await;
+    mount_seq(
+        &gh2,
+        "PATCH",
+        format!("/repos/{OWNER}/{REPO}/check-runs/9"),
+        vec![
+            ResponseTemplate::new(500)
+                .set_body_json(serde_json::json!({ "message": "Server Error" })),
+            ResponseTemplate::new(200).set_body_json(check_run_json(
+                9,
+                SHA,
+                "completed",
+                Some("success"),
+            )),
+        ],
+    )
+    .await;
+    let (client2, cfg2) = mock_client(&gh2);
+    let (store2, _dir2) = published_seed(
+        "a14d-retry",
+        &intent_fields(CheckState::Running, Some(7)),
+        &blob,
+        SHA,
+    );
+    run_due_check_lane_pass(&client2, &cfg2, &store2, now(), &ctx).await;
+    let mid = check_fields_of(&load_state(&store2));
+    assert_eq!(mid.check_run_id, Some(9));
+    assert_eq!(mid.check_state, CheckState::Running);
+    assert_eq!(
+        mid.check_last_error_class,
+        Some(caduceus::review::CheckLaneErrorClass::Retryable)
+    );
+    assert!(mid.check_last_error.is_some());
+
+    let retry_at = mid.check_next_attempt_at.expect("retry scheduled");
+    run_due_check_lane_pass(&client2, &cfg2, &store2, retry_at, &ctx).await;
+    let done = check_fields_of(&load_state(&store2));
+    assert_eq!(done.check_run_id, Some(9));
+    assert_eq!(done.check_state, CheckState::Completed);
+    assert_eq!(done.check_last_error, None);
+    assert_eq!(done.check_last_error_class, None);
+
+    // (3) Stale error on Running -> terminal deadline clears both fields on persisted row.
+    let gh3 = MockGitHub::start().await;
+    mount_pulls_open(&gh3).await;
+    mount_patch_run(
+        &gh3,
+        7,
+        200,
+        check_run_json(7, SHA, "completed", Some("timed_out")),
+    )
+    .await;
+    let (client3, cfg3) = mock_client(&gh3);
+    let stale_meta = meta_started(Some(now() - Duration::seconds(7200)));
+    let stale_blob = blob_v3(Some(review_v3(vec![])), stale_meta);
+    let mut stale_fields = intent_fields(CheckState::Running, Some(7));
+    stale_fields.check_last_error = Some("check run not found on readback".to_string());
+    stale_fields.check_last_error_class = Some(caduceus::review::CheckLaneErrorClass::NotFound);
+    let (store3, _dir3) = published_seed("a14d-deadline", &stale_fields, &stale_blob, SHA);
+    run_due_check_lane_pass(&client3, &cfg3, &store3, now(), &ctx).await;
+    let timed_out = check_fields_of(&load_state(&store3));
+    assert_eq!(timed_out.check_state, CheckState::Completed);
+    assert_eq!(timed_out.check_conclusion, Some(CheckConclusion::TimedOut));
+    assert_eq!(timed_out.check_last_error, None);
+    assert_eq!(timed_out.check_last_error_class, None);
+}
+
+#[tokio::test]
 async fn w_a15_flag_off_is_sticky_only_and_serializes_no_check_keys() {
     let gh = MockGitHub::start().await;
     mount_pulls_open(&gh).await;

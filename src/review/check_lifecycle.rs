@@ -599,6 +599,8 @@ fn complete(
             let mut next = fields.clone();
             next.check_state = CheckState::Completed;
             next.check_conclusion = Some(conclusion);
+            next.check_last_error = None;
+            next.check_last_error_class = None;
             next.check_next_attempt_at = None;
             let title = check_title_for(outcome, map);
             (next, CheckEffect::CompletePatch { conclusion, title })
@@ -620,6 +622,8 @@ fn supersede(
             let mut next = fields.clone();
             next.check_state = CheckState::Superseded;
             next.check_conclusion = Some(map.superseded_running);
+            next.check_last_error = None;
+            next.check_last_error_class = None;
             next.check_next_attempt_at = None;
             (
                 next,
@@ -633,6 +637,8 @@ fn supersede(
             let mut next = fields.clone();
             next.check_state = CheckState::Superseded;
             next.check_conclusion = None;
+            next.check_last_error = None;
+            next.check_last_error_class = None;
             next.check_next_attempt_at = None;
             (next, CheckEffect::LocalTerminal)
         }
@@ -646,6 +652,8 @@ fn operator_cancel(fields: &CheckFields) -> (CheckFields, CheckEffect) {
             let mut next = fields.clone();
             next.check_state = CheckState::Completed;
             next.check_conclusion = Some(CheckConclusion::Cancelled);
+            next.check_last_error = None;
+            next.check_last_error_class = None;
             next.check_next_attempt_at = None;
             (
                 next,
@@ -659,6 +667,8 @@ fn operator_cancel(fields: &CheckFields) -> (CheckFields, CheckEffect) {
             let mut next = fields.clone();
             next.check_state = CheckState::Superseded;
             next.check_conclusion = None;
+            next.check_last_error = None;
+            next.check_last_error_class = None;
             next.check_next_attempt_at = None;
             (next, CheckEffect::LocalTerminal)
         }
@@ -672,6 +682,8 @@ fn deadline(fields: &CheckFields) -> (CheckFields, CheckEffect) {
             let mut next = fields.clone();
             next.check_state = CheckState::Completed;
             next.check_conclusion = Some(CheckConclusion::TimedOut);
+            next.check_last_error = None;
+            next.check_last_error_class = None;
             next.check_next_attempt_at = None;
             (
                 next,
@@ -720,6 +732,8 @@ fn external_invalidation(fields: &CheckFields, map: &ConclusionMap) -> (CheckFie
             let mut next = fields.clone();
             next.check_state = CheckState::Superseded;
             next.check_conclusion = Some(map.superseded_running);
+            next.check_last_error = None;
+            next.check_last_error_class = None;
             next.check_next_attempt_at = None;
             (
                 next,
@@ -733,6 +747,8 @@ fn external_invalidation(fields: &CheckFields, map: &ConclusionMap) -> (CheckFie
             let mut next = fields.clone();
             next.check_state = CheckState::Superseded;
             next.check_conclusion = None;
+            next.check_last_error = None;
+            next.check_last_error_class = None;
             next.check_next_attempt_at = None;
             (next, CheckEffect::LocalTerminal)
         }

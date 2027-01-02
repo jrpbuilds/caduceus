@@ -1791,3 +1791,164 @@ fn import_running_check_row_faithful() {
         other => panic!("expected Migrated with skip, got {other:?}"),
     }
 }
+
+#[test]
+fn terminal_transitions_clear_stale_error_fields() {
+    let stale_running = || {
+        let mut f = running(SHA_A, 1, 7);
+        f.check_last_error = Some("check run not found on readback".to_string());
+        f.check_last_error_class = Some(CheckLaneErrorClass::NotFound);
+        f
+    };
+    let stale_queued = || {
+        let mut f = queued(SHA_A, 1);
+        f.check_last_error = Some("check run not found on readback".to_string());
+        f.check_last_error_class = Some(CheckLaneErrorClass::NotFound);
+        f
+    };
+    let assert_cleared = |label: &str, f: &CheckFields| {
+        assert_eq!(f.check_last_error, None, "{label}: check_last_error");
+        assert_eq!(
+            f.check_last_error_class, None,
+            "{label}: check_last_error_class"
+        );
+    };
+
+    // 1. Complete from Running (non-Provisional).
+    let (next, eff) = transition(
+        &stale_running(),
+        &complete(CheckOutcome::PassClean { findings: 0 }, false, 1),
+        &map(),
+    );
+    assert_eq!(next.check_state, CheckState::Completed);
+    assert!(matches!(eff, CheckEffect::CompletePatch { .. }));
+    assert_cleared("complete(running)", &next);
+
+    // 2-3. Supersede from Running and Queued.
+    let (next, eff) = transition(
+        &stale_running(),
+        &CheckEvent::Supersede {
+            successor_head_sha: Some(SHA_B.to_string()),
+            generation: 1,
+        },
+        &map(),
+    );
+    assert_eq!(next.check_state, CheckState::Superseded);
+    assert!(matches!(eff, CheckEffect::CompleteSuperseded { .. }));
+    assert_cleared("supersede(running)", &next);
+
+    let (next, eff) = transition(
+        &stale_queued(),
+        &CheckEvent::Supersede {
+            successor_head_sha: Some(SHA_B.to_string()),
+            generation: 1,
+        },
+        &map(),
+    );
+    assert_eq!(next.check_state, CheckState::Superseded);
+    assert_eq!(eff, CheckEffect::LocalTerminal);
+    assert_cleared("supersede(queued)", &next);
+
+    // 4-5. OperatorCancel from Running and Queued.
+    let (next, eff) = transition(
+        &stale_running(),
+        &CheckEvent::OperatorCancel { generation: 1 },
+        &map(),
+    );
+    assert_eq!(next.check_state, CheckState::Completed);
+    assert_eq!(next.check_conclusion, Some(CheckConclusion::Cancelled));
+    assert!(matches!(eff, CheckEffect::CompletePatch { .. }));
+    assert_cleared("operator_cancel(running)", &next);
+
+    let (next, eff) = transition(
+        &stale_queued(),
+        &CheckEvent::OperatorCancel { generation: 1 },
+        &map(),
+    );
+    assert_eq!(next.check_state, CheckState::Superseded);
+    assert_eq!(eff, CheckEffect::LocalTerminal);
+    assert_cleared("operator_cancel(queued)", &next);
+
+    // 6. DeadlineExceeded from Running.
+    let (next, eff) = transition(
+        &stale_running(),
+        &CheckEvent::DeadlineExceeded {
+            generation: 1,
+            now: now(),
+        },
+        &map(),
+    );
+    assert_eq!(next.check_state, CheckState::Completed);
+    assert_eq!(next.check_conclusion, Some(CheckConclusion::TimedOut));
+    assert!(matches!(eff, CheckEffect::CompletePatch { .. }));
+    assert_cleared("deadline(running)", &next);
+
+    // 7-8. ExternalInvalidation from Running and Queued.
+    let (next, eff) = transition(
+        &stale_running(),
+        &CheckEvent::ExternalInvalidation {
+            reason: ExternalReason::ClosedMerged,
+            generation: 1,
+        },
+        &map(),
+    );
+    assert_eq!(next.check_state, CheckState::Superseded);
+    assert!(matches!(eff, CheckEffect::CompleteSuperseded { .. }));
+    assert_cleared("external_invalidation(running)", &next);
+
+    let (next, eff) = transition(
+        &stale_queued(),
+        &CheckEvent::ExternalInvalidation {
+            reason: ExternalReason::ClosedMerged,
+            generation: 1,
+        },
+        &map(),
+    );
+    assert_eq!(next.check_state, CheckState::Superseded);
+    assert_eq!(eff, CheckEffect::LocalTerminal);
+    assert_cleared("external_invalidation(queued)", &next);
+
+    // Negative cases: error fields remain preserved.
+    let (next, eff) = transition(
+        &stale_running(),
+        &complete(CheckOutcome::Provisional, false, 1),
+        &map(),
+    );
+    assert_eq!(eff, CheckEffect::None);
+    assert_eq!(
+        next.check_last_error.as_deref(),
+        Some("check run not found on readback")
+    );
+    assert_eq!(
+        next.check_last_error_class,
+        Some(CheckLaneErrorClass::NotFound)
+    );
+
+    let (next, eff) = transition(
+        &stale_running(),
+        &CheckEvent::AdoptMissed { generation: 1 },
+        &map(),
+    );
+    assert_eq!(eff, CheckEffect::CreateFirst);
+    assert_eq!(next.check_state, CheckState::Queued);
+    assert_eq!(
+        next.check_last_error_class,
+        Some(CheckLaneErrorClass::NotFound)
+    );
+
+    let (next, eff) = transition(
+        &stale_running(),
+        &lane_failure(CheckLaneErrorClass::Forbidden, None, 1),
+        &map(),
+    );
+    assert_eq!(eff, CheckEffect::AbandonLane);
+    assert_eq!(next.check_state, CheckState::Abandoned);
+    assert_eq!(
+        next.check_last_error.as_deref(),
+        Some("check run not found on readback")
+    );
+    assert_eq!(
+        next.check_last_error_class,
+        Some(CheckLaneErrorClass::Forbidden)
+    );
+}

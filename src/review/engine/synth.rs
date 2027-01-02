@@ -250,16 +250,18 @@ impl CoverageReport {
             Some("token ceiling")
         } else if lanes_ran == 0 {
             Some("no finder lane ran")
-        } else if lane_stops.iter().any(|(_, label)| {
-            matches!(
-                *label,
-                "rounds" | "calls" | "tool_bytes" | "tokens" | "deadline" | "pool"
-            )
-        }) {
+        } else if lane_stops.iter().any(|(_, label)| is_budget_stop(label)) {
             Some("lane budget stop")
-        } else if lane_stops.iter().any(|(_, label)| *label != "clean") {
+        } else if lane_stops
+            .iter()
+            .any(|(_, label)| *label != "clean" && !is_unavailable_stop(label))
+        {
             Some("lane did not converge")
-        } else if lane_unavailable {
+        } else if lane_unavailable
+            || lane_stops
+                .iter()
+                .any(|(_, label)| is_unavailable_stop(label))
+        {
             Some("lane unavailable")
         } else if sampled && priority_unexamined > 0 {
             Some("sampled files unexamined")
@@ -315,6 +317,20 @@ fn redact_unseen_paths(paths: &[String], secret: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+fn is_budget_stop(label: &str) -> bool {
+    matches!(
+        label,
+        "rounds" | "calls" | "tool_bytes" | "tokens" | "deadline" | "pool"
+    )
+}
+
+fn is_unavailable_stop(label: &str) -> bool {
+    matches!(
+        label,
+        "failed" | "skipped_deadline" | "skipped_token_ceiling"
+    )
+}
+
 /// Clean lane stops collapse to `none`; non-clean stops list
 /// only themselves. The leading blank line separates it.
 fn summary_coverage(report: &CoverageReport) -> String {
@@ -360,7 +376,11 @@ fn summary_coverage(report: &CoverageReport) -> String {
     out.push_str(&format!(
         " · **Lane stops:** {}",
         if stops.is_empty() {
-            "none".to_string()
+            if report.partial_reason == Some("lane unavailable") {
+                "lane unavailable".to_string()
+            } else {
+                "none".to_string()
+            }
         } else {
             stops.join(", ")
         }

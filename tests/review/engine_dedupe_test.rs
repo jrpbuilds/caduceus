@@ -1123,3 +1123,103 @@ fn absorbed_count_includes_absorptions_in_truncated_clusters() {
         "absorptions in truncated clusters must still be counted"
     );
 }
+
+#[test]
+fn identical_id_outside_line_window_joins_owning_cluster_not_second_cluster() {
+    let r1 = finding(
+        "f_1",
+        Severity::Warning,
+        Category::Correctness,
+        90,
+        "r1",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    let m1 = finding(
+        "f_2",
+        Severity::Warning,
+        Category::Correctness,
+        80,
+        "m1",
+        Some("src/a.rs"),
+        Some(14),
+        "core/security",
+    );
+    let r2 = finding(
+        "f_2",
+        Severity::Warning,
+        Category::Correctness,
+        70,
+        "r2",
+        Some("src/a.rs"),
+        Some(16),
+        "core/performance",
+    );
+    let out = dedupe_findings(vec![r1, m1, r2]);
+    assert_eq!(
+        out.clusters.len(),
+        1,
+        "exact id owner wins before line-window check"
+    );
+    assert_eq!(out.clusters[0].representative.id, "f_1");
+    assert_eq!(out.clusters[0].members.len(), 2);
+    assert!(
+        out.clusters[0]
+            .members
+            .iter()
+            .all(|member| member.id == "f_2"),
+        "both f_2 findings absorbed into f_1's cluster"
+    );
+
+    // Reverse order: clusters f_0 (line 10) and f_1 (line 18) both exist before
+    // member f_1 (line 14) arrives; exact id ownership assigns it to f_1.
+    let c0 = finding(
+        "f_0",
+        Severity::Warning,
+        Category::Correctness,
+        95,
+        "c0",
+        Some("src/a.rs"),
+        Some(10),
+        "core",
+    );
+    let c1 = finding(
+        "f_1",
+        Severity::Warning,
+        Category::Correctness,
+        90,
+        "c1",
+        Some("src/a.rs"),
+        Some(18),
+        "core/security",
+    );
+    let late = finding(
+        "f_1",
+        Severity::Warning,
+        Category::Correctness,
+        80,
+        "late",
+        Some("src/a.rs"),
+        Some(14),
+        "core/performance",
+    );
+    let reverse = dedupe_findings(vec![c0, c1, late]);
+    assert_eq!(reverse.clusters.len(), 2);
+    let f0_cluster = reverse
+        .clusters
+        .iter()
+        .find(|cluster| cluster.representative.id == "f_0")
+        .expect("f_0 cluster present");
+    let f1_cluster = reverse
+        .clusters
+        .iter()
+        .find(|cluster| cluster.representative.id == "f_1")
+        .expect("f_1 cluster present");
+    assert!(
+        f0_cluster.members.is_empty(),
+        "f_0 must not absorb a finding owned by f_1"
+    );
+    assert_eq!(f1_cluster.members.len(), 1);
+    assert_eq!(f1_cluster.members[0].id, "f_1");
+}

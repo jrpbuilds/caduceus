@@ -3687,3 +3687,84 @@ fn lane_skip_strata_are_pinned_wire_strings() {
     assert_eq!(LaneSkip::Deadline.as_str(), "skipped_deadline");
     assert_eq!(LaneSkip::TokenCeiling.as_str(), "skipped_token_ceiling");
 }
+
+#[tokio::test]
+async fn run_engine_records_failed_and_skipped_lanes_in_lane_stops() {
+    // One lane fails while the other two succeed cleanly.
+    let root = tempdir("lanes-stops-partial-fail");
+    let h = harness(&root, 30).await;
+    let prep = prep_for(&h).await;
+    let empty_doc = doc(vec![]);
+    let client = FakeClient::no_delay(
+        vec![json_response(&empty_doc)],
+        vec![],
+        vec![json_response(&empty_doc)],
+        vec![],
+    );
+    inject_error(
+        &client,
+        "core/security",
+        CaduceusError::LlmApi {
+            status: 500,
+            message: "synthetic lane failure".to_string(),
+        },
+    );
+    let (result, _capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg))
+        .await
+        .expect("partial lane failure publishes degraded review");
+    let review = result.review.expect("review present");
+    assert!(
+        review.summary.contains("**Incomplete review:**"),
+        "incomplete banner present: {}",
+        review.summary
+    );
+    assert!(
+        review
+            .summary
+            .contains("**Lane stops:** core/security failed"),
+        "failed lane recorded in Lane stops: {}",
+        review.summary
+    );
+    assert!(
+        !review.summary.contains("**Lane stops:** none"),
+        "must not claim no lane stops: {}",
+        review.summary
+    );
+    assert_eq!(
+        result
+            .meta
+            .coverage
+            .as_ref()
+            .and_then(|c| c.partial_reason.as_deref()),
+        Some("lane unavailable"),
+        "coverage partial_reason reports lane unavailable"
+    );
+
+    // Expired deadline skips all three lanes.
+    let root2 = tempdir("lanes-stops-all-skipped");
+    let h2 = harness(&root2, 30).await;
+    let prep2 = prep_for(&h2).await;
+    let client2 = FakeClient::no_delay(vec![], vec![], vec![], vec![]);
+    let mut inp2 = inputs(&h2.cfg);
+    inp2.budgets.deadline = Some(
+        Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now),
+    );
+    let (result2, _capture2) = run_engine(&client2, &prep2, &h2.tools, &inp2)
+        .await
+        .expect("expired deadline publishes partial review");
+    let review2 = result2.review.expect("review present");
+    assert!(
+        review2.summary.contains(
+            "**Lane stops:** core/correctness skipped_deadline, core/security skipped_deadline, core/performance skipped_deadline"
+        ),
+        "all skipped lanes recorded in Lane stops: {}",
+        review2.summary
+    );
+    assert!(
+        !review2.summary.contains("**Lane stops:** none"),
+        "must not claim no lane stops: {}",
+        review2.summary
+    );
+}

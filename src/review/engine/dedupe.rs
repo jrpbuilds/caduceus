@@ -224,10 +224,20 @@ pub fn dedupe_findings(findings: Vec<Finding>) -> DedupedOutput {
 
     let mut clusters: Vec<Cluster> = Vec::new();
     for finding in ordered {
-        match clusters
+        // Exact finding id ownership across all clusters precedes the
+        // line-window check so matching ids never split across clusters.
+        let index = clusters
             .iter()
-            .position(|cluster| same_cluster(&cluster.representative, &finding))
-        {
+            .position(|cluster| {
+                cluster.representative.id == finding.id
+                    || cluster.members.iter().any(|member| member.id == finding.id)
+            })
+            .or_else(|| {
+                clusters
+                    .iter()
+                    .position(|cluster| same_cluster(&cluster.representative, &finding))
+            });
+        match index {
             Some(index) => {
                 let exempt = exemption_applies(clusters[index].static_tier);
                 merge_into(&mut clusters[index].representative, &finding, exempt);

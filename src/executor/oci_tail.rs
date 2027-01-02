@@ -42,7 +42,7 @@
 //! still treat the figures as container-reported, never
 //! as ground truth.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -1266,29 +1266,60 @@ pub fn validate_capture_coherence(
         }
     }
 
-    // Per-row bounds + finding accounting: the union of
-    // representatives, members, and dropped rows must be
-    // duplicate-free, every published finding must be
-    // accounted for, and no dropped finding may also be
-    // published.
-    let mut accounted: HashSet<String> = HashSet::new();
-    let mut account = |finding_id: &str, scope: &str| -> CaduceusResult<()> {
-        if !accounted.insert(finding_id.to_string()) {
+    // Per-row bounds + finding accounting: a finding_id may
+    // repeat within one cluster (e.g. corroborating lanes
+    // sharing a fingerprint), never across distinct persisted
+    // or dropped clusters; every published finding must be a
+    // persisted representative, and no dropped finding may
+    // also be published.
+    let mut cluster_owner: HashMap<String, usize> = HashMap::new();
+    let mut persisted_reps: HashSet<String> = HashSet::new();
+    fn account_rep(
+        cluster_owner: &mut HashMap<String, usize>,
+        finding_id: &str,
+        slot: usize,
+        scope: &str,
+    ) -> CaduceusResult<()> {
+        if cluster_owner.insert(finding_id.to_string(), slot).is_some() {
             return Err(coherence_err(format!(
-                "{scope} finding_id {finding_id:?} is accounted for more than once"
+                "{scope} finding_id {finding_id:?} is accounted for in more than one cluster"
             )));
         }
         Ok(())
-    };
+    }
+    fn account_member(
+        cluster_owner: &mut HashMap<String, usize>,
+        finding_id: &str,
+        slot: usize,
+        scope: &str,
+    ) -> CaduceusResult<()> {
+        match cluster_owner.get(finding_id) {
+            Some(&owner) if owner == slot => Ok(()),
+            Some(_) => Err(coherence_err(format!(
+                "{scope} finding_id {finding_id:?} is accounted for in more than one cluster"
+            ))),
+            None => {
+                cluster_owner.insert(finding_id.to_string(), slot);
+                Ok(())
+            }
+        }
+    }
     for (index, cluster) in capture.clusters.iter().enumerate() {
         let scope = format!("clusters[{index}]");
+        let slot = index;
         row_bounds(&cluster.representative, &format!("{scope}.representative"))?;
         if !cluster.representative.absorbed_members.is_empty() {
             return Err(coherence_err(format!(
                 "{scope}.representative.absorbed_members must be empty on persisted clusters"
             )));
         }
-        account(&cluster.representative.finding_id, &scope)?;
+        account_rep(
+            &mut cluster_owner,
+            &cluster.representative.finding_id,
+            slot,
+            &scope,
+        )?;
+        persisted_reps.insert(cluster.representative.finding_id.clone());
         tier_bound(&format!("{scope}.static_tier"), &cluster.static_tier)?;
         if cluster.evidence_union_n > crate::review::MAX_EVIDENCE_ITEMS {
             return Err(coherence_err(format!(
@@ -1302,20 +1333,23 @@ pub fn validate_capture_coherence(
             )));
         }
         for (member_index, member) in cluster.members.iter().enumerate() {
-            let scope = format!("{scope}.members[{member_index}]");
-            member_bounds(member, &scope)?;
-            account(&member.finding_id, &scope)?;
+            let member_scope = format!("{scope}.members[{member_index}]");
+            member_bounds(member, &member_scope)?;
+            account_member(&mut cluster_owner, &member.finding_id, slot, &member_scope)?;
         }
     }
     let mut dropped_ids: HashSet<String> = HashSet::new();
     for (index, row) in capture.dropped.iter().enumerate() {
         let scope = format!("dropped[{index}]");
+        let slot = capture.clusters.len() + index;
         row_bounds(row, &scope)?;
-        account(&row.finding_id, &scope)?;
+        account_rep(&mut cluster_owner, &row.finding_id, slot, &scope)?;
         dropped_ids.insert(row.finding_id.clone());
         for (member_index, member) in row.absorbed_members.iter().enumerate() {
-            account(
+            account_member(
+                &mut cluster_owner,
                 &member.finding_id,
+                slot,
                 &format!("{scope}.absorbed_members[{member_index}]"),
             )?;
             dropped_ids.insert(member.finding_id.clone());
@@ -1338,7 +1372,7 @@ pub fn validate_capture_coherence(
                 "published finding {finding_id:?} also appears in dropped rows"
             )));
         }
-        if !accounted.contains(*finding_id) {
+        if !persisted_reps.contains(*finding_id) {
             return Err(coherence_err(format!(
                 "published finding {finding_id:?} is absent from capture accounting"
             )));
