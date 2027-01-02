@@ -2225,6 +2225,8 @@ async fn adopt_recovery(
         // stays Running, run id replaced, budget continuity kept.
         let mut rebound = f1.clone();
         rebound.check_run_id = Some(new_run_id);
+        rebound.check_last_error = None;
+        rebound.check_last_error_class = None;
         if !persist_or_abort(
             store,
             repository,
@@ -2675,6 +2677,8 @@ pub async fn run_startup_check_sweep(
                             row.review_generation,
                             |f| {
                                 f.check_conclusion = Some(superseded_conclusion);
+                                f.check_last_error = None;
+                                f.check_last_error_class = None;
                             },
                         );
                     }
