@@ -376,7 +376,8 @@ fn reg_entry(key: &str, card: UsdRates) -> RegistryEntry {
     RegistryEntry {
         key: key.to_string(),
         canonical_model_id: None,
-        card,
+        card: Some(card),
+        context_window: None,
     }
 }
 
@@ -973,4 +974,126 @@ async fn tick_refresh_fetches_when_lookup_on_without_ceiling() {
         Some(&card(400_000_000, 7_000_000, 1_300_000_000)),
         "lookup on without a ceiling: tick fetches and applies pricing"
     );
+}
+
+#[test]
+fn registry_limit_context_parsing_and_fail_closed_pricing() {
+    let payload = serde_json::json!({
+        "openai": { "models": {
+            "priced-with-ctx": {
+                "cost": { "input": 1, "output": 2, "cache_read": 0.5 },
+                "limit": { "context": 200_000 }
+            },
+            "priced-bad-ctx": {
+                "cost": { "input": 1, "output": 2, "cache_read": 0.5 },
+                "limit": { "context": "invalid" }
+            },
+            "ctx-only": {
+                "limit": { "context": 128_000 }
+            },
+            "bad-cost-good-ctx": {
+                "cost": { "input": "bad", "output": 2, "cache_read": 0.5 },
+                "limit": { "context": 131_072 }
+            },
+            "ctx-too-small": {
+                "limit": { "context": 24_576 }
+            }
+        } },
+        "acme": { "models": {
+            "shared-ctx": { "limit": { "context": 256_000 } },
+            "ctx-only": { "limit": { "context": 100_000 } },
+            "vendor-ctx": { "limit": { "context": 196_608 } },
+            "alias-test": {
+                "canonical_model_id": "acme/deepseek-v4-flash",
+                "limit": { "context": 163_840 }
+            }
+        } },
+        "globex": { "models": {
+            "shared-ctx": { "limit": { "context": 128_000 } },
+            "vendor-ctx": { "limit": { "context": 65_536 } }
+        } }
+    });
+    let entries = parse_registry_payload(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    let index = caduceus::llm::registry::RegistryIndex::from_entries(entries);
+
+    // Malformed limit.context preserves valid pricing.
+    assert_eq!(
+        index.lookup("openai/priced-bad-ctx"),
+        RegistryLookup::Hit(card(1_000_000_000, 500_000_000, 2_000_000_000))
+    );
+    assert_eq!(index.lookup_context_window("openai/priced-bad-ctx"), None);
+
+    // Cost-less entries are invisible to USD pricing lookup.
+    assert_eq!(index.lookup("openai/ctx-only"), RegistryLookup::Miss);
+    assert_eq!(
+        index.lookup("openai/bad-cost-good-ctx"),
+        RegistryLookup::Miss
+    );
+    assert_eq!(
+        index.lookup_context_window("openai/ctx-only"),
+        Some(128_000)
+    );
+    assert_eq!(
+        index.lookup_context_window("openai/ctx-only:free"),
+        Some(128_000)
+    );
+    assert_eq!(
+        index.lookup_context_window("openai/bad-cost-good-ctx"),
+        Some(131_072)
+    );
+    assert_eq!(index.lookup_context_window("openai/ctx-too-small"), None);
+
+    // Vendor-scoped hit does not mix with other vendor's window.
+    assert_eq!(
+        index.lookup_context_window("acme/vendor-ctx"),
+        Some(196_608)
+    );
+    // Bare id with differing windows returns conservative min.
+    assert_eq!(index.lookup_context_window("shared-ctx"), Some(128_000));
+    // Explicit alias resolves context window.
+    assert_eq!(
+        index.lookup_context_window("deepseek-flash-latest"),
+        Some(163_840)
+    );
+}
+
+#[test]
+fn registry_cache_v1_decodes_preserving_version_and_v2_round_trips() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let v1_entry = serde_json::json!({
+        "key": "openai/gpt-4o-mini",
+        "card": {
+            "input_nano": 150_000_000,
+            "cache_read_nano": 75_000_000,
+            "output_nano": 600_000_000
+        }
+    });
+    let v1_json = serde_json::json!({
+        "schema_version": 1,
+        "fetched_at_unix": 500,
+        "entries": [v1_entry]
+    });
+    std::fs::write(
+        registry_cache_path(dir.path()),
+        serde_json::to_vec(&v1_json).unwrap(),
+    )
+    .unwrap();
+    let loaded_v1 = load_registry_cache(dir.path()).expect("v1 loads");
+    assert_eq!(loaded_v1.schema_version, 1);
+    assert_eq!(loaded_v1.entries.len(), 1);
+    assert_eq!(loaded_v1.entries[0].context_window, None);
+
+    let v2_cache = RegistryCacheFile::new(
+        600,
+        vec![RegistryEntry {
+            key: "acme/ctx-only".to_string(),
+            canonical_model_id: None,
+            card: None,
+            context_window: Some(200_000),
+        }],
+    );
+    assert_eq!(v2_cache.schema_version, 2);
+    store_registry_cache(dir.path(), &v2_cache).expect("store v2");
+    let loaded_v2 = load_registry_cache(dir.path()).expect("v2 loads");
+    assert_eq!(loaded_v2, v2_cache);
 }

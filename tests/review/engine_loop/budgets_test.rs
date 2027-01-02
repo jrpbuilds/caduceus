@@ -1013,15 +1013,14 @@ fn pool_and_ceiling_math_under_twenty_million_default() {
 fn proportional_context_split_128k_200k_and_256k() {
     use caduceus::review::engine::finder::{
         build_messages_with_prime_budget, effective_diet_retain_bytes,
-        effective_prime_trim_budget_bytes, effective_prompt_limit, DEFAULT_MAX_PROMPT_TOKENS,
-        PRIME_TRIM_BUDGET_BYTES,
+        effective_prime_trim_budget_bytes, effective_prompt_limit, DEFAULT_CONTEXT_WINDOW_TOKENS,
+        DEFAULT_MAX_PROMPT_TOKENS, PRIME_TRIM_BUDGET_BYTES,
     };
     use caduceus::review::engine::prep::{AddedLine, ChangedFile, PrepBundle};
     use caduceus::review::{RepositoryId, ReviewTarget};
 
     let limit_128k = effective_prompt_limit(128_000);
     assert_eq!(limit_128k, 103_424);
-    assert_eq!(limit_128k, DEFAULT_MAX_PROMPT_TOKENS);
     assert_eq!(effective_prime_trim_budget_bytes(limit_128k), 124_108);
     assert_eq!(
         effective_diet_retain_bytes(128 * 1024, limit_128k),
@@ -1032,6 +1031,8 @@ fn proportional_context_split_128k_200k_and_256k() {
 
     let limit_200k = effective_prompt_limit(200_000);
     assert_eq!(limit_200k, 175_424);
+    assert_eq!(DEFAULT_CONTEXT_WINDOW_TOKENS, 200_000);
+    assert_eq!(limit_200k, DEFAULT_MAX_PROMPT_TOKENS);
     assert_eq!(effective_prime_trim_budget_bytes(limit_200k), 210_508);
     assert_eq!(effective_diet_retain_bytes(256 * 1024, limit_200k), 236_822);
 
@@ -1422,7 +1423,7 @@ fn project_prompt_tokens_calibrates_and_clamps_observed_ratio() {
 
 #[tokio::test]
 async fn calibrated_context_window_admits_code_heavy_payload_past_naive_byte_limit() {
-    use caduceus::review::engine::finder::{DEFAULT_MAX_PROMPT_TOKENS, PROMPT_BYTES_PER_TOKEN};
+    use caduceus::review::engine::finder::{effective_prompt_limit, PROMPT_BYTES_PER_TOKEN};
 
     let root = tempdir("loop-calibrated-admits");
     let h = harness_with_big_files_inner(&root, false, 400, 110, false).await;
@@ -1450,10 +1451,11 @@ async fn calibrated_context_window_admits_code_heavy_payload_past_naive_byte_lim
         vec![],
         vec![verifier_confirmed()],
     );
+    let limit = effective_prompt_limit(128_000);
     let budgets = LoopBudgets {
         max_rounds: 16,
         max_tokens: 1_000_000,
-        max_prompt_tokens: DEFAULT_MAX_PROMPT_TOKENS,
+        max_prompt_tokens: limit,
         diet_retain_bytes: 256 * 1024,
         ..LoopBudgets::default()
     };
@@ -1469,7 +1471,7 @@ async fn calibrated_context_window_admits_code_heavy_payload_past_naive_byte_lim
     let lane_reqs = correctness_lane_requests(&client);
     assert_eq!(lane_reqs.len(), 3, "three tool-round sends");
     let round2_bytes = request_send_bytes(&lane_reqs[1]);
-    let naive_byte_ceiling = DEFAULT_MAX_PROMPT_TOKENS * PROMPT_BYTES_PER_TOKEN as u64;
+    let naive_byte_ceiling = limit * PROMPT_BYTES_PER_TOKEN as u64;
     assert!(
         round2_bytes > naive_byte_ceiling,
         "round-2 send bytes {round2_bytes} must exceed naive ceiling {naive_byte_ceiling}"

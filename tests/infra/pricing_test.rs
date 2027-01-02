@@ -1839,3 +1839,157 @@ async fn fetch_registry_index_refuses_unvalidated_url() {
         "refusal must be explicit, got: {msg}"
     );
 }
+
+#[test]
+fn parse_context_windows_matrix_and_validation() {
+    use caduceus::llm::pricing::{parse_context_windows, parse_gateway_catalog};
+    let payload = serde_json::json!({
+        "data": [
+            {
+                "id": "openrouter-both",
+                "context_length": 200_000,
+                "top_provider": { "context_length": 131_072 }
+            },
+            {
+                "id": "openrouter-top-higher",
+                "context_length": 128_000,
+                "top_provider": { "context_length": 262_144 }
+            },
+            {
+                "id": "openrouter-direct-only",
+                "context_length": 256_000
+            },
+            {
+                "id": "openrouter-top-only",
+                "top_provider": { "context_length": 100_000 }
+            },
+            {
+                "id": "vllm-model",
+                "max_model_len": 65_536
+            },
+            {
+                "id": "compat-model",
+                "context_window": 160_000
+            },
+            {
+                "id": "too-small-exact",
+                "context_length": 24_576
+            },
+            {
+                "id": "too-small-zero",
+                "context_length": 0
+            },
+            {
+                "id": "string-window",
+                "context_length": "128000"
+            },
+            {
+                "id": "float-window",
+                "max_model_len": 128_000.5
+            },
+            {
+                "id": "   "
+            },
+            {
+                "id": "min-valid",
+                "context_length": 24_577
+            },
+            {
+                "id": "fallback-past-invalid",
+                "context_length": 1000,
+                "max_model_len": 98_304
+            }
+        ]
+    });
+    let windows = parse_context_windows(&payload);
+    assert_eq!(windows.get("openrouter-both"), Some(&131_072));
+    assert_eq!(windows.get("openrouter-top-higher"), Some(&128_000));
+    assert_eq!(windows.get("openrouter-direct-only"), Some(&256_000));
+    assert_eq!(windows.get("openrouter-top-only"), Some(&100_000));
+    assert_eq!(windows.get("vllm-model"), Some(&65_536));
+    assert_eq!(windows.get("compat-model"), Some(&160_000));
+    assert_eq!(windows.get("min-valid"), Some(&24_577));
+    assert_eq!(windows.get("fallback-past-invalid"), Some(&98_304));
+    for rejected in [
+        "too-small-exact",
+        "too-small-zero",
+        "string-window",
+        "float-window",
+        "   ",
+    ] {
+        assert!(
+            !windows.contains_key(rejected),
+            "{rejected} must be skipped"
+        );
+    }
+    let catalog = parse_gateway_catalog(&payload);
+    assert_eq!(catalog.context_windows, windows);
+    assert!(catalog.pricing.is_empty());
+}
+
+#[test]
+fn context_window_cache_round_trip_perms_salvage_and_version_check() {
+    use caduceus::llm::pricing::{
+        context_window_cache_path, load_context_window_cache, store_context_window_cache,
+        CachedContextWindows, CONTEXT_WINDOW_CACHE_SCHEMA_VERSION, CONTEXT_WINDOW_CACHE_TTL_SECS,
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(load_context_window_cache(dir.path()).is_none());
+
+    let now = chrono::Utc::now().timestamp();
+    let mut models = BTreeMap::new();
+    models.insert("model-a".to_string(), 200_000);
+    models.insert("model-b".to_string(), 131_072);
+    let cache = CachedContextWindows::new(now - CONTEXT_WINDOW_CACHE_TTL_SECS + 60, models);
+    store_context_window_cache(dir.path(), &cache).expect("store");
+    let loaded = load_context_window_cache(dir.path()).expect("load");
+    assert_eq!(loaded, cache);
+    assert!(loaded.is_fresh(now));
+    let stale = CachedContextWindows {
+        fetched_at_unix: now - CONTEXT_WINDOW_CACHE_TTL_SECS - 60,
+        ..loaded
+    };
+    assert!(!stale.is_fresh(now));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(context_window_cache_path(dir.path()))
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Salvage skips invalid entries while preserving valid siblings.
+    let salvage = serde_json::json!({
+        "schema_version": CONTEXT_WINDOW_CACHE_SCHEMA_VERSION,
+        "fetched_at_unix": 123,
+        "models": {
+            "good": 65_536,
+            "too_small": 24_576,
+            "bad_str": "128000",
+            "bad_float": 128_000.5
+        }
+    });
+    std::fs::write(
+        context_window_cache_path(dir.path()),
+        serde_json::to_vec(&salvage).unwrap(),
+    )
+    .unwrap();
+    let salvaged = load_context_window_cache(dir.path()).expect("salvage");
+    assert_eq!(salvaged.models.len(), 1);
+    assert_eq!(salvaged.models.get("good"), Some(&65_536));
+
+    // Future schema version is rejected.
+    let future = serde_json::json!({
+        "schema_version": CONTEXT_WINDOW_CACHE_SCHEMA_VERSION + 1,
+        "fetched_at_unix": 123,
+        "models": { "good": 65_536 }
+    });
+    std::fs::write(
+        context_window_cache_path(dir.path()),
+        serde_json::to_vec(&future).unwrap(),
+    )
+    .unwrap();
+    assert!(load_context_window_cache(dir.path()).is_none());
+}

@@ -3,6 +3,13 @@
 use std::collections::BTreeMap;
 
 use crate::infra::config::{UsdContextTier, UsdRates};
+use crate::review::engine::finder::MIN_RESERVED_CONTEXT_WINDOW_TOKENS;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GatewayCatalog {
+    pub pricing: BTreeMap<String, UsdRates>,
+    pub context_windows: BTreeMap<String, u64>,
+}
 
 pub fn models_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
@@ -242,4 +249,52 @@ pub fn parse_pricing_cards(payload: &serde_json::Value) -> BTreeMap<String, UsdR
         }
     }
     cards
+}
+
+fn valid_window(value: Option<&serde_json::Value>) -> Option<u64> {
+    value?
+        .as_u64()
+        .filter(|&n| n > MIN_RESERVED_CONTEXT_WINDOW_TOKENS)
+}
+
+pub fn parse_context_windows(payload: &serde_json::Value) -> BTreeMap<String, u64> {
+    let mut windows = BTreeMap::new();
+    let Some(data) = payload.get("data").and_then(|v| v.as_array()) else {
+        return windows;
+    };
+    for entry in data {
+        let Some(id) = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let direct = valid_window(entry.get("context_length"));
+        let top = valid_window(
+            entry
+                .get("top_provider")
+                .and_then(|tp| tp.get("context_length")),
+        );
+        let openrouter = match (direct, top) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let window = openrouter
+            .or_else(|| valid_window(entry.get("max_model_len")))
+            .or_else(|| valid_window(entry.get("context_window")));
+        if let Some(window) = window {
+            windows.insert(id.to_string(), window);
+        }
+    }
+    windows
+}
+
+pub fn parse_gateway_catalog(payload: &serde_json::Value) -> GatewayCatalog {
+    GatewayCatalog {
+        pricing: parse_pricing_cards(payload),
+        context_windows: parse_context_windows(payload),
+    }
 }
