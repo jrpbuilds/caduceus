@@ -309,8 +309,12 @@ fn ingress_accepts_failure_status_document() {
 
 #[test]
 fn ingress_missing_file_is_worker_read_error() {
-    let err = parse_review_result_file(Path::new("/nonexistent/worker-result.json"))
-        .expect_err("missing file rejected");
+    let path = Path::new("/nonexistent/worker-result.json");
+    let err = parse_review_result_file(path).expect_err("missing file rejected");
+    assert!(
+        !err.to_string().contains("configuration error"),
+        "a missing result file is a worker read failure, not a config error: {err}"
+    );
     assert!(
         matches!(
             err,
@@ -320,6 +324,11 @@ fn ingress_missing_file_is_worker_read_error() {
             }
         ),
         "got: {err:?}"
+    );
+    assert_eq!(
+        err.to_string().matches(&path.display().to_string()).count(),
+        1,
+        "missing path must appear exactly once: {err}"
     );
     assert_eq!(classify_error(&err), FailureClass::Worker);
 }

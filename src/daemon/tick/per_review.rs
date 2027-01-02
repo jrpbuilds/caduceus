@@ -354,6 +354,58 @@ fn map_review_phase_to_outcome(phase: ReviewPhase) -> TickOutcome {
     }
 }
 
+// Restate a missing-result read failure with its cause when the
+// supervisor outcome proves the worker died without writing one.
+// Returns `err` untouched unless the run ended abnormally, the
+// error is a result-read rejection, and the result path is
+// genuinely absent. `symlink_metadata` (not `Path::exists()`)
+// keeps a dangling symlink on the `O_NOFOLLOW` rejection path
+// instead of misreporting it as a missing file.
+fn enrich_missing_result_error(
+    err: CaduceusError,
+    outcome: &crate::executor::SupervisorOutcome,
+    result_path: &std::path::Path,
+    state_dir: &std::path::Path,
+    run_id: &str,
+) -> CaduceusError {
+    if outcome.status == 0 && !outcome.signaled {
+        return err;
+    }
+    if !matches!(
+        &err,
+        CaduceusError::Worker {
+            context: "read",
+            ..
+        }
+    ) {
+        return err;
+    }
+    if !matches!(
+        std::fs::symlink_metadata(result_path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return err;
+    }
+    let exit_desc = if outcome.signaled {
+        format!("exited abnormally (status {}, signaled)", outcome.status)
+    } else {
+        format!("exited with status {}", outcome.status)
+    };
+    let engine_log = state_dir.join("oci-runs").join(run_id).join("engine.log");
+    let log_suffix = if std::fs::symlink_metadata(&engine_log).is_ok_and(|m| m.is_file()) {
+        format!("; see engine log at {}", engine_log.display())
+    } else {
+        String::new()
+    };
+    CaduceusError::Worker {
+        context: "read",
+        stderr: format!(
+            "worker {exit_desc} without writing {}{log_suffix}",
+            result_path.display()
+        ),
+    }
+}
+
 /// Run one review claim end-to-end. The drain
 /// loop has already claimed `claimed` (the entry is `InProgress` and
 /// the claim file exists); every fallible step classifies and routes
@@ -758,6 +810,13 @@ pub(crate) async fn run_review_claim(
     let result = match crate::worker::parse_review_result_file(&host_result_path) {
         Ok(result) => result,
         Err(err) => {
+            let err = enrich_missing_result_error(
+                err,
+                &supervisor_outcome,
+                &host_result_path,
+                guard.state_dir(),
+                &run_id,
+            );
             let class = classify_error(&err);
             return handle_review_infra_or_retry(cfg, guard, &err, class).await;
         }
@@ -2038,6 +2097,13 @@ async fn run_review_claim_oci_binary(
     ) {
         Ok(validated) => validated,
         Err(err) => {
+            let err = enrich_missing_result_error(
+                err,
+                &exec_outcome.outcome,
+                &exec_outcome.result_path,
+                guard.state_dir(),
+                &run_id,
+            );
             record_llm_failure(&llm_binding, services.clock.as_ref(), classify_error(&err));
             tracing::error!(
                 target: "caduceus",
