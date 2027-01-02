@@ -8,12 +8,15 @@
 mod fixtures;
 
 use std::fs;
-use std::os::unix::process::ExitStatusExt;
+use std::net::TcpStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
-use nix::sys::signal::kill;
+use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::Pid;
 use tempfile::TempDir;
 
@@ -98,18 +101,32 @@ fn reaps_orphaned_daemon_from_dead_run() {
     let log_path = root.join("git-daemon.log");
     let log = fs::File::create(&log_path).expect("create log");
     // Guard the child so a failure inside this test (readiness panic,
-    // broken reaper) cannot leak a real daemon.
-    let mut child = {
-        struct KillOnDrop(Option<Child>);
-        impl Drop for KillOnDrop {
-            fn drop(&mut self) {
-                if let Some(mut c) = self.0.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
+    // broken reaper) cannot leak a real daemon or signal a reaped pid.
+    struct KillOnDrop {
+        child: Option<Child>,
+        reaped: bool,
+    }
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if self.reaped {
+                return;
             }
+            let Some(mut c) = self.child.take() else {
+                return;
+            };
+            // try_wait reports (and caches) the status of an exited
+            // child; a reaped pid may be recycled, so only a live
+            // child is signalled.
+            if matches!(c.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            let _ = killpg(Pid::from_raw(c.id() as i32), Signal::SIGKILL);
+            let _ = c.kill();
+            let _ = c.wait();
         }
-        KillOnDrop(Some(
+    }
+    let mut daemon_child = KillOnDrop {
+        child: Some(
             Command::new("git")
                 .args([
                     "daemon",
@@ -122,18 +139,20 @@ fn reaps_orphaned_daemon_from_dead_run() {
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log.try_clone().expect("clone log")))
                 .stderr(Stdio::from(log))
+                .process_group(0)
                 .spawn()
                 .expect("spawn git daemon"),
-        ))
+        ),
+        reaped: false,
     };
     wait_for_port_127(
         port,
-        child.0.as_mut().unwrap(),
+        daemon_child.child.as_mut().unwrap(),
         &log_path,
         Duration::from_secs(5),
     );
 
-    let pid = child.0.as_ref().expect("child present").id();
+    let pid = daemon_child.child.as_ref().expect("child present").id();
     fs::write(root.join("git-daemon.pid"), format!("{pid}\n")).expect("write pidfile");
 
     // Owner death: the flock is released when the guard and its file
@@ -147,7 +166,6 @@ fn reaps_orphaned_daemon_from_dead_run() {
         "pre-reap sanity: the orphaned daemon must still be alive"
     );
 
-    let mut child = child.0.take().expect("child present after readiness");
     let summary = reap_stale_git_daemons();
 
     // Outcome-based (not `daemons_killed == 1`): under the full
@@ -155,21 +173,30 @@ fn reaps_orphaned_daemon_from_dead_run() {
     // perform the kill first; the outcome is identical either way.
     // `try_wait` (not kill(pid, 0)) asserts death because the daemon
     // is our own child and must be reaped by this test.
-    let deadline = std::time::SystemTime::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if std::time::SystemTime::now() < deadline => {
+        match daemon_child.child.as_mut().unwrap().try_wait() {
+            Ok(Some(s)) => {
+                daemon_child.reaped = true;
+                break s;
+            }
+            Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = killpg(pid, Signal::SIGKILL);
+                let mut c = daemon_child.child.take().unwrap();
+                let _ = c.kill();
+                let _ = c.wait();
+                daemon_child.reaped = true;
                 panic!("reaped daemon did not die within 5s; summary {summary:?}");
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = killpg(pid, Signal::SIGKILL);
+                let mut c = daemon_child.child.take().unwrap();
+                let _ = c.kill();
+                let _ = c.wait();
+                daemon_child.reaped = true;
                 panic!("try_wait after reap: {e}");
             }
         }
@@ -179,6 +206,27 @@ fn reaps_orphaned_daemon_from_dead_run() {
         Some(9),
         "daemon must be SIGKILLed (summary {summary:?})"
     );
+
+    // The wrapper exiting does not prove the process group is gone:
+    // forked connection handlers can outlive it. Poll for both the
+    // group and any surviving base-path servers.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let group_gone = killpg(pid, None) == Err(Errno::ESRCH);
+        let survivors = processes_serving_base_path(&gitroot);
+        if group_gone && survivors.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            for survivor in &survivors {
+                let _ = kill(*survivor, Signal::SIGKILL);
+            }
+            let _ = killpg(pid, Signal::SIGKILL);
+            panic!("reaped daemon's group survived (survivors {survivors:?})");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
     assert!(
         !root.exists(),
         "stale root must be removed by the reap (summary {summary:?})"
@@ -320,5 +368,123 @@ fn pidfile_written_on_start_removed_on_drop() {
     assert!(
         !root.exists(),
         "drop must remove the root (pidfile with it)"
+    );
+}
+
+// PIDs of live processes whose argv carries
+// `--base-path=<gitroot>` — i.e. daemons (or forked connection
+// handlers) still serving this fixture root.
+#[cfg(target_os = "linux")]
+fn processes_serving_base_path(gitroot: &Path) -> Vec<Pid> {
+    let mut pids = Vec::new();
+    let base_path_arg = format!("--base-path={}", gitroot.display());
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid_num) = pid_str.parse::<i32>() else {
+            continue;
+        };
+        let Ok(cmdline) = fs::read_to_string(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline.split('\0').any(|arg| arg == base_path_arg) {
+            pids.push(Pid::from_raw(pid_num));
+        }
+    }
+    pids
+}
+
+#[cfg(target_os = "macos")]
+fn processes_serving_base_path(gitroot: &Path) -> Vec<Pid> {
+    let mut pids = Vec::new();
+    let base_path_arg = format!("--base-path={}", gitroot.display());
+    let Ok(out) = Command::new("ps")
+        .args(["-ww", "-axo", "pid=,command="])
+        .output()
+    else {
+        return pids;
+    };
+    if !out.status.success() {
+        return pids;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(pid_str) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(pid_num) = pid_str.parse::<i32>() else {
+            continue;
+        };
+        if line.contains(&base_path_arg) {
+            pids.push(Pid::from_raw(pid_num));
+        }
+    }
+    pids
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn processes_serving_base_path(_gitroot: &Path) -> Vec<Pid> {
+    Vec::new()
+}
+
+/// Drop must kill the daemon's whole process group: `git daemon`
+/// forks per-connection children into its group, and signalling only
+/// the leader used to leave those handlers alive after the fixture
+/// root was removed.
+#[test]
+#[serial_test::serial]
+fn drop_kills_git_daemon_process_group() {
+    let daemon = GitDaemon::start("drop-pgid", "owner", "repo");
+    let root = daemon.root().to_path_buf();
+    let gitroot = root.join("gitroot");
+    let port = daemon.port();
+    let pid: i32 = fs::read_to_string(root.join("git-daemon.pid"))
+        .expect("read pidfile")
+        .trim()
+        .parse()
+        .expect("pidfile parses");
+    let pgid = Pid::from_raw(pid);
+
+    assert!(
+        killpg(pgid, None).is_ok(),
+        "daemon process group must exist before drop"
+    );
+    // Held open across the drop: a real `git daemon` forks a
+    // per-connection child for this connection, so the group kill
+    // must take that handler down too.
+    let _conn =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200))
+            .expect("daemon port must accept before drop");
+
+    drop(daemon);
+
+    // Bounded poll: a reparented connection child can take a moment
+    // to be reaped by init, and a zombie still holds the group.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let group_gone = killpg(pgid, None) == Err(Errno::ESRCH);
+        let survivors = processes_serving_base_path(&gitroot);
+        if group_gone && survivors.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            for survivor in &survivors {
+                let _ = kill(*survivor, Signal::SIGKILL);
+            }
+            let _ = killpg(pgid, Signal::SIGKILL);
+            panic!("git daemon process group survived drop (pgid {pid}, survivors {survivors:?})");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert!(!root.exists(), "drop must remove the fixture root");
+    assert!(
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(100))
+            .is_err(),
+        "daemon port must refuse connections after drop"
     );
 }

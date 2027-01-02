@@ -32,14 +32,15 @@
 use std::fs;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
-use nix::sys::signal::{kill, Signal};
-use nix::unistd::Pid;
+use nix::sys::signal::{kill, killpg, Signal};
+use nix::unistd::{getpgid, getpgrp, Pid};
 use tempfile::TempDir;
 
 /// Owns a `git daemon` subprocess serving a bare repo at
@@ -54,6 +55,7 @@ pub struct GitDaemon {
     owner: String,
     repo: String,
     pidfile: PathBuf,
+    child_reaped: bool,
     // Declared LAST so it drops after `_root` (struct fields drop in
     // declaration order): unlocking a lock file that was just unlinked
     // with the tempdir is harmless.
@@ -97,6 +99,10 @@ impl GitDaemon {
         let log_path = root.path().join("git-daemon.log");
         let log = fs::File::create(&log_path).expect("create daemon log");
         let pidfile = root.path().join("git-daemon.pid");
+        // Own process-group leader (pgid = child pid): `git daemon`
+        // forks per-connection children into its group, and Drop
+        // kills the whole group so no connection handler outlives
+        // the fixture.
         let child = Command::new("git")
             .args([
                 "daemon",
@@ -109,6 +115,7 @@ impl GitDaemon {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().expect("clone log")))
             .stderr(Stdio::from(log))
+            .process_group(0)
             .spawn()
             .unwrap_or_else(|e| panic!("spawn git daemon: {e}"));
 
@@ -122,6 +129,7 @@ impl GitDaemon {
             owner: owner.to_string(),
             repo: repo.to_string(),
             pidfile,
+            child_reaped: false,
             _lock: lock,
         };
         fs::write(&daemon.pidfile, format!("{}\n", daemon.child.id()))
@@ -132,11 +140,12 @@ impl GitDaemon {
 
     pub fn wait_until_ready(&mut self) {
         let log_path = self.root().join("git-daemon.log");
-        wait_for_port_127(
+        wait_for_port_127_inner(
             self.port,
             &mut self.child,
             &log_path,
             Duration::from_secs(5),
+            &mut self.child_reaped,
         );
     }
 
@@ -144,6 +153,10 @@ impl GitDaemon {
     /// clone should use as `remote.origin.url`.
     pub fn uri(&self) -> String {
         format!("git://127.0.0.1:{}/{}/{}", self.port, self.owner, self.repo)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     /// Path to the bare repository directory on disk.
@@ -193,8 +206,15 @@ impl GitDaemon {
 
 impl Drop for GitDaemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // A readiness panic after `try_wait` reaped the child leaves
+        // nothing to signal — and the pid (hence pgid) may already be
+        // recycled — so only kill when the child was never reaped.
+        if !self.child_reaped {
+            let pgid = Pid::from_raw(self.child.id() as i32);
+            let _ = killpg(pgid, Signal::SIGKILL);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         // Best-effort: the tempdir removal that follows takes the file
         // with it if this removal fails.
         let _ = fs::remove_file(&self.pidfile);
@@ -283,6 +303,12 @@ pub fn reap_stale_git_daemons() -> ReapSummary {
         if !daemon_serves_base_path(pid, &expected_gitroot) {
             let _ = fs::remove_file(&pidfile);
             continue;
+        }
+        // Signal the whole group only when the daemon provably leads
+        // its own group (fixtures spawn with `process_group(0)`), and
+        // never our own group; the bare kill covers non-leader daemons.
+        if getpgid(Some(pid)) == Ok(pid) && pid != getpgrp() {
+            let _ = killpg(pid, Signal::SIGKILL);
         }
         let _ = kill(pid, Signal::SIGKILL); // ignore a raced death (ESRCH)
         summary.daemons_killed += 1;
@@ -424,17 +450,36 @@ fn daemon_log(path: &Path) -> String {
 }
 
 pub fn wait_for_port_127(port: u16, child: &mut Child, log_path: &Path, timeout: Duration) {
+    let mut reaped = false;
+    wait_for_port_127_inner(port, child, log_path, timeout, &mut reaped);
+}
+
+fn wait_for_port_127_inner(
+    port: u16,
+    child: &mut Child,
+    log_path: &Path,
+    timeout: Duration,
+    reaped: &mut bool,
+) {
     let addr = ([127, 0, 0, 1], port).into();
     let deadline = Instant::now() + timeout;
     loop {
         let connected = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
         // Another process could have claimed the port after the probe listener closed.
         match child.try_wait() {
-            Ok(Some(status)) => panic!(
-                "git daemon exited before becoming ready ({status}). Check that git-daemon is installed.\n{}",
+            Ok(Some(status)) => {
+                // try_wait reaped the child: record it so the owner's
+                // Drop never signals a potentially recycled pid/pgid.
+                *reaped = true;
+                panic!(
+                    "git daemon exited before becoming ready ({status}). Check that git-daemon is installed.\n{}",
+                    daemon_log(log_path)
+                );
+            }
+            Err(err) => panic!(
+                "git daemon readiness try_wait: {err}\n{}",
                 daemon_log(log_path)
             ),
-            Err(err) => panic!("git daemon readiness try_wait: {err}\n{}", daemon_log(log_path)),
             Ok(None) if connected => return,
             Ok(None) => {}
         }
