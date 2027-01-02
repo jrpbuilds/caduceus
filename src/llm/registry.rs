@@ -720,13 +720,36 @@ impl RegistryIndex {
         resolve_distinct(cards)
     }
 
-    /// Resolve a context window using the same hierarchy as [`Self::lookup`],
-    /// taking the conservative minimum when a step matches multiple entries.
+    /// Resolve a context window using the same hierarchy as [`Self::lookup`].
+    /// First-party entries (key equals canonical id) win when present;
+    /// otherwise the lower median resists a single outlier provider
+    /// while staying conservative on even splits.
     pub fn lookup_context_window(&self, configured_id: &str) -> Option<u64> {
-        self.matched_entries(configured_id, |e| e.context_window.is_some())
+        let matched: Vec<&RegistryEntry> =
+            self.matched_entries(configured_id, |e| e.context_window.is_some());
+        if matched.is_empty() {
+            return None;
+        }
+        let canonical: Vec<&RegistryEntry> = matched
+            .iter()
+            .copied()
+            .filter(|e| {
+                e.canonical_model_id
+                    .as_deref()
+                    .is_some_and(|c| normalize_id(&e.key) == normalize_id(c))
+            })
+            .collect();
+        let candidates: Vec<&RegistryEntry> = if canonical.is_empty() {
+            matched
+        } else {
+            canonical
+        };
+        let mut windows: Vec<u64> = candidates
             .into_iter()
             .filter_map(|e| e.context_window)
-            .min()
+            .collect();
+        windows.sort_unstable();
+        Some(windows[(windows.len() - 1) / 2])
     }
 }
 
