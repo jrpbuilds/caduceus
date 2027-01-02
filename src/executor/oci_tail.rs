@@ -190,9 +190,8 @@ impl WorkerBudgetsWire {
             max_calls: budgets.max_calls as u64,
             max_tool_bytes: budgets.max_tool_bytes as u64,
             max_tokens: budgets.max_tokens,
-            max_prompt_tokens: (budgets.max_prompt_tokens
-                != crate::review::engine::finder::DEFAULT_MAX_PROMPT_TOKENS)
-                .then_some(budgets.max_prompt_tokens),
+            // Always emit so older worker images cannot fall back to a stale default.
+            max_prompt_tokens: Some(budgets.max_prompt_tokens),
             diet_retain_keys: budgets.diet_retain_keys as u64,
             diet_retain_bytes: (budgets.diet_retain_bytes
                 != crate::review::engine::r#loop::diet_retain_bytes_for_keys(

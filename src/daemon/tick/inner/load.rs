@@ -43,15 +43,9 @@ pub(super) async fn bootstrap(
     cancellation: &CancellationToken,
     first_iteration: bool,
 ) -> CaduceusResult<()> {
-    // Gateway USD pricing refresh (automatic rates sourcing):
-    // at loop start (the first iteration reaches here) and
-    // lazily refetched on the first tick that finds the cache
-    // older than 24h, then applied to this tick's in-memory
-    // cfg (the loop reuses one startup-loaded Config, so the
-    // apply leg is what makes a refetch bind without a
-    // restart). Best-effort and internally gated — a no-op
-    // unless a USD ceiling is set; never fails the tick.
-    crate::llm::pricing::maybe_refresh_pricing_cache(cfg).await;
+    // Refresh gateway pricing / context windows and models.dev lazily.
+    // Best-effort and internally gated; never fails the tick.
+    crate::llm::pricing::maybe_refresh_model_catalog(cfg).await;
 
     // 0. Initialize daemon-owned repository storage.
     //     This runs before any lock acquisition so the directories

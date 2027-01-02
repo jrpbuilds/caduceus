@@ -1097,3 +1097,87 @@ fn registry_cache_v1_decodes_preserving_version_and_v2_round_trips() {
     let loaded_v2 = load_registry_cache(dir.path()).expect("v2 loads");
     assert_eq!(loaded_v2, v2_cache);
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn maybe_refresh_model_catalog_skips_registry_when_gateway_has_window() {
+    use caduceus::infra::config::{resolve_finder_max_prompt_tokens, ContextWindowSource};
+    use caduceus::llm::pricing::maybe_refresh_model_catalog;
+    use caduceus::review::engine::finder::effective_prompt_limit;
+
+    reset_refresh_throttle_for_tests();
+    reset_registry_refresh_throttle_for_tests();
+
+    let reg_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "openai": { "models": {
+                "reg-only": { "limit": { "context": 160_000 } }
+            } }
+        })))
+        .mount(&reg_server)
+        .await;
+    std::env::set_var(
+        "CADUCEUS_MODELS_DEV_URL",
+        format!("{}/api.json", reg_server.uri()),
+    );
+
+    // Gateway supplies window -> models.dev is NOT fetched.
+    let gw_with_ctx = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "gw-model", "context_length": 200_000 }]
+        })))
+        .mount(&gw_with_ctx)
+        .await;
+
+    let mut cfg = load_with_caches(
+        "  usd_pricing_lookup: false\n",
+        Some("gw-model"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    cfg.llm.base_url = Some(gw_with_ctx.uri());
+    maybe_refresh_model_catalog(&mut cfg).await;
+    assert!(
+        reg_server.received_requests().await.unwrap().is_empty(),
+        "models.dev must be skipped when gateway reported finder window"
+    );
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&cfg, "gw-model").0,
+        effective_prompt_limit(200_000)
+    );
+
+    // Gateway omits window -> models.dev IS fetched and applied.
+    reset_refresh_throttle_for_tests();
+    reset_registry_refresh_throttle_for_tests();
+    let gw_no_ctx = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "reg-only" }]
+        })))
+        .mount(&gw_no_ctx)
+        .await;
+
+    let mut cfg2 = load_with_caches(
+        "  usd_pricing_lookup: false\n",
+        Some("reg-only"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    cfg2.llm.base_url = Some(gw_no_ctx.uri());
+    maybe_refresh_model_catalog(&mut cfg2).await;
+    std::env::remove_var("CADUCEUS_MODELS_DEV_URL");
+
+    assert_eq!(reg_server.received_requests().await.unwrap().len(), 1);
+    let (limit, src) = resolve_finder_max_prompt_tokens(&cfg2, "reg-only");
+    assert_eq!(limit, effective_prompt_limit(160_000));
+    assert!(matches!(src, ContextWindowSource::Registry { .. }));
+}

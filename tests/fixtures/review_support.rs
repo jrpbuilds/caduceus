@@ -33,6 +33,9 @@ pub fn oci_without_ci() -> ReviewConfig {
         usd_pricing_lookup: false,
         usd_rates: Default::default(),
         usd_rate_sources: Default::default(),
+        context_window_tokens: None,
+        discovered_context_windows: Default::default(),
+        discovered_context_window_sources: Default::default(),
     }
 }
 

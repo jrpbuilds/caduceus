@@ -2241,3 +2241,24 @@ fn cross_cluster_finding_id_collisions_and_member_only_publish_reject() {
         "err: {err}"
     );
 }
+
+#[test]
+fn budgets_wire_always_emits_max_prompt_tokens() {
+    use caduceus::review::engine::finder::DEFAULT_MAX_PROMPT_TOKENS;
+    use caduceus::review::engine::r#loop::LoopBudgets;
+
+    for value in [0u64, DEFAULT_MAX_PROMPT_TOKENS, 103_424, 231_424] {
+        let budgets = LoopBudgets {
+            max_prompt_tokens: value,
+            ..LoopBudgets::default()
+        };
+        let wire = WorkerBudgetsWire::from_loop_budgets(&budgets);
+        assert_eq!(wire.max_prompt_tokens, Some(value));
+        let json = serde_json::to_value(&wire).expect("serialize wire");
+        assert_eq!(
+            json.get("max_prompt_tokens"),
+            Some(&serde_json::json!(value)),
+            "wire must always emit max_prompt_tokens for {value}"
+        );
+    }
+}

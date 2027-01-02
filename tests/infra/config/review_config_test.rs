@@ -1253,3 +1253,189 @@ fn check_conclusions_rejects_explicit_null() {
     let msg = format!("{err}");
     assert!(msg.contains("null"), "got: {msg}");
 }
+
+#[test]
+fn context_window_tokens_validation_matrix() {
+    use caduceus::infra::config::{
+        resolve_finder_max_prompt_tokens, review_context_window_tokens, ContextWindowSource,
+    };
+    use caduceus::review::engine::finder::DEFAULT_MAX_PROMPT_TOKENS;
+
+    let omitted = load(&format!("{}review: {{}}\n", sandbox_base())).expect("omitted ok");
+    assert_eq!(review_context_window_tokens(&omitted), None);
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&omitted, "m"),
+        (DEFAULT_MAX_PROMPT_TOKENS, ContextWindowSource::Default)
+    );
+
+    let disabled = load(&format!(
+        "{}review:\n  context_window_tokens: 0\n",
+        sandbox_base()
+    ))
+    .expect("0 disables guard");
+    assert_eq!(review_context_window_tokens(&disabled), Some(0));
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&disabled, "m"),
+        (0, ContextWindowSource::Override)
+    );
+
+    let min_valid = load(&format!(
+        "{}review:\n  context_window_tokens: 24577\n",
+        sandbox_base()
+    ))
+    .expect("24577 ok");
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&min_valid, "m"),
+        (1, ContextWindowSource::Override)
+    );
+
+    let two_hundred_k = load(&format!(
+        "{}review:\n  context_window_tokens: 200000\n",
+        sandbox_base()
+    ))
+    .expect("200000 ok");
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&two_hundred_k, "m"),
+        (175_424, ContextWindowSource::Override)
+    );
+
+    for bad in [1u64, 24_576u64] {
+        let err = load(&format!(
+            "{}review:\n  context_window_tokens: {bad}\n",
+            sandbox_base()
+        ))
+        .expect_err("too-small non-zero value must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("review.context_window_tokens"), "got: {msg}");
+        assert!(msg.contains("24576"), "got: {msg}");
+    }
+
+    let null_err = load(&format!(
+        "{}review:\n  context_window_tokens: null\n",
+        sandbox_base()
+    ))
+    .expect_err("explicit null must fail");
+    assert!(null_err.to_string().contains("null"), "got: {null_err}");
+}
+
+#[test]
+fn context_window_precedence_and_lookup_off_hydration() {
+    use caduceus::infra::config::{
+        resolve_finder_max_prompt_tokens, review_usd_rates, ContextWindowSource, RawEnv, UsdRates,
+    };
+    use caduceus::llm::pricing::{
+        store_context_window_cache, CachedContextWindows, CONTEXT_WINDOW_CACHE_TTL_SECS,
+    };
+    use caduceus::llm::registry::{store_registry_cache, RegistryCacheFile, RegistryEntry};
+    use caduceus::review::engine::finder::effective_prompt_limit;
+    use std::collections::BTreeMap;
+
+    let now = chrono::Utc::now().timestamp();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let load_with = |review_extra: &str| {
+        let yaml = format!(
+            "state_dir: \"{}\"\n\
+             sandbox:\n  image: \"{VALID_IMAGE}\"\n\
+             review:\n  usd_pricing_lookup: false\n{review_extra}",
+            state_dir.display()
+        );
+        let cfg_path = dir.path().join("config.yaml");
+        std::fs::write(&cfg_path, yaml).unwrap();
+        Config::load_from_captured(
+            &cfg_path,
+            &RawEnv {
+                caduceus_llm_model: Some("model-a".to_string()),
+                ..RawEnv::default()
+            },
+        )
+        .expect("loads without network")
+    };
+
+    // Fresh registry cache with both pricing and context window.
+    let reg_cache = RegistryCacheFile::new(
+        now,
+        vec![RegistryEntry {
+            key: "openai/model-a".to_string(),
+            canonical_model_id: None,
+            card: Some(UsdRates {
+                input_nano: 100,
+                cache_read_nano: 10,
+                cache_write_nano: None,
+                output_nano: 200,
+                reasoning_nano: None,
+                long_context: None,
+                context_tiers: Vec::new(),
+            }),
+            context_window: Some(131_072),
+        }],
+    );
+    store_registry_cache(&state_dir, &reg_cache).unwrap();
+
+    // Stale gateway cache loses to fresh registry.
+    let stale_ts = now - CONTEXT_WINDOW_CACHE_TTL_SECS - 120;
+    let mut stale_models = BTreeMap::new();
+    stale_models.insert("model-a".to_string(), 65_536);
+    store_context_window_cache(
+        &state_dir,
+        &CachedContextWindows::new(stale_ts, stale_models),
+    )
+    .unwrap();
+
+    let cfg = load_with("");
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&cfg, "model-a"),
+        (
+            effective_prompt_limit(131_072),
+            ContextWindowSource::Registry {
+                fetched_at_unix: now
+            }
+        )
+    );
+    // usd_pricing_lookup: false must never leak registry usd_rates.
+    assert!(review_usd_rates(&cfg).unwrap().is_empty());
+
+    // Fresh gateway wins over fresh registry.
+    let mut fresh_models = BTreeMap::new();
+    fresh_models.insert("model-a".to_string(), 256_000);
+    store_context_window_cache(&state_dir, &CachedContextWindows::new(now, fresh_models)).unwrap();
+    let cfg = load_with("");
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&cfg, "model-a"),
+        (
+            effective_prompt_limit(256_000),
+            ContextWindowSource::Gateway {
+                fetched_at_unix: now
+            }
+        )
+    );
+
+    // Override wins over fresh gateway.
+    let cfg = load_with("  context_window_tokens: 180000\n");
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&cfg, "model-a"),
+        (
+            effective_prompt_limit(180_000),
+            ContextWindowSource::Override
+        )
+    );
+
+    // Stale gateway beats 200k default when registry is absent.
+    let _ = std::fs::remove_file(caduceus::llm::registry::registry_cache_path(&state_dir));
+    let mut stale_only = BTreeMap::new();
+    stale_only.insert("model-a".to_string(), 65_536);
+    store_context_window_cache(&state_dir, &CachedContextWindows::new(stale_ts, stale_only))
+        .unwrap();
+    let cfg = load_with("");
+    assert_eq!(
+        resolve_finder_max_prompt_tokens(&cfg, "model-a"),
+        (
+            effective_prompt_limit(65_536),
+            ContextWindowSource::StaleGateway {
+                fetched_at_unix: stale_ts
+            }
+        )
+    );
+}

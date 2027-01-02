@@ -1030,6 +1030,41 @@ pub fn loop_budgets_for_prep(
     }
 }
 
+fn resolved_loop_budgets_for_review(
+    cfg: &Config,
+    prep: &crate::review::engine::prep::PrepBundle,
+    model: &str,
+    deadline: std::time::Instant,
+) -> crate::review::engine::r#loop::LoopBudgets {
+    let mut budgets = loop_budgets_for_prep(
+        prep,
+        deadline,
+        crate::infra::config::review_budget_preset(cfg),
+        &crate::infra::config::review_expert_limits(cfg),
+    );
+    let (max_prompt_tokens, source) =
+        crate::infra::config::resolve_finder_max_prompt_tokens(cfg, model);
+    budgets.max_prompt_tokens = max_prompt_tokens;
+    if matches!(source, crate::infra::config::ContextWindowSource::Default) {
+        tracing::info!(
+            event = "context_window_resolved",
+            model = %model,
+            max_prompt_tokens,
+            ?source,
+            "using default context window fallback for finder prompt limit"
+        );
+    } else {
+        tracing::debug!(
+            event = "context_window_resolved",
+            model = %model,
+            max_prompt_tokens,
+            ?source,
+            "resolved finder prompt limit"
+        );
+    }
+    budgets
+}
+
 /// Record a successful engine outcome on the LLM circuit.
 /// Fail-soft like the capability flush: a
 /// poisoned/sick circuit store warns and never alters the
@@ -1514,6 +1549,12 @@ async fn run_review_claim_in_process(
 
     emit_started(&target, &run_id);
     let started_at = services.clock.now();
+    let budgets = resolved_loop_budgets_for_review(
+        &cfg,
+        &prep,
+        &model,
+        std::time::Instant::now() + std::time::Duration::from_secs(cfg.run_timeout_seconds),
+    );
     let engine_result = run_engine(
         &*chat_client,
         &prep,
@@ -1528,12 +1569,7 @@ async fn run_review_claim_in_process(
             verifier_model,
             cancel: Some(run_cancel),
             use_tools: true,
-            budgets: loop_budgets_for_prep(
-                &prep,
-                std::time::Instant::now() + std::time::Duration::from_secs(cfg.run_timeout_seconds),
-                crate::infra::config::review_budget_preset(&cfg),
-                &crate::infra::config::review_expert_limits(&cfg),
-            ),
+            budgets,
             coverage_nudge_prototype: false,
             started_at: Some(started_at),
             // Stamped by the engine at completion;
@@ -1928,11 +1964,11 @@ async fn run_review_claim_oci_binary(
     // the run output mount before dispatch (the probe preserves
     // pre-existing output-dir contents). The redaction secret
     // is never serialized (omit-and-disclose).
-    let budgets = loop_budgets_for_prep(
+    let budgets = resolved_loop_budgets_for_review(
+        &cfg,
         &prep,
+        &model,
         std::time::Instant::now() + std::time::Duration::from_secs(cfg.run_timeout_seconds),
-        crate::infra::config::review_budget_preset(&cfg),
-        &crate::infra::config::review_expert_limits(&cfg),
     );
     // Ladder seeds for the worker: same derivation the
     // in-process arm seeds from, loaded from the same caps

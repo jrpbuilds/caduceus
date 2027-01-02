@@ -655,6 +655,24 @@ pub struct ReviewConfig {
     /// doctor reports the host load-time resolution.
     #[serde(default)]
     pub usd_rate_sources: std::collections::BTreeMap<String, UsdRateSource>,
+    /// Optional model context window override (`0` disables prompt guard;
+    /// non-zero values must exceed `MIN_RESERVED_CONTEXT_WINDOW_TOKENS`).
+    #[serde(default)]
+    pub context_window_tokens: Option<u64>,
+    #[serde(default)]
+    pub discovered_context_windows: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub discovered_context_window_sources: std::collections::BTreeMap<String, ContextWindowSource>,
+}
+
+/// Provenance of a model's resolved context window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ContextWindowSource {
+    Override,
+    Gateway { fetched_at_unix: i64 },
+    Registry { fetched_at_unix: i64 },
+    StaleGateway { fetched_at_unix: i64 },
+    Default,
 }
 
 /// Where a model's USD rate card resolved from at config load,
@@ -953,6 +971,8 @@ pub struct RawReviewConfig {
     pub usd_pricing_lookup: Option<bool>,
     #[serde(default, deserialize_with = "de_reject_null")]
     pub usd_rates: Option<std::collections::BTreeMap<String, RawUsdRates>>,
+    #[serde(default, deserialize_with = "de_reject_null")]
+    pub context_window_tokens: Option<u64>,
 }
 
 /// Raw layer — one model's standard-rate card as written:
@@ -2109,6 +2129,18 @@ impl Config {
                 resolve_check_conclusions(raw_ar.check_conclusions, &mut errors);
             let usd_rates =
                 resolve_usd_rates(raw_ar.usd_rates, usd_ceiling_set || show_spend, &mut errors);
+            let min_reserved = crate::review::engine::finder::MIN_RESERVED_CONTEXT_WINDOW_TOKENS;
+            let context_window_tokens = match raw_ar.context_window_tokens {
+                None => None,
+                Some(0) => Some(0),
+                Some(v) if v <= min_reserved => {
+                    errors.push(format!(
+                        "review.context_window_tokens must be 0 (disable) or > {min_reserved}, got {v}"
+                    ));
+                    None
+                }
+                Some(v) => Some(v),
+            };
             ReviewConfig {
                 instruction: raw_ar.instruction.unwrap_or_default(),
                 draft_pull_requests: raw_ar.draft_pull_requests.unwrap_or(false),
@@ -2143,6 +2175,9 @@ impl Config {
                 usd_pricing_lookup,
                 usd_rates,
                 usd_rate_sources: std::collections::BTreeMap::new(),
+                context_window_tokens,
+                discovered_context_windows: std::collections::BTreeMap::new(),
+                discovered_context_window_sources: std::collections::BTreeMap::new(),
             }
         });
         // Gateway + registry pricing merge (automatic rates
@@ -2234,6 +2269,37 @@ impl Config {
                 }
             }
             ar.usd_rate_sources = sources;
+            // Hydrate discovered context windows from disk only (no network I/O)
+            // regardless of usd_pricing_lookup, never touching usd_rates.
+            if ar.context_window_tokens.is_none() {
+                if let Some(cache) = crate::llm::pricing::load_context_window_cache(&state_dir) {
+                    crate::llm::pricing::apply_context_window_cache(ar, &cache);
+                }
+                if let Some(registry_cache) = crate::llm::registry::load_registry_cache(&state_dir)
+                {
+                    let llm_now = LlmConfig::from_raw_env(&ctx.env);
+                    let mut wanted: Vec<String> = Vec::new();
+                    if let Some(m) = sandbox.as_ref().and_then(|s| s.model.as_deref()) {
+                        let m = m.trim();
+                        if !m.is_empty() {
+                            wanted.push(m.to_string());
+                        }
+                    }
+                    if let Some(m) = llm_now.model.as_deref() {
+                        let m = m.trim();
+                        if !m.is_empty() && !wanted.iter().any(|w| w == m) {
+                            wanted.push(m.to_string());
+                        }
+                    }
+                    if !wanted.is_empty() {
+                        crate::llm::registry::maybe_apply_registry_context_windows(
+                            ar,
+                            &registry_cache,
+                            &wanted,
+                        );
+                    }
+                }
+            }
         }
         // dry_run is resolved by the env overlay. The raw
         // layer may carry a YAML-supplied hint here for tests; we
@@ -2352,32 +2418,52 @@ impl Config {
                 {
                     let now_unix = chrono::Utc::now().timestamp();
                     let remaining = budget.saturating_sub(leg_started.elapsed());
-                    match crate::llm::pricing::fetch_pricing_cards_sync_with_timeout(
+                    match crate::llm::pricing::fetch_gateway_catalog_sync_with_timeout(
                         base_url,
                         llm.api_key.as_deref(),
                         remaining,
                     ) {
-                        Ok(models) if !models.is_empty() => {
-                            let cache = crate::llm::pricing::CachedPricing::new(now_unix, models);
-                            if let Err(err) =
-                                crate::llm::pricing::store_pricing_cache(&state_dir, &cache)
-                            {
-                                tracing::warn!(
-                                    event = "usd_pricing_cache_store_failed",
-                                    error = %err,
-                                    "fetched pricing cards could not be persisted; resolving from them for this load only"
+                        Ok(catalog) => {
+                            if !catalog.context_windows.is_empty() {
+                                let ctx_cache = crate::llm::pricing::CachedContextWindows::new(
+                                    now_unix,
+                                    catalog.context_windows,
                                 );
+                                if let Err(err) = crate::llm::pricing::store_context_window_cache(
+                                    &state_dir, &ctx_cache,
+                                ) {
+                                    tracing::warn!(
+                                        event = "context_window_cache_store_failed",
+                                        error = %err,
+                                        "fetched context windows could not be persisted; resolving from them for this load only"
+                                    );
+                                }
+                                crate::llm::pricing::apply_context_window_cache(ar, &ctx_cache);
                             }
-                            crate::llm::pricing::apply_pricing_cache(ar, &cache);
-                        }
-                        Ok(_) => {
-                            tracing::warn!(
-                                event = "usd_pricing_fetch_empty",
-                                "gateway catalog priced no models; keeping previous pricing cache"
-                            );
-                            startup_fetch_failure =
-                                Some("gateway catalog priced no models".to_string());
-                            crate::llm::pricing::note_failed_attempt();
+                            if !catalog.pricing.is_empty() {
+                                let cache = crate::llm::pricing::CachedPricing::new(
+                                    now_unix,
+                                    catalog.pricing,
+                                );
+                                if let Err(err) =
+                                    crate::llm::pricing::store_pricing_cache(&state_dir, &cache)
+                                {
+                                    tracing::warn!(
+                                        event = "usd_pricing_cache_store_failed",
+                                        error = %err,
+                                        "fetched pricing cards could not be persisted; resolving from them for this load only"
+                                    );
+                                }
+                                crate::llm::pricing::apply_pricing_cache(ar, &cache);
+                            } else {
+                                tracing::warn!(
+                                    event = "usd_pricing_fetch_empty",
+                                    "gateway catalog priced no models; keeping previous pricing cache"
+                                );
+                                startup_fetch_failure =
+                                    Some("gateway catalog priced no models".to_string());
+                                crate::llm::pricing::note_failed_attempt();
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -3092,6 +3178,35 @@ pub fn review_gate_mode(cfg: &Config) -> GateMode {
     cfg.review().map(|ar| ar.gate_mode).unwrap_or_default()
 }
 
+pub fn review_context_window_tokens(cfg: &Config) -> Option<u64> {
+    cfg.review().and_then(|ar| ar.context_window_tokens)
+}
+
+/// Resolve the effective finder prompt-token limit and its provenance.
+/// Returns `(0, ContextWindowSource::Override)` when disabled via `0`.
+pub fn resolve_finder_max_prompt_tokens(cfg: &Config, model: &str) -> (u64, ContextWindowSource) {
+    use crate::review::engine::finder::{effective_prompt_limit, DEFAULT_MAX_PROMPT_TOKENS};
+    if let Some(override_tokens) = review_context_window_tokens(cfg) {
+        let limit = if override_tokens == 0 {
+            0
+        } else {
+            effective_prompt_limit(override_tokens)
+        };
+        return (limit, ContextWindowSource::Override);
+    }
+    if let Some(ar) = cfg.review() {
+        if let Some(&window) = ar.discovered_context_windows.get(model) {
+            let source = ar
+                .discovered_context_window_sources
+                .get(model)
+                .copied()
+                .unwrap_or(ContextWindowSource::Default);
+            return (effective_prompt_limit(window), source);
+        }
+    }
+    (DEFAULT_MAX_PROMPT_TOKENS, ContextWindowSource::Default)
+}
+
 /// The resolver's absent-key `review` block: every field at the
 /// value an omitted YAML key resolves to, so a transplanted block
 /// leaves every unrelated accessor reading exactly as before.
@@ -3124,6 +3239,9 @@ fn absent_key_review_config() -> ReviewConfig {
         usd_pricing_lookup: false,
         usd_rates: std::collections::BTreeMap::new(),
         usd_rate_sources: std::collections::BTreeMap::new(),
+        context_window_tokens: None,
+        discovered_context_windows: std::collections::BTreeMap::new(),
+        discovered_context_window_sources: std::collections::BTreeMap::new(),
     }
 }
 

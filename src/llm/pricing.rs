@@ -34,4 +34,7 @@ pub use self::fetch::{
     fetch_pricing_cards_with_backoffs_for_tests, reset_refresh_throttle_for_tests,
 };
 pub(crate) use self::fetch::{note_failed_attempt, refresh_throttled};
-pub use self::refresh::{apply_pricing_cache, maybe_refresh_pricing_cache};
+pub use self::refresh::{
+    apply_context_window_cache, apply_pricing_cache, maybe_refresh_model_catalog,
+    maybe_refresh_pricing_cache,
+};

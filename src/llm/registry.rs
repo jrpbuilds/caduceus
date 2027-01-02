@@ -62,7 +62,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infra::config::{ReviewConfig, UsdContextTier, UsdRateSource, UsdRates};
+use crate::infra::config::{
+    ContextWindowSource, ReviewConfig, UsdContextTier, UsdRateSource, UsdRates,
+};
 use crate::infra::error::{CaduceusError, CaduceusResult};
 use crate::review::engine::finder::MIN_RESERVED_CONTEXT_WINDOW_TOKENS;
 
@@ -780,6 +782,43 @@ pub fn maybe_apply_registry_cache(
         apply_registry_index(ar, &cache.index(), cache.fetched_at_unix, wanted)
     } else {
         Vec::new()
+    }
+}
+
+/// Apply registry context windows for `wanted` models when no override or
+/// fresh gateway entry is already recorded.
+pub fn apply_registry_context_windows(
+    ar: &mut ReviewConfig,
+    index: &RegistryIndex,
+    fetched_at_unix: i64,
+    wanted: &[String],
+) {
+    if ar.context_window_tokens.is_some() {
+        return;
+    }
+    let source = ContextWindowSource::Registry { fetched_at_unix };
+    for model in wanted {
+        if matches!(
+            ar.discovered_context_window_sources.get(model),
+            Some(ContextWindowSource::Override) | Some(ContextWindowSource::Gateway { .. })
+        ) {
+            continue;
+        }
+        if let Some(window) = index.lookup_context_window(model) {
+            ar.discovered_context_windows.insert(model.clone(), window);
+            ar.discovered_context_window_sources
+                .insert(model.clone(), source);
+        }
+    }
+}
+
+pub fn maybe_apply_registry_context_windows(
+    ar: &mut ReviewConfig,
+    cache: &RegistryCacheFile,
+    wanted: &[String],
+) {
+    if cache.is_fresh(chrono::Utc::now().timestamp()) {
+        apply_registry_context_windows(ar, &cache.index(), cache.fetched_at_unix, wanted);
     }
 }
 

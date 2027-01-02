@@ -1993,3 +1993,149 @@ fn context_window_cache_round_trip_perms_salvage_and_version_check() {
     .unwrap();
     assert!(load_context_window_cache(dir.path()).is_none());
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn maybe_refresh_model_catalog_pricingless_and_offline_isolation() {
+    use caduceus::infra::config::{resolve_finder_max_prompt_tokens, ContextWindowSource};
+    use caduceus::llm::pricing::{
+        context_window_cache_path, load_context_window_cache, maybe_refresh_model_catalog,
+        pricing_cache_path,
+    };
+    use caduceus::review::engine::finder::effective_prompt_limit;
+
+    reset_refresh_throttle_for_tests();
+    caduceus::llm::registry::reset_registry_refresh_throttle_for_tests();
+
+    // Pricing-less gateway with lookup off populates context-window-cache.json
+    // and never touches pricing-cache.json.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": "local-model", "max_model_len": 65_536 }]
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("config.yaml");
+    let state_dir = dir.path().join("state");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "state_dir: \"{}\"\nreview:\n  usd_pricing_lookup: false\n",
+            state_dir.display()
+        ),
+    )
+    .unwrap();
+    let mut cfg = Config::load_from_captured(
+        &cfg_path,
+        &RawEnv {
+            caduceus_llm_base_url: Some(server.uri()),
+            caduceus_llm_model: Some("local-model".to_string()),
+            ..RawEnv::default()
+        },
+    )
+    .unwrap();
+
+    maybe_refresh_model_catalog(&mut cfg).await;
+    assert!(context_window_cache_path(&state_dir).exists());
+    assert!(!pricing_cache_path(&state_dir).exists());
+    let cached = load_context_window_cache(&state_dir).expect("context cache persisted");
+    assert_eq!(cached.models.get("local-model"), Some(&65_536));
+    let (limit, src) = resolve_finder_max_prompt_tokens(&cfg, "local-model");
+    assert_eq!(limit, effective_prompt_limit(65_536));
+    assert!(matches!(src, ContextWindowSource::Gateway { .. }));
+
+    // Offline isolation: unset base_url/model sends zero HTTP requests.
+    reset_refresh_throttle_for_tests();
+    let offline_server = MockServer::start().await;
+    let mut offline_cfg = cfg.clone();
+    offline_cfg.llm.base_url = None;
+    offline_cfg.llm.model = None;
+    maybe_refresh_model_catalog(&mut offline_cfg).await;
+    assert!(offline_server.received_requests().await.unwrap().is_empty());
+
+    // Override skips gateway fetch when pricing lookup is off.
+    let mut override_cfg = cfg.clone();
+    override_cfg.llm.base_url = Some(offline_server.uri());
+    override_cfg.review_mut().unwrap().context_window_tokens = Some(128_000);
+    maybe_refresh_model_catalog(&mut override_cfg).await;
+    assert!(offline_server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn maybe_refresh_model_catalog_single_get_populates_both_caches() {
+    use caduceus::llm::pricing::{
+        load_context_window_cache, load_pricing_cache, maybe_refresh_model_catalog,
+    };
+
+    reset_refresh_throttle_for_tests();
+    caduceus::llm::registry::reset_registry_refresh_throttle_for_tests();
+    let reg_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&reg_server)
+        .await;
+    std::env::set_var(
+        "CADUCEUS_MODELS_DEV_URL",
+        format!("{}/api.json", reg_server.uri()),
+    );
+
+    let gw_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{
+                "id": "both-model",
+                "context_length": 200_000,
+                "pricing": {
+                    "input_nano_usd_per_million_tokens": 100,
+                    "cached_input_nano_usd_per_million_tokens": 10,
+                    "output_nano_usd_per_million_tokens": 200
+                }
+            }]
+        })))
+        .mount(&gw_server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("config.yaml");
+    let state_dir = dir.path().join("state");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "state_dir: \"{}\"\nreview:\n  usd_pricing_lookup: true\n",
+            state_dir.display()
+        ),
+    )
+    .unwrap();
+    let mut cfg = Config::load_from_captured(
+        &cfg_path,
+        &RawEnv {
+            caduceus_llm_base_url: Some(gw_server.uri()),
+            caduceus_llm_model: Some("both-model".to_string()),
+            ..RawEnv::default()
+        },
+    )
+    .unwrap();
+
+    maybe_refresh_model_catalog(&mut cfg).await;
+    std::env::remove_var("CADUCEUS_MODELS_DEV_URL");
+
+    assert_eq!(gw_server.received_requests().await.unwrap().len(), 1);
+    assert!(load_pricing_cache(&state_dir)
+        .unwrap()
+        .models
+        .contains_key("both-model"));
+    assert_eq!(
+        load_context_window_cache(&state_dir)
+            .unwrap()
+            .models
+            .get("both-model"),
+        Some(&200_000)
+    );
+}
