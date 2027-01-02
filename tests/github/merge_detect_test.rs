@@ -12,8 +12,9 @@
 
 use caduceus::config::Config;
 use caduceus::github::{
-    poll_pr_head_fork_status, poll_pr_merge_status, poll_pr_merge_status_with_accept, Client,
-    HttpCache, MergeStatus, PrHeadForkStatus, MERGE_WATCH_ACCEPT,
+    poll_pr_head_fork_status, poll_pr_lifecycle, poll_pr_merge_status,
+    poll_pr_merge_status_with_accept, Client, HttpCache, MergeStatus, PrHeadForkStatus,
+    PrLifecyclePoll, MERGE_WATCH_ACCEPT,
 };
 use wiremock::matchers::{header, method, path};
 use wiremock::{Match, Mock, Request, ResponseTemplate};
@@ -321,5 +322,106 @@ async fn fork_status_poll_error_reads_unknown() {
         poll_pr_head_fork_status(&client, OWNER, REPO, PR_NUMBER).await,
         PrHeadForkStatus::Unknown,
         "transient poll failure defers (never reads as a proven fork)"
+    );
+}
+
+#[tokio::test]
+async fn poll_pr_lifecycle_classifies_same_repo_and_304_replay() {
+    let gh = MockGitHub::start().await;
+    mount_pulls_two_arm(
+        &gh,
+        r#"{
+            "state": "open", "merged": false,
+            "head": {"sha": "abc", "repo": {"full_name": "OctoCat/Hello-World"}},
+            "base": {"sha": "def", "repo": {"full_name": "octocat/hello-world"}}
+        }"#,
+    )
+    .await;
+    let client = mock_client(&gh);
+    let expected = PrLifecyclePoll {
+        merge_status: MergeStatus::StillOpen,
+        head_fork_status: PrHeadForkStatus::SameRepo,
+    };
+    assert_eq!(
+        poll_pr_lifecycle(&client, OWNER, REPO, PR_NUMBER)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        poll_pr_lifecycle(&client, OWNER, REPO, PR_NUMBER)
+            .await
+            .unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn poll_pr_lifecycle_classifies_fork_and_deleted_fork() {
+    let gh = MockGitHub::start().await;
+    gh.mount(
+        "GET",
+        PR_PATH,
+        serde_json::json!({
+            "state": "open", "merged": false,
+            "head": {"sha": "abc", "repo": {"full_name": "someone/fork"}},
+            "base": {"sha": "def", "repo": {"full_name": "octocat/hello-world"}}
+        }),
+    )
+    .await;
+    let client = mock_client(&gh);
+    assert_eq!(
+        poll_pr_lifecycle(&client, OWNER, REPO, PR_NUMBER)
+            .await
+            .unwrap(),
+        PrLifecyclePoll {
+            merge_status: MergeStatus::StillOpen,
+            head_fork_status: PrHeadForkStatus::Fork,
+        }
+    );
+
+    let gh_missing = MockGitHub::start().await;
+    gh_missing
+        .mount(
+            "GET",
+            PR_PATH,
+            serde_json::json!({
+                "state": "closed", "merged": false,
+                "head": {"sha": "abc", "repo": null},
+                "base": {"sha": "def", "repo": {"full_name": "octocat/hello-world"}}
+            }),
+        )
+        .await;
+    let client_missing = mock_client(&gh_missing);
+    assert_eq!(
+        poll_pr_lifecycle(&client_missing, OWNER, REPO, PR_NUMBER)
+            .await
+            .unwrap(),
+        PrLifecyclePoll {
+            merge_status: MergeStatus::ClosedWithoutMerge,
+            head_fork_status: PrHeadForkStatus::HeadRepoMissing,
+        }
+    );
+}
+
+#[tokio::test]
+async fn poll_pr_lifecycle_maps_404_to_not_found_and_unknown_fork() {
+    let gh = MockGitHub::start().await;
+    gh.mount_status(
+        "GET",
+        PR_PATH,
+        404,
+        serde_json::json!({"message": "Not Found"}),
+    )
+    .await;
+    let client = mock_client(&gh);
+    assert_eq!(
+        poll_pr_lifecycle(&client, OWNER, REPO, PR_NUMBER)
+            .await
+            .unwrap(),
+        PrLifecyclePoll {
+            merge_status: MergeStatus::NotFound,
+            head_fork_status: PrHeadForkStatus::Unknown,
+        }
     );
 }

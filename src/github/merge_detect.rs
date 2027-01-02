@@ -23,6 +23,92 @@ pub enum MergeStatus {
     NotFound,
 }
 
+/// Combined merge and head-fork classification from one PR detail GET.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrLifecyclePoll {
+    pub merge_status: MergeStatus,
+    pub head_fork_status: PrHeadForkStatus,
+}
+
+fn parse_merge_status(body: &serde_json::Value) -> CaduceusResult<MergeStatus> {
+    let merged = body.get("merged").and_then(|m| m.as_bool());
+    let state = body.get("state").and_then(|s| s.as_str());
+
+    match (merged, state) {
+        (Some(true), _) => {
+            let sha = body
+                .get("merge_commit_sha")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(MergeStatus::Merged {
+                merge_commit_sha: sha,
+            })
+        }
+        (Some(false), Some("closed")) => Ok(MergeStatus::ClosedWithoutMerge),
+        (Some(false), Some("open")) => Ok(MergeStatus::StillOpen),
+        _ => Err(CaduceusError::Other(format!(
+            "unrecognised PR merge payload: merged={merged:?} state={state:?}"
+        ))),
+    }
+}
+
+fn parse_head_fork_status(body: &serde_json::Value) -> PrHeadForkStatus {
+    let head_repo = body.get("head").and_then(|h| h.get("repo"));
+    let head_full = match head_repo {
+        None | Some(serde_json::Value::Null) => return PrHeadForkStatus::HeadRepoMissing,
+        Some(repo_obj) => match repo_obj.get("full_name").and_then(|f| f.as_str()) {
+            Some(full) => full,
+            None => return PrHeadForkStatus::HeadRepoMissing,
+        },
+    };
+    let base_full = body
+        .get("base")
+        .and_then(|b| b.get("repo"))
+        .and_then(|r| r.get("full_name"))
+        .and_then(|f| f.as_str());
+    match base_full {
+        Some(base) if base.eq_ignore_ascii_case(head_full) => PrHeadForkStatus::SameRepo,
+        Some(_) => PrHeadForkStatus::Fork,
+        None => PrHeadForkStatus::Unknown,
+    }
+}
+
+/// Poll `GET /repos/{owner}/{repo}/pulls/{pr_number}` once for merge and fork status.
+///
+/// Maps HTTP 404 to `NotFound` with `Unknown` fork posture; accepts 200 and 304 ETag replays.
+pub async fn poll_pr_lifecycle(
+    client: &Client,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+) -> CaduceusResult<PrLifecyclePoll> {
+    let path = format!("/repos/{owner}/{repo}/pulls/{pr_number}");
+    let resp = match client.get(&path, MERGE_DETECT_ACCEPT).await {
+        Ok(resp) => resp,
+        Err(CaduceusError::GitHubApi { status: 404, .. }) => {
+            return Ok(PrLifecyclePoll {
+                merge_status: MergeStatus::NotFound,
+                head_fork_status: PrHeadForkStatus::Unknown,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    // 304 replays the ETag-cached body byte-for-byte, so parse it like 200.
+    if !matches!(resp.status, 200 | 304) {
+        return Err(CaduceusError::GitHubApi {
+            status: resp.status,
+            message: format!("poll pull request failed: {}", resp.status),
+        });
+    }
+    let body: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|err| CaduceusError::Other(format!("malformed PR response: {err}")))?;
+    Ok(PrLifecyclePoll {
+        merge_status: parse_merge_status(&body)?,
+        head_fork_status: parse_head_fork_status(&body),
+    })
+}
+
 /// Poll the GitHub API for a pull request's merge status.
 ///
 /// Uses `GET /repos/{owner}/{repo}/pulls/{number}`. The
@@ -71,26 +157,7 @@ pub async fn poll_pr_merge_status_with_accept(
     let body: serde_json::Value = serde_json::from_slice(&resp.body)
         .map_err(|err| CaduceusError::Other(format!("malformed PR response: {err}")))?;
 
-    let merged = body.get("merged").and_then(|m| m.as_bool());
-    let state = body.get("state").and_then(|s| s.as_str());
-
-    match (merged, state) {
-        (Some(true), _) => {
-            let sha = body
-                .get("merge_commit_sha")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
-            Ok(MergeStatus::Merged {
-                merge_commit_sha: sha,
-            })
-        }
-        (Some(false), Some("closed")) => Ok(MergeStatus::ClosedWithoutMerge),
-        (Some(false), Some("open")) => Ok(MergeStatus::StillOpen),
-        _ => Err(CaduceusError::Other(format!(
-            "unrecognised PR merge payload: merged={merged:?} state={state:?}"
-        ))),
-    }
+    parse_merge_status(&body)
 }
 
 /// Fork posture of a PR head, for the check-lane gate. Fail-closed
@@ -138,22 +205,5 @@ pub async fn poll_pr_head_fork_status(
         Ok(body) => body,
         Err(_) => return PrHeadForkStatus::Unknown,
     };
-    let head_repo = body.get("head").and_then(|h| h.get("repo"));
-    let head_full = match head_repo {
-        None | Some(serde_json::Value::Null) => return PrHeadForkStatus::HeadRepoMissing,
-        Some(repo_obj) => match repo_obj.get("full_name").and_then(|f| f.as_str()) {
-            Some(full) => full,
-            None => return PrHeadForkStatus::HeadRepoMissing,
-        },
-    };
-    let base_full = body
-        .get("base")
-        .and_then(|b| b.get("repo"))
-        .and_then(|r| r.get("full_name"))
-        .and_then(|f| f.as_str());
-    match base_full {
-        Some(base) if base.eq_ignore_ascii_case(head_full) => PrHeadForkStatus::SameRepo,
-        Some(_) => PrHeadForkStatus::Fork,
-        None => PrHeadForkStatus::Unknown,
-    }
+    parse_head_fork_status(&body)
 }
