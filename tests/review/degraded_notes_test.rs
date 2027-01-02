@@ -16,6 +16,8 @@ use std::collections::HashSet;
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NOTE: &str = "shared review token pool drained; findings emitted in a final pass";
+const HUMANIZED: &str =
+    "hit the token budget before finishing; results only cover the files checked so far.";
 
 fn meta(degraded_reason: Option<String>) -> RunMeta {
     RunMeta {
@@ -103,11 +105,18 @@ fn v3_sticky_renders_degraded_note_once_when_summary_repeats_it() {
     let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
         body.matches(NOTE).count(),
+        0,
+        "wire note never renders raw beside the alert:\n{body}"
+    );
+    assert_eq!(
+        body.matches(HUMANIZED).count(),
         1,
-        "degraded sentence renders exactly once:\n{body}"
+        "humanized degraded sentence renders exactly once:\n{body}"
     );
     assert!(
-        body.contains(&format!("> [!WARNING]\n> **Incomplete review:** {NOTE}")),
+        body.contains(&format!(
+            "> [!WARNING]\n> **Incomplete review:** {HUMANIZED}"
+        )),
         "the one rendering is the header alert:\n{body}"
     );
     assert!(
@@ -136,9 +145,14 @@ fn v3_sticky_renders_callout_once_when_summary_lacks_the_prefix() {
     let m = meta(Some(NOTE.to_string()));
     let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
-        body.matches(NOTE).count(),
+        body.matches(HUMANIZED).count(),
         1,
         "callout is the only rendering:\n{body}"
+    );
+    assert_eq!(
+        body.matches(NOTE).count(),
+        0,
+        "wire note not repeated:\n{body}"
     );
     assert!(
         body.contains("plain summary text"),
@@ -176,8 +190,13 @@ fn v3_sticky_drops_degraded_paragraph_everywhere_in_summary() {
     let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
         body.matches(NOTE).count(),
-        1,
+        0,
         "every summary copy drops; only the alert renders:\n{body}"
+    );
+    assert_eq!(
+        body.matches(HUMANIZED).count(),
+        1,
+        "humanized alert renders once:\n{body}"
     );
     assert_eq!(
         body.matches("**Incomplete review:**").count(),
@@ -240,8 +259,13 @@ fn v3_sticky_strips_real_build_summary_paragraph() {
     let body = render_sticky_comment(&input_v3(&review, Some(&m)));
     assert_eq!(
         body.matches(NOTE).count(),
-        1,
+        0,
         "real synth paragraph stripped beside the alert:\n{body}"
+    );
+    assert_eq!(
+        body.matches(HUMANIZED).count(),
+        1,
+        "humanized alert renders once:\n{body}"
     );
     assert!(
         body.contains("0 findings"),
@@ -297,4 +321,110 @@ fn dedupe_interleaved_repeats_keep_first_seen_order() {
         ],
         "A-B-A collapses to A(2), B in first-seen order"
     );
+}
+
+#[test]
+fn warning_banner_humanizes_known_degraded_notes_and_strips_wire_copy() {
+    for (note, humanized) in [
+        (
+            "context window prompt limit reached; findings emitted in a final pass",
+            "hit the model's context limit before finishing; \
+             results only cover the files checked so far.",
+        ),
+        (
+            "context window prompt limit reached (2 lanes); findings emitted in a final pass",
+            "hit the model's context limit before finishing (2 checks); \
+             results only cover the files checked so far.",
+        ),
+        (
+            "wall-clock deadline reached",
+            "hit the time limit before finishing; results only cover the files checked so far.",
+        ),
+        (
+            "USD budget exhausted",
+            "hit the spend limit before finishing; results only cover the files checked so far.",
+        ),
+        (
+            "context window prompt limit reached (1 lanes); findings emitted in a final pass",
+            "hit the model's context limit before finishing (1 check); \
+             results only cover the files checked so far.",
+        ),
+        (
+            "round budget exhausted",
+            "hit the step limit before finishing; results only cover the files checked so far.",
+        ),
+        (
+            "tool-call budget exhausted",
+            "hit the tool-call limit before finishing; \
+             results only cover the files checked so far.",
+        ),
+        (
+            "tool-byte budget exhausted; findings emitted in a final pass",
+            "hit the file-reading limit before finishing; \
+             results only cover the files checked so far.",
+        ),
+        (
+            "no new evidence across consecutive rounds",
+            "stopped early after no new findings emerged; \
+             results only cover the files checked so far.",
+        ),
+    ] {
+        let summary = format!("**Incomplete review:** {note}\n\nplain summary text");
+        let review = review_v3(&summary);
+        let m = meta(Some(note.to_string()));
+        let body = render_sticky_comment(&input_v3(&review, Some(&m)));
+        assert!(
+            body.contains(&format!(
+                "> [!WARNING]\n> **Incomplete review:** {humanized}"
+            )),
+            "humanized banner for {note:?}:\n{body}"
+        );
+        assert_eq!(
+            body.matches(note).count(),
+            0,
+            "wire note stripped for {note:?}:\n{body}"
+        );
+        assert_eq!(
+            body.matches("**Incomplete review:**").count(),
+            1,
+            "alert is the only incomplete lead for {note:?}:\n{body}"
+        );
+        assert!(!body.contains('\u{2014}'), "no em-dashes:\n{body}");
+    }
+}
+
+#[test]
+fn warning_banner_preserves_custom_degraded_notes_verbatim() {
+    for (note, rendered) in [
+        (
+            "verifier gate incomplete: token_ceiling_pre_gate",
+            "verifier gate incomplete: token_ceiling_pre_gate",
+        ),
+        (
+            "USD pricing unavailable: some responses had no resolvable price",
+            "USD pricing unavailable: some responses had no resolvable price",
+        ),
+        ("custom stop \u{2014} details", "custom stop - details"),
+        (
+            "context window prompt limit reached (foo lanes); findings emitted in a final pass",
+            "context window prompt limit reached (foo lanes); findings emitted in a final pass",
+        ),
+    ] {
+        let summary = format!("**Incomplete review:** {note}\n\nplain summary text");
+        let review = review_v3(&summary);
+        let m = meta(Some(note.to_string()));
+        let body = render_sticky_comment(&input_v3(&review, Some(&m)));
+        assert!(
+            body.contains(&format!(
+                "> [!WARNING]\n> **Incomplete review:** {rendered}"
+            )),
+            "verbatim banner for {note:?}:\n{body}"
+        );
+        assert_eq!(
+            body.matches("**Incomplete review:**").count(),
+            1,
+            "alert is the only incomplete lead:\n{body}"
+        );
+        assert!(!body.contains('\u{2014}'), "no em-dashes:\n{body}");
+    }
 }

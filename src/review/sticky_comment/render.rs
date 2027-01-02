@@ -6,12 +6,13 @@ use crate::review::{Finding, Review, RunMeta, Severity, Verdict};
 
 use super::marker::marker_for_generation;
 use super::summary::{
-    default_clean_pass_prose, parse_summary, render_details_drawer, subtitle_diffs_clause,
+    default_clean_pass_prose, human_lane_name, human_stop_reason, parse_summary,
+    render_details_drawer, subtitle_diffs_clause,
 };
 use super::text::{
     bare_degraded_note, count_word, escape_table_cell, findings_in_severity_order, format_duration,
-    neutralise_model_text, render_drawer_finding_item, render_primary_card, stage_token_cell,
-    token_summary, CardRenderContext,
+    human_degraded_note, neutralise_model_text, render_drawer_finding_item, render_primary_card,
+    stage_token_cell, token_summary, CardRenderContext,
 };
 
 /// Hard cap matching GitHub's 65,536-byte comment limit.
@@ -352,23 +353,31 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
     }
     if let Some(meta) = input.meta {
         if !meta.lane_failures.is_empty() {
-            let stopped: Vec<String> = meta
-                .lane_failures
-                .iter()
-                .map(|failure| {
-                    format!(
-                        "{} ({})",
-                        escape_table_cell(&failure.lane),
-                        escape_table_cell(&failure.class)
-                    )
-                })
-                .collect();
-            subtitle_parts.push(format!(
-                "{} {} stopped: {}",
-                meta.lane_failures.len(),
-                count_word(meta.lane_failures.len(), "lane", "lanes"),
-                stopped.join(", ")
-            ));
+            if meta.lane_failures.len() == 1 {
+                let failure = &meta.lane_failures[0];
+                subtitle_parts.push(format!(
+                    "{} stopped early ({})",
+                    escape_table_cell(&human_lane_name(&failure.lane)),
+                    escape_table_cell(&human_stop_reason(&failure.class))
+                ));
+            } else {
+                let stopped: Vec<String> = meta
+                    .lane_failures
+                    .iter()
+                    .map(|failure| {
+                        format!(
+                            "{} ({})",
+                            escape_table_cell(&human_lane_name(&failure.lane)),
+                            escape_table_cell(&human_stop_reason(&failure.class))
+                        )
+                    })
+                    .collect();
+                subtitle_parts.push(format!(
+                    "{} checks stopped early ({})",
+                    meta.lane_failures.len(),
+                    stopped.join(", ")
+                ));
+            }
         }
     }
 
@@ -396,7 +405,7 @@ pub fn render_sticky_comment(input: &RenderInput<'_>) -> String {
         if let Some(degraded) = &meta.degraded_reason {
             head.push_str(&format!(
                 "\n> [!WARNING]\n> **Incomplete review:** {}\n",
-                escape_table_cell(bare_degraded_note(degraded))
+                escape_table_cell(&human_degraded_note(bare_degraded_note(degraded)))
             ));
         }
     }

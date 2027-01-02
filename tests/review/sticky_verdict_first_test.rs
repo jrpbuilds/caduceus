@@ -254,7 +254,7 @@ fn meta_line_names_stopped_lanes_only_when_present() {
     }];
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("1 lane stopped: core (terminal)"),
+        a.contains("Core stopped early (check failed)"),
         "singular lane stop:\n{a}"
     );
 
@@ -273,7 +273,7 @@ fn meta_line_names_stopped_lanes_only_when_present() {
     ];
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("2 lanes stopped: core (terminal), docs (infrastructure)"),
+        a.contains("2 checks stopped early (Core (check failed), Docs (check unavailable))"),
         "plural lane stops:\n{a}"
     );
 
@@ -281,6 +281,7 @@ fn meta_line_names_stopped_lanes_only_when_present() {
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(!a.contains("lane stopped"), "clean lanes:\n{a}");
+    assert!(!a.contains("stopped early"), "clean lanes silent:\n{a}");
 }
 
 #[test]
@@ -758,16 +759,17 @@ fn degraded_bold_lead_marker_alone_and_prefix_stripped() {
         (
             "incomplete review: shared review token pool drained; \
              findings emitted in a final pass",
-            "shared review token pool drained; findings emitted in a final pass",
+            "hit the token budget before finishing; results only cover the files checked so far.",
         ),
         (
             "shared review token pool drained; findings emitted in a final pass",
-            "shared review token pool drained; findings emitted in a final pass",
+            "hit the token budget before finishing; results only cover the files checked so far.",
         ),
         (
             "Incomplete review: token budget exhausted",
-            "token budget exhausted",
+            "hit the token budget before finishing; results only cover the files checked so far.",
         ),
+        ("loop exhausted", "loop exhausted"),
     ] {
         let mut m = gated_meta();
         m.degraded_reason = Some(note.to_string());
@@ -852,12 +854,16 @@ fn bolded_synth_summary_survives_renderer_verbatim() {
         "telemetry moves into details drawer:\n{a}"
     );
     assert!(
-        a.contains("| Coverage | 1 of 1 file examined (1 path read) |"),
+        a.contains("| Files checked | 1 of 1 file examined (1 path read) |"),
         "coverage row preserved:\n{a}"
     );
     assert!(
-        a.contains("| Review scope | Clean over the examined set |"),
+        a.contains("| Completion | Complete - all changed files reviewed |"),
         "scope row preserved:\n{a}"
+    );
+    assert!(
+        !a.contains("| Stopped early |"),
+        "clean stops omitted:\n{a}"
     );
 }
 

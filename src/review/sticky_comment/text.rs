@@ -224,6 +224,48 @@ pub(crate) fn bare_degraded_note(note: &str) -> &str {
     }
 }
 
+// Wire notes stay raw for dedup; only the alert renders this wording.
+pub(super) fn human_degraded_note(bare: &str) -> String {
+    let trimmed = bare.trim();
+    let without_tail = trimmed
+        .strip_suffix("; findings emitted in a final pass")
+        .unwrap_or(trimmed)
+        .trim();
+    let (core, checks) = match without_tail.rfind(" (") {
+        Some(idx) if without_tail.ends_with(')') => {
+            let inner = without_tail[idx + 2..without_tail.len() - 1].trim();
+            match inner.strip_suffix(" lanes") {
+                Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                    let word = if n == "1" { "check" } else { "checks" };
+                    (without_tail[..idx].trim(), format!(" ({n} {word})"))
+                }
+                _ => (without_tail, String::new()),
+            }
+        }
+        _ => (without_tail, String::new()),
+    };
+    let done = format!("before finishing{checks}; results only cover the files checked so far.");
+    match core {
+        "context window prompt limit reached" => {
+            format!("hit the model's context limit {done}")
+        }
+        "wall-clock deadline reached" => format!("hit the time limit {done}"),
+        "token budget exhausted" | "shared review token pool drained" => {
+            format!("hit the token budget {done}")
+        }
+        "USD budget exhausted" | "shared review USD ceiling reached" => {
+            format!("hit the spend limit {done}")
+        }
+        "round budget exhausted" => format!("hit the step limit {done}"),
+        "tool-call budget exhausted" => format!("hit the tool-call limit {done}"),
+        "tool-byte budget exhausted" => format!("hit the file-reading limit {done}"),
+        "repeated tool calls with no progress" | "no new evidence across consecutive rounds" => {
+            format!("stopped early after no new findings emerged{checks}; results only cover the files checked so far.")
+        }
+        _ => trimmed.replace('\u{2014}', "-"),
+    }
+}
+
 /// Prefix every line of multi-line neutralised callout text with `> ` so
 /// model newlines cannot break out of the blockquote.
 fn render_blockquote_callout(label: &str, detail: &str) -> String {
