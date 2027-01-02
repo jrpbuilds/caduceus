@@ -296,7 +296,9 @@ case "$1" in
     if [ -n "$STUB_LOG_TEXT" ]; then echo "$STUB_LOG_TEXT" >&2; fi
     if [ -n "$STUB_LOGS_HANG" ]; then exec sleep "$STUB_LOGS_HANG"; fi
     if [ -n "$STUB_LOG_BYTES" ]; then
-      head -c "$STUB_LOG_BYTES" /dev/zero | tr '\0' 'x'
+      if [ "$STUB_LOG_BYTES" -gt 0 ] 2>/dev/null; then
+        head -c "$STUB_LOG_BYTES" /dev/zero | tr '\0' 'x'
+      fi
     elif [ -z "$STUB_LOG_TEXT" ]; then
       echo "stub engine log line"
     fi
