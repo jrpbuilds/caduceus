@@ -2,12 +2,11 @@
 //! `PATH` (built explicitly so the host's real `/usr/bin` cannot
 //! accidentally satisfy a check).
 
+use crate::fixtures;
 use caduceus::config::Config;
 use caduceus::validate::{
     first_unwritable_parent, is_executable_file, preflight, which_in, CheckOutcome,
 };
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::path::Path;

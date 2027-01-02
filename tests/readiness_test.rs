@@ -1,3 +1,4 @@
+use crate::fixtures;
 use caduceus::config::{Config, GhRunner, GhRunnerOutput, GitHubAppConfig, TokenEnv};
 use caduceus::error::CaduceusError;
 use caduceus::executor::oci_platform::host_platform;
@@ -9,8 +10,6 @@ use caduceus::readiness::{
 };
 use caduceus::state::meta::MetaStore;
 use chrono::{DateTime, Utc};
-#[path = "fixtures/mod.rs"]
-mod fixtures;
 use fixtures::{tempdir, test_private_key_pem, write_executable_script};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

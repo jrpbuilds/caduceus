@@ -16,8 +16,7 @@ use caduceus::review::{PublicationState, RepositoryId, ReviewState, ReviewTarget
 use caduceus::state::review::{review_claim_digest, review_queue_key, ReviewPhase, ReviewStore};
 use caduceus::DaemonLock;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 use fixtures::tempdir;
 
 #[derive(Clone, Copy, PartialEq, Debug)]

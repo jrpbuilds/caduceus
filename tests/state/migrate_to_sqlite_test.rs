@@ -1,5 +1,6 @@
 //! Unit-level tests for the `migrate-state --to-sqlite` path.
 
+use crate::fixtures;
 use caduceus::migrate_to_sqlite::{
     full_vacuum, full_vacuum_with_busy_timeout_for_tests, migrate_to_sqlite,
     rebuild_incremental_vacuum, rebuild_incremental_vacuum_with_busy_timeout_for_tests, LockPolicy,
@@ -8,8 +9,6 @@ use caduceus::migrate_to_sqlite::{
 use caduceus::store;
 use caduceus::DaemonLock;
 use rusqlite::params;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::fs;

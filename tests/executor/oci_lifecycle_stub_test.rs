@@ -36,13 +36,9 @@ use caduceus::infra::error::CaduceusResult;
 use caduceus::infra::logging::build_test_subscriber;
 use caduceus::state::oci_run::{ContainerRunRow, OciLifecycleState, OciRunState};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
+use crate::support;
 use fixtures::{tempdir, write_executable_script};
-
-// Shared support module; items unused in this binary are normal.
-#[allow(dead_code)]
-mod support;
 
 // ---------------------------------------------------------------------------
 // Fixtures

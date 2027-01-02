@@ -11,7 +11,7 @@ use caduceus::executor::sandbox_renderer::render;
 use caduceus::executor::sandbox_spec::{resolve, SandboxEngine, SandboxSpec};
 use caduceus::infra::config::Config;
 
-mod support;
+use crate::support;
 
 fn test_cfg() -> Config {
     Config::test_defaults(Path::new("/tmp"))

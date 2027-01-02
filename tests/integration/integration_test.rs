@@ -1,7 +1,6 @@
 //! Process-level checks for discovery, review admission and shutdown against loopback GitHub.
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 mod run {
     use super::fixtures::{tempdir, MockGitHub};

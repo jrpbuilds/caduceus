@@ -14,8 +14,7 @@ use caduceus::github::{AuthProvider, Client, GitHubAppProvider, HttpCache, MAX_B
 use caduceus::review::RepositoryId;
 use caduceus::worktree::GitRunner;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, test_private_key_pem};
 

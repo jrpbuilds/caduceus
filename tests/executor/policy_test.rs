@@ -11,7 +11,7 @@ use caduceus::executor::sandbox_renderer::render;
 use caduceus::executor::sandbox_spec::{resolve, SandboxEngine, SandboxSpec};
 use caduceus::infra::config::Config;
 
-mod support;
+use crate::support;
 
 /// Resolve a spec from a config (paths under its workdir_base).
 fn resolve_from(cfg: &Config) -> SandboxSpec {

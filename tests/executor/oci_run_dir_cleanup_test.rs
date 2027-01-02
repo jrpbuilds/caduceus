@@ -10,8 +10,7 @@
 //! - probe artifact-creation failure (partial run dir cleaned
 //!   inside `engine_probe`)
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

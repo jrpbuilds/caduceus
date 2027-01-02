@@ -19,8 +19,7 @@ use caduceus::error::CaduceusError;
 use caduceus::github::{Client, GitHubAppProvider, HttpCache};
 use caduceus::review::RepositoryId;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, test_private_key_pem};
 

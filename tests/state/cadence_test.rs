@@ -8,11 +8,10 @@
 //!   early second tick is recorded as a `Cadence` outcome and
 //!   writes no HTTP traffic on the second invocation.
 
+use crate::fixtures;
 use caduceus::config::Config;
 use caduceus::meta::{CadenceDecision, CadenceGate, TickOutcome};
 use chrono::{Duration, Utc};
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 

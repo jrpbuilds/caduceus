@@ -30,10 +30,8 @@ use caduceus::worktree::GitRunner;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/review_support.rs"]
-pub mod review_support;
+use crate::fixtures;
+use crate::review_support;
 
 use fixtures::tempdir;
 

@@ -44,8 +44,7 @@ use caduceus::state::review::{
 };
 use chrono::{Duration, Utc};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 use fixtures::{tempdir, MockGitHub};
 
 const TEST_TOKEN: &str = "ghp_testtoken_value_xyz";

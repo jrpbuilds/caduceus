@@ -31,8 +31,7 @@ use caduceus::review::{
     MAX_FINDING_PATH_BYTES,
 };
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::tempdir;
 

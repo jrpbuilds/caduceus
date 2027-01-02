@@ -10,16 +10,14 @@
 //!   stale entries, retains fresh/claimed ones, sweeps orphans,
 //!   refuses symlinks.
 
+use crate::fixtures;
+use crate::git_refs;
 use caduceus::config::Config;
 use caduceus::error::CaduceusError;
 use caduceus::repo::BareMirror;
 use caduceus::review::ReviewTarget;
 use caduceus::worktree::GitRunner;
 use caduceus::RepoReviewWorktree;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/git_refs.rs"]
-pub mod git_refs;
 
 use fixtures::tempdir;
 use git_refs::{git_out, init_bare_remote_with_feature, run_command, sorted_show_refs};

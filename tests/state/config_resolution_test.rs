@@ -3,9 +3,8 @@
 //! without mutating the host process environment beyond the
 //! ``CADUCEUS_DRY_RUN`` variable (serialised under ``ENV_LOCK``).
 
+use crate::fixtures;
 use caduceus::config::Config;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::sync::Mutex;

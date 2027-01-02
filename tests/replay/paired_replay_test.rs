@@ -13,12 +13,9 @@
 //! (schema-version gated); the metrics path parses typed
 //! `CaptureRecord` (version gate retained).
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
-#[allow(dead_code)]
-#[path = "stats.rs"]
-mod stats;
+use crate::stats;
 
 use stats::{median, tier_g_decision, TierGVerdict};
 

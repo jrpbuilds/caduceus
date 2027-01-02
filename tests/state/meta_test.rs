@@ -5,14 +5,13 @@
 
 use chrono::{Duration, TimeZone, Utc};
 
+use crate::fixtures;
 use caduceus::error::CaduceusError;
 use caduceus::issue::IssueKey;
 use caduceus::meta::{
     append_diagnostic, load, save, MetaStore, RateLimitObservation, RateLimitObserver, StateMeta,
     TickOutcome, META_VERSION,
 };
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::fs::{self, OpenOptions};

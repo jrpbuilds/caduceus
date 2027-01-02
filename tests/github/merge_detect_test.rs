@@ -18,9 +18,8 @@ use caduceus::github::{
 use wiremock::matchers::{header, method, path};
 use wiremock::{Match, Mock, Request, ResponseTemplate};
 
+use crate::fixtures;
 use fixtures::{tempdir, MockGitHub};
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 const TEST_TOKEN: &str = "ghp_testtoken_value_xyz";
 const OWNER: &str = "octocat";

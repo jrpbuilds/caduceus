@@ -20,8 +20,7 @@ use caduceus::review::{
 };
 use caduceus::state::review::{ReviewHistoryRow, ReviewStore};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 use fixtures::{tempdir, MockGitHub};
 
 const TEST_TOKEN: &str = "ghp_testtoken_value_xyz";

@@ -14,6 +14,7 @@
 //! - AC6 — persistence durable across restart; corrupted input
 //!   rejected safely on both backends.
 
+use crate::fixtures;
 use caduceus::review::{
     ExecutionStatus, PublicationState, RepositoryId, ReviewResultV1, ReviewState, ReviewTarget,
     ReviewV1, Verdict, REVIEW_SCHEMA_VERSION_V1,
@@ -27,8 +28,6 @@ use caduceus::state::review::{
     REVIEW_STATE_FILE_VERSION,
 };
 use chrono::{TimeZone, Utc};
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::fs;

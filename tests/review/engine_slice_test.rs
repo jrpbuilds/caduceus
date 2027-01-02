@@ -4,6 +4,7 @@
 //! drop histogram, voice drop, style downgrade, and the
 //! static-lane merge.
 
+use crate::fixtures;
 use caduceus::infra::config::Config;
 use caduceus::llm::types::{ChatResponse, Role};
 use caduceus::repo::mirror::BareMirror;
@@ -13,8 +14,6 @@ use caduceus::review::engine::tools::RepoTools;
 use caduceus::review::engine::{run_engine, EngineInputs};
 use caduceus::review::{validate_review_result, RepositoryId, ReviewTarget, Severity, TokenUsage};
 use caduceus::worktree::GitRunner;
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use fixtures::FakeClient;

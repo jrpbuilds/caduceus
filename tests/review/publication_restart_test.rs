@@ -24,10 +24,8 @@ use caduceus::review::{
 use caduceus::state::review::{ReviewHistoryRow, ReviewPhase, ReviewStore};
 use chrono::{DateTime, TimeZone, Utc};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "lifecycle_harness.rs"]
-mod harness;
+use crate::fixtures;
+use crate::harness;
 use harness::git_remote::run_git;
 
 use fixtures::{tempdir, GitDaemon, MockGitHub};

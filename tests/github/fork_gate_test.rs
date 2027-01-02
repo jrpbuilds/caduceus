@@ -31,8 +31,7 @@ use caduceus::github::fork_gate::{
 use caduceus::github::PullRequestDetail;
 use caduceus::logging::build_test_subscriber;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::tempdir;
 

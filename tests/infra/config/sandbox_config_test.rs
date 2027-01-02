@@ -22,8 +22,7 @@ use caduceus::infra::config::{
 };
 use caduceus::infra::error::CaduceusError;
 
-#[path = "../../fixtures/config_support.rs"]
-mod config_support;
+use crate::config_support;
 use config_support::load;
 
 const VALID_IMAGE: &str =
@@ -242,8 +241,7 @@ fn host_network_rejected() {
 fn unrestricted_network_accepted() {
     use caduceus::executor::sandbox_spec::{resolve, NetworkMode};
 
-    #[path = "../../executor/support/mod.rs"]
-    mod support;
+    use crate::support;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let body = format!(

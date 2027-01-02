@@ -271,8 +271,7 @@ use caduceus::CaduceusError;
 use std::fs;
 use std::path::Path;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::tempdir;
 

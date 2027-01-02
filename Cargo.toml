@@ -10,6 +10,7 @@ repository = "https://github.com/jrpbuilds/caduceus"
 keywords = ["github", "code-review", "daemon", "cli", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 publish = false
+autotests = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(env, values("CADUCEUS_RUN_ISOLATION_TESTS"))'] }
@@ -83,736 +84,16 @@ codegen-units = 1
 strip = "symbols"
 
 [[test]]
-name = "pool_test"
-path = "tests/scheduler/pool_test.rs"
-
-[[test]]
-name = "per_repo_parallelism_test"
-path = "tests/scheduler/per_repo_parallelism_test.rs"
-
-[[test]]
-name = "admission_guard_test"
-path = "tests/scheduler/admission_guard_test.rs"
-
-[[test]]
-name = "circuit_test"
-path = "tests/scheduler/circuit_test.rs"
-
-[[test]]
-name = "drain_test"
-path = "tests/daemon/drain_test.rs"
-
-[[test]]
-name = "mirror_test"
-path = "tests/repo/mirror_test.rs"
-
-[[test]]
-name = "mirror_engine_test"
-path = "tests/repo/mirror_engine_test.rs"
-
-[[test]]
-name = "git_runner_capped_test"
-path = "tests/worktree/git_runner_capped_test.rs"
+name = "worktree_create_test"
+path = "tests/repo/worktree_create_test.rs"
 
 [[test]]
 name = "git_runner_test"
 path = "tests/worktree/git_runner_test.rs"
 
 [[test]]
-name = "engine_eval_test"
-path = "tests/review/engine_eval_test.rs"
-
-[[test]]
-name = "eval_harness_test"
-path = "tests/review/eval_harness_test.rs"
-
-[[test]]
-name = "band_rescore_test"
-path = "tests/eval/band_rescore_test.rs"
-
-[[test]]
-name = "paired_replay_test"
-path = "tests/replay/paired_replay_test.rs"
-
-[[test]]
-name = "h0_aggregator_test"
-path = "tests/unit/h0_aggregator_test.rs"
-
-[[test]]
-name = "eval_seed_corpus_test"
-path = "tests/review/eval_seed_corpus_test.rs"
-
-[[test]]
-name = "legweight_test"
-path = "tests/review/legweight_test.rs"
-
-[[test]]
-name = "stage_legs_test"
-path = "tests/review/stage_legs_test.rs"
-
-[[test]]
-name = "engine_prep_test"
-path = "tests/review/engine_prep_test.rs"
-
-[[test]]
-name = "static_analysis_test"
-path = "tests/review/static_analysis_test.rs"
-
-[[test]]
-name = "chat_client_test"
-path = "tests/llm/chat_client_test.rs"
-
-[[test]]
-name = "usage_extract_test"
-path = "tests/llm/usage_extract_test.rs"
-
-[[test]]
-name = "usd_ceiling_test"
-path = "tests/review/usd_ceiling_test.rs"
-
-[[test]]
-name = "llm_probe_test"
-path = "tests/llm/llm_probe_test.rs"
-
-[[test]]
-name = "registry_fallback_test"
-path = "tests/llm/registry_fallback_test.rs"
-
-[[test]]
-name = "engine_tools_test"
-path = "tests/review/engine_tools_test.rs"
-
-[[test]]
-name = "engine_dedupe_test"
-path = "tests/review/engine_dedupe_test.rs"
-
-[[test]]
-name = "sticky_table_v2_test"
-path = "tests/review/sticky_table_v2_test.rs"
-
-[[test]]
-name = "sticky_verdict_first_test"
-path = "tests/review/sticky_verdict_first_test.rs"
-
-[[test]]
-name = "degraded_notes_test"
-path = "tests/review/degraded_notes_test.rs"
-
-[[test]]
-name = "sticky_hybrid_test"
-path = "tests/review/sticky_hybrid_test.rs"
-
-[[test]]
-name = "sticky_adoption_test"
-path = "tests/github/sticky_adoption_test.rs"
-
-[[test]]
-name = "engine_slice_test"
-path = "tests/review/engine_slice_test.rs"
-
-[[test]]
-name = "prime_trim_test"
-path = "tests/review/prime_trim_test.rs"
-
-[[test]]
-name = "coverage_visibility_test"
-path = "tests/review/coverage_visibility_test.rs"
-
-[[test]]
-name = "engine_loop_test"
-path = "tests/review/engine_loop_test.rs"
-
-[[test]]
-name = "synth_ceiling_test"
-path = "tests/review/synth_ceiling_test.rs"
-
-[[test]]
-name = "engine_wiring_test"
-path = "tests/review/engine_wiring_test.rs"
-
-[[test]]
-name = "lanes_test"
-path = "tests/review/lanes_test.rs"
-
-[[test]]
-name = "worktree_test"
-path = "tests/repo/worktree_test.rs"
-
-[[test]]
-name = "storage_root_test"
-path = "tests/repo/storage_root_test.rs"
-
-[[test]]
-name = "startup_test"
-path = "tests/daemon/startup_test.rs"
-
-[[test]]
-name = "executor_oci_test"
-path = "tests/executor/executor_oci_test.rs"
-
-[[test]]
-name = "executor_config_test"
-path = "tests/executor/executor_config_test.rs"
-
-[[test]]
-name = "tick_dispatch_test"
-path = "tests/daemon/tick_dispatch_test.rs"
-
-[[test]]
-name = "oci_run_test"
-path = "tests/state/oci_run_test.rs"
-
-[[test]]
-name = "oci_args_test"
-path = "tests/executor/oci_args_test.rs"
-
-[[test]]
-name = "oci_lifecycle_test"
-path = "tests/executor/oci_lifecycle_test.rs"
-
-[[test]]
-name = "sandbox_renderer_test"
-path = "tests/executor/sandbox_renderer_test.rs"
-
-[[test]]
-name = "sandbox_spec_env_test"
-path = "tests/executor/sandbox_spec_env_test.rs"
-
-[[test]]
-name = "oci_env_file_test"
-path = "tests/executor/oci_env_file_test.rs"
-
-[[test]]
-name = "oci_run_dir_cleanup_test"
-path = "tests/executor/oci_run_dir_cleanup_test.rs"
-
-[[test]]
-name = "oci_label_test"
-path = "tests/executor/oci_label_test.rs"
-
-[[test]]
-name = "oci_image_policy_test"
-path = "tests/executor/oci_image_policy_test.rs"
-
-[[test]]
-name = "oci_image_inspect_test"
-path = "tests/executor/oci_image_inspect_test.rs"
-
-[[test]]
-name = "oci_image_verify_test"
-path = "tests/executor/oci_image_verify_test.rs"
-
-[[test]]
-name = "oci_engine_seam_test"
-path = "tests/executor/oci_engine_seam_test.rs"
-
-[[test]]
-name = "oci_ensure_image_test"
-path = "tests/executor/oci_ensure_image_test.rs"
-
-[[test]]
-name = "oci_provenance_test"
-path = "tests/executor/oci_provenance_test.rs"
-
-[[test]]
-name = "policy_test"
-path = "tests/executor/policy_test.rs"
-
-[[test]]
-name = "sandbox_resolve_test"
-path = "tests/executor/sandbox_resolve_test.rs"
-
-[[test]]
-name = "work_target_test"
-path = "tests/executor/work_target_test.rs"
-
-[[test]]
-name = "identity_resolution_test"
-path = "tests/executor/identity_resolution_test.rs"
-
-[[test]]
-name = "oci_isolation_live_test"
-path = "tests/executor/oci_isolation_live_test.rs"
-
-[[test]]
-name = "certification_mapping_test"
-path = "tests/executor/certification_mapping_test.rs"
-
-[[test]]
-name = "credential_leak_test"
-path = "tests/executor/credential_leak_test.rs"
-
-[[test]]
-name = "network_isolation_test"
-path = "tests/executor/network_isolation_test.rs"
-
-[[test]]
-name = "resource_limit_test"
-path = "tests/executor/resource_limit_test.rs"
-
-[[test]]
-name = "disk_test"
-path = "tests/infra/disk_test.rs"
-
-[[test]]
-name = "pricing_test"
-path = "tests/infra/pricing_test.rs"
-
-[[test]]
-name = "oci_lifecycle_stub_test"
-path = "tests/executor/oci_lifecycle_stub_test.rs"
-
-[[test]]
-name = "tamper_test"
-path = "tests/executor/tamper_test.rs"
-
-[[test]]
-name = "daemon_lock_test"
-path = "tests/daemon/daemon_lock_test.rs"
-
-[[test]]
-name = "runtime_path_test"
-path = "tests/daemon/runtime_path_test.rs"
-
-[[test]]
-name = "signal_test"
-path = "tests/daemon/signal_test.rs"
-
-[[test]]
-name = "tick_test"
-path = "tests/daemon/tick_test.rs"
-
-[[test]]
-name = "tick_outcome_fold_test"
-path = "tests/daemon/tick_outcome_fold_test.rs"
-
-[[test]]
-name = "status_test"
-path = "tests/daemon/status_test.rs"
-
-[[test]]
-name = "repository_discovery_test"
-path = "tests/repo/repository_discovery_test.rs"
-
-[[test]]
-name = "repository_poll_test"
-path = "tests/repo/repository_poll_test.rs"
-
-[[test]]
-name = "worktree_create_test"
-path = "tests/repo/worktree_create_test.rs"
-
-[[test]]
-name = "worktree_retry_test"
-path = "tests/repo/worktree_retry_test.rs"
-
-[[test]]
-name = "worktree_gc_test"
-path = "tests/repo/worktree_gc_test.rs"
-
-[[test]]
-name = "worktree_gc_age_test"
-path = "tests/repo/worktree_gc_age_test.rs"
-
-[[test]]
-name = "worktree_review_test"
-path = "tests/repo/worktree_review_test.rs"
-
-[[test]]
-name = "review_integrity_test"
-path = "tests/repo/review_integrity_test.rs"
-
-[[test]]
-name = "worktree_remove_test"
-path = "tests/repo/worktree_remove_test.rs"
-
-[[test]]
-name = "worktree_origin_test"
-path = "tests/repo/worktree_origin_test.rs"
-
-[[test]]
-name = "scheduler_leadership_test"
-path = "tests/scheduler/scheduler_leadership_test.rs"
-
-[[test]]
-name = "scheduler_leases_test"
-path = "tests/scheduler/scheduler_leases_test.rs"
-
-[[test]]
-name = "cross_process_lease_test"
-path = "tests/scheduler/cross_process_lease_test.rs"
-
-[[test]]
-name = "api_base_allowlist_test"
-path = "tests/state/api_base_allowlist_test.rs"
-
-[[test]]
-name = "audit_redaction_test"
-path = "tests/state/audit_redaction_test.rs"
-
-[[test]]
-name = "cadence_test"
-path = "tests/state/cadence_test.rs"
-
-[[test]]
-name = "config_bootstrap_test"
-path = "tests/state/config_bootstrap_test.rs"
-
-[[test]]
-name = "sandbox_config_test"
-path = "tests/infra/config/sandbox_config_test.rs"
-
-[[test]]
-name = "review_config_test"
-path = "tests/infra/config/review_config_test.rs"
-
-[[test]]
-name = "pre_3_0_bounds_test"
-path = "tests/infra/config/pre_3_0_bounds_test.rs"
-
-[[test]]
-name = "sandbox_pass_env_test"
-path = "tests/config/sandbox_pass_env_test.rs"
-
-[[test]]
-name = "config_resolution_test"
-path = "tests/state/config_resolution_test.rs"
-
-[[test]]
-name = "config_test"
-path = "tests/state/config_test.rs"
-
-[[test]]
-name = "infra_config_test"
-path = "tests/infra/config_test.rs"
-
-[[test]]
-name = "credentials_audit_test"
-path = "tests/state/credentials_audit_test.rs"
-
-[[test]]
-name = "error_test"
-path = "tests/state/error_test.rs"
-
-[[test]]
-name = "logging_test"
-path = "tests/state/logging_test.rs"
-
-[[test]]
-name = "meta_test"
-path = "tests/state/meta_test.rs"
-
-[[test]]
-name = "sqlite_parity_test"
-path = "tests/state/sqlite_parity_test.rs"
-
-[[test]]
-name = "check_state_machine_test"
-path = "tests/state/check_state_machine_test.rs"
-
-[[test]]
-name = "migrate_to_sqlite_test"
-path = "tests/state/migrate_to_sqlite_test.rs"
-
-[[test]]
-name = "migrate_review_sidecars_test"
-path = "tests/state/migrate_review_sidecars_test.rs"
-
-[[test]]
-name = "migrate_to_sqlite_backend_test"
-path = "tests/migrate_to_sqlite_backend_test.rs"
-
-[[test]]
-name = "migrate_to_sqlite_lock_race_test"
-path = "tests/migrate_to_sqlite_lock_race_test.rs"
-
-[[test]]
-name = "identity_test"
-path = "tests/state/identity_test.rs"
-
-[[test]]
-name = "retention_test"
-path = "tests/state/retention_test.rs"
-
-[[test]]
-name = "review_domain_test"
-path = "tests/review/review_domain_test.rs"
-
-[[test]]
-name = "pack_registry_test"
-path = "tests/review/pack_registry_test.rs"
-
-[[test]]
-name = "review_schema_v3_test"
-path = "tests/review/review_schema_v3_test.rs"
-
-[[test]]
-name = "review_result_validation_test"
-path = "tests/review/review_result_validation_test.rs"
-
-[[test]]
-name = "sticky_comment_publish_test"
-path = "tests/review/sticky_comment_publish_test.rs"
-
-[[test]]
-name = "finalizer_test"
-path = "tests/review/finalizer_test.rs"
-
-[[test]]
-name = "publication_restart_test"
-path = "tests/review/publication_restart_test.rs"
-
-[[test]]
-name = "verifier_gate_test"
-path = "tests/review/verifier_gate_test.rs"
-
-[[test]]
-name = "gate_mode_test"
-path = "tests/review/gate_mode_test.rs"
-
-[[test]]
-name = "verifier_test"
-path = "tests/review/verifier_test.rs"
-
-[[test]]
-name = "verifier_shadow_test"
-path = "tests/eval/verifier_shadow_test.rs"
-
-[[test]]
-name = "lab_soak_test"
-path = "tests/eval/lab_soak_test.rs"
-
-[[test]]
-name = "lab_taps_test"
-path = "tests/eval/lab_taps_test.rs"
-
-[[test]]
-name = "capture_test"
-path = "tests/review/capture_test.rs"
-
-[[test]]
-name = "capture_query_test"
-path = "tests/review/capture_query_test.rs"
-
-[[test]]
-name = "crash_recovery_test"
-path = "tests/review/crash_recovery_test.rs"
-
-[[test]]
-name = "claim_uniqueness_test"
-path = "tests/review/claim_uniqueness_test.rs"
-
-[[test]]
-name = "out_of_order_test"
-path = "tests/review/out_of_order_test.rs"
-
-[[test]]
-name = "lifecycle_test"
-path = "tests/review/lifecycle_test.rs"
-
-[[test]]
-name = "completion_dedup_tick_test"
-path = "tests/review/completion_dedup_tick_test.rs"
-
-[[test]]
-name = "terminal_paths_test"
-path = "tests/review/terminal_paths_test.rs"
-
-[[test]]
-name = "review_store_test"
-path = "tests/state/review_store_test.rs"
-
-[[test]]
-name = "review_activation_test"
-path = "tests/state/review_activation_test.rs"
-
-[[test]]
-name = "review_reaper_test"
-path = "tests/state/review_reaper_test.rs"
-
-[[test]]
-name = "review_event_catalog_test"
-path = "tests/runtime/review_event_catalog_test.rs"
-
-[[test]]
-name = "review_rerun_test"
-path = "tests/runtime/review_rerun_test.rs"
-
-[[test]]
-name = "review_rerun_step_test"
-path = "tests/runtime/review_rerun_step_test.rs"
-
-[[test]]
-name = "review_cli_test"
-path = "tests/cli/review_cli_test.rs"
-
-[[test]]
-name = "review_mutations_test"
-path = "tests/cli/review_mutations_test.rs"
-
-[[test]]
-name = "run_logging_test"
-path = "tests/cli/run_logging_test.rs"
-
-[[test]]
-name = "bare_help_test"
-path = "tests/cli/bare_help_test.rs"
-
-[[test]]
-name = "man_page_test"
-path = "tests/cli/man_page_test.rs"
-
-[[test]]
-name = "logs_command_test"
-path = "tests/cli/logs_command_test.rs"
-
-[[test]]
-name = "verifier_advisory_test"
-path = "tests/cli/verifier_advisory_test.rs"
-
-[[test]]
-name = "sqlite_store_test"
-path = "tests/state/sqlite_store_test.rs"
-
-[[test]]
-name = "token_test"
-path = "tests/state/token_test.rs"
-
-[[test]]
-name = "config_token_resolution_test"
-path = "tests/state/config_token_resolution_test.rs"
-
-[[test]]
-name = "token_gh_warning_test"
-path = "tests/config/token_gh_warning_test.rs"
-
-[[test]]
-name = "validate_test"
-path = "tests/state/validate_test.rs"
-
-[[test]]
-name = "install_test"
-path = "tests/infra/install_test.rs"
-
-[[test]]
-name = "error_classify_test"
-path = "tests/infra/error_classify_test.rs"
-
-[[test]]
-name = "worker_result_test"
-path = "tests/worker/worker_result_test.rs"
-
-[[test]]
-name = "worker_run_test"
-path = "tests/worker/worker_run_test.rs"
-
-[[test]]
-name = "review_prompt_test"
-path = "tests/worker/review_prompt_test.rs"
-
-[[test]]
-name = "sanitise_fences_test"
-path = "tests/worker/sanitise_fences_test.rs"
-
-[[test]]
-name = "review_sandbox_test"
-path = "tests/executor/review_sandbox_test.rs"
-
-[[test]]
-name = "oci_envelope_tail_test"
-path = "tests/worker/oci_envelope_tail_test.rs"
-
-[[test]]
-name = "sandbox_binary_worker_test"
-path = "tests/executor/sandbox_binary_worker_test.rs"
-
-[[test]]
-name = "discovery_pagination_test"
-path = "tests/github/discovery_pagination_test.rs"
-
-[[test]]
-name = "github_client_test"
-path = "tests/github/github_client_test.rs"
-
-[[test]]
-name = "client_identity_test"
-path = "tests/github/client_identity_test.rs"
-
-[[test]]
-name = "auth_provider_test"
-path = "tests/github/auth_provider_test.rs"
-
-[[test]]
-name = "app_provider_test"
-path = "tests/github/app_provider_test.rs"
-
-[[test]]
-name = "app_discovery_test"
-path = "tests/github/app_discovery_test.rs"
-
-[[test]]
-name = "app_tick_auth_test"
-path = "tests/github/app_tick_auth_test.rs"
-
-[[test]]
-name = "app_transport_guard_test"
-path = "tests/github/app_transport_guard_test.rs"
-
-[[test]]
-name = "app_401_refresh_test"
-path = "tests/github/app_401_refresh_test.rs"
-
-[[test]]
-name = "http_cache_bounds_test"
-path = "tests/github/http_cache_bounds_test.rs"
-
-[[test]]
-name = "merge_detect_test"
-path = "tests/github/merge_detect_test.rs"
-
-[[test]]
 name = "token_resolution_test"
 path = "tests/github/token_resolution_test.rs"
-
-[[test]]
-name = "issue_detail_test"
-path = "tests/github/issue_detail_test.rs"
-
-[[test]]
-name = "pr_wire_test"
-path = "tests/github/pr_wire_test.rs"
-
-[[test]]
-name = "fork_gate_test"
-path = "tests/github/fork_gate_test.rs"
-
-[[test]]
-name = "ci_status_test"
-path = "tests/github/ci_status_test.rs"
-
-[[test]]
-name = "prompt_test"
-path = "tests/github/prompt_test.rs"
-
-[[test]]
-name = "rate_limit_test"
-path = "tests/github/rate_limit_test.rs"
-
-[[test]]
-name = "pagination_origin_test"
-path = "tests/github/pagination_origin_test.rs"
-
-[[test]]
-name = "voice_rule_test"
-path = "tests/github/voice_rule_test.rs"
-
-[[test]]
-name = "integration_test"
-path = "tests/integration/integration_test.rs"
-
-[[test]]
-name = "docs_contract_test"
-path = "tests/architecture/docs_contract_test.rs"
 
 [[test]]
 name = "fixtures_self_test"
@@ -823,153 +104,97 @@ name = "git_daemon_reap_test"
 path = "tests/architecture/git_daemon_reap_test.rs"
 
 [[test]]
-name = "oci_annotation_contract_test"
-path = "tests/architecture/oci_annotation_contract_test.rs"
+name = "sticky_adoption_test"
+path = "tests/github/sticky_adoption_test.rs"
 
 [[test]]
-name = "oci_fixture_parity_test"
-path = "tests/architecture/oci_fixture_parity_test.rs"
+name = "tick_test"
+path = "tests/daemon/tick_test.rs"
 
 [[test]]
-name = "oci_independence_test"
-path = "tests/architecture/oci_independence_test.rs"
+name = "logging_test"
+path = "tests/state/logging_test.rs"
 
 [[test]]
-name = "readiness_test"
-path = "tests/readiness_test.rs"
-
-[[test]]
-name = "process_identity_test"
-path = "tests/worker/process_identity_test.rs"
-
-[[test]]
-name = "open_no_follow_test"
-path = "tests/runtime/open_no_follow_test.rs"
+name = "oci_isolation_live_test"
+path = "tests/executor/oci_isolation_live_test.rs"
 
 [[test]]
 name = "oci_env_live_test"
 path = "tests/integration/oci_env_live_test.rs"
 
 [[test]]
-name = "review_discovery_test"
-path = "tests/daemon/review_discovery_test.rs"
+name = "certification_mapping_test"
+path = "tests/executor/certification_mapping_test.rs"
 
 [[test]]
-name = "pr_surface_test"
-path = "tests/daemon/pr_surface_test.rs"
+name = "oci_reference_image_smoke_test"
+path = "tests/oci_reference_image_smoke_test.rs"
 
 [[test]]
-name = "llm_circuit_test"
-path = "tests/daemon/llm_circuit_test.rs"
+name = "capture_test"
+path = "tests/review/capture_test.rs"
 
 [[test]]
-name = "review_ci_gate_test"
-path = "tests/daemon/review_ci_gate_test.rs"
+name = "oci_image_live_test"
+path = "tests/oci_image_live_test.rs"
 
 [[test]]
-name = "review_skip_route_test"
-path = "tests/tick/review_skip_route_test.rs"
+name = "engine_loop_test"
+path = "tests/review/engine_loop_test.rs"
 
 [[test]]
-name = "review_claim_dispatch_test"
-path = "tests/tick/review_claim_dispatch_test.rs"
+name = "lifecycle_test"
+path = "tests/review/lifecycle_test.rs"
 
 [[test]]
-name = "merge_watch_test"
-path = "tests/tick/merge_watch_test.rs"
+name = "lab_taps_test"
+path = "tests/eval/lab_taps_test.rs"
 
 [[test]]
-name = "review_drain_test"
-path = "tests/tick/review_drain_test.rs"
+name = "lab_soak_test"
+path = "tests/eval/lab_soak_test.rs"
 
 [[test]]
-name = "ci_rejections_test"
-path = "tests/state/ci_rejections_test.rs"
+name = "band_rescore_test"
+path = "tests/eval/band_rescore_test.rs"
 
 [[test]]
-name = "review_rate_limit_shed_test"
-path = "tests/daemon/review_rate_limit_shed_test.rs"
+name = "executor_suite_test"
+path = "tests/executor_suite_test.rs"
 
 [[test]]
-name = "pr_fixtures_test"
-path = "tests/github/pr_fixtures_test.rs"
+name = "repo_suite_test"
+path = "tests/repo_suite_test.rs"
 
 [[test]]
-name = "corpus_test"
-path = "tests/security/corpus_test.rs"
+name = "state_suite_test"
+path = "tests/state_suite_test.rs"
 
 [[test]]
-name = "fork_policy_test"
-path = "tests/config/fork_policy_test.rs"
+name = "cli_suite_test"
+path = "tests/cli_suite_test.rs"
 
 [[test]]
-name = "publication_mode_test"
-path = "tests/config/publication_mode_test.rs"
+name = "runtime_integration_suite_test"
+path = "tests/runtime_integration_suite_test.rs"
 
 [[test]]
-name = "review_engine_config_test"
-path = "tests/config/review_engine_config_test.rs"
+name = "review_suite_test"
+path = "tests/review_suite_test.rs"
 
 [[test]]
-name = "llm_env_test"
-path = "tests/config/llm_env_test.rs"
+name = "daemon_suite_test"
+path = "tests/daemon_suite_test.rs"
 
 [[test]]
-name = "fork_quarantine_test"
-path = "tests/repo/fork_quarantine_test.rs"
+name = "github_suite_test"
+path = "tests/github_suite_test.rs"
 
 [[test]]
-name = "fork_review_lifecycle_test"
-path = "tests/integration/fork_review_lifecycle_test.rs"
+name = "llm_worker_suite_test"
+path = "tests/llm_worker_suite_test.rs"
 
 [[test]]
-name = "fork_quarantine_sweep_test"
-path = "tests/repo/fork_quarantine_sweep_test.rs"
-
-[[test]]
-name = "fork_routing_test"
-path = "tests/daemon/fork_routing_test.rs"
-
-[[test]]
-name = "fork_adversarial_test"
-path = "tests/security/fork_adversarial_test.rs"
-
-[[test]]
-name = "posture_catalogue_test"
-path = "tests/security/posture_catalogue_test.rs"
-
-[[test]]
-name = "display_test"
-path = "tests/daemon/display_test.rs"
-
-[[test]]
-name = "display_render_test"
-path = "tests/cli/display_render_test.rs"
-
-[[test]]
-name = "ui_system_test"
-path = "tests/cli/ui_system_test.rs"
-
-[[test]]
-name = "ui_subprocess_test"
-path = "tests/cli/ui_subprocess_test.rs"
-
-[[test]]
-name = "capabilities_test"
-path = "tests/llm/capabilities_test.rs"
-
-[[test]]
-name = "check_run_client_test"
-path = "tests/github/check_run_client_test.rs"
-
-[[test]]
-name = "check_outcome_test"
-path = "tests/review/check_outcome_test.rs"
-
-[[test]]
-name = "check_lane_test"
-path = "tests/review/check_lane_test.rs"
-
-[[test]]
-name = "user_agent_registry_test"
-path = "tests/security/user_agent_registry_test.rs"
+name = "infra_misc_suite_test"
+path = "tests/infra_misc_suite_test.rs"

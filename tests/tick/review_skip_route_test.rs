@@ -31,8 +31,7 @@ use caduceus::review::{RepositoryId, ReviewTarget};
 use caduceus::state::review::{ReviewPhase, ReviewQueueEntry, ReviewStore};
 use caduceus::worktree::GitRunner;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::tempdir;
 

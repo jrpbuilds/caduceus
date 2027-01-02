@@ -193,17 +193,26 @@ fn every_security_test_is_defined_in_its_suite() {
 #[test]
 fn every_security_test_binary_is_registered_in_cargo_toml() {
     let cargo = std::fs::read_to_string("Cargo.toml").expect("Cargo.toml");
-    // Every suite file under tests/security/ needs a [[test]] entry.
+    let harness = std::fs::read_to_string("tests/infra_misc_suite_test.rs")
+        .expect("tests/infra_misc_suite_test.rs");
+    assert!(
+        cargo.contains("name = \"infra_misc_suite_test\""),
+        "infra_misc_suite_test has no [[test]] entry in Cargo.toml"
+    );
+    // Every suite file under tests/security/ must be either a standalone
+    // [[test]] target or wired into infra_misc_suite_test via #[path].
     for entry in std::fs::read_dir("tests/security").expect("tests/security") {
         let p = entry.expect("dir entry").path();
         if p.extension().and_then(|s| s.to_str()) != Some("rs") {
             continue;
         }
         let stem = p.file_stem().unwrap().to_str().unwrap();
-        let needle = format!("name = \"{stem}\"");
+        let standalone = format!("name = \"{stem}\"");
+        let harnessed = format!("path = \"security/{stem}.rs\"");
         assert!(
-            cargo.contains(&needle),
-            "security test binary {stem} has no [[test]] entry in Cargo.toml"
+            cargo.contains(&standalone) || harness.contains(&harnessed),
+            "security test file {stem}.rs is neither a standalone [[test]] \
+             target in Cargo.toml nor wired into infra_misc_suite_test"
         );
     }
 }

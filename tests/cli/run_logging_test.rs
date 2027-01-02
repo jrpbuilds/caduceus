@@ -19,8 +19,7 @@ use std::process::{Command, Stdio};
 use caduceus::meta::{StateMeta, TickOutcome, META_VERSION};
 use chrono::Utc;
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::tempdir;
 

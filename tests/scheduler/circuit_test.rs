@@ -7,12 +7,11 @@
 //! - 24h age: circuit open for 24h → exhausted_to_needs_attention returns it
 //! - Restart: open circuit, save to SQLite, close connection, reopen, verify state preserved
 
+use crate::fixtures;
 use caduceus::scheduler::circuit::{
     AdmissionResult, CircuitConfig, CircuitScope, CircuitState, CircuitStore,
     HALF_OPEN_PROBE_SECONDS,
 };
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::FakeClock;
 

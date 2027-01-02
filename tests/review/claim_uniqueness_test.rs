@@ -12,8 +12,7 @@ use caduceus::state::review::{
     REVIEW_CLAIMS_DIRNAME, REVIEW_CLAIM_FILE_VERSION,
 };
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 use fixtures::tempdir;
 
 fn repo() -> RepositoryId {

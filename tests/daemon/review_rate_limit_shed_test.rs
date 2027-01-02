@@ -17,10 +17,8 @@ use fixtures::{tempdir, test_private_key_pem, FakeClock};
 use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/review_support.rs"]
-pub mod review_support;
+use crate::fixtures;
+use crate::review_support;
 
 const APP_ID: u64 = 1234567;
 const INSTALL_A: u64 = 11;

@@ -40,10 +40,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Match, Mock, Request, ResponseTemplate};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
-#[path = "../fixtures/review_support.rs"]
-pub mod review_support;
+use crate::fixtures;
+use crate::review_support;
 
 use fixtures::{tempdir, MockGitHub};
 

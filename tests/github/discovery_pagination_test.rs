@@ -9,12 +9,11 @@
 //! * `Config::from_raw` rejects `discovery_max_pages = 0`.
 //! * `Config::test_defaults` sets `discovery_max_pages = 20`.
 
+use crate::fixtures;
 use caduceus::config::{Config, LoadContext, RawConfig, DEFAULT_DISCOVERY_MAX_PAGES};
 use caduceus::github::{Client, HttpCache};
 use wiremock::matchers::{method, path};
 use wiremock::{Match, Mock, Request, ResponseTemplate};
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::path::Path;

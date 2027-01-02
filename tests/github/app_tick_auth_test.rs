@@ -27,8 +27,7 @@ use caduceus::github::poll::discover_watched_repos;
 use caduceus::github::pr::{fetch_pull_request, list_pull_requests};
 use caduceus::github::{Client, HttpCache};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, test_private_key_pem};
 

@@ -16,7 +16,7 @@ use caduceus::executor::sandbox_spec::{resolve_with_env, CANONICAL_ENV_KEYS, COM
 use caduceus::infra::config::Config;
 use caduceus::infra::error::{CaduceusError, CaduceusResult};
 
-mod support;
+use crate::support;
 
 fn base_cfg() -> (Config, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -250,6 +250,7 @@ fn non_empty_pass_env_snapshot_is_sorted_superset() {
 /// The plain `resolve` delegates to `resolve_with_env` with the
 /// captured `std::env` snapshot: a name set in the process env is
 /// resolved exactly like an injected map entry.
+#[serial_test::serial]
 #[test]
 fn resolve_delegates_to_std_env_snapshot() {
     struct EnvGuard(&'static str);

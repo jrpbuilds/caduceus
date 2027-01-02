@@ -7,13 +7,12 @@
 //! - Page-cap error (>20 pages)
 //! - Rate-limit on page two
 
+use crate::fixtures;
 use caduceus::config::Config;
 use caduceus::github::{Client, HttpCache};
 use caduceus::poll::{discover_watched_repos, next_url_from_link_header, MAX_PAGES_PER_ENDPOINT};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::path::Path;

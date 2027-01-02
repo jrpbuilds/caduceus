@@ -14,8 +14,7 @@ use caduceus::review::{Category, Finding, RepositoryId, Review, ReviewState, Sev
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, ResponseTemplate};
 
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use fixtures::{tempdir, MockGitHub};
 

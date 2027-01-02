@@ -3,9 +3,8 @@
 //! the real `Config::load()` path.
 //!
 
+use crate::fixtures;
 use caduceus::config::{Config, RawEnv, ReviewEngine, SetupAction};
-#[path = "../fixtures/mod.rs"]
-mod fixtures;
 
 use fixtures::tempdir;
 use std::sync::Mutex;
@@ -48,6 +47,7 @@ where
     result
 }
 
+#[serial_test::serial]
 #[test]
 fn load_with_context_explicit_env_authoritative() {
     let root = tempdir("ac01-explicit");
@@ -89,6 +89,7 @@ fn load_with_context_explicit_missing_is_hard_error() {
     );
 }
 
+#[serial_test::serial]
 #[test]
 fn setup_config_rejects_when_caduceus_config_set() {
     let root = tempdir("ac01-setup-reject");
@@ -128,6 +129,7 @@ fn readiness_diagnostics_populated() {
     );
 }
 
+#[serial_test::serial]
 #[test]
 fn setup_config_creates_mode_0600() {
     with_env(&[("CADUCEUS_CONFIG", None)], || {
@@ -204,6 +206,7 @@ fn setup_config_creates_mode_0600() {
     });
 }
 
+#[serial_test::serial]
 #[test]
 fn setup_config_creates_missing_config_dir() {
     with_env(&[("CADUCEUS_CONFIG", None)], || {
@@ -221,6 +224,7 @@ fn setup_config_creates_missing_config_dir() {
     });
 }
 
+#[serial_test::serial]
 #[test]
 fn setup_config_dry_run_does_not_write() {
     with_env(&[("CADUCEUS_CONFIG", None)], || {
@@ -239,6 +243,7 @@ fn setup_config_dry_run_does_not_write() {
     });
 }
 
+#[serial_test::serial]
 #[test]
 fn setup_config_preserves_existing_mode_and_yaml() {
     with_env(&[("CADUCEUS_CONFIG", None)], || {
@@ -288,6 +293,7 @@ fn setup_config_preserves_existing_mode_and_yaml() {
     });
 }
 
+#[serial_test::serial]
 #[test]
 fn setup_config_interrupt_before_rename_is_retryable() {
     with_env(&[("CADUCEUS_CONFIG", None)], || {
@@ -355,6 +361,7 @@ fn no_stubs_or_dev_notes_in_production_paths() {
 
 // RawEnv::from_process_env
 
+#[serial_test::serial]
 #[test]
 fn raw_env_from_process_env_captures_vars() {
     let result = with_env(
@@ -371,6 +378,7 @@ fn raw_env_from_process_env_captures_vars() {
     assert_eq!(result.caduceus_dry_run.as_deref(), Some("1"));
 }
 
+#[serial_test::serial]
 #[test]
 fn raw_env_from_process_env_handles_unset_vars() {
     let result = with_env(
@@ -393,6 +401,7 @@ fn status_schema_version_is_1_0_0() {
 }
 
 #[cfg(unix)]
+#[serial_test::serial]
 #[test]
 fn setup_config_atomic_0600_does_not_follow_fixed_tmp_symlink() {
     use std::os::unix::fs::{symlink, PermissionsExt};

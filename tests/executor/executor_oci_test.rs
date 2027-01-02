@@ -12,8 +12,7 @@ use caduceus::infra::error::CaduceusError;
 use caduceus::readiness::{assemble_report, CheckId, CheckResult, CheckStatus, ProbeOptions};
 use tempfile::TempDir;
 
-#[path = "../fixtures/script.rs"]
-mod script;
+use crate::fixtures::write_executable_script;
 
 fn issue_key() -> IssueKey {
     IssueKey::parse("test-owner/test-repo#1").expect("valid key")
@@ -76,7 +75,7 @@ async fn oci_executor_returns_typed_error() {
         let mut options = unavailable_engine_options(&cfg);
         if missing_sandbox {
             cfg.sandbox = None;
-            options.engine_binary = Some(script::write_executable_script(
+            options.engine_binary = Some(write_executable_script(
                 &cfg.state_dir,
                 "probe",
                 r#"#!/bin/sh

@@ -123,57 +123,74 @@ const MAPPING: &[(&str, &str)] = &[
 /// Every checklist item maps to a named test that actually exists in
 /// the suite sources (a `fn <name>(` definition, not a comment), the
 /// file containing it is registered as a `[[test]]` target in
-/// Cargo.toml, and the function is marked `#[test]` or
+/// Cargo.toml or wired via `#[path = "..."]` into `executor_suite_test.rs`,
+/// and the function is marked `#[test]` or
 /// `#[tokio::test]` without an unconditional `#[ignore]` or
 /// `#[ignore = ...]`. Conditional `cfg_attr` ignores for env-gated
 /// live tests are acceptable — they run in CI with the env var set.
 #[test]
 fn every_checklist_item_maps_to_a_named_test() {
     // include_str! needs literal paths; SUITE_FILES is documentation.
+    // (binary_name, harness_subpath, src): `None` means the source file is
+    // itself a standalone [[test]] target; `Some(path)` means it is wired
+    // into the named harness binary via `#[path = "..."]`.
     let sources = [
         (
             "oci_isolation_live_test",
+            None,
             include_str!("oci_isolation_live_test.rs").replace("\r\n", "\n"),
         ),
         (
             "oci_env_live_test",
+            None,
             include_str!("../integration/oci_env_live_test.rs").replace("\r\n", "\n"),
         ),
         (
-            "credential_leak_test",
+            "executor_suite_test",
+            Some("executor/credential_leak_test.rs"),
             include_str!("credential_leak_test.rs").replace("\r\n", "\n"),
         ),
         (
-            "oci_image_verify_test",
+            "executor_suite_test",
+            Some("executor/oci_image_verify_test.rs"),
             include_str!("oci_image_verify_test.rs").replace("\r\n", "\n"),
         ),
         (
-            "oci_lifecycle_stub_test",
+            "executor_suite_test",
+            Some("executor/oci_lifecycle_stub_test.rs"),
             include_str!("oci_lifecycle_stub_test.rs").replace("\r\n", "\n"),
         ),
     ];
 
     let cargo_toml = include_str!("../../Cargo.toml");
+    let executor_harness = include_str!("../executor_suite_test.rs").replace("\r\n", "\n");
 
     for (item, fn_name) in MAPPING {
-        let mut found_in: Option<(&str, &str)> = None;
-        for (target_name, src) in &sources {
+        let mut found_in: Option<(&str, Option<&str>, &str)> = None;
+        for (binary_name, subpath, src) in &sources {
             if src.contains(&format!("fn {fn_name}(")) {
-                found_in = Some((target_name, src));
+                found_in = Some((binary_name, *subpath, src));
                 break;
             }
         }
-        let Some((target_name, src)) = found_in else {
+        let Some((binary_name, subpath, src)) = found_in else {
             panic!(
                 "checklist item {item:?} maps to {fn_name} which is not defined \
                  as `fn {fn_name}(` in any suite file"
             );
         };
         assert!(
-            cargo_toml.contains(&format!("name = \"{target_name}\"")),
-            "checklist item {item:?} maps to {fn_name} in {target_name}.rs, \
-             but {target_name} is not registered as a [[test]] target in Cargo.toml"
+            cargo_toml.contains(&format!("name = \"{binary_name}\"")),
+            "checklist item {item:?} maps to {fn_name} in {binary_name}, \
+             but {binary_name} is not registered as a [[test]] target in Cargo.toml"
         );
+        if let Some(subpath) = subpath {
+            assert!(
+                executor_harness.contains(&format!("path = \"{subpath}\"")),
+                "checklist item {item:?} maps to {fn_name} in {subpath}, \
+                 but {subpath} is not wired into {binary_name} via #[path]"
+            );
+        }
 
         let lines: Vec<&str> = src.lines().collect();
         let fn_idx = lines
