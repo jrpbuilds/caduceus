@@ -195,18 +195,141 @@ pub(super) fn parse_summary(raw_summary: &str, meta: Option<&RunMeta>) -> Parsed
     out
 }
 
+pub(super) fn human_lane_name(raw: &str) -> String {
+    match raw {
+        "core/correctness" => return "Correctness".to_string(),
+        "core/security" => return "Security".to_string(),
+        "core/performance" => return "Performance".to_string(),
+        _ => {}
+    }
+    let after_pack = raw.split_once('/').map_or(raw, |(_, tail)| tail);
+    let bare = if after_pack.trim().is_empty() {
+        raw
+    } else {
+        after_pack
+    };
+    let spaced = bare.replace(['_', '-'], " ").replace('\u{2014}', "-");
+    capitalize_first(spaced.trim())
+}
+
+pub(super) fn human_stop_reason(raw: &str) -> String {
+    match raw {
+        "context_window" => "context limit reached".to_string(),
+        "tokens" => "token budget reached".to_string(),
+        "pool" => "shared token budget reached".to_string(),
+        "calls" => "tool call limit reached".to_string(),
+        "rounds" => "step limit reached".to_string(),
+        "tool_bytes" => "file read limit reached".to_string(),
+        "deadline" => "time limit reached".to_string(),
+        "decode" => "malformed model response".to_string(),
+        "no_progress_strikes" | "no_progress_occurrence" | "no_progress_stagnation" => {
+            "stopped repeating checks".to_string()
+        }
+        "failed" | "terminal" | "worker" => "check failed".to_string(),
+        "skipped" | "skipped_token_ceiling" => "skipped due to budget".to_string(),
+        "skipped_deadline" => "skipped due to time limit".to_string(),
+        "infrastructure" => "check unavailable".to_string(),
+        other => other.replace(['_', '-'], " ").replace('\u{2014}', "-"),
+    }
+}
+
+fn human_partial_scope(reason: &str) -> String {
+    match reason.trim() {
+        "token ceiling" => "Partial - review token budget reached".to_string(),
+        "no finder lane ran" => "Partial - no review checks ran".to_string(),
+        "lane budget stop" => "Partial - a check hit its budget limit".to_string(),
+        "lane did not converge" => "Partial - a check stopped before finishing".to_string(),
+        "lane unavailable" => "Partial - a check was unavailable".to_string(),
+        "sampled files unexamined" => {
+            "Partial - prioritized files were not all reached".to_string()
+        }
+        "unexamined files remain" => "Partial - some changed files were not reached".to_string(),
+        other => format!(
+            "Partial - {}",
+            escape_table_cell(other).replace('\u{2014}', "-")
+        ),
+    }
+}
+
+fn format_lane_stops(meta: Option<&RunMeta>, parsed: &ParsedSummary) -> Option<String> {
+    let failures = meta.map(|m| m.lane_failures.as_slice()).unwrap_or(&[]);
+    let raw = parsed.lane_stops.as_deref().map(str::trim);
+    if let Some(text) = raw.filter(|t| !t.is_empty() && *t != "none") {
+        // `lane unavailable` names no lane; the structured failures (when
+        // present) carry the detail, otherwise say so plainly.
+        if text == "lane unavailable" && failures.is_empty() {
+            return Some("Check unavailable".to_string());
+        }
+        if text != "lane unavailable" {
+            let mut parts: Vec<String> = Vec::new();
+            for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((lane, rest)) = item.split_once(" (") {
+                    if let Some(reason) = rest.strip_suffix(')') {
+                        parts.push(format!(
+                            "{} ({})",
+                            human_lane_name(lane.trim()),
+                            human_stop_reason(reason.trim())
+                        ));
+                        continue;
+                    }
+                }
+                if let Some((lane, reason)) = item.split_once(' ') {
+                    parts.push(format!(
+                        "{} ({})",
+                        human_lane_name(lane.trim()),
+                        human_stop_reason(reason.trim())
+                    ));
+                } else {
+                    parts.push(human_stop_reason(item));
+                }
+            }
+            if !parts.is_empty() {
+                return Some(parts.join(", "));
+            }
+        }
+    }
+    if failures.is_empty() {
+        return None;
+    }
+    Some(
+        failures
+            .iter()
+            .map(|f| {
+                format!(
+                    "{} ({})",
+                    escape_table_cell(&human_lane_name(&f.lane)),
+                    escape_table_cell(&human_stop_reason(&f.class))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+fn human_drop_reason_counted(raw: &str, count: u64) -> String {
+    if count != 1 {
+        match raw {
+            "dedupe_absorbed" => return "duplicates merged".to_string(),
+            "test_fixture_secret_allowlisted" => return "test fixtures ignored".to_string(),
+            "invalid_candidate" => return "invalid candidates".to_string(),
+            _ => {}
+        }
+    }
+    human_drop_reason(raw)
+}
+
 pub(super) fn human_drop_reason(raw: &str) -> String {
     match raw {
-        "refuted" => "refuted by verifier".to_string(),
-        "below_drop_band" => "below confidence threshold".to_string(),
-        "off_lane_category" => "outside lane scope".to_string(),
+        "refuted" => "dismissed on re-check".to_string(),
+        "below_drop_band" => "low confidence".to_string(),
+        "off_lane_category" => "out of scope".to_string(),
         "invalid_candidate" => "invalid candidate".to_string(),
         "unresolved_evidence" => "unresolved evidence".to_string(),
-        "voice_rejected" => "rejected by voice filter".to_string(),
+        "voice_rejected" => "filtered by policy".to_string(),
         "over_cap" => "over per-lane cap".to_string(),
-        "dedupe_absorbed" => "merged as duplicate".to_string(),
-        "dedupe_cap_100" => "over dedupe cap".to_string(),
-        "test_fixture_secret_allowlisted" => "allowlisted test/fixture secret".to_string(),
+        "dedupe_absorbed" => "duplicate merged".to_string(),
+        "dedupe_cap_100" => "over finding cap".to_string(),
+        "test_fixture_secret_allowlisted" => "test fixture ignored".to_string(),
         "legacy_excluded" => "legacy excluded".to_string(),
         "static_exempt" => "static exempt".to_string(),
         "static_path_guard" => "static path guard".to_string(),
@@ -217,7 +340,7 @@ pub(super) fn human_drop_reason(raw: &str) -> String {
         "suggestion_band_hold" => "suggestion held by confidence band".to_string(),
         "evidence_missing" => "missing evidence".to_string(),
         "category_mismatch" => "category mismatch".to_string(),
-        other => other.replace('_', " "),
+        other => other.replace(['_', '-'], " ").replace('\u{2014}', "-"),
     }
 }
 
@@ -230,25 +353,39 @@ pub(super) fn human_skip_reason(raw: &str) -> String {
     }
 }
 
+fn plural_skip_reason(reason: &str, count: u64) -> String {
+    let label = human_skip_reason(reason);
+    if count == 1 {
+        return label;
+    }
+    match label.as_str() {
+        "lockfile" => "lockfiles".to_string(),
+        "secret file" => "secret files".to_string(),
+        "oversized diff" => "oversized diffs".to_string(),
+        _ => label,
+    }
+}
+
 fn format_prep_skipped(raw: &str) -> String {
-    let Some((total, rest)) = raw.split_once(" (") else {
-        return escape_table_cell(raw);
-    };
-    let Some(inner) = rest.strip_suffix(')') else {
-        return escape_table_cell(raw);
-    };
-    let parts: Vec<String> = inner
-        .split(", ")
-        .map(|entry| {
-            let entry = entry.trim();
-            if let Some((reason, count)) = entry.rsplit_once(' ') {
-                format!("{} {count}", human_skip_reason(reason))
-            } else {
-                human_skip_reason(entry)
-            }
+    let rendered = raw.split_once(" (").and_then(|(total, rest)| {
+        rest.strip_suffix(')').map(|inner| {
+            let parts: Vec<String> = inner
+                .split(", ")
+                .map(|entry| {
+                    let entry = entry.trim();
+                    match entry.rsplit_once(' ') {
+                        Some((reason, count)) => match count.parse::<u64>() {
+                            Ok(n) => format!("{count} {}", plural_skip_reason(reason, n)),
+                            Err(_) => format!("{count} {}", human_skip_reason(reason)),
+                        },
+                        None => human_skip_reason(entry),
+                    }
+                })
+                .collect();
+            format!("{total} ({})", parts.join(", "))
         })
-        .collect();
-    format!("{total} ({})", parts.join(", "))
+    });
+    sanitize_cell_punct(&escape_table_cell(rendered.as_deref().unwrap_or(raw)))
 }
 
 fn format_skipped_file_bullet(line: &str) -> String {
@@ -356,9 +493,22 @@ fn capitalize_first(s: &str) -> String {
 }
 
 fn sanitize_cell_punct(text: &str) -> String {
-    text.replace('`', "'")
-        .replace('|', "\\|")
-        .replace(['\n', '\r'], " ")
+    // Pipe parity: a `|` splits a GFM cell unless preceded by an odd
+    // run of backslashes. Already-escaped pipes stay untouched; an
+    // even run gains one backslash so the pipe becomes escaped.
+    let mut out = String::with_capacity(text.len());
+    let mut odd_backslashes = false;
+    for ch in text.chars() {
+        match ch {
+            '\u{2014}' => out.push('-'),
+            '`' => out.push('\''),
+            '|' if !odd_backslashes => out.push_str("\\|"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+        odd_backslashes = if ch == '\\' { !odd_backslashes } else { false };
+    }
+    out
 }
 
 pub(super) fn render_details_drawer(
@@ -370,45 +520,69 @@ pub(super) fn render_details_drawer(
     let cov = meta.and_then(|m| m.coverage.as_ref());
 
     if let Some(cov) = cov {
-        let mut text = format!(
-            "{} of {} {} reviewed ({} changed {} read via tools, {} {} read)",
-            cov.diffs_seen,
-            cov.reviewable,
-            count_word(cov.reviewable, "diff", "diffs"),
-            cov.deep_read_reviewable,
-            count_word(cov.deep_read_reviewable, "file", "files"),
-            cov.examined_paths,
-            count_word(cov.examined_paths, "path", "paths"),
-        );
-        if cov.unseen > 0 {
-            text.push_str(&format!(", {} unseen", cov.unseen));
-        }
-        rows.push(("Coverage", text));
+        let text = if cov.reviewable == 0 {
+            "0 changed files".to_string()
+        } else {
+            let mut text = format!(
+                "{} of {} changed {}",
+                cov.diffs_seen,
+                cov.reviewable,
+                count_word(cov.reviewable, "file", "files"),
+            );
+            match (cov.examined_paths > 0, cov.unseen > 0) {
+                (true, true) => text.push_str(&format!(
+                    " ({} {} read in total, {} not reached)",
+                    cov.examined_paths,
+                    count_word(cov.examined_paths, "file", "files"),
+                    cov.unseen
+                )),
+                (true, false) => text.push_str(&format!(
+                    " ({} {} read in total)",
+                    cov.examined_paths,
+                    count_word(cov.examined_paths, "file", "files"),
+                )),
+                (false, true) => text.push_str(&format!(" ({} not reached)", cov.unseen)),
+                (false, false) => {}
+            }
+            text
+        };
+        rows.push(("Files checked", text));
     } else if let Some(text) = &parsed.coverage_text {
-        rows.push(("Coverage", sanitize_cell_punct(text)));
+        rows.push(("Files checked", sanitize_cell_punct(text)));
     }
 
     if let Some(sampled) = &parsed.sampled {
         rows.push(("Sampled", sanitize_cell_punct(sampled)));
     }
-    if let Some(lane_stops) = &parsed.lane_stops {
-        rows.push(("Lane stops", sanitize_cell_punct(lane_stops)));
+    if let Some(stopped) = format_lane_stops(meta, parsed) {
+        rows.push((
+            "Stopped early",
+            clamp_cell(&sanitize_cell_punct(&stopped), DRAWER_CELL_MAX_BYTES),
+        ));
     }
 
     if let Some(cov) = cov {
         let scope = if cov.reviewable == 0 {
-            "Skipped (no reviewable files)".to_string()
+            "Skipped - no reviewable files changed".to_string()
         } else if let Some(reason) = &cov.partial_reason {
-            format!("Partial ({})", escape_table_cell(reason))
+            human_partial_scope(reason)
         } else {
-            "Clean over the examined set".to_string()
+            "Complete - all changed files reviewed".to_string()
         };
-        rows.push(("Review scope", scope));
+        rows.push(("Completion", scope));
     } else if let Some(scope) = &parsed.verdict_scope {
-        rows.push((
-            "Review scope",
-            capitalize_first(&sanitize_cell_punct(scope)),
-        ));
+        let scope = match scope.trim() {
+            "skipped (no reviewable files)" => "Skipped - no reviewable files changed".to_string(),
+            "clean over the examined set" => "Complete - all changed files reviewed".to_string(),
+            other => match other
+                .strip_prefix("partial (")
+                .and_then(|inner| inner.strip_suffix(')'))
+            {
+                Some(inner) => human_partial_scope(inner),
+                None => capitalize_first(&sanitize_cell_punct(other)),
+            },
+        };
+        rows.push(("Completion", scope));
     }
 
     if let Some(prep_skipped) = &parsed.prep_skipped {
@@ -421,7 +595,7 @@ pub(super) fn render_details_drawer(
         let text = parsed
             .dropped_candidates
             .iter()
-            .map(|(reason, count)| format!("{count} {}", human_drop_reason(reason)))
+            .map(|(reason, count)| format!("{count} {}", human_drop_reason_counted(reason, *count)))
             .collect::<Vec<_>>()
             .join(", ");
         rows.push((

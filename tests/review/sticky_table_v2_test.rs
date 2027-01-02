@@ -2224,19 +2224,399 @@ fn legacy_summary_telemetry_strips_into_review_details_drawer() {
         "No blocking issues, warnings, or suggestions found in the reviewed diffs (unexamined files remain)."
     ));
     assert!(out.contains("<summary>Review details & coverage</summary>"));
-    assert!(out.contains("| Coverage | 2 of 3 files examined (2 changed files read via tools, 4 paths read), 1 unseen |"));
     assert!(out.contains("| Sampled | 1 of 2 priority files unexamined |"));
-    assert!(out.contains("| Lane stops | none |"));
-    assert!(out.contains("| Review scope | Partial (unexamined files remain) |"));
-    assert!(out.contains("| Skipped files | 2 (lockfile 1, secret file 1) |"));
-    assert!(out.contains(
-        "| Filtered out | 2 refuted by verifier, 1 below confidence threshold, 3 outside lane scope |"
-    ));
+    assert!(
+        !out.contains("| Stopped early |"),
+        "clean stops omitted:\n{out}"
+    );
+    assert!(
+        !out.contains("| Lane stops |"),
+        "old lane label gone:\n{out}"
+    );
+    assert!(out.contains("| Files checked | 2 of 3 files examined (2 changed files read via tools, 4 paths read), 1 unseen |"));
+    assert!(out.contains("| Completion | Partial - some changed files were not reached |"));
+    assert!(out.contains("| Skipped files | 2 (1 lockfile, 1 secret file) |"));
+    assert!(out
+        .contains("| Filtered out | 2 dismissed on re-check, 1 low confidence, 3 out of scope |"));
+    assert!(!out.contains('\u{2014}'), "no em-dashes:\n{out}");
     assert!(out.contains("| Dedupe cap | 1 deduped cluster truncated at the dedupe cap. |"));
     assert!(out.contains("| Budget ceiling | Token ceiling reached. |"));
     assert!(out.contains("- `Cargo.lock` (lockfile)"));
     assert!(out.contains("- `.env.local` (secret file)"));
     assert!(!out.contains("**Dropped candidates:**"));
+}
+
+#[test]
+fn drawer_plain_copy_structured_files_checked_and_completion() {
+    let summary = "summary text\n\n\
+        **Coverage:** 2 of 3 diffs reviewed (2 changed files read via tools, 4 paths read), 1 unseen · \
+        **Lane stops:** core/correctness context_window, core/security tokens · \
+        **Verdict scope:** partial (unexamined files remain)"
+        .to_string();
+    let rev = Review {
+        verdict: Verdict::Pass,
+        summary,
+        findings: vec![],
+    };
+    let mut m = meta();
+    m.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 3,
+        diffs_seen: 2,
+        unseen: 1,
+        deep_read_reviewable: 2,
+        examined_paths: 4,
+        partial_reason: Some("unexamined files remain".to_string()),
+        unseen_paths: vec![],
+    });
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(
+        out.contains(
+            "| Files checked | 2 of 3 changed files (4 files read in total, 1 not reached) |"
+        ),
+        "structured files checked:\n{out}"
+    );
+    assert!(
+        out.contains("| Completion | Partial - some changed files were not reached |"),
+        "structured completion:\n{out}"
+    );
+    assert!(
+        out.contains("| Stopped early | Correctness (context limit reached), Security (token budget reached) |"),
+        "humanized lane stops:\n{out}"
+    );
+    assert!(!out.contains('\u{2014}'), "no em-dashes:\n{out}");
+
+    let mut complete = meta();
+    complete.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 3,
+        diffs_seen: 3,
+        unseen: 0,
+        deep_read_reviewable: 0,
+        examined_paths: 0,
+        partial_reason: None,
+        unseen_paths: vec![],
+    });
+    let out = render_sticky_comment(&input(&rev, Some(&complete)));
+    assert!(
+        out.contains("| Files checked | 3 of 3 changed files |"),
+        "complete files checked:\n{out}"
+    );
+    assert!(
+        out.contains("| Completion | Complete - all changed files reviewed |"),
+        "complete completion:\n{out}"
+    );
+
+    let mut unseen_only = meta();
+    unseen_only.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 5,
+        diffs_seen: 3,
+        unseen: 2,
+        deep_read_reviewable: 0,
+        examined_paths: 0,
+        partial_reason: Some("token ceiling".to_string()),
+        unseen_paths: vec![],
+    });
+    let out = render_sticky_comment(&input(&rev, Some(&unseen_only)));
+    assert!(
+        out.contains("| Files checked | 3 of 5 changed files (2 not reached) |"),
+        "unseen-only files checked:\n{out}"
+    );
+    assert!(
+        out.contains("| Completion | Partial - review token budget reached |"),
+        "token-ceiling completion:\n{out}"
+    );
+
+    let mut zero = meta();
+    zero.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 0,
+        diffs_seen: 0,
+        unseen: 0,
+        deep_read_reviewable: 0,
+        examined_paths: 0,
+        partial_reason: None,
+        unseen_paths: vec![],
+    });
+    let out = render_sticky_comment(&input(&rev, Some(&zero)));
+    assert!(
+        out.contains("| Files checked | 0 changed files |"),
+        "scope-zero files checked:\n{out}"
+    );
+    assert!(
+        out.contains("| Completion | Skipped - no reviewable files changed |"),
+        "scope-zero completion:\n{out}"
+    );
+}
+
+#[test]
+fn drawer_plain_copy_filtered_out_and_skipped_counts() {
+    let rev = Review {
+        verdict: Verdict::Pass,
+        summary: "summary text\n\n\
+            **Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read) · \
+            **Prep-skipped:** 2 (lockfile 1, generated 1) · \
+            **Lane stops:** none · **Verdict scope:** clean over the examined set\n\n\
+            **Dropped candidates:** test_fixture_secret_allowlisted 1 · refuted 2 · \
+            dedupe_absorbed 3 · voice_rejected 1 · below_drop_band 2 · off_lane_category 1 · dedupe_cap_100 1"
+            .to_string(),
+        findings: vec![],
+    };
+    let mut m = meta();
+    m.gate_ran = true;
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(
+        out.contains("| Skipped files | 2 (1 lockfile, 1 generated) |"),
+        "count-first skipped files:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "| Filtered out | 1 test fixture ignored, 2 dismissed on re-check, 3 duplicates merged, \
+             1 filtered by policy, 2 low confidence, 1 out of scope, 1 over finding cap |"
+        ),
+        "plain filtered-out reasons:\n{out}"
+    );
+    assert!(
+        !out.contains("| Stopped early |"),
+        "clean stops omitted:\n{out}"
+    );
+    assert!(!out.contains('\u{2014}'), "no em-dashes:\n{out}");
+}
+
+#[test]
+fn drawer_stopped_early_meta_fallback_escapes_hostile_input() {
+    let summary = "summary text\n\n\
+        **Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read) · \
+        **Lane stops:** none · **Verdict scope:** clean over the examined set"
+        .to_string();
+    let rev = Review {
+        verdict: Verdict::Pass,
+        summary,
+        findings: vec![],
+    };
+    let mut m = meta();
+    m.lane_failures = vec![caduceus::review::LaneFailureRecord {
+        lane: "core/security".to_string(),
+        class: "failed".to_string(),
+        message: "boom".to_string(),
+    }];
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(
+        out.contains("| Stopped early | Security (check failed) |"),
+        "meta failures fill the drawer row:\n{out}"
+    );
+
+    let mut hostile = meta();
+    hostile.lane_failures = vec![caduceus::review::LaneFailureRecord {
+        lane: "core/<details>correctness</details> AKIAIOSFODNN7EXAMPLE".to_string(),
+        class: "failed | `tick` https://example.com @someone\nnewline \u{2014} tail".to_string(),
+        message: "boom".to_string(),
+    }];
+    let out = render_sticky_comment(&input(&rev, Some(&hostile)));
+    let row = out
+        .lines()
+        .find(|line| line.contains("| Stopped early |"))
+        .expect("stopped-early row present");
+    assert!(row.contains("\\|"), "pipe escaped in row:\n{row}");
+    assert!(
+        !row.contains("`tick`"),
+        "backticks neutralised in row:\n{row}"
+    );
+    assert!(
+        !out.contains("AKIAIOSFODNN7EXAMPLE"),
+        "credential redacted:\n{out}"
+    );
+    assert!(
+        !row.contains("<details>") && !row.contains("</details>"),
+        "hostile HTML tags neutralised in row:\n{row}"
+    );
+    assert!(
+        !out.contains("https://example.com"),
+        "URL neutralised:\n{out}"
+    );
+    assert!(!out.contains("@someone"), "mention neutralised:\n{out}");
+    assert!(!out.contains('\u{2014}'), "no em-dashes:\n{out}");
+}
+
+#[test]
+fn drawer_lane_unavailable_single_token_and_paren_stops() {
+    let render_with_stops =
+        |lane_stops: &str, failures: Vec<caduceus::review::LaneFailureRecord>| {
+            let rev = Review {
+                verdict: Verdict::Pass,
+                summary: format!(
+                    "summary text\n\n\
+                 **Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read) · \
+                 **Lane stops:** {lane_stops} · **Verdict scope:** partial (lane unavailable)"
+                ),
+                findings: vec![],
+            };
+            let mut m = meta();
+            m.lane_failures = failures;
+            render_sticky_comment(&input(&rev, Some(&m)))
+        };
+
+    let out = render_with_stops("lane unavailable", vec![]);
+    assert!(
+        out.contains("| Stopped early | Check unavailable |"),
+        "lane unavailable without structured failures:\n{out}"
+    );
+
+    let out = render_with_stops(
+        "lane unavailable",
+        vec![caduceus::review::LaneFailureRecord {
+            lane: "core/performance".to_string(),
+            class: "failed".to_string(),
+            message: "boom".to_string(),
+        }],
+    );
+    assert!(
+        out.contains("| Stopped early | Performance (check failed) |"),
+        "structured failures win over lane-unavailable text:\n{out}"
+    );
+
+    let out = render_with_stops("decode", vec![]);
+    assert!(
+        out.contains("| Stopped early | malformed model response |"),
+        "single-token stop keeps its reason:\n{out}"
+    );
+
+    let out = render_with_stops("core/security (tokens)", vec![]);
+    assert!(
+        out.contains("| Stopped early | Security (token budget reached) |"),
+        "parenthesised stop format:\n{out}"
+    );
+}
+
+#[test]
+fn drawer_plural_skipped_filtered_and_hostile_prep_skipped() {
+    let rev = Review {
+        verdict: Verdict::Pass,
+        summary: "summary text\n\n\
+            **Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read) · \
+            **Prep-skipped:** 6 (lockfile 2, secret_file 2, oversized_diff 2) · \
+            **Lane stops:** none · **Verdict scope:** clean over the examined set\n\n\
+            **Dropped candidates:** test_fixture_secret_allowlisted 2 · dedupe_absorbed 3 · invalid_candidate 2"
+            .to_string(),
+        findings: vec![],
+    };
+    let mut m = meta();
+    m.gate_ran = true;
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(
+        out.contains("| Skipped files | 6 (2 lockfiles, 2 secret files, 2 oversized diffs) |"),
+        "plural skipped files:\n{out}"
+    );
+    assert!(
+        out.contains(
+            "| Filtered out | 2 test fixtures ignored, 3 duplicates merged, 2 invalid candidates |"
+        ),
+        "plural filtered out:\n{out}"
+    );
+
+    let hostile = Review {
+        verdict: Verdict::Pass,
+        summary: "summary text\n\n\
+            **Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read) · \
+            **Prep-skipped:** 3 (lock|file \u{2014} 2, generated 1) · \
+            **Lane stops:** none · **Verdict scope:** clean over the examined set"
+            .to_string(),
+        findings: vec![],
+    };
+    let out = render_sticky_comment(&input(&hostile, Some(&m)));
+    let row = out
+        .lines()
+        .find(|line| line.contains("| Skipped files |"))
+        .expect("skipped-files row present");
+    assert!(row.contains("\\|"), "hostile pipe escaped:\n{row}");
+    assert!(!row.contains("lock|file"), "raw pipe gone:\n{row}");
+    assert!(!out.contains('\u{2014}'), "no em-dashes:\n{out}");
+
+    let fallback = Review {
+        verdict: Verdict::Pass,
+        summary: "summary text\n\n\
+            **Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read) · \
+            **Prep-skipped:** 2 | injected \u{2014} tail · \
+            **Lane stops:** none · **Verdict scope:** clean over the examined set"
+            .to_string(),
+        findings: vec![],
+    };
+    let out = render_sticky_comment(&input(&fallback, Some(&m)));
+    let row = out
+        .lines()
+        .find(|line| line.contains("| Skipped files |"))
+        .expect("skipped-files row present");
+    assert!(row.contains("\\|"), "fallback pipe escaped:\n{row}");
+    assert!(!row.contains("2 | injected"), "raw pipe gone:\n{row}");
+    assert!(!out.contains('\u{2014}'), "no em-dashes:\n{out}");
+}
+
+#[test]
+fn drawer_backslash_pipe_parity_never_splits_cells() {
+    fn assert_pipes_escaped(value: &str) {
+        let mut odd_backslashes = false;
+        for ch in value.chars() {
+            if ch == '|' {
+                assert!(odd_backslashes, "unescaped pipe in cell value:\n{value}");
+            }
+            odd_backslashes = if ch == '\\' { !odd_backslashes } else { false };
+        }
+    }
+    fn cell_value<'a>(row: &'a str, label: &str) -> &'a str {
+        row.strip_prefix(&format!("| {label} | "))
+            .and_then(|rest| rest.strip_suffix(" |"))
+            .expect("drawer row shape")
+    }
+
+    // Even backslash run before the pipe (two literal backslashes):
+    // escaping must add one more so the pipe cannot split the cell.
+    let summary = "summary text\n\n\
+        **Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read) · \
+        **Lane stops:** none · **Verdict scope:** clean over the examined set"
+        .to_string();
+    let rev = Review {
+        verdict: Verdict::Pass,
+        summary,
+        findings: vec![],
+    };
+    let mut m = meta();
+    m.lane_failures = vec![caduceus::review::LaneFailureRecord {
+        lane: "core/foo\\\\|bar".to_string(),
+        class: "failed".to_string(),
+        message: "boom".to_string(),
+    }];
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    let row = out
+        .lines()
+        .find(|line| line.contains("| Stopped early |"))
+        .expect("stopped-early row present");
+    let value = cell_value(row, "Stopped early");
+    assert!(
+        value.contains("Foo\\\\\\|bar"),
+        "even run gains a backslash:\n{value}"
+    );
+    assert_pipes_escaped(value);
+
+    // Same parity hazard through the parsed Prep-skipped path.
+    let hostile = Review {
+        verdict: Verdict::Pass,
+        summary: "summary text\n\n\
+            **Coverage:** 1 of 1 diff reviewed (1 changed file read via tools, 1 path read) · \
+            **Prep-skipped:** 1 (foo\\\\|bar 1) · \
+            **Lane stops:** none · **Verdict scope:** clean over the examined set"
+            .to_string(),
+        findings: vec![],
+    };
+    let mut pm = meta();
+    pm.gate_ran = true;
+    let out = render_sticky_comment(&input(&hostile, Some(&pm)));
+    let row = out
+        .lines()
+        .find(|line| line.contains("| Skipped files |"))
+        .expect("skipped-files row present");
+    let value = cell_value(row, "Skipped files");
+    assert!(
+        value.contains("foo\\\\\\|bar"),
+        "even run gains a backslash:\n{value}"
+    );
+    assert_pipes_escaped(value);
 }
 
 #[test]

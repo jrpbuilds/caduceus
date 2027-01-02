@@ -302,7 +302,8 @@ contains:
    `Warning` (native permalinks on non-fork PRs, fenced fallbacks for forks or redacted secrets,
    remediation/repro blockquotes, warm confidence notes), and collapsed `🟡 Suggestions (N)` plus
    below-threshold `review.min_display_confidence` drawers (`40` default, `70` High; display-only).
-4. Collapsed `Review details & coverage` drawer (coverage, scope, skips, drops, and ceiling notes).
+4. Collapsed `Review details & coverage` drawer (files checked, completion, skipped files,
+   filtered out, and ceiling notes).
 5. **Spend drawer (opt-in):** only when `review.show_spend: true` (default `false`), collapsed with
    right-aligned per-stage rows and a compact summary.
 6. Provenance `<sub>` footer (`` `<engine>` · N tool call(s) ``, optional duration, and rerun hint).
