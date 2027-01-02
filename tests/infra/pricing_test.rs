@@ -16,9 +16,10 @@ use caduceus::infra::config::{
 };
 use caduceus::infra::logging::build_test_subscriber;
 use caduceus::llm::pricing::{
-    fetch_pricing_cards, load_pricing_cache, maybe_refresh_pricing_cache, models_url,
-    parse_pricing_cards, pricing_cache_path, reset_refresh_throttle_for_tests, store_pricing_cache,
-    CachedPricing, PRICING_CACHE_SCHEMA_VERSION, PRICING_CACHE_TTL_SECS,
+    fetch_pricing_cards, fetch_pricing_cards_with_backoffs_for_tests, load_pricing_cache,
+    maybe_refresh_pricing_cache, models_url, parse_pricing_cards, pricing_cache_path,
+    reset_refresh_throttle_for_tests, store_pricing_cache, CachedPricing,
+    PRICING_CACHE_SCHEMA_VERSION, PRICING_CACHE_TTL_SECS,
 };
 use caduceus::review::engine::usd::{judge_response, CostSource};
 use caduceus::review::TokenUsage;
@@ -154,6 +155,8 @@ async fn fetch_cards_with_bearer_and_derived_path() {
     }
 }
 
+const FAST_BACKOFFS: &[Duration] = &[Duration::from_millis(10), Duration::from_millis(20)];
+
 #[tokio::test]
 async fn fetch_errors_on_5xx_and_timeout() {
     let server = MockServer::start().await;
@@ -162,9 +165,14 @@ async fn fetch_errors_on_5xx_and_timeout() {
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
-    let err = fetch_pricing_cards(&server.uri(), None, Duration::from_secs(5))
-        .await
-        .expect_err("5xx must error");
+    let err = fetch_pricing_cards_with_backoffs_for_tests(
+        &server.uri(),
+        None,
+        Duration::from_secs(5),
+        FAST_BACKOFFS,
+    )
+    .await
+    .expect_err("5xx must error");
     assert!(err.to_string().contains("503"), "got: {err}");
 
     let slow = MockServer::start().await;
@@ -172,14 +180,19 @@ async fn fetch_errors_on_5xx_and_timeout() {
         .and(path("/v1/models"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_delay(Duration::from_secs(3))
+                .set_delay(Duration::from_millis(500))
                 .set_body_json(serde_json::json!({"data": []})),
         )
         .mount(&slow)
         .await;
-    let err = fetch_pricing_cards(&slow.uri(), None, Duration::from_millis(200))
-        .await
-        .expect_err("timeout must error");
+    let err = fetch_pricing_cards_with_backoffs_for_tests(
+        &slow.uri(),
+        None,
+        Duration::from_millis(200),
+        FAST_BACKOFFS,
+    )
+    .await
+    .expect_err("timeout must error");
     assert!(err.to_string().contains("pricing fetch"), "got: {err}");
 }
 
@@ -203,9 +216,14 @@ async fn fetch_retries_transient_5xx_then_succeeds() {
         })))
         .mount(&server)
         .await;
-    let cards = fetch_pricing_cards(&server.uri(), None, Duration::from_secs(5))
-        .await
-        .expect("transient 5xx must retry to success");
+    let cards = fetch_pricing_cards_with_backoffs_for_tests(
+        &server.uri(),
+        None,
+        Duration::from_secs(5),
+        FAST_BACKOFFS,
+    )
+    .await
+    .expect("transient 5xx must retry to success");
     assert!(cards.contains_key("finder-model"), "third attempt prices");
     assert_eq!(
         server.received_requests().await.expect("requests").len(),
@@ -252,9 +270,14 @@ async fn fetch_retries_429_then_succeeds() {
         })))
         .mount(&server)
         .await;
-    let cards = fetch_pricing_cards(&server.uri(), None, Duration::from_secs(5))
-        .await
-        .expect("429s must retry to success");
+    let cards = fetch_pricing_cards_with_backoffs_for_tests(
+        &server.uri(),
+        None,
+        Duration::from_secs(5),
+        FAST_BACKOFFS,
+    )
+    .await
+    .expect("429s must retry to success");
     assert!(cards.contains_key("finder-model"), "third attempt prices");
     assert_eq!(
         server.received_requests().await.expect("requests").len(),
@@ -303,9 +326,14 @@ async fn fetch_retries_request_timeout() {
         )
         .mount(&server)
         .await;
-    let err = fetch_pricing_cards(&server.uri(), None, Duration::from_millis(150))
-        .await
-        .expect_err("every attempt times out before the delayed response");
+    let err = fetch_pricing_cards_with_backoffs_for_tests(
+        &server.uri(),
+        None,
+        Duration::from_millis(150),
+        FAST_BACKOFFS,
+    )
+    .await
+    .expect_err("every attempt times out before the delayed response");
     assert!(err.to_string().contains("pricing fetch"), "got: {err}");
     let requests = server.received_requests().await.expect("requests").len();
     assert!(

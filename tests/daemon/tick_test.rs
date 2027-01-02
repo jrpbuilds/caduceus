@@ -1817,24 +1817,24 @@ async fn run_with_config_long_lived_exits_after_error_window() {
     let token = CancellationToken::new();
     let joined = tokio::task::LocalSet::new()
         .run_until(async move {
-            // Slow advancer (+1 fake second per 100ms real)
-            // keeps the cadence gate satisfied at poll=1
-            // without approaching the 60min window during
-            // phase 1's real seconds.
+            // Advance +1 fake second per 15ms real so the cadence
+            // gate stays satisfied at poll=1 without nearing the
+            // 60min window during phase 1.
             let advancer_cell = clock_cell.clone();
             tokio::task::spawn_local(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                     *advancer_cell.lock().expect("step clock mutex") +=
                         chrono::Duration::seconds(1);
                 }
             });
-            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config_and_clock(
+            let handle = tokio::task::spawn_local(caduceus::tick::run_with_config_and_clock_paced(
                 cfg.clone(),
                 pool,
                 token,
                 true,
                 clock,
+                Duration::from_millis(20),
             ));
             // First: wait for >30 failing polls, then
             // assert the loop is still alive.
@@ -1852,7 +1852,7 @@ async fn run_with_config_long_lived_exits_after_error_window() {
                     std::time::Instant::now() < deadline,
                     "failing polls did not accumulate past the old tick-count bound"
                 );
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
             assert!(
                 !handle.is_finished(),

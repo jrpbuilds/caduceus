@@ -1321,16 +1321,29 @@ fn batch_blob<'a>(output: &mut &'a [u8], sha: &str, path: &str) -> Option<&'a st
 /// appear as -/+ pairs that git's Myers script leaves
 /// untouched), so +/- multisets legitimately differ while
 /// the content transformation is identical.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frozen_case_round_trips_through_builder_and_prep() {
-    let cases = load_cases();
-    for case in &cases {
-        round_trip_one_case(case).await;
+    let cases = Arc::new(load_cases());
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for idx in 0..cases.len() {
+        let cases = Arc::clone(&cases);
+        let sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore open");
+            let build_cases = Arc::clone(&cases);
+            let built = tokio::task::spawn_blocking(move || build_case_repo(&build_cases[idx]))
+                .await
+                .expect("build_case_repo task panicked");
+            round_trip_one_case(&cases[idx], built).await;
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        joined.expect("round-trip case task panicked");
     }
 }
 
-async fn round_trip_one_case(case: &LabCase) {
-    let built = build_case_repo(case);
+async fn round_trip_one_case(case: &LabCase, built: BuiltCase) {
     let (cfg, _runner, _tools, prep) = build_case_prep(case, &built).await;
 
     assert_eq!(

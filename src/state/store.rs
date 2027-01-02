@@ -33,6 +33,8 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// Name of the SQLite database file inside the state directory.
 pub const DB_FILENAME: &str = "state.db";
 
+pub(crate) const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5000;
+
 // Schema DDL (applied atomically at open time).
 
 const SCHEMA_SQL: &str = "
@@ -180,6 +182,10 @@ CREATE INDEX IF NOT EXISTS idx_review_ci_rejections_pr
 /// has passed, so a refused open never mutates the file (a rejected
 /// store keeps its original journal mode and header bytes).
 pub fn open(path: &Path) -> CaduceusResult<Connection> {
+    open_with_busy_timeout_ms(path, DEFAULT_BUSY_TIMEOUT_MS)
+}
+
+fn open_with_busy_timeout_ms(path: &Path, busy_timeout_ms: u32) -> CaduceusResult<Connection> {
     let db_path = path.to_path_buf();
     let conn = Connection::open(path).map_err(|e| CaduceusError::StateCorrupt {
         path: db_path.clone(),
@@ -189,14 +195,16 @@ pub fn open(path: &Path) -> CaduceusResult<Connection> {
     // Deferred-WAL invariant: only non-mutating pragmas run until
     // the version and legacy-table checks below have passed, so a
     // refused open leaves the file byte-identical. The busy timeout
-    // (5 s) keeps daemon/CLI writer contention on the single WAL
-    // write slot from surfacing as an instant SQLITE_BUSY; the
-    // default timeout is 0.
-    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
-        .map_err(|e| CaduceusError::StateCorrupt {
-            path: db_path.clone(),
-            message: format!("cannot set pragmas: {e}"),
-        })?;
+    // (5 s by default) keeps daemon/CLI writer contention on the
+    // single WAL write slot from surfacing as an instant SQLITE_BUSY;
+    // the SQLite default timeout is 0.
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys=ON; PRAGMA busy_timeout={busy_timeout_ms};"
+    ))
+    .map_err(|e| CaduceusError::StateCorrupt {
+        path: db_path.clone(),
+        message: format!("cannot set pragmas: {e}"),
+    })?;
 
     // Check / initialise schema version.
     let table_count: i64 = conn
@@ -397,8 +405,15 @@ fn record_version_in_tx(tx: &Transaction, db_path: &Path) -> CaduceusResult<()> 
 
 /// Open or create the database under `state_dir`.
 pub fn open_in(state_dir: &Path) -> CaduceusResult<Connection> {
+    open_in_with_busy_timeout_ms(state_dir, DEFAULT_BUSY_TIMEOUT_MS)
+}
+
+pub(crate) fn open_in_with_busy_timeout_ms(
+    state_dir: &Path,
+    busy_timeout_ms: u32,
+) -> CaduceusResult<Connection> {
     let path = state_dir.join(DB_FILENAME);
-    open(&path)
+    open_with_busy_timeout_ms(&path, busy_timeout_ms)
 }
 
 /// Checkpoint the WAL for the store in `state_dir` with
@@ -411,11 +426,27 @@ pub fn open_in(state_dir: &Path) -> CaduceusResult<Connection> {
 /// is a no-op rather than creating an empty store just to
 /// checkpoint it.
 pub fn checkpoint_wal(state_dir: &Path) -> CaduceusResult<()> {
+    checkpoint_wal_with_busy_timeout_ms(state_dir, DEFAULT_BUSY_TIMEOUT_MS)
+}
+
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn checkpoint_wal_with_busy_timeout_for_tests(
+    state_dir: &Path,
+    busy_timeout_ms: u32,
+) -> CaduceusResult<()> {
+    checkpoint_wal_with_busy_timeout_ms(state_dir, busy_timeout_ms)
+}
+
+fn checkpoint_wal_with_busy_timeout_ms(
+    state_dir: &Path,
+    busy_timeout_ms: u32,
+) -> CaduceusResult<()> {
     let db_path = state_dir.join(DB_FILENAME);
     if !db_path.exists() {
         return Ok(());
     }
-    let conn = open_in(state_dir)?;
+    let conn = open_in_with_busy_timeout_ms(state_dir, busy_timeout_ms)?;
     let (busy, _log_frames, _checkpointed_frames): (i64, i64, i64) = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
