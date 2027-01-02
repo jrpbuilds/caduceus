@@ -160,6 +160,8 @@ fn input<'a>(review: &'a Review, meta: Option<&'a RunMeta>) -> RenderInput<'a> {
         repo_full_name: None,
         show_spend: true,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     }
 }
 
@@ -174,22 +176,21 @@ fn verdict_line_pass_carries_counts() {
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("## ✅ Auto review: PASS — **3 warnings, 1 suggestion**"),
-        "verdict line:\n{a}"
+        a.contains("## ✅ Auto review: PASS\n<sub>Reviewed `aaaaaaaaaaaa` · **3 warnings** · 1 suggestion</sub>"),
+        "verdict and subtitle:\n{a}"
     );
 }
 
 #[test]
 fn verdict_line_fail_blocking_singular_and_provisional() {
     let review = fail_review(vec![finding("hardcoded secret", Severity::Blocking)]);
-    let m = meta(); // gate_ran=false → provisional
+    let m = meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet"),
-        "verdict line:\n{a}"
+        a.contains("## ❌ Auto review: FAIL · provisional: no verifier yet\n<sub>Reviewed `aaaaaaaaaaaa` · **1 blocking**</sub>"),
+        "verdict and subtitle:\n{a}"
     );
 
-    // Singular warning/suggestion counts stay singular.
     let review_all = fail_review(vec![
         finding("b", Severity::Blocking),
         finding("w", Severity::Warning),
@@ -198,7 +199,7 @@ fn verdict_line_fail_blocking_singular_and_provisional() {
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review_all, Some(&m)));
     assert!(
-        a.contains("## ❌ Auto review: FAIL — **1 blocking, 1 warning, 1 suggestion**"),
+        a.contains("## ❌ Auto review: FAIL\n<sub>Reviewed `aaaaaaaaaaaa` · **1 blocking** · **1 warning** · 1 suggestion</sub>"),
         "singular counts:\n{a}"
     );
 }
@@ -294,10 +295,10 @@ fn degraded_alert_sits_under_header_not_in_footer() {
     );
     let alert = a.find("> [!WARNING]").expect("alert present");
     let summary = a.find("one blocking issue").expect("summary present");
-    let table = a.find("| Severity |").expect("table present");
+    let card = a.find("<details open>").expect("card present");
     assert!(alert < summary, "alert before summary:\n{a}");
-    assert!(summary < table, "summary before table:\n{a}");
-    let footer = &a[a.find("### 💰 Spend & tokens").expect("footer present")..];
+    assert!(summary < card, "summary before card:\n{a}");
+    let footer = &a[a.find("<summary>Spend & tokens").expect("footer present")..];
     assert!(
         !footer.contains("Degraded"),
         "degraded reason left the footer:\n{a}"
@@ -312,20 +313,17 @@ fn findings_table_is_three_columns_and_contiguous() {
     ]);
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
+    let first = a
+        .find("<details open>\n<summary><h3>🔴 Blocking · first bug</h3></summary>")
+        .expect("blocking card");
+    let second = a
+        .find("<details open>\n<summary><h3>🟠 Warning · second bug</h3></summary>")
+        .expect("warning card");
+    assert!(first < second, "blocking precedes warning:\n{a}");
     assert!(
-        a.contains("| Severity | Location | Issue |\n| --- | --- | --- |"),
-        "three-column header:\n{a}"
+        !a.contains("| Severity | Location | Issue |"),
+        "table retired:\n{a}"
     );
-    assert!(
-        a.contains("| 🔴 **Blocking** | main.rs:12 | first bug |"),
-        "blocking row:\n{a}"
-    );
-    // M11: every table row precedes the first details block.
-    let row2 = a
-        .find("| 🟠 **Warning** | main.rs:12 | second bug |")
-        .expect("warning row present");
-    let details = a.find("<details>").expect("details present");
-    assert!(row2 < details, "rows contiguous before details:\n{a}");
 }
 
 #[test]
@@ -334,11 +332,12 @@ fn details_summary_carries_category_and_confidence() {
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains(
-            "<summary><strong>leased conn</strong><br><strong>Warning</strong> · \
-             src/main.rs:12 · security · confidence 90%</summary>"
-        ),
-        "details summary (title-first, meta line 2):\n{a}"
+        a.contains("<summary><h3>🟠 Warning · leased conn</h3></summary>"),
+        "card heading:\n{a}"
+    );
+    assert!(
+        a.contains("<sub>Security · High confidence (90%) · <code>src/main.rs:12</code></sub>"),
+        "card metadata line:\n{a}"
     );
 }
 
@@ -351,8 +350,15 @@ fn no_thematic_breaks_between_details_blocks() {
     ]);
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
-    assert_eq!(a.matches("\n---\n\n").count(), 0, "no separators:\n{a}");
-    assert_eq!(a.matches("<details>").count(), 3, "all blocks render");
+    assert_eq!(
+        a.matches("<details open>\n<summary><h3>").count(),
+        3,
+        "all cards render"
+    );
+    assert!(
+        a.contains("</details>\n\n---\n\n<details open>\n<summary><h3>🟠 Warning · two</h3>"),
+        "cards separated by horizontal rules:\n{a}"
+    );
 }
 
 #[test]
@@ -360,26 +366,31 @@ fn footer_tokens_only_table_and_provenance_line() {
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let m = meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
-    assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
     assert!(
-        a.contains("| Stage | Model | Tokens | Cached | Tools |\n| --- | --- | --- | --- | --- |"),
-        "tokens-only header:\n{a}"
+        a.contains("<summary>Spend & tokens</summary>"),
+        "spend drawer:\n{a}"
     );
     assert!(
-        a.contains("| Finder | `test-model` | — | — | — |"),
+        a.contains(
+            "| Stage | Model | Tokens | Cached | Tools |\n| --- | --- | ---: | ---: | ---: |"
+        ),
+        "tokens-only right-aligned header:\n{a}"
+    );
+    assert!(
+        a.contains("| Finder | `test-model` | - | - | - |"),
         "finder row:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | — | — | — |"),
-        "absent verifier leg is a dash, never zero:\n{a}"
+        a.contains("| Verifier | - | - | - | - |"),
+        "absent verifier leg is a hyphen, never zero:\n{a}"
     );
-    assert!(a.contains("| Synth | — | — | — | — |"), "synth row:\n{a}");
+    assert!(a.contains("| Synth | - | - | - | - |"), "synth row:\n{a}");
     assert!(
-        a.contains("| **Total** | | **150** | **—** | **3** |"),
+        a.contains("| **Total** | | **150** | **-** | **3** |"),
         "pooled total:\n{a}"
     );
     assert!(
-        a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
+        a.contains("<sub>`caduceus-engine-1` · 3 tool calls</sub>"),
         "provenance line:\n{a}"
     );
     assert!(!a.contains("Cost USD"), "no USD column:\n{a}");
@@ -399,16 +410,20 @@ fn footer_usd_column_and_provenance_line() {
         "usd header:\n{a}"
     );
     assert!(
-        a.contains("| Finder | `test-model` | — | — | — | — |"),
+        a.contains("| Finder | `test-model` | - | - | - | - |"),
         "per-stage usd absent until split:\n{a}"
     );
     assert!(
-        a.contains("| **Total** | | **150** | **—** | **3** | **$1.50** |"),
+        a.contains("| **Total** | | **150** | **-** | **3** | **$1.50** |"),
         "pooled usd total:\n{a}"
     );
     assert!(
-        a.contains("Cost $1.50 / $2.50"),
-        "usd provenance line:\n{a}"
+        a.contains("**Cost $1.50 / $2.50**"),
+        "usd summary line:\n{a}"
+    );
+    assert!(
+        a.contains("<summary>Spend & tokens · $1.50 / $2.50</summary>"),
+        "usd drawer title:\n{a}"
     );
 }
 
@@ -423,8 +438,6 @@ fn stage_usage(total: u64) -> TokenUsage {
 
 #[test]
 fn footer_stage_legs_render_per_row_tokens_and_usd() {
-    // Pin 1: populated per-stage legs render numbers in
-    // the stage rows (tokens grouped, USD at cents level).
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
     m.finder_usage = Some(stage_usage(1_234));
@@ -445,11 +458,11 @@ fn footer_stage_legs_render_per_row_tokens_and_usd() {
         "finder leg:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | 56 | — | 0 | $0.01 |"),
+        a.contains("| Verifier | - | 56 | - | 0 | $0.01 |"),
         "verifier leg (cents-rounded):\n{a}"
     );
     assert!(
-        a.contains("| Synth | — | 7,890 | — | — | $1.00 |"),
+        a.contains("| Synth | - | 7,890 | - | - | $1.00 |"),
         "synth leg:\n{a}"
     );
 }
@@ -462,15 +475,15 @@ fn footer_absent_stage_legs_render_dash_never_zero() {
     m.usd_computed_micro = 1_500_000;
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | — | — | — | — |"),
+        a.contains("| Finder | `test-model` | - | - | - | - |"),
         "finder dash:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | — | — | — | — |"),
+        a.contains("| Verifier | - | - | - | - | - |"),
         "verifier dash:\n{a}"
     );
     assert!(
-        a.contains("| Synth | — | — | — | — | — |"),
+        a.contains("| Synth | - | - | - | - | - |"),
         "synth dash:\n{a}"
     );
     assert!(
@@ -478,17 +491,13 @@ fn footer_absent_stage_legs_render_dash_never_zero() {
         "absent tokens is never zero:\n{a}"
     );
     assert!(
-        !a.contains("| Finder | `test-model` | — | — | 0 |"),
+        !a.contains("| Finder | `test-model` | - | - | 0 |"),
         "absent tool calls is never zero:\n{a}"
     );
 }
 
 #[test]
 fn footer_stage_cached_marked_partial_when_coverage_incomplete() {
-    // Stage cached sums share the pooled
-    // coverage signal — when any response lacked a cache-read
-    // leg, stage cells are `~`-marked exactly like the Total
-    // cell, never exact-looking partial sums.
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
     m.finder_usage = Some(stage_usage(1_234));
@@ -498,7 +507,7 @@ fn footer_stage_cached_marked_partial_when_coverage_incomplete() {
     m.cached_read_incomplete_n = 1;
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | 1,234 | ~321 | — |"),
+        a.contains("| Finder | `test-model` | 1,234 | ~321 | - |"),
         "stage cached cell marked partial:\n{a}"
     );
     assert!(
@@ -509,9 +518,6 @@ fn footer_stage_cached_marked_partial_when_coverage_incomplete() {
 
 #[test]
 fn footer_totals_identical_with_and_without_stage_legs() {
-    // Pin 3: stage legs never move the pooled totals —
-    // Total row and judged-spend line are identical with and
-    // without legs stamped.
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut pooled_only = meta();
     pooled_only.usd_ceiling_micro = 2_500_000;
@@ -537,40 +543,27 @@ fn footer_totals_identical_with_and_without_stage_legs() {
     };
     let judged_line = |s: &str| {
         s.lines()
-            .find(|l| l.starts_with("Cost $"))
+            .find(|l| l.starts_with("**Cost $"))
             .expect("judged line")
             .to_string()
     };
     let provenance_line = |s: &str| {
         s.lines()
-            .find(|l| l.starts_with("Engine "))
+            .find(|l| l.starts_with("<sub>`caduceus-engine-"))
             .expect("provenance line")
             .to_string()
     };
-    assert_eq!(
-        total_line(&a),
-        total_line(&b),
-        "total row unchanged:\n{a}\n---\n{b}"
-    );
-    assert_eq!(
-        judged_line(&a),
-        judged_line(&b),
-        "judged line unchanged:\n{a}\n---\n{b}"
-    );
+    assert_eq!(total_line(&a), total_line(&b), "total row unchanged");
+    assert_eq!(judged_line(&a), judged_line(&b), "judged line unchanged");
     assert_eq!(
         provenance_line(&a),
         provenance_line(&b),
-        "provenance line unchanged:\n{a}\n---\n{b}"
+        "provenance line unchanged"
     );
 }
 
 #[test]
 fn footer_stage_leg_without_total_renders_qualified_parts() {
-    // Warning pin, qualified (option C): a stage leg whose
-    // aggregate total was dropped at
-    // build (subset sum) renders its prompt/completion
-    // parts with the partial qualifier, never a bare
-    // figure that looks complete.
     let review = pass_review(vec![finding("w", Severity::Warning)]);
     let mut m = meta();
     m.finder_usage = Some(TokenUsage {
@@ -580,21 +573,13 @@ fn footer_stage_leg_without_total_renders_qualified_parts() {
     });
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 | — | — |"),
+        a.contains("| Finder | `test-model` | ≥ prompt 70, completion 45 | - | - |"),
         "qualified parts render:\n{a}"
     );
 }
 
 #[test]
 fn footer_disjoint_stage_leg_renders_qualified_parts() {
-    // Warning pin (option C): the disjoint
-    // shape — a blind total-only response (total 10) mixed
-    // with a parts-only response (prompt 10, completion
-    // 5) — aggregates at build to a parts-only leg whose
-    // figure undercounts the stage (≥25 consumed). The
-    // footer cell must carry the partial qualifier; a
-    // complete leg (total present) in the same render
-    // stays unqualified.
     use caduceus::review::engine::synth::stage_legs;
     let usage = |prompt: Option<u64>, completion: Option<u64>, total: Option<u64>| {
         Some(TokenUsage {
@@ -613,16 +598,14 @@ fn footer_disjoint_stage_leg_renders_qualified_parts() {
     m.verifier_usage = usage(Some(6), Some(4), Some(10));
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 | — | 0 |"),
+        a.contains("| Finder | `test-model` | ≥ prompt 10, completion 5 | - | 0 |"),
         "disjoint leg renders qualified parts and complete tool calls:\n{a}"
     );
     assert!(
-        a.contains("| Verifier | — | 10 | — | — |"),
+        a.contains("| Verifier | - | 10 | - | - |"),
         "complete leg renders its bare total:\n{a}"
     );
 
-    // Mixed blind/reporting stage drops tool calls to dash rather
-    // than undercounting the blind response.
     let mixed_finder = vec![
         Some(TokenUsage {
             prompt_tokens: Some(10),
@@ -639,8 +622,8 @@ fn footer_disjoint_stage_leg_renders_qualified_parts() {
     mixed_meta.finder_tool_calls = mixed_legs.finder_tool_calls;
     let mixed_render = render_sticky_comment(&input(&review, Some(&mixed_meta)));
     assert!(
-        mixed_render.contains("| Finder | `test-model` | 15 | — | — |"),
-        "mixed-reporting tool calls render dash:\n{mixed_render}"
+        mixed_render.contains("| Finder | `test-model` | 15 | - | - |"),
+        "mixed-reporting tool calls render hyphen:\n{mixed_render}"
     );
 }
 
@@ -681,7 +664,7 @@ fn provenance_line_shows_duration_when_stamped() {
     .expect("stamped meta parses");
     let a = render_sticky_comment(&input(&review, Some(&stamped)));
     assert!(
-        a.contains("Engine `caduceus-engine-1` · 3 tool calls · ⏱ 4m 12s"),
+        a.contains("<sub>`caduceus-engine-1` · 3 tool calls · 4m 12s</sub>"),
         "duration on provenance line:\n{a}"
     );
 }
@@ -743,9 +726,10 @@ fn byte_budget_truncation_still_holds() {
         a.contains("_Additional findings truncated to fit the comment size limit._"),
         "truncation notice present"
     );
-    let rows = a.matches("🟠 **Warning** |").count();
-    let details = a.matches("<details>").count();
-    assert_eq!(rows, details, "rows {rows} vs details {details}");
+    let cards = a
+        .matches("<details open>\n<summary><h3>🟠 Warning · ")
+        .count();
+    assert!(cards > 0 && cards < 40, "cards dropped whole: {cards}");
 }
 
 #[test]
@@ -811,7 +795,7 @@ fn spend_footer_off_by_default_keeps_provenance_line() {
     assert!(!a.contains("Spend & tokens"), "no spend section:\n{a}");
     assert!(!a.contains("**Total**"), "no spend total row:\n{a}");
     assert!(
-        a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
+        a.contains("<sub>`caduceus-engine-1` · 3 tool calls</sub>"),
         "provenance line stays:\n{a}"
     );
 }
@@ -825,21 +809,17 @@ fn spend_enabled_groups_token_and_usd_figures() {
     m.usd_pooled_micro = 1_234_567_890_000;
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("| **Total** | | **5,357,451** | **—** | **3** | **$1,234,567.89** |"),
+        a.contains("| **Total** | | **5,357,451** | **-** | **3** | **$1,234,567.89** |"),
         "grouped totals:\n{a}"
     );
     assert!(
-        a.contains("Cost $1,234,567.89 / $2,000,000.00"),
+        a.contains("**Cost $1,234,567.89 / $2,000,000.00**"),
         "grouped judged line:\n{a}"
     );
 }
 
 #[test]
 fn long_titles_truncate_in_table_and_summary_but_not_body() {
-    // Reconciliation (budget table): table title cells
-    // truncate ~80 chars, expander summaries ~90, both at word
-    // boundaries with `…`; the full title survives verbatim at
-    // the expander body top. Emoji lives in the table only.
     let title = "Lane-failure coherence check compares host-scrubbed \
                  expectation against unscrubbed container copy, rejecting \
                  exactly the secret-bearing messages host re-scrub is \
@@ -847,89 +827,42 @@ fn long_titles_truncate_in_table_and_summary_but_not_body() {
     let review = fail_review(vec![finding(title, Severity::Warning)]);
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
-
-    // Summary: title-first, truncated, no severity emoji, bold
-    // severity word opens the `<br>` meta line.
-    let summary = a
-        .split("<summary>")
-        .nth(1)
-        .and_then(|s| s.split("</summary>").next())
-        .expect("summary present");
     assert!(
-        summary.starts_with("<strong>Lane-failure coherence check"),
-        "title-first summary:\n{summary}"
-    );
-    assert!(
-        summary.contains("<br><strong>Warning</strong>"),
-        "{summary}"
-    );
-    assert!(
-        !summary.contains('🟠'),
-        "no severity emoji in expander header:\n{summary}"
-    );
-    let shown_title = summary
-        .trim_start_matches("<strong>")
-        .split("<br>")
-        .next()
-        .expect("title segment")
-        .trim_end_matches("</strong>");
-    assert!(
-        shown_title.chars().count() <= 90,
-        "summary title within budget: {} chars",
-        shown_title.chars().count()
-    );
-    assert!(
-        shown_title.ends_with('…'),
-        "word-boundary ellipsis: {shown_title}"
-    );
-    assert!(
-        title.starts_with(shown_title.trim_end_matches('…').trim_end()),
-        "truncation is a clean prefix cut: {shown_title}"
-    );
-
-    // Body repeats the full title verbatim.
-    assert!(
-        a.contains(&format!("**Finding — {title}**")),
-        "full title at body top:\n{a}"
-    );
-
-    // Table row keeps emoji+word; its title cell truncates at 80.
-    let row = a
-        .lines()
-        .find(|l| l.starts_with("| 🟠 **Warning** |"))
-        .expect("warning row");
-    assert!(row.contains('…'), "table cell truncated:\n{row}");
-    assert!(
-        !row.contains(title),
-        "table cell must not carry the full title"
+        a.contains(&format!("<summary><h3>🟠 Warning · {title}</h3></summary>")),
+        "full title renders in card heading without truncation:\n{a}"
     );
 }
 
 #[test]
 fn bolded_synth_summary_survives_renderer_verbatim() {
-    // Renderer pin: synth-emitted `**bold**` passes the
-    // summary path (redact + neutralise) byte-for-byte.
     let mut review = pass_review(vec![finding("leased conn", Severity::Warning)]);
     review.summary = "**0 blocking · 1 warning** across 1 changed file; 0 skipped.\n\n\
                       **Coverage:** 1 of 1 file examined (1 path read) · \
                       **Lane stops:** none · **Verdict scope:** clean over the examined set\n\n\
                       **Dropped candidates:** none"
         .to_string();
-    let expected = review.summary.clone();
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains(&expected),
-        "bolded summary survives byte-for-byte:\n{a}"
+        !a.contains("**0 blocking · 1 warning** across 1 changed file"),
+        "counts wall stripped from prose:\n{a}"
+    );
+    assert!(
+        a.contains("<summary>Review details & coverage</summary>"),
+        "telemetry moves into details drawer:\n{a}"
+    );
+    assert!(
+        a.contains("| Coverage | 1 of 1 file examined (1 path read) |"),
+        "coverage row preserved:\n{a}"
+    );
+    assert!(
+        a.contains("| Review scope | Clean over the examined set |"),
+        "scope row preserved:\n{a}"
     );
 }
 
 #[test]
 fn table_cells_break_long_tokens_and_show_basename() {
-    // Email fixed-layout squeeze: >20-char tokens
-    // get ZWSP after `_`/`/` in table cells; the location cell
-    // displays the basename only (href + expander keep the
-    // full path).
     let mut f = finding(
         "migration leaves last_published_verdict column null",
         Severity::Warning,
@@ -943,20 +876,14 @@ fn table_cells_break_long_tokens_and_show_basename() {
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment(&inp);
     assert!(
-        a.contains("last_\u{200b}published_\u{200b}verdict"),
-        "ZWSP break opportunities in the Issue cell:\n{a}"
+        a.contains("last_published_verdict"),
+        "identifier survives intact in card title:\n{a}"
     );
     assert!(
-        a.contains("[store.rs:768-801]("),
-        "basename location display:\n{a}"
-    );
-    assert!(
-        a.contains("/src/state/store.rs#L768-L801"),
-        "href keeps the full path:\n{a}"
-    );
-    assert!(
-        a.contains("src/state/store.rs:768-801"),
-        "expander keeps the full path:\n{a}"
+        a.contains(&format!(
+            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/state/store.rs#L768-L801\"><code>src/state/store.rs:768-801</code></a>"
+        )),
+        "linked full path in metadata line:\n{a}"
     );
 }
 
@@ -1265,8 +1192,8 @@ async fn footer_judged_usd_renders_from_fetched_only_meta() {
         "synth row carries the fetched-judged figure: {synth_row}"
     );
     assert!(
-        rendered.contains("Cost $0.07 / $1.50"),
-        "provenance line:\n{rendered}"
+        rendered.contains("**Cost $0.07 / $1.50**"),
+        "cost summary line:\n{rendered}"
     );
 
     // Contrast: the same meta with every USD stamp cleared
@@ -1352,7 +1279,7 @@ async fn footer_stage_tool_calls_populate_end_to_end_across_stages() {
         "verifier row tool calls:\n{rendered}"
     );
     assert!(
-        rendered.contains("| Synth | — | 20,000 | 0 | 0 |"),
+        rendered.contains("| Synth | - | 20,000 | 0 | 0 |"),
         "synth row tool calls:\n{rendered}"
     );
     assert!(
@@ -1360,8 +1287,8 @@ async fn footer_stage_tool_calls_populate_end_to_end_across_stages() {
         "pooled total row:\n{rendered}"
     );
     assert!(
-        rendered.contains("Engine `caduceus-engine-3` · 1 tool calls"),
-        "provenance line untouched:\n{rendered}"
+        rendered.contains("<sub>`caduceus-engine-3` · 1 tool call</sub>"),
+        "singular provenance line:\n{rendered}"
     );
 }
 
@@ -1452,7 +1379,7 @@ fn degraded_pass_keeps_pass_heading_and_incomplete_alert() {
     m.degraded_reason = Some("loop exhausted".to_string());
     m.coverage = Some(coverage_meta(3, Some("unexamined files remain")));
     let rendered = render_sticky_comment(&input(&review, Some(&m)));
-    assert_eq!(heading_of(&rendered), "## ✅ Auto review: PASS");
+    assert_eq!(heading_of(&rendered), "## ⚠️ Auto review: Incomplete");
     assert!(
         rendered.contains("> [!WARNING]\n> **Incomplete review:** loop exhausted"),
         "degraded alert:\n{rendered}"
@@ -1476,8 +1403,11 @@ fn partial_with_blocking_finding_keeps_fail_heading() {
     let mut m = gated_meta();
     m.coverage = Some(coverage_meta(3, Some("unexamined files remain")));
     let rendered = render_sticky_comment(&input(&review, Some(&m)));
-    assert_eq!(
-        heading_of(&rendered),
-        "## ❌ Auto review: FAIL — **1 blocking**"
+    assert_eq!(heading_of(&rendered), "## ❌ Auto review: FAIL");
+    assert!(
+        rendered.contains(
+            "<sub>Reviewed `aaaaaaaaaaaa` · **1 blocking** · 2 of 3 diffs reviewed</sub>"
+        ),
+        "subtitle:\n{rendered}"
     );
 }

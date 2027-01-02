@@ -87,6 +87,8 @@ fn input_v3<'a>(review: &'a Review, meta: Option<&'a RunMeta>) -> RenderInput<'a
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     }
 }
 
@@ -109,8 +111,22 @@ fn v3_sticky_renders_degraded_note_once_when_summary_repeats_it() {
         "the one rendering is the header alert:\n{body}"
     );
     assert!(
-        body.contains("**0 blocking · 0 warnings · 0 suggestions**"),
-        "summary counts survive the strip:\n{body}"
+        body.contains("0 findings"),
+        "subtitle carries finding count:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "No blocking issues, warnings, or suggestions found before the review reached its limit."
+        ),
+        "degraded default prose:\n{body}"
+    );
+    assert!(
+        body.contains("## ⚠️ Auto review: Incomplete"),
+        "degraded heading:\n{body}"
+    );
+    assert!(
+        !body.contains("**0 blocking · 0 warnings · 0 suggestions**"),
+        "raw counts wall stripped from prose:\n{body}"
     );
 }
 
@@ -228,8 +244,22 @@ fn v3_sticky_strips_real_build_summary_paragraph() {
         "real synth paragraph stripped beside the alert:\n{body}"
     );
     assert!(
-        body.contains("**0 blocking · 0 warnings · 0 suggestions**"),
-        "counts line survives:\n{body}"
+        body.contains("0 findings"),
+        "subtitle carries finding count:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "No blocking issues, warnings, or suggestions found before the review reached its limit."
+        ),
+        "degraded default prose:\n{body}"
+    );
+    assert!(
+        body.contains("## ⚠️ Auto review: Incomplete"),
+        "degraded heading:\n{body}"
+    );
+    assert!(
+        !body.contains("**0 blocking · 0 warnings · 0 suggestions**"),
+        "raw counts wall stripped from prose:\n{body}"
     );
 }
 

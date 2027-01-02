@@ -27,7 +27,7 @@
 //!    and `publication_attempt_count`, so a concurrent publisher or
 //!    newer admission returns `Ok(false)` → `SkipConcurrent`.
 //! 4. Publish via the v3 sticky path (`publish`) with the PR
-//!    lifecycle from `poll_pr_merge_status` (gone-states A–D).
+//!    lifecycle from `poll_pr_lifecycle` (gone-states A–D and fork posture).
 //! 5. Terminal save: success → `Published` (+ sticky comment id);
 //!    retryable error → `FailedRetryable` with persisted exponential
 //!    backoff (`next_publish_at`, `last_publish_error`); gone-states
@@ -88,7 +88,7 @@
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
-use crate::github::merge_detect::{poll_pr_merge_status, MergeStatus};
+use crate::github::merge_detect::{poll_pr_lifecycle, MergeStatus, PrHeadForkStatus};
 use crate::github::Client;
 use crate::infra::config::{Config, PublicationMode};
 use crate::infra::error::{CaduceusError, CaduceusResult};
@@ -574,12 +574,14 @@ pub async fn finalize_review(
     state.publication_attempt_count = state.publication_attempt_count.saturating_add(1);
     state.next_publish_at = None;
     emit_publish_started(&repo_full, due.pull_request, &due.head_sha);
-    let pr_state = match poll_pr_merge_status(client, owner, repo_name, due.pull_request).await {
-        Ok(pr_state) => pr_state,
+    let lifecycle = match poll_pr_lifecycle(client, owner, repo_name, due.pull_request).await {
+        Ok(lifecycle) => lifecycle,
         Err(err) => {
             return save_retryable(store, &mut state, due, &err, now);
         }
     };
+    let pr_state = lifecycle.merge_status;
+    let is_fork = lifecycle.head_fork_status != PrHeadForkStatus::SameRepo;
     let merge_commit_sha = match &pr_state {
         MergeStatus::Merged { merge_commit_sha } => Some(merge_commit_sha.clone()),
         _ => None,
@@ -606,8 +608,13 @@ pub async fn finalize_review(
         review_generation: due.run_generation,
         publication_mode,
         repo_full_name: Some(&repo_full),
+        is_fork,
         show_spend: crate::infra::config::show_spend(cfg),
         min_display_confidence: cfg.review().and_then(|ar| ar.min_display_confidence),
+        rerun_command: cfg
+            .review()
+            .map(|ar| ar.rerun_command.as_str())
+            .filter(|s| !s.is_empty()),
     };
     let sticky_result = publish(
         client,

@@ -102,6 +102,8 @@ fn hybrid_input<'a>(r: &'a Review, generation: u64) -> RenderInput<'a> {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     }
 }
 
@@ -465,6 +467,8 @@ async fn update_mode_after_hybrid_never_notifies() {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     };
     let outcome = publish(
         &client,

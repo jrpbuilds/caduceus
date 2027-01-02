@@ -1,31 +1,19 @@
 //! Sticky PR comment publication for Auto Review.
-//! See `docs/architecture/auto-review.md`.
+//! See `docs/auto-review.md`.
 //!
-//! One comment per PR carries the current review verdict. Ownership:
-//! `ReviewState.sticky_comment_id` is authoritative; a marker search
-//! over the PR's comment list is the recovery fallback (crash-heal and
-//! gone-state A).
+//! One comment per PR carries the current review verdict. The renderer
+//! ([`render_sticky_comment`]) is pure and deterministic: it reserves the
+//! header, footer, and truncation notice up front and drops findings from
+//! the tail inside [`STICKY_COMMENT_MAX_BYTES`].
 //!
-//! The renderer ([`render_sticky_comment`]) is pure and deterministic:
-//! the same [`RenderInput`] always produces byte-identical output. It
-//! reserves the header (generation-tagged marker, verdict heading,
-//! reviewed SHA, stale-revision notice, update banner (re-publications
-//! in `update` mode only)) first and NEVER front-truncates — only
-//! findings are dropped from the tail, inside a hard byte budget.
-//!
-//! [`publish`] owns the four gone-states: a deleted comment
-//! (A) is recovered via marker search; a vanished PR (B), a
-//! closed-unmerged PR (C), and a merged PR (D, when
-//! `cancel_on_merge`) are quiet skips. With `cancel_if_merged:
-//! false`, merged PRs still publish. The stale-generation
-//! suppression decision itself belongs to the Finalizer — this
-//! module takes the current [`crate::review::ReviewState`] in and returns a
-//! [`StickyOutcome`] out; it never touches the store, so the
-//! `review_generation` CAS guard stays with the finalizer.
+//! [`publish`] handles the four gone-states (deleted comment recovery,
+//! vanished PR, closed-unmerged PR, and merged PR with `cancel_if_merged`);
+//! generation CAS gating stays with the finalizer.
 
 mod marker;
 mod publish;
 mod render;
+mod summary;
 mod text;
 
 pub use self::marker::{

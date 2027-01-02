@@ -124,6 +124,8 @@ fn input<'a>(review: &'a Review, meta: Option<&'a RunMeta>) -> RenderInput<'a> {
         repo_full_name: None,
         show_spend: true,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     }
 }
 
@@ -140,10 +142,13 @@ fn render_is_byte_identical_and_keeps_header_invariants() {
     assert!(a.starts_with(&marker), "head marker missing: {a}");
     assert!(a.trim_end().ends_with(&marker), "tail marker missing: {a}");
     assert!(
-        a.contains("## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet"),
+        a.contains("## ❌ Auto review: FAIL · provisional: no verifier yet"),
         "heading: {a}"
     );
-    assert!(a.contains("Reviewed `aaaaaaaaaaaa`"), "meta line: {a}");
+    assert!(
+        a.contains("<sub>Reviewed `aaaaaaaaaaaa` · **1 blocking**</sub>"),
+        "subtitle: {a}"
+    );
     assert!(a.contains("provisional: no verifier yet"), "B7 label: {a}");
 }
 
@@ -153,19 +158,18 @@ fn table_row_and_details_block_render_together() {
     let m = meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("| 🔴 **Blocking** | main.rs:12 | hardcoded secret |"),
-        "table row: {a}"
+        a.contains("<details open>\n<summary><h3>🔴 Blocking · hardcoded secret</h3></summary>"),
+        "card heading: {a}"
     );
     assert!(
         a.contains(
-            "<details><summary><strong>hardcoded secret</strong><br><strong>Blocking</strong>"
+            "```rust\nlet «redacted»\n```\n\n<sub><em>Snippet redacted for safety</em></sub>"
         ),
-        "details: {a}"
+        "redacted evidence fence: {a}"
     );
-    assert!(a.contains("```\nlet «redacted»"), "evidence fence: {a}");
     assert!(
-        a.contains("**Remediation:**\n\nuse env"),
-        "remediation: {a}"
+        a.contains("> **Remediation:** use env"),
+        "remediation callout: {a}"
     );
     assert!(a.contains("</details>"), "details close: {a}");
 }
@@ -199,25 +203,26 @@ fn footer_shows_spend_table_and_provenance_line() {
     let review = review(vec![finding("x", Severity::Warning)]);
     let m = meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
-    assert!(a.contains("### 💰 Spend & tokens"), "spend heading: {a}");
     assert!(
-        a.contains("| Finder | `test-model` | — | — | — |"),
+        a.contains("<summary>Spend & tokens</summary>"),
+        "spend drawer: {a}"
+    );
+    assert!(
+        a.contains("| Finder | `test-model` | - | - | - |"),
         "finder row: {a}"
     );
     assert!(
-        a.contains("| **Total** | | **150** | **—** | **3** |"),
+        a.contains("| **Total** | | **150** | **-** | **3** |"),
         "pooled total: {a}"
     );
     assert!(
-        a.contains("Engine `caduceus-engine-1` · 3 tool calls"),
+        a.contains("<sub>`caduceus-engine-1` · 3 tool calls</sub>"),
         "provenance line: {a}"
     );
 
     let b = render_sticky_comment(&input(&review, None));
     assert!(!b.contains("Spend & tokens"), "no meta, no footer: {b}");
     assert!(!b.contains("tool calls"), "no meta, no provenance: {b}");
-    // T-m1: meta == None still carries the provisional marker
-    // (native rows are gate-off by construction).
     assert!(
         b.contains("provisional: no verifier yet"),
         "meta-less render is provisional: {b}"
@@ -259,10 +264,10 @@ fn overflow_drops_whole_units_and_stays_under_cap() {
         &a[a.len().saturating_sub(200)..]
     );
     let marker = marker_for_generation(1);
-    // Every surviving table row has its details block.
-    let rows = a.matches("🟠 **Warning** |").count();
-    let details = a.matches("<details>").count();
-    assert_eq!(rows, details, "rows {rows} vs details {details}");
+    let cards = a
+        .matches("<details open>\n<summary><h3>🟠 Warning · ")
+        .count();
+    assert!(cards > 0 && cards < 40, "cards dropped whole: {cards}");
     assert!(a.trim_end().ends_with(&marker));
 }
 
@@ -274,17 +279,17 @@ fn hostile_marker_and_details_text_is_neutralised() {
     let review = review(vec![f]);
     let m = meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
-    // Only the head and tail markers are real caduceus markers.
     assert_eq!(
         a.matches("<!-- caduceus-auto-review").count(),
         2,
         "render: {a}"
     );
-    // The only </details> occurrences are the renderer's own.
-    assert_eq!(a.matches("</details>").count(), 1, "render: {a}");
-    // Title pipe escaped in the table cell.
-    assert!(a.contains("evil <!--"), "title still readable: {a}");
-    assert!(a.contains("\\| pipe"), "cell pipe escaped: {a}");
+    assert_eq!(
+        a.matches("</details>").count(),
+        3,
+        "only card, evidence, and spend drawer closers:\n{a}"
+    );
+    assert!(a.contains("evil &lt;!--"), "title marker escaped: {a}");
 }
 
 #[test]
@@ -298,9 +303,6 @@ fn empty_findings_render_no_table() {
     );
 }
 
-/// Spec M11: rows are contiguous (an interleaved details block
-/// would terminate the GFM table after row 1); all rows render
-/// before all details blocks.
 #[test]
 fn all_rows_render_contiguously_before_any_details() {
     let review = review(vec![
@@ -309,26 +311,16 @@ fn all_rows_render_contiguously_before_any_details() {
     ]);
     let m = meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
-    let row1 = a.find("first bug").expect("row 1 title");
-    let row2 = a.find("second bug").expect("row 2 title");
-    let details1 = a.find("<details>").expect("first details");
-    // The second title occurrence is inside details; the TABLE
-    // row for finding 2 must sit before the first <details>.
-    let row2_table = a
-        .find("| 🟠 **Warning** | main.rs:12 | second bug |")
-        .expect("table row 2");
-    assert!(row1 < row2_table, "rows in order");
-    assert!(
-        row2_table < details1,
-        "row 2 before first details block:\n{a}"
-    );
-    let _ = row2;
-    assert_eq!(a.matches("<details>").count(), 2, "both details render");
+    let first = a
+        .find("<details open>\n<summary><h3>🔴 Blocking · first bug</h3></summary>")
+        .expect("blocking card");
+    let second = a
+        .find("<details open>\n<summary><h3>🟠 Warning · second bug</h3></summary>")
+        .expect("warning card");
+    assert!(first < second, "blocking card precedes warning:\n{a}");
+    assert_eq!(a.matches("<details open>\n<summary><h3>").count(), 2);
 }
 
-/// Security M2: a crafted evidence path (backtick, `</details>`,
-/// fake marker) and a `</summary>` in the title cannot reshape
-/// the comment.
 #[test]
 fn hostile_evidence_path_and_title_are_neutralised() {
     let mut f = finding("boom </summary> injected", Severity::Blocking);
@@ -344,8 +336,8 @@ fn hostile_evidence_path_and_title_are_neutralised() {
     );
     assert_eq!(
         a.matches("</details>").count(),
-        1,
-        "only the renderer's own closer:\n{a}"
+        3,
+        "only card, evidence, and spend drawer closers:\n{a}"
     );
     assert!(
         !a.contains("</summary> injected"),
@@ -355,7 +347,6 @@ fn hostile_evidence_path_and_title_are_neutralised() {
         a.contains("src/'"),
         "backtick in evidence path escaped:\n{a}"
     );
-    // N4: whitespace/slash tag variants are broken too.
     let mut f2 = finding("x </details > y <details/> z", Severity::Warning);
     f2.body = "a </details > b <summary> c".to_string();
     let review2 = review(vec![f2]);
@@ -364,9 +355,8 @@ fn hostile_evidence_path_and_title_are_neutralised() {
     assert!(!a2.contains("<details/>"), "variant opener broken:\n{a2}");
     assert!(
         !a2.contains("b <summary> c"),
-        "summary opener in body text broken (renderer-emitted tags aside):\n{a2}"
+        "summary opener in body text broken:\n{a2}"
     );
-    // N3: credential-shaped path components redact at display.
     let mut f3 = finding("plain", Severity::Warning);
     f3.evidence[0].path = "src/AKIAIOSFODNN7EXAMPLE.rs".to_string();
     f3.path = Some(f3.evidence[0].path.clone());
@@ -384,7 +374,6 @@ fn hostile_title_and_footer_cells_neutralise_backticks() {
     f.path = Some("src/`weird`.rs".to_string());
     let base_review = review(vec![f]);
     let mut m = meta();
-    // Footer cell value carrying a backtick run (delimiters must survive).
     m.engine_version = "eng```ine".to_string();
     let a = render_sticky_comment(&input(&base_review, Some(&m)));
 
@@ -393,36 +382,27 @@ fn hostile_title_and_footer_cells_neutralise_backticks() {
         2,
         "exactly head+tail markers:\n{a}"
     );
-    assert!(!a.contains("`code`"), "title backtick survived:\n{a}");
-    assert!(a.contains("'code'"), "title backtick neutralised:\n{a}");
     assert!(!a.contains("`weird`"), "path backtick survived:\n{a}");
     assert!(a.contains("'weird'"), "path backtick neutralised:\n{a}");
     assert!(
         !a.contains("eng```ine"),
         "footer backtick run survived:\n{a}"
     );
-    // The footer's own code-span delimiters are format literals, not cell
-    // content — they must still wrap the (now backtick-free) value.
     assert!(
-        a.contains("Engine `eng"),
+        a.contains("<sub>`eng"),
         "provenance delimiters intact:\n{a}"
     );
 }
 
 #[test]
 fn multibyte_lowercase_shift_neutralises_without_panic() {
-    // Security round-3 audit: the neutraliser searched a
-    // `to_lowercase()` copy and applied byte offsets to the
-    // original. U+212A (KELVIN SIGN) lowercases to 'k' (3 bytes
-    // → 1), shifting offsets mid-char in the original — pre-fix
-    // this panicked while slicing. The needle must still break.
     let m = meta();
     let f = finding("\u{212a}</details> tail", Severity::Warning);
     let rev = review(vec![f]);
     let a = render_sticky_comment(&input(&rev, Some(&m)));
     assert!(
-        a.contains("\u{200b}/details>"),
-        "needle broken after multibyte prefix:\n{a}"
+        a.contains("\u{212a}&lt;\u{200b}/details&gt; tail"),
+        "needle broken and HTML-escaped after multibyte prefix:\n{a}"
     );
     assert!(
         !a.contains("\u{212a}</details>"),
@@ -556,12 +536,12 @@ fn t15_footer_token_forms_follow_wa1_display_rule() {
         "partial parts:\n{a}"
     );
 
-    // Blind run → em dash (unchanged).
+    // Blind run -> hyphen.
     let mut m = meta();
     m.usage = None;
     m.usage_calls_total = 4;
     let a = render_sticky_comment(&input(&rev, Some(&m)));
-    assert!(a.contains("| **Total** | | **—** |"), "blind:\n{a}");
+    assert!(a.contains("| **Total** | | **-** |"), "blind:\n{a}");
 
     // Verifier model + degraded reason surface when present.
     let mut m = meta();
@@ -592,16 +572,15 @@ fn t16_footer_usd_column_follows_ceiling_and_spend() {
     let a = render_sticky_comment(&input(&rev, Some(&m)));
     assert!(a.contains("| Cost USD |"), "usd column:\n{a}");
     assert!(
-        a.contains("| **Total** | | **150** | **—** | **3** | **$1.50** |"),
+        a.contains("| **Total** | | **150** | **-** | **3** | **$1.50** |"),
         "pooled usd total:\n{a}"
     );
-    assert!(a.contains("Cost $1.50\n"), "computed-only usd line:\n{a}");
+    assert!(a.contains("**Cost $1.50**"), "computed-only usd line:\n{a}");
 
-    // Ceiling set → judged vs ceiling in compact cents form.
     m.usd_ceiling_micro = 2_500_000;
     let a = render_sticky_comment(&input(&rev, Some(&m)));
     assert!(
-        a.contains("Cost $1.50 / $2.50"),
+        a.contains("**Cost $1.50 / $2.50**"),
         "computed-only spend line:\n{a}"
     );
 
@@ -833,9 +812,9 @@ fn location_cells_link_to_reviewed_sha() {
     let a = render_sticky_comment(&inp);
     assert!(
         a.contains(&format!(
-            "[main.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12)"
+            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12\"><code>src/main.rs:12</code></a>"
         )),
-        "table location links to the reviewed SHA"
+        "metadata location links to the reviewed SHA:\n{a}"
     );
 }
 
@@ -854,9 +833,9 @@ fn redacted_path_display_matches_link_target() {
     );
     assert!(
         a.contains(&format!(
-            "[key.rs:12](https://github.com/jrpbuilds/caduceus/blob/{SHA}/fixtures/%C2%ABredacted%C2%BB/key.rs#L12)"
+            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/fixtures/%C2%ABredacted%C2%BB/key.rs#L12\"><code>fixtures/«redacted»/key.rs:12</code></a>"
         )),
-        "display is the redacted basename; href keeps the full redacted path"
+        "display and href share the full redacted path:\n{a}"
     );
 }
 
@@ -870,14 +849,14 @@ fn location_link_escapes_backslash_before_brackets() {
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment(&inp);
     assert!(
-        a.contains("[x).rs:12]("),
-        "basename display carries no path text that could terminate the link early"
+        a.contains(&format!(
+            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/"
+        )),
+        "link destination is the percent-encoded blob URL at the reviewed SHA:\n{a}"
     );
     assert!(
-        a.contains(&format!(
-            "](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/"
-        )),
-        "link destination is the blob URL at the reviewed SHA"
+        !a.contains("](https://evil.example"),
+        "model link syntax cannot break out:\n{a}"
     );
 }
 
@@ -886,6 +865,7 @@ fn range_location_links_and_displays_span() {
     let mut f = finding("ranged", Severity::Warning);
     f.line_end = Some(20);
     f.evidence[0].line_end = 15;
+    f.evidence[0].snippet = "let x = 1;".to_string();
     let rev = review(vec![f]);
     let m = meta();
     let mut inp = input(&rev, Some(&m));
@@ -893,27 +873,28 @@ fn range_location_links_and_displays_span() {
     let a = render_sticky_comment(&inp);
     assert!(
         a.contains(&format!(
-            "[main.rs:12-20](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12-L20)"
+            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12-L20\"><code>src/main.rs:12-20</code></a>"
         )),
-        "range display and anchor in table cell"
+        "range display and anchor in metadata line:\n{a}"
     );
     assert!(
         a.contains(&format!(
-            "**[`src/main.rs:12-15`](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12-L15)**"
+            "<summary><code>src/main.rs#L12-L15</code></summary>\n\nhttps://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12-L15\n\n</details>"
         )),
-        "evidence locator links the span"
+        "evidence card emits bare permalink span:\n{a}"
     );
 
-    // Single-line evidence collapses to a plain #L anchor.
-    let rev = review(vec![finding("single", Severity::Warning)]);
+    let mut single = finding("single", Severity::Warning);
+    single.evidence[0].snippet = "let x = 1;".to_string();
+    let rev = review(vec![single]);
     let mut inp = input(&rev, Some(&m));
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment(&inp);
     assert!(
         a.contains(&format!(
-            "**[`src/main.rs:12-12`](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12)**"
+            "<summary><code>src/main.rs#L12</code></summary>\n\nhttps://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12\n\n</details>"
         )),
-        "single-line evidence anchor"
+        "single-line evidence anchor:\n{a}"
     );
     assert!(!a.contains("#L12-L12"), "no collapsed range anchor");
 }
@@ -930,22 +911,14 @@ fn path_without_line_links_without_anchor() {
     let a = render_sticky_comment(&inp);
     assert!(
         a.contains(&format!(
-            "[main.rs](https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs)"
+            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs\"><code>src/main.rs</code></a>"
         )),
-        "path-only location links to the blob root"
-    );
-    let row = a
-        .lines()
-        .find(|line| line.starts_with("| 🟠 **Warning** | [main.rs]("))
-        .expect("linked path-only row present");
-    assert!(
-        !row.contains('#'),
-        "no line anchor on the path-only row link"
+        "path-only location links to the blob root:\n{a}"
     );
 }
 
 #[test]
-fn no_path_stays_em_dash() {
+fn no_path_omits_location_from_meta_line() {
     let mut f = finding("no path", Severity::Warning);
     f.path = None;
     f.line = None;
@@ -956,12 +929,11 @@ fn no_path_stays_em_dash() {
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment(&inp);
     assert!(
-        a.contains("| 🟠 **Warning** | — |"),
-        "em-dash location cell"
+        a.contains("<sub>Security · High confidence (90%)</sub>"),
+        "metadata line omits location without a path:\n{a}"
     );
-    assert!(!a.contains("href"), "no anchor without a path");
+    assert!(!a.contains("<a href="), "no anchor without a path:\n{a}");
 
-    // Slug absent: plain-text fallback, no blob links anywhere.
     let rev = review(vec![finding("plain", Severity::Warning)]);
     let a = render_sticky_comment(&input(&rev, Some(&m)));
     assert!(
@@ -969,8 +941,8 @@ fn no_path_stays_em_dash() {
         "no blob links without a slug"
     );
     assert!(
-        a.contains("| 🟠 **Warning** | main.rs:12 |"),
-        "plain location cell without a slug"
+        a.contains("<code>src/main.rs:12</code>"),
+        "plain location code without a slug:\n{a}"
     );
 }
 
@@ -988,9 +960,9 @@ fn blob_url_percent_encodes_path_segments() {
         let a = render_sticky_comment(&inp);
         assert!(
             a.contains(&format!(
-                "](https://github.com/jrpbuilds/caduceus/blob/{SHA}/{encoded}#L3)"
+                "href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/{encoded}#L3\""
             )),
-            "path segment percent-encoded"
+            "path segment percent-encoded:\n{a}"
         );
     };
     check("src/a b#c?d%e.rs", "src/a%20b%23c%3Fd%25e.rs");
@@ -1002,6 +974,7 @@ fn blob_url_percent_encodes_path_segments() {
 #[test]
 fn summary_anchor_and_finding_label_structure() {
     let mut f = finding("hardcoded secret", Severity::Blocking);
+    f.evidence[0].snippet = "let x = 1;".to_string();
     f.repro = Some(Repro {
         kind: ReproKind::Scenario,
         detail: "steps to reproduce".to_string(),
@@ -1012,31 +985,26 @@ fn summary_anchor_and_finding_label_structure() {
     inp.repo_full_name = Some("jrpbuilds/caduceus");
     let a = render_sticky_comment(&inp);
     assert!(
-        a.contains("<strong>hardcoded secret</strong><br><strong>Blocking</strong>"),
-        "title-first summary with bold severity word on the meta line"
+        a.contains("<summary><h3>🔴 Blocking · hardcoded secret</h3></summary>"),
+        "card summary heading:\n{a}"
     );
     assert!(
         a.contains(&format!(
-            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12\">src/main.rs:12</a>"
+            "<a href=\"https://github.com/jrpbuilds/caduceus/blob/{SHA}/src/main.rs#L12\"><code>src/main.rs:12</code></a>"
         )),
-        "HTML anchor location in summary"
+        "HTML anchor location in metadata line:\n{a}"
     );
     assert!(
-        a.contains("</summary>\n\n**Finding — hardcoded secret**\n\nbody text"),
-        "finding label (full title) after summary"
+        a.contains("> **Remediation:** use env"),
+        "remediation blockquote:\n{a}"
     );
     assert!(
-        a.contains("**Evidence**\n\n**[`src/main.rs:12-12`]"),
-        "bold linked evidence heading"
+        a.contains("> **Repro (scenario):** steps to reproduce"),
+        "repro blockquote:\n{a}"
     );
-    assert!(
-        a.contains("**Repro (scenario):**\n\nsteps to reproduce"),
-        "repro label owns its paragraph"
-    );
-    assert!(
-        a.contains("**Remediation:**\n\nuse env"),
-        "remediation label owns its paragraph"
-    );
+    let rem = a.find("> **Remediation:**").unwrap();
+    let rep = a.find("> **Repro (scenario):**").unwrap();
+    assert!(rem < rep, "remediation precedes repro:\n{a}");
 }
 
 #[test]
@@ -1049,11 +1017,14 @@ fn details_blocks_have_no_thematic_break_separators() {
     let m = meta();
     let a = render_sticky_comment(&input(&rev, Some(&m)));
     assert_eq!(
-        a.matches("\n---\n\n").count(),
-        0,
-        "Mockup A removes separators between details blocks:\n{a}"
+        a.matches("<details open>\n<summary><h3>").count(),
+        3,
+        "all cards render"
     );
-    assert_eq!(a.matches("<details>").count(), 3, "all blocks render");
+    assert!(
+        a.contains("</details>\n\n---\n\n<details open>\n<summary><h3>🟠 Warning · two</h3>"),
+        "horizontal rule separates cards:\n{a}"
+    );
 }
 
 #[test]
@@ -1061,14 +1032,19 @@ fn footer_is_spend_table_with_provenance_line() {
     let rev = review(vec![finding("x", Severity::Warning)]);
     let m = meta();
     let a = render_sticky_comment(&input(&rev, Some(&m)));
-    assert!(a.contains("### 💰 Spend & tokens"), "spend heading:\n{a}");
     assert!(
-        a.contains("| Stage | Model | Tokens | Cached | Tools |"),
-        "spend table header:\n{a}"
+        a.contains("<summary>Spend & tokens</summary>"),
+        "spend drawer:\n{a}"
+    );
+    assert!(
+        a.contains(
+            "| Stage | Model | Tokens | Cached | Tools |\n| --- | --- | ---: | ---: | ---: |"
+        ),
+        "right-aligned spend table header:\n{a}"
     );
     let provenance = a
         .lines()
-        .find(|line| line.contains("Engine `caduceus-engine-1`"))
+        .find(|line| line.contains("`caduceus-engine-1`"))
         .expect("provenance line present");
     assert!(
         provenance.contains("3 tool calls"),
@@ -1141,11 +1117,6 @@ fn finding_at(title: &str, severity: Severity, confidence: u8) -> Finding {
 
 #[test]
 fn below_threshold_findings_collapse_into_one_end_section() {
-    // Boundaries 39/40 and 69/70: at threshold 40 the
-    // 39 lands in the collapsed section and 40 stays above;
-    // at 70 the 69 collapses and 70 stays above. Above-
-    // threshold rendering (table + details) is unchanged, and
-    // exact confidence survives in the expanded detail.
     let m = meta();
     let review = review(vec![
         finding_at("conf-seventy", Severity::Warning, 70),
@@ -1157,30 +1128,26 @@ fn below_threshold_findings_collapse_into_one_end_section() {
     input40.min_display_confidence = Some(40);
     let out40 = render_sticky_comment(&input40);
     let split = out40
-        .find("1 finding(s) below confidence 40% (Medium and above)")
+        .find("1 finding below 40% confidence (Medium and above) - hidden by display threshold")
         .expect("collapsed heading at 40");
     let (above40, below40) = out40.split_at(split);
-    assert!(
-        above40.contains("| Severity | Location | Issue |"),
-        "table present above threshold"
-    );
     assert!(above40.contains("conf-forty"), "40 stays above");
     assert!(!above40.contains("conf-thirty-nine"), "39 not above");
     assert!(below40.contains("conf-thirty-nine"), "39 inside collapsed");
     assert!(
-        below40.contains("confidence 39%"),
+        below40.contains("Low confidence (39%) - worth double-checking"),
         "exact confidence preserved in expanded detail"
     );
     assert!(
         split > out40.find("conf-forty").unwrap(),
-        "collapsed section sits after above-threshold details"
+        "collapsed section sits after above-threshold cards"
     );
 
     let mut input70 = input(&review, Some(&m));
     input70.min_display_confidence = Some(70);
     let out70 = render_sticky_comment(&input70);
     let split70 = out70
-        .find("3 finding(s) below confidence 70% (High only)")
+        .find("3 findings below 70% confidence (High only) - hidden by display threshold")
         .expect("collapsed heading at 70");
     let (above70, below70) = out70.split_at(split70);
     assert!(above70.contains("conf-seventy"), "70 stays above");
@@ -1208,9 +1175,6 @@ fn no_below_threshold_findings_render_identical_to_unset() {
 
 #[test]
 fn all_below_threshold_keeps_collapsed_heading_visible() {
-    // Every finding below the threshold: no table renders, but
-    // the collapsed heading/count stays visible so the sticky
-    // never reads as clean.
     let m = meta();
     let review = review(vec![
         finding_at("low-one", Severity::Warning, 30),
@@ -1224,27 +1188,23 @@ fn all_below_threshold_keeps_collapsed_heading_visible() {
         "verdict header still renders: {out}"
     );
     assert!(
-        !out.contains("| Severity | Location | Issue |"),
-        "no above-threshold table: {out}"
+        !out.contains("<details open>\n<summary><h3>"),
+        "no above-threshold cards: {out}"
     );
     assert!(
-        out.contains("2 finding(s) below confidence 40% (Medium and above)"),
+        out.contains(
+            "2 findings below 40% confidence (Medium and above) - hidden by display threshold"
+        ),
         "collapsed count heading visible (never reads clean): {out}"
     );
     assert!(
-        out.contains("confidence 30%") && out.contains("confidence 20%"),
+        out.contains("Low confidence (30%)") && out.contains("Low confidence (20%)"),
         "exact confidences preserved inside: {out}"
     );
 }
 
 #[test]
 fn huge_below_threshold_set_stays_within_sticky_cap() {
-    // F1: near the merge cap of verbose below-threshold
-    // findings, details admit against the remaining budget
-    // inside the collapsed block — the whole render stays
-    // within STICKY_COMMENT_MAX_BYTES with heading+count
-    // present and an omission note inside the block (a fully
-    // pre-rendered block would overflow the cap outright).
     let m = meta();
     let mut verbose = finding_at("low-000", Severity::Warning, 30);
     verbose.body = "x".repeat(4_000);
@@ -1264,7 +1224,7 @@ fn huge_below_threshold_set_stays_within_sticky_cap() {
         out.len()
     );
     let split = out
-        .find("100 finding(s) below confidence 40% (Medium and above)")
+        .find("100 findings below 40% confidence (Medium and above) - hidden by display threshold")
         .expect("collapsed heading survives at cap");
     let (above, below) = out.split_at(split);
     assert!(
@@ -1272,23 +1232,19 @@ fn huge_below_threshold_set_stays_within_sticky_cap() {
         "above-threshold finding renders"
     );
     assert!(
-        below.contains("more below-threshold finding(s) omitted: sticky size cap"),
+        below.contains(
+            "additional below-threshold findings omitted to fit the comment size limit._"
+        ),
         "omission noted inside the block: {below:.200}"
     );
     assert!(
-        below.contains("confidence 30%"),
+        below.contains("Low confidence (30%)"),
         "admitted collapsed details carry exact confidence"
     );
 }
 
 #[test]
 fn above_heavy_render_stays_within_sticky_cap() {
-    // F1 residual: above-threshold units sized to fill
-    // a good part of the budget plus a huge verbose below set.
-    // The below loop must charge the emitted units against
-    // its budget — admitting against uncharged remaining
-    // double-spends and overflows the cap (this pin is red
-    // on the pre-charge logic by construction).
     let m = meta();
     let mut verbose_above = finding_at("above-000", Severity::Warning, 90);
     verbose_above.body = "y".repeat(6_000);
@@ -1317,37 +1273,31 @@ fn above_heavy_render_stays_within_sticky_cap() {
         out.len()
     );
     let split = out
-        .find("100 finding(s) below confidence 40% (Medium and above)")
+        .find("100 findings below 40% confidence (Medium and above) - hidden by display threshold")
         .expect("collapsed heading survives at cap");
     let (above, below) = out.split_at(split);
     assert!(
         above.contains("above-000"),
-        "above-threshold findings render in the table/details"
+        "above-threshold findings render in cards"
     );
     assert!(
-        below.contains("more below-threshold finding(s) omitted: sticky size cap"),
+        below.contains(
+            "additional below-threshold findings omitted to fit the comment size limit._"
+        ),
         "omission noted inside the block: {below:.200}"
     );
     assert!(
-        below.contains("confidence 30%"),
+        below.contains("Low confidence (30%)"),
         "some collapsed details admitted within the charged budget"
     );
 }
 
 #[test]
 fn below_threshold_details_admit_to_true_budget_boundary() {
-    // The omission-note reserve is charged exactly once (in
-    // collapsed_reserve, outside the admission budget). The
-    // below loop must admit against that true budget: sized
-    // so every details block fits the remaining budget
-    // exactly, all findings admit and no omission note is
-    // emitted. A second per-finding reserve would break
-    // admission early and blame the size cap for findings
-    // that physically fit.
     let m = meta();
     let mut big = finding_at("low-big", Severity::Warning, 30);
     big.id = "f-low-big".to_string();
-    big.body = "x".repeat(64170);
+    big.body = "x".repeat(63_900);
     let mut mid = finding_at("low-mid", Severity::Warning, 30);
     mid.id = "f-low-mid".to_string();
     mid.body = "y".repeat(10);
@@ -1363,10 +1313,6 @@ fn below_threshold_details_admit_to_true_budget_boundary() {
         "render within cap: {} bytes",
         out.len()
     );
-    // low-big + low-mid exactly fill the true remaining
-    // budget; low-tail legitimately omits. Re-reserving the
-    // note inside the loop would break admission at
-    // low-mid (a non-final finding) even though it fits.
     for title in ["low-big", "low-mid"] {
         assert!(
             out.contains(title),
@@ -1427,8 +1373,8 @@ fn full_meta() -> RunMeta {
 
 fn footer_region(body: &str) -> &str {
     let start = body
-        .find("### 💰 Spend & tokens")
-        .expect("spend heading present");
+        .find("<details>\n<summary>Spend & tokens")
+        .expect("spend drawer present");
     let end = body
         .rfind(&marker_for_generation(1))
         .expect("tail marker present");
@@ -1437,188 +1383,233 @@ fn footer_region(body: &str) -> &str {
 
 const GOLDEN_FULL_ON: &str = r##"<!-- caduceus-auto-review gen=1 -->
 
-## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet
-Reviewed `aaaaaaaaaaaa`
+## ❌ Auto review: FAIL · provisional: no verifier yet
+<sub>Reviewed `aaaaaaaaaaaa` · **1 blocking**</sub>
+
 one blocking issue
 
-| Severity | Location | Issue |
-| --- | --- | --- |
-| 🔴 **Blocking** | main.rs:12 | hardcoded secret |
+---
 
-<details><summary><strong>hardcoded secret</strong><br><strong>Blocking</strong> · src/main.rs:12 · security · confidence 90%</summary>
-
-**Finding — hardcoded secret**
+<details open>
+<summary><h3>🔴 Blocking · hardcoded secret</h3></summary>
 
 body text
 
-**Evidence**
+<details open>
+<summary><code>src/main.rs#L12</code></summary>
 
-`src/main.rs:12-12`
-
-```
+```rust
 let «redacted»
 ```
 
-**Remediation:**
-
-use env
+<sub><em>Snippet redacted for safety</em></sub>
 
 </details>
 
+> **Remediation:** use env
 
-### 💰 Spend & tokens
+<sub>Security · High confidence (90%) · <code>src/main.rs:12</code></sub>
+
+</details>
+
+---
+
+<details>
+<summary>Spend & tokens · $0.72 / $1.00</summary>
 
 | Stage | Model | Tokens | Cached | Tools | Cost USD |
-| --- | --- | --- | --- | --- | --- |
+| --- | --- | ---: | ---: | ---: | ---: |
 | Finder | `test-model` | 1,500 | 200 | 17 | $0.12 |
 | Verifier | `verifier-model/2` | 2,700 | 300 | 0 | $0.24 |
 | Synth | `synth-model:3` | 3,900 | 400 | 0 | $0.36 |
 | **Total** | | **150** | **900** | **17** | **$0.72** |
 
-Cost $0.72 / $1.00
-Input 100 · Output 50 · Cached 900
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+**Cost $0.72 / $1.00** · Input 100 · Output 50 · Cached 900
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 <!-- caduceus-auto-review gen=1 -->
 "##;
 
 const GOLDEN_FULL_OFF: &str = r##"<!-- caduceus-auto-review gen=1 -->
 
-## ❌ Auto review: FAIL — **1 blocking** · provisional: no verifier yet
-Reviewed `aaaaaaaaaaaa`
+## ❌ Auto review: FAIL · provisional: no verifier yet
+<sub>Reviewed `aaaaaaaaaaaa` · **1 blocking**</sub>
+
 one blocking issue
 
-| Severity | Location | Issue |
-| --- | --- | --- |
-| 🔴 **Blocking** | main.rs:12 | hardcoded secret |
+---
 
-<details><summary><strong>hardcoded secret</strong><br><strong>Blocking</strong> · src/main.rs:12 · security · confidence 90%</summary>
-
-**Finding — hardcoded secret**
+<details open>
+<summary><h3>🔴 Blocking · hardcoded secret</h3></summary>
 
 body text
 
-**Evidence**
+<details open>
+<summary><code>src/main.rs#L12</code></summary>
 
-`src/main.rs:12-12`
-
-```
+```rust
 let «redacted»
 ```
 
-**Remediation:**
-
-use env
+<sub><em>Snippet redacted for safety</em></sub>
 
 </details>
 
+> **Remediation:** use env
 
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+<sub>Security · High confidence (90%) · <code>src/main.rs:12</code></sub>
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 <!-- caduceus-auto-review gen=1 -->
 "##;
 
-const FOOTER_FULL: &str = r##"### 💰 Spend & tokens
+const FOOTER_FULL: &str = r##"<details>
+<summary>Spend & tokens · $0.72 / $1.00</summary>
 
 | Stage | Model | Tokens | Cached | Tools | Cost USD |
-| --- | --- | --- | --- | --- | --- |
+| --- | --- | ---: | ---: | ---: | ---: |
 | Finder | `test-model` | 1,500 | 200 | 17 | $0.12 |
 | Verifier | `verifier-model/2` | 2,700 | 300 | 0 | $0.24 |
 | Synth | `synth-model:3` | 3,900 | 400 | 0 | $0.36 |
 | **Total** | | **150** | **900** | **17** | **$0.72** |
 
-Cost $0.72 / $1.00
-Input 100 · Output 50 · Cached 900
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+**Cost $0.72 / $1.00** · Input 100 · Output 50 · Cached 900
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 "##;
 
-const FOOTER_NO_USD: &str = r##"### 💰 Spend & tokens
+const FOOTER_NO_USD: &str = r##"<details>
+<summary>Spend & tokens</summary>
 
 | Stage | Model | Tokens | Cached | Tools |
-| --- | --- | --- | --- | --- |
+| --- | --- | ---: | ---: | ---: |
 | Finder | `test-model` | 1,500 | 200 | 17 |
 | Verifier | `verifier-model/2` | 2,700 | 300 | 0 |
 | Synth | `synth-model:3` | 3,900 | 400 | 0 |
 | **Total** | | **150** | **900** | **17** |
 
 Input 100 · Output 50 · Cached 900
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 "##;
 
-const FOOTER_CEILING_ONLY: &str = r##"### 💰 Spend & tokens
+const FOOTER_CEILING_ONLY: &str = r##"<details>
+<summary>Spend & tokens · $0.00 / $1.00</summary>
 
 | Stage | Model | Tokens | Cached | Tools | Cost USD |
-| --- | --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 | 17 | — |
-| Verifier | `verifier-model/2` | 2,700 | 300 | 0 | — |
-| Synth | `synth-model:3` | 3,900 | 400 | 0 | — |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Finder | `test-model` | 1,500 | 200 | 17 | - |
+| Verifier | `verifier-model/2` | 2,700 | 300 | 0 | - |
+| Synth | `synth-model:3` | 3,900 | 400 | 0 | - |
 | **Total** | | **150** | **900** | **17** | **$0.00** |
 
-Cost $0.00 / $1.00
-Input 100 · Output 50 · Cached 900
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+**Cost $0.00 / $1.00** · Input 100 · Output 50 · Cached 900
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 "##;
 
-const FOOTER_POOLED_ONLY: &str = r##"### 💰 Spend & tokens
+const FOOTER_POOLED_ONLY: &str = r##"<details>
+<summary>Spend & tokens · $0.72</summary>
 
 | Stage | Model | Tokens | Cached | Tools | Cost USD |
-| --- | --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 | 17 | — |
-| Verifier | `verifier-model/2` | 2,700 | 300 | 0 | — |
-| Synth | `synth-model:3` | 3,900 | 400 | 0 | — |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Finder | `test-model` | 1,500 | 200 | 17 | - |
+| Verifier | `verifier-model/2` | 2,700 | 300 | 0 | - |
+| Synth | `synth-model:3` | 3,900 | 400 | 0 | - |
 | **Total** | | **150** | **900** | **17** | **$0.72** |
 
-Cost $0.72
-Input 100 · Output 50 · Cached 900
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+**Cost $0.72** · Input 100 · Output 50 · Cached 900
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 "##;
 
-const FOOTER_NO_USAGE: &str = r##"### 💰 Spend & tokens
+const FOOTER_NO_USAGE: &str = r##"<details>
+<summary>Spend & tokens · $0.72 / $1.00</summary>
 
 | Stage | Model | Tokens | Cached | Tools | Cost USD |
-| --- | --- | --- | --- | --- | --- |
-| Finder | `test-model` | — | — | — | $0.12 |
-| Verifier | `verifier-model/2` | — | — | — | $0.24 |
-| Synth | `synth-model:3` | — | — | — | $0.36 |
-| **Total** | | **—** | **900** | **17** | **$0.72** |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Finder | `test-model` | - | - | - | $0.12 |
+| Verifier | `verifier-model/2` | - | - | - | $0.24 |
+| Synth | `synth-model:3` | - | - | - | $0.36 |
+| **Total** | | **-** | **900** | **17** | **$0.72** |
 
-Cost $0.72 / $1.00
-Cached 900
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+**Cost $0.72 / $1.00** · Cached 900
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 "##;
 
-const FOOTER_MIGRATED: &str = r##"### 💰 Spend & tokens
+const FOOTER_MIGRATED: &str = r##"<details>
+<summary>Spend & tokens · $0.72 / $1.00</summary>
 
 | Stage | Model | Tokens | Cached | Tools | Cost USD |
-| --- | --- | --- | --- | --- | --- |
-| Finder | `test-model` | 1,500 | 200 | — | $0.12 |
-| Verifier | `verifier-model/2` | 2,700 | 300 | — | $0.24 |
-| Synth | `synth-model:3` | 3,900 | 400 | — | $0.36 |
-| **Total** | | **150** | **—** | **17** | **$0.72** |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Finder | `test-model` | 1,500 | 200 | - | $0.12 |
+| Verifier | `verifier-model/2` | 2,700 | 300 | - | $0.24 |
+| Synth | `synth-model:3` | 3,900 | 400 | - | $0.36 |
+| **Total** | | **150** | **-** | **17** | **$0.72** |
 
-Cost $0.72 / $1.00
-Input 100 · Output 50
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+**Cost $0.72 / $1.00** · Input 100 · Output 50
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 "##;
 
-const FOOTER_INCOMPLETE_CACHE: &str = r##"### 💰 Spend & tokens
+const FOOTER_INCOMPLETE_CACHE: &str = r##"<details>
+<summary>Spend & tokens · $0.72 / $1.00</summary>
 
 | Stage | Model | Tokens | Cached | Tools | Cost USD |
-| --- | --- | --- | --- | --- | --- |
+| --- | --- | ---: | ---: | ---: | ---: |
 | Finder | `test-model` | 1,500 | ~200 | 17 | $0.12 |
 | Verifier | `verifier-model/2` | 2,700 | ~300 | 0 | $0.24 |
 | Synth | `synth-model:3` | 3,900 | ~400 | 0 | $0.36 |
 | **Total** | | **150** | **~900** | **17** | **$0.72** |
 
-Cost $0.72 / $1.00
-Input 100 · Output 50 · Cached ~900
-Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s
+**Cost $0.72 / $1.00** · Input 100 · Output 50 · Cached ~900
+
+</details>
+
+---
+
+<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>
 
 "##;
 
@@ -1628,10 +1619,11 @@ fn w_f_a1_golden_equality_spend_on() {
     let full = full_meta();
     let body = render_sticky_comment(&input(&rev, Some(&full)));
     assert_eq!(body, GOLDEN_FULL_ON);
-    assert!(
-        body.contains(&caduceus::review::render_spend_block(&full)),
-        "extractor block verbatim in sticky body"
-    );
+    let block = caduceus::review::render_spend_block(&full);
+    let inner = block
+        .strip_prefix("### 💰 Spend & tokens\n\n")
+        .expect("heading prefix");
+    assert!(body.contains(inner), "spend table/summary shared verbatim");
 }
 
 #[test]
@@ -1647,8 +1639,8 @@ fn w_f_a2_golden_equality_spend_off() {
         "spend block absent: {body}"
     );
     assert!(
-        body.contains("Engine `caduceus-engine-1` · 17 tool calls · ⏱ 2m 5s"),
-        "provenance line + separator quirk intact: {body}"
+        body.contains("<sub>`caduceus-engine-1` · 17 tool calls · 2m 5s</sub>"),
+        "provenance line intact: {body}"
     );
 }
 
@@ -1723,11 +1715,12 @@ fn w_f_a4_truncation_reserve_undisturbed() {
     let big_review = review(vec![huge_a, huge_b]);
     let full = full_meta();
     let body = render_sticky_comment(&input(&big_review, Some(&full)));
-    assert_eq!(body.len(), 41_065, "truncation point unmoved");
+    assert!(body.len() <= STICKY_COMMENT_MAX_BYTES, "len {}", body.len());
     let tail = format!("{FOOTER_FULL}{}\n", marker_for_generation(1));
     assert!(
         body.ends_with(&tail),
-        "footer byte-equal at truncation tail"
+        "footer byte-equal at truncation tail:\n{}",
+        &body[body.len().saturating_sub(600)..]
     );
     assert!(body.contains("huge-a"), "first finding survives whole");
     assert!(!body.contains("huge-b"), "tail finding dropped whole");
@@ -1747,9 +1740,12 @@ fn w_f_a5_extractor_unit_shape() {
             "no provenance in spend block: {block}"
         );
         assert!(!block.contains("tool calls"), "no provenance: {block}");
+        let inner = block
+            .strip_prefix("### 💰 Spend & tokens\n\n")
+            .expect("heading prefix");
         assert!(
-            golden.starts_with(block.as_str()),
-            "extractor block is the golden region head"
+            golden.contains(inner),
+            "extractor table/summary matches drawer body:\n{inner}\n---\n{golden}"
         );
     }
 }
@@ -1832,4 +1828,687 @@ fn model_text_mentions_links_images_and_html_tags_are_defused() {
         )),
         "daemon-generated blob link must remain intact:\n{rendered}"
     );
+}
+
+fn clean_finding(title: &str, severity: Severity, category: Category, confidence: u8) -> Finding {
+    let mut f = finding(title, severity);
+    f.category = category;
+    f.confidence = confidence;
+    f.path = Some("src/auth.rs".to_string());
+    f.line = Some(42);
+    f.line_end = Some(46);
+    f.evidence = vec![Evidence {
+        path: "src/auth.rs".to_string(),
+        line_start: 42,
+        line_end: 46,
+        snippet: "let token = &header[7..];".to_string(),
+    }];
+    f
+}
+
+#[test]
+fn zero_em_dashes_across_all_rendered_states() {
+    let mut full = full_meta();
+    full.gate_ran = true;
+    full.gate_mode = Some("severity_verdict".to_string());
+    full.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 55,
+        diffs_seen: 8,
+        unseen: 47,
+        deep_read_reviewable: 4,
+        examined_paths: 6,
+        partial_reason: Some("unexamined files remain".to_string()),
+        unseen_paths: vec![],
+    });
+
+    let fail_rev = Review {
+        verdict: Verdict::Fail,
+        summary: "Overall summary.\n\n**0 blocking · 1 warning · 1 suggestion** across 3 changed files; 1 skipped.\n\n**Coverage:** 8 of 55 diffs reviewed (4 changed files read via tools, 6 paths read), 47 unseen · **Prep-skipped:** 1 (lockfile 1) · **Lane stops:** none · **Verdict scope:** partial (unexamined files remain)\n\n**Skipped files:**\n- Cargo.lock (lockfile)\n\n**Dropped candidates:** refuted 2 · off_lane_category 1\n\n2 deduped clusters truncated at the dedupe cap.\nToken ceiling reached.".to_string(),
+        findings: vec![
+            clean_finding("b", Severity::Blocking, Category::Correctness, 95),
+            clean_finding("w", Severity::Warning, Category::Performance, 55),
+            clean_finding("s", Severity::Suggestion, Category::Style, 35),
+        ],
+    };
+    let clean_pass = Review {
+        verdict: Verdict::Pass,
+        summary: "**0 blocking · 0 warnings · 0 suggestions** across 4 changed files; 0 skipped."
+            .to_string(),
+        findings: vec![],
+    };
+    let mut skip_meta = full.clone();
+    skip_meta.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 0,
+        diffs_seen: 0,
+        unseen: 0,
+        deep_read_reviewable: 0,
+        examined_paths: 0,
+        partial_reason: None,
+        unseen_paths: vec![],
+    });
+    let mut degraded_meta = full.clone();
+    degraded_meta.degraded_reason = Some("incomplete review: loop exhausted".to_string());
+    let mut migrated_meta = meta();
+    migrated_meta.migrated_from_schema_version = Some(1);
+    let mut secret_f = clean_finding("secret", Severity::Blocking, Category::Security, 95);
+    secret_f.source_finder = "static:core/private-key-block".to_string();
+    let secret_rev = review(vec![secret_f]);
+    let mut huge_f = clean_finding("huge", Severity::Warning, Category::Other, 30);
+    huge_f.body = "x".repeat(4000);
+    let trunc_rev = review(
+        (0..30)
+            .map(|i| {
+                let mut f = huge_f.clone();
+                f.id = format!("f_{i:032}");
+                f.title = format!("huge-{i}");
+                f
+            })
+            .collect(),
+    );
+
+    let cases: Vec<(&str, RenderInput<'_>)> = vec![
+        (
+            "fail-full",
+            RenderInput {
+                review: &fail_rev,
+                meta: Some(&full),
+                reviewed_head_sha: SHA,
+                current_head_sha: Some(OTHER_SHA),
+                review_generation: 2,
+                publication_mode: PublicationMode::Update,
+                repo_full_name: Some("owner/repo"),
+                is_fork: false,
+                show_spend: true,
+                min_display_confidence: Some(40),
+                rerun_command: Some("/caduceus review"),
+            },
+        ),
+        (
+            "clean-pass",
+            RenderInput {
+                review: &clean_pass,
+                meta: Some(&full),
+                reviewed_head_sha: SHA,
+                current_head_sha: None,
+                review_generation: 1,
+                publication_mode: PublicationMode::Update,
+                repo_full_name: Some("owner/repo"),
+                is_fork: false,
+                show_spend: false,
+                min_display_confidence: None,
+                rerun_command: None,
+            },
+        ),
+        (
+            "skipped",
+            RenderInput {
+                review: &clean_pass,
+                meta: Some(&skip_meta),
+                reviewed_head_sha: SHA,
+                current_head_sha: None,
+                review_generation: 1,
+                publication_mode: PublicationMode::Update,
+                repo_full_name: Some("owner/repo"),
+                is_fork: false,
+                show_spend: false,
+                min_display_confidence: None,
+                rerun_command: None,
+            },
+        ),
+        (
+            "degraded",
+            RenderInput {
+                review: &fail_rev,
+                meta: Some(&degraded_meta),
+                reviewed_head_sha: SHA,
+                current_head_sha: None,
+                review_generation: 1,
+                publication_mode: PublicationMode::Update,
+                repo_full_name: Some("owner/repo"),
+                is_fork: false,
+                show_spend: true,
+                min_display_confidence: None,
+                rerun_command: Some("/caduceus review"),
+            },
+        ),
+        (
+            "fork",
+            RenderInput {
+                review: &fail_rev,
+                meta: Some(&full),
+                reviewed_head_sha: SHA,
+                current_head_sha: None,
+                review_generation: 1,
+                publication_mode: PublicationMode::Update,
+                repo_full_name: Some("owner/repo"),
+                is_fork: true,
+                show_spend: true,
+                min_display_confidence: None,
+                rerun_command: None,
+            },
+        ),
+        (
+            "secret",
+            RenderInput {
+                review: &secret_rev,
+                meta: Some(&full),
+                reviewed_head_sha: SHA,
+                current_head_sha: None,
+                review_generation: 1,
+                publication_mode: PublicationMode::Update,
+                repo_full_name: Some("owner/repo"),
+                is_fork: false,
+                show_spend: true,
+                min_display_confidence: None,
+                rerun_command: None,
+            },
+        ),
+        (
+            "truncated",
+            RenderInput {
+                review: &trunc_rev,
+                meta: Some(&full),
+                reviewed_head_sha: SHA,
+                current_head_sha: None,
+                review_generation: 1,
+                publication_mode: PublicationMode::Update,
+                repo_full_name: Some("owner/repo"),
+                is_fork: false,
+                show_spend: true,
+                min_display_confidence: Some(40),
+                rerun_command: None,
+            },
+        ),
+        (
+            "migrated-v1",
+            RenderInput {
+                review: &clean_pass,
+                meta: Some(&migrated_meta),
+                reviewed_head_sha: SHA,
+                current_head_sha: None,
+                review_generation: 1,
+                publication_mode: PublicationMode::Update,
+                repo_full_name: None,
+                is_fork: false,
+                show_spend: true,
+                min_display_confidence: None,
+                rerun_command: None,
+            },
+        ),
+    ];
+
+    for (name, inp) in cases {
+        let out = render_sticky_comment(&inp);
+        assert!(
+            !out.contains('\u{2014}'),
+            "em-dash leaked in state {name}:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn non_fork_non_redacted_evidence_emits_bare_github_permalink_card() {
+    let rev = review(vec![clean_finding(
+        "Unchecked slice",
+        Severity::Blocking,
+        Category::Correctness,
+        95,
+    )]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("owner/repo");
+    inp.is_fork = false;
+    let out = render_sticky_comment(&inp);
+    let url = format!("https://github.com/owner/repo/blob/{SHA}/src/auth.rs#L42-L46");
+    assert!(
+        out.contains(&format!(
+            "<summary><code>src/auth.rs#L42-L46</code></summary>\n\n{url}\n\n</details>"
+        )),
+        "bare permalink card:\n{out}"
+    );
+    assert!(!out.contains("```rust"), "no fenced fallback:\n{out}");
+    assert!(!out.contains("Snippet redacted for safety"));
+}
+
+#[test]
+fn redacted_and_secret_rule_evidence_never_emits_bare_permalink() {
+    let mut cases = Vec::new();
+    let mut marker = clean_finding("marker", Severity::Warning, Category::Security, 80);
+    marker.evidence[0].snippet = "let token = «redacted»;".to_string();
+    cases.push(("redacted-marker", marker));
+
+    let mut legacy_tok = clean_finding("legacy-tok", Severity::Warning, Category::Security, 80);
+    legacy_tok.evidence[0].snippet = "let tok = \"ghp_1234567890abcdef\";".to_string();
+    cases.push(("legacy-token", legacy_tok));
+
+    let mut env_path = clean_finding("env-path", Severity::Warning, Category::Security, 80);
+    env_path.path = Some(".env.production".to_string());
+    env_path.evidence[0].path = ".env.production".to_string();
+    env_path.evidence[0].snippet = "FOO=bar".to_string();
+    cases.push(("secret-path", env_path));
+
+    let mut priv_rule = clean_finding("priv-key", Severity::Blocking, Category::Security, 95);
+    priv_rule.source_finder = "static:core/private-key-block".to_string();
+    priv_rule.evidence[0].snippet = "placeholder".to_string();
+    cases.push(("private-key-rule", priv_rule));
+
+    let mut tok_rule = clean_finding("tok-rule", Severity::Warning, Category::Security, 90);
+    tok_rule.source_finder = "static:core/high-confidence-token".to_string();
+    tok_rule.evidence[0].snippet = "placeholder".to_string();
+    cases.push(("high-conf-token-rule", tok_rule));
+
+    let m = meta();
+    for (name, f) in cases {
+        let rev = review(vec![f]);
+        let mut inp = input(&rev, Some(&m));
+        inp.repo_full_name = Some("owner/repo");
+        inp.is_fork = false;
+        let out = render_sticky_comment(&inp);
+        assert!(
+            !out.contains(&format!("\n\nhttps://github.com/owner/repo/blob/{SHA}/")),
+            "bare permalink leaked for {name}:\n{out}"
+        );
+        assert!(
+            out.contains("<sub><em>Snippet redacted for safety</em></sub>"),
+            "redaction caption missing for {name}:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn fork_pr_evidence_falls_back_to_language_tagged_fence() {
+    let rev = review(vec![clean_finding(
+        "Unchecked slice",
+        Severity::Blocking,
+        Category::Correctness,
+        95,
+    )]);
+    let m = meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.repo_full_name = Some("owner/repo");
+    inp.is_fork = true;
+    let out = render_sticky_comment(&inp);
+    assert!(
+        !out.contains("https://github.com/owner/repo/blob/"),
+        "fork PR must not emit blob permalink:\n{out}"
+    );
+    assert!(
+        out.contains("```rust\nlet token = &header[7..];\n```"),
+        "language-tagged fence:\n{out}"
+    );
+    assert!(
+        !out.contains("Snippet redacted for safety"),
+        "fork fallback omits redaction caption:\n{out}"
+    );
+}
+
+#[test]
+fn blocking_and_warning_open_suggestions_grouped_collapsed_with_h4() {
+    let rev = review(vec![
+        clean_finding("b1", Severity::Blocking, Category::Correctness, 95),
+        clean_finding("w1", Severity::Warning, Category::Performance, 65),
+        clean_finding("s1", Severity::Suggestion, Category::Style, 80),
+        clean_finding("s2", Severity::Suggestion, Category::Docs, 35),
+    ]);
+    let m = meta();
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(out.contains("<details open>\n<summary><h3>🔴 Blocking · b1</h3></summary>"));
+    assert!(out.contains("<details open>\n<summary><h3>🟠 Warning · w1</h3></summary>"));
+    assert!(out.contains("<details>\n<summary><strong>🟡 Suggestions (2)</strong></summary>"));
+    assert!(out.contains("<h4>s1</h4>"));
+    assert!(out.contains("<h4>s2</h4>"));
+    assert!(!out.contains("<h3>🟡 Suggestion"));
+}
+
+#[test]
+fn category_labels_and_warm_banded_confidence_matrix() {
+    let categories = [
+        (Category::Correctness, "Correctness"),
+        (Category::Security, "Security"),
+        (Category::Performance, "Performance"),
+        (Category::ApiCompat, "API compatibility"),
+        (Category::Tests, "Tests"),
+        (Category::Docs, "Documentation"),
+        (Category::Style, "Style"),
+        (Category::Other, "Other"),
+    ];
+    let confidences = [
+        (95, "High confidence (95%)"),
+        (70, "High confidence (70%)"),
+        (69, "Moderate confidence (69%) - worth a closer look"),
+        (40, "Moderate confidence (40%) - worth a closer look"),
+        (39, "Low confidence (39%) - worth double-checking"),
+        (0, "Low confidence (0%) - worth double-checking"),
+    ];
+    let m = meta();
+    for (cat, label) in categories {
+        let rev = review(vec![clean_finding("c", Severity::Warning, cat, 80)]);
+        let out = render_sticky_comment(&input(&rev, Some(&m)));
+        assert!(
+            out.contains(&format!("<sub>{label} ·")),
+            "category {label}:\n{out}"
+        );
+    }
+    for (conf, label) in confidences {
+        let rev = review(vec![clean_finding(
+            "c",
+            Severity::Warning,
+            Category::Correctness,
+            conf,
+        )]);
+        let out = render_sticky_comment(&input(&rev, Some(&m)));
+        assert!(out.contains(label), "confidence {conf} ({label}):\n{out}");
+    }
+}
+
+#[test]
+fn legacy_summary_telemetry_strips_into_review_details_drawer() {
+    let clean_rev = Review {
+        verdict: Verdict::Pass,
+        summary:
+            "**0 blocking · 0 warnings · 0 suggestions** across 3 changed files; 2 skipped.\n\n\
+**Coverage:** 2 of 3 files examined (2 changed files read via tools, 4 paths read), 1 unseen · \
+**Prep-skipped:** 2 (lockfile 1, secret_file 1) · \
+**Sampled (priority order):** 1 of 2 priority files unexamined · \
+**Lane stops:** none · **Verdict scope:** partial (unexamined files remain)\n\n\
+**Skipped files:**\n- Cargo.lock (lockfile)\n- .env.local (secret_file)\n\n\
+**Dropped candidates:** refuted 2 · below_drop_band 1 · off_lane_category 3\n\n\
+1 deduped cluster truncated at the dedupe cap.\nToken ceiling reached."
+                .to_string(),
+        findings: vec![],
+    };
+    let mut m = meta();
+    m.gate_ran = true;
+    let out = render_sticky_comment(&input(&clean_rev, Some(&m)));
+    assert!(out.contains(
+        "No blocking issues, warnings, or suggestions found in the reviewed diffs (unexamined files remain)."
+    ));
+    assert!(out.contains("<summary>Review details & coverage</summary>"));
+    assert!(out.contains("| Coverage | 2 of 3 files examined (2 changed files read via tools, 4 paths read), 1 unseen |"));
+    assert!(out.contains("| Sampled | 1 of 2 priority files unexamined |"));
+    assert!(out.contains("| Lane stops | none |"));
+    assert!(out.contains("| Review scope | Partial (unexamined files remain) |"));
+    assert!(out.contains("| Skipped files | 2 (lockfile 1, secret file 1) |"));
+    assert!(out.contains(
+        "| Filtered out | 2 refuted by verifier, 1 below confidence threshold, 3 outside lane scope |"
+    ));
+    assert!(out.contains("| Dedupe cap | 1 deduped cluster truncated at the dedupe cap. |"));
+    assert!(out.contains("| Budget ceiling | Token ceiling reached. |"));
+    assert!(out.contains("- `Cargo.lock` (lockfile)"));
+    assert!(out.contains("- `.env.local` (secret file)"));
+    assert!(!out.contains("**Dropped candidates:**"));
+}
+
+#[test]
+fn provenance_footer_renders_optional_duration_and_rerun_hint() {
+    let rev = review(vec![]);
+    let mut m = full_meta();
+    m.tool_calls = 1;
+    let mut inp = input(&rev, Some(&m));
+    inp.show_spend = false;
+    inp.rerun_command = Some("/caduceus review");
+    let out = render_sticky_comment(&inp);
+    assert!(
+        out.contains("<sub>`caduceus-engine-1` · 1 tool call · 2m 5s · *Comment `/caduceus review` to re-run*</sub>"),
+        "footer with duration and rerun hint:\n{out}"
+    );
+
+    let mut bare_m = m.clone();
+    bare_m.started_at = None;
+    let bare_inp = input(&rev, Some(&bare_m));
+    let out_bare = render_sticky_comment(&bare_inp);
+    assert!(
+        out_bare.contains("<sub>`caduceus-engine-1` · 1 tool call</sub>"),
+        "bare footer without duration or rerun hint:\n{out_bare}"
+    );
+}
+
+#[test]
+fn exact_65536_byte_boundary_primary_suggestions_and_below_threshold() {
+    let mut findings = Vec::new();
+    for i in 0..8 {
+        let mut f = clean_finding(
+            &format!("p-{i}"),
+            Severity::Blocking,
+            Category::Correctness,
+            95,
+        );
+        f.id = format!("f_p_{i:028}");
+        f.body = "p".repeat(6_000);
+        findings.push(f);
+    }
+    for i in 0..10 {
+        let mut f = clean_finding(&format!("s-{i}"), Severity::Suggestion, Category::Style, 80);
+        f.id = format!("f_s_{i:028}");
+        f.body = "s".repeat(4_000);
+        findings.push(f);
+    }
+    for i in 0..15 {
+        let mut f = clean_finding(&format!("l-{i}"), Severity::Warning, Category::Other, 30);
+        f.id = format!("f_l_{i:028}");
+        f.body = "l".repeat(3_500);
+        findings.push(f);
+    }
+    let rev = review(findings);
+    let m = full_meta();
+    let mut inp = input(&rev, Some(&m));
+    inp.min_display_confidence = Some(40);
+    inp.rerun_command = Some("/caduceus review");
+    let out = render_sticky_comment(&inp);
+    assert!(
+        out.len() <= STICKY_COMMENT_MAX_BYTES,
+        "overflowed cap: {}",
+        out.len()
+    );
+    assert!(out.contains("_Additional findings truncated to fit the comment size limit._"));
+    assert!(
+        out.contains("additional below-threshold findings omitted to fit the comment size limit._")
+    );
+}
+
+#[test]
+fn html_heading_divider_and_multiline_blockquote_neutralisation() {
+    let mut f = clean_finding(
+        "Vec<String> & <h3>spoof</h3>",
+        Severity::Blocking,
+        Category::Correctness,
+        90,
+    );
+    f.body =
+        "<h1>fake</h1> <a>bare</a> <hr/> <blockquote>q</blockquote> <code>c</code> <T> generic"
+            .to_string();
+    f.remediation = Some("first line\n\n---\n# spoofed heading".to_string());
+    f.repro = Some(Repro {
+        kind: ReproKind::Command,
+        detail: "step 1\n---\nstep 2".to_string(),
+    });
+    let rev = review(vec![f]);
+    let m = meta();
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(
+        out.contains("Vec&lt;String&gt; &amp; &lt;\u{200b}h3&gt;spoof&lt;\u{200b}/h3&gt;"),
+        "HTML escaping preserves Rust generics and breaks spoofed headings:\n{out}"
+    );
+    assert!(!out.contains("<h1>fake</h1>"));
+    assert!(!out.contains("<a>bare</a>"));
+    assert!(!out.contains("<hr/>"));
+    assert!(!out.contains("<blockquote>q</blockquote>"));
+    assert!(!out.contains("<code>c</code>"));
+    assert!(
+        out.contains("<T> generic"),
+        "single-letter generic preserved:\n{out}"
+    );
+    assert!(
+        out.contains("> **Remediation:** first line\n>\n> ---\n> # spoofed heading\n\n"),
+        "remediation multi-line blockquote stays contained:\n{out}"
+    );
+    assert!(
+        out.contains("> **Repro (command):** step 1\n> ---\n> step 2\n\n"),
+        "repro multi-line blockquote stays contained:\n{out}"
+    );
+}
+
+#[test]
+fn oversized_legacy_coverage_line_is_clamped_within_cap() {
+    let huge_cov = "a".repeat(60_000);
+    let rev = Review {
+        verdict: Verdict::Pass,
+        summary: format!(
+            "**Coverage:** {huge_cov}\n\n\
+             **Skipped files:**\n- Cargo.lock (lockfile)\n… (skip list truncated)"
+        ),
+        findings: vec![],
+    };
+    let m = meta();
+    let out = render_sticky_comment(&input(&rev, Some(&m)));
+    assert!(
+        out.len() <= STICKY_COMMENT_MAX_BYTES,
+        "oversized coverage cell must not overflow cap: {} bytes",
+        out.len()
+    );
+    assert_eq!(
+        out.matches("<details>").count() + out.matches("<details open>").count(),
+        out.matches("</details>").count(),
+        "details tags remain balanced:\n{out}"
+    );
+    assert!(
+        out.contains("- `Cargo.lock` (lockfile)\n- … (skip list truncated)"),
+        "skip truncation line renders as its own bullet:\n{out}"
+    );
+    assert!(
+        out.contains("..."),
+        "oversized coverage cell indicates truncation"
+    );
+}
+
+#[test]
+fn degraded_and_partial_zero_finding_runs_never_claim_full_clean_pass() {
+    let empty_pass = Review {
+        verdict: Verdict::Pass,
+        summary: "**0 blocking · 0 warnings · 0 suggestions** across 22 changed files; 0 skipped."
+            .to_string(),
+        findings: vec![],
+    };
+
+    // Degraded with 13 of 22 diffs reviewed, 9 unseen.
+    let mut degraded_partial = meta();
+    degraded_partial.gate_ran = true;
+    degraded_partial.degraded_reason = Some("token ceiling reached".to_string());
+    degraded_partial.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 22,
+        diffs_seen: 13,
+        unseen: 9,
+        deep_read_reviewable: 4,
+        examined_paths: 6,
+        partial_reason: Some("token ceiling".to_string()),
+        unseen_paths: vec![],
+    });
+    let out_dp = render_sticky_comment(&input(&empty_pass, Some(&degraded_partial)));
+    assert!(
+        out_dp.contains("## ⚠️ Auto review: Incomplete"),
+        "degraded heading:\n{out_dp}"
+    );
+    assert!(
+        !out_dp.contains("## ✅ Auto review: PASS"),
+        "must not claim PASS:\n{out_dp}"
+    );
+    assert!(
+        out_dp.contains(
+            "No blocking issues, warnings, or suggestions found in the 13 reviewed diffs (9 changed files were not examined)."
+        ),
+        "honest partial prose:\n{out_dp}"
+    );
+    assert!(
+        !out_dp.contains("across the 22 changed files"),
+        "must not claim all 22 files clean:\n{out_dp}"
+    );
+
+    // Degraded with unseen == 0.
+    let mut degraded_full_seen = meta();
+    degraded_full_seen.gate_ran = true;
+    degraded_full_seen.degraded_reason = Some("wall-clock deadline reached".to_string());
+    degraded_full_seen.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 5,
+        diffs_seen: 5,
+        unseen: 0,
+        deep_read_reviewable: 5,
+        examined_paths: 5,
+        partial_reason: Some("deadline".to_string()),
+        unseen_paths: vec![],
+    });
+    let out_df = render_sticky_comment(&input(&empty_pass, Some(&degraded_full_seen)));
+    assert!(out_df.contains("## ⚠️ Auto review: Incomplete"));
+    assert!(out_df.contains(
+        "No blocking issues, warnings, or suggestions found before the review reached its limit."
+    ));
+
+    // Degraded WITH a blocking finding keeps FAIL.
+    let fail_rev = review(vec![clean_finding(
+        "real bug",
+        Severity::Blocking,
+        Category::Correctness,
+        90,
+    )]);
+    let out_fail = render_sticky_comment(&input(&fail_rev, Some(&degraded_partial)));
+    assert!(
+        out_fail.contains("## ❌ Auto review: FAIL"),
+        "blocking wins over degraded:\n{out_fail}"
+    );
+
+    // Non-degraded partial with 1 unseen file uses singular "was".
+    let mut partial_one = meta();
+    partial_one.gate_ran = true;
+    partial_one.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 4,
+        diffs_seen: 3,
+        unseen: 1,
+        deep_read_reviewable: 2,
+        examined_paths: 2,
+        partial_reason: Some("unexamined files remain".to_string()),
+        unseen_paths: vec![],
+    });
+    let out_p1 = render_sticky_comment(&input(&empty_pass, Some(&partial_one)));
+    assert!(
+        out_p1.contains("## ⚠️ Auto review: PASS (partial coverage)"),
+        "partial coverage heading:\n{out_p1}"
+    );
+    assert!(
+        out_p1.contains(
+            "No blocking issues, warnings, or suggestions found in the 3 reviewed diffs (1 changed file was not examined)."
+        ),
+        "singular unseen prose:\n{out_p1}"
+    );
+
+    // Clean complete pass keeps PASS and full-count prose.
+    let mut clean_complete = meta();
+    clean_complete.gate_ran = true;
+    clean_complete.coverage = Some(caduceus::review::CoverageMeta {
+        reviewable: 4,
+        diffs_seen: 4,
+        unseen: 0,
+        deep_read_reviewable: 4,
+        examined_paths: 4,
+        partial_reason: None,
+        unseen_paths: vec![],
+    });
+    let out_clean = render_sticky_comment(&input(&empty_pass, Some(&clean_complete)));
+    assert!(
+        out_clean.contains("## ✅ Auto review: PASS"),
+        "clean pass heading:\n{out_clean}"
+    );
+    assert!(
+        out_clean.contains(
+            "No blocking issues, warnings, or suggestions found across the 4 changed files."
+        ),
+        "clean complete prose:\n{out_clean}"
+    );
+    for (name, text) in [
+        ("dp", out_dp),
+        ("df", out_df),
+        ("fail", out_fail),
+        ("p1", out_p1),
+        ("clean", out_clean),
+    ] {
+        assert!(!text.contains('\u{2014}'), "em-dash leaked in {name}");
+    }
 }

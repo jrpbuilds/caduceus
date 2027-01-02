@@ -155,6 +155,13 @@ pub(crate) fn static_tier_for(source_finder: &str) -> Option<Tier> {
     )
 }
 
+pub(crate) fn is_secret_rule(source_finder: &str) -> bool {
+    source_finder
+        .strip_prefix("static:")
+        .and_then(|id| RULES.iter().find(|def| def.id == id))
+        .is_some_and(|def| def.redact_match)
+}
+
 struct CompiledRule {
     def: &'static RuleDef,
     regex: Regex,

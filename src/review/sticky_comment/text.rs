@@ -1,14 +1,28 @@
 //! Text helpers for the canonical v3 sticky renderer: severity
-//! labels, escaping/neutralisation, links, locations, row/details
-//! rendering, and token figures.
+//! labels, escaping/neutralisation, links, card rendering, and
+//! token figures.
 
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::review::{category_wire_name, Finding, Review, RunMeta, Severity};
+use crate::review::{Category, Evidence, Finding, Review, RunMeta, Severity};
 
 use super::marker::REVIEW_MARKER_PREFIX;
+
+pub(super) struct CardRenderContext<'a> {
+    pub repo_full_name: Option<&'a str>,
+    pub reviewed_head_sha: &'a str,
+    pub is_fork: bool,
+}
+
+pub(super) fn count_word(n: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if n == 1 {
+        singular
+    } else {
+        plural
+    }
+}
 
 fn severity_label(severity: Severity) -> &'static str {
     match severity {
@@ -18,10 +32,6 @@ fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
-/// Severity emoji (Mockup A): decoration only — the word from
-/// [`severity_label`] always rides beside it, so an
-/// emoji-stripped render (email/plain-text) still names every
-/// severity unambiguously.
 fn severity_emoji(severity: Severity) -> &'static str {
     match severity {
         Severity::Blocking => "🔴",
@@ -30,28 +40,82 @@ fn severity_emoji(severity: Severity) -> &'static str {
     }
 }
 
-/// Title truncation budgets (chars): the table cell crushes
-/// first, the expander summary wraps first. Truncation is at a
-/// word boundary with `…` appended; the full title always
-/// survives in the expander body, so nothing is lost.
-const TABLE_TITLE_MAX_CHARS: usize = 80;
-const SUMMARY_TITLE_MAX_CHARS: usize = 90;
-
-/// Truncate `title` to at most `max_chars` chars at a word
-/// boundary, appending `…` when cut. Operates on the raw title
-/// (callers escape/neutralise after) and is char-boundary safe;
-/// a single word longer than the budget is hard-cut.
-fn truncate_title(title: &str, max_chars: usize) -> String {
-    if title.chars().count() <= max_chars {
-        return title.to_string();
+pub(super) fn category_display_name(category: Category) -> &'static str {
+    match category {
+        Category::Correctness => "Correctness",
+        Category::Security => "Security",
+        Category::Performance => "Performance",
+        Category::ApiCompat => "API compatibility",
+        Category::Tests => "Tests",
+        Category::Docs => "Documentation",
+        Category::Style => "Style",
+        Category::Other => "Other",
     }
-    let limit = max_chars.saturating_sub(1);
-    let kept: String = title.chars().take(limit).collect();
-    let cut = match kept.rfind(|c: char| c.is_whitespace()) {
-        Some(idx) if idx > 0 => kept[..idx].trim_end(),
-        _ => kept.trim_end(),
+}
+
+pub(super) fn confidence_display(confidence: u8) -> String {
+    if confidence >= 70 {
+        format!("High confidence ({confidence}%)")
+    } else if confidence >= 40 {
+        format!("Moderate confidence ({confidence}%) - worth a closer look")
+    } else {
+        format!("Low confidence ({confidence}%) - worth double-checking")
+    }
+}
+
+pub(super) fn code_fence_lang(path: &str) -> &'static str {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    match base {
+        "Dockerfile" => return "dockerfile",
+        "Makefile" | "GNUmakefile" => return "makefile",
+        "CMakeLists.txt" => return "cmake",
+        _ => {}
+    }
+    let Some((_, ext)) = base.rsplit_once('.') else {
+        return "";
     };
-    format!("{cut}…")
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "js" | "mjs" | "cjs" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "jsx" => "jsx",
+        "go" => "go",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "rb" => "ruby",
+        "sh" | "bash" | "zsh" => "bash",
+        "sql" => "sql",
+        "json" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "xml" => "xml",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "md" => "markdown",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
+        "cs" => "csharp",
+        "swift" => "swift",
+        "php" => "php",
+        "lua" => "lua",
+        "tf" | "tfvars" => "hcl",
+        "ini" | "cfg" => "ini",
+        "env" => "bash",
+        "proto" => "protobuf",
+        _ => "",
+    }
+}
+
+pub(super) fn evidence_requires_redacted_fallback(finding: &Finding, evidence: &Evidence) -> bool {
+    let redact = crate::review::engine::static_analysis::redact_all_credential_patterns;
+    evidence.snippet.contains("\u{00ab}redacted\u{00bb}")
+        || redact(&evidence.snippet) != evidence.snippet
+        || redact(&evidence.path) != evidence.path
+        || crate::review::engine::prep::is_secret_path(&evidence.path)
+        || crate::review::engine::static_analysis::is_secret_rule(&finding.source_finder)
 }
 
 /// Wall-clock span for the footer provenance line (`4m 12s`);
@@ -69,13 +133,17 @@ pub(super) fn format_duration(meta: &RunMeta) -> Option<String> {
     })
 }
 
+/// Escape text placed directly inside HTML elements so model output cannot
+/// break tags or lose Rust generics like `Vec<String>`.
+pub(super) fn escape_html_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Escape a table cell: pipes would break the grid, newlines would
 /// break the row. Model-supplied text never reaches the grid raw.
 pub(super) fn escape_table_cell(text: &str) -> String {
-    // Display-boundary credential redaction: paths and
-    // titles render through here; a credential-shaped filename
-    // component must not publish even though the same name is
-    // visible in the PR file list.
     let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(text);
     neutralise_model_text(&redacted)
         .replace('`', "'")
@@ -83,17 +151,9 @@ pub(super) fn escape_table_cell(text: &str) -> String {
         .replace(['\n', '\r'], " ")
 }
 
-/// Neutralise model-supplied text for embedding in the sticky comment
-/// and check-run summaries:
-/// - breaks the caduceus marker prefix so finding text cannot fake a marker;
-/// - breaks `<details>`, `<summary>`, `<a>`, `<img>`, `<picture>`, and
-///   `<source>` HTML tags;
-/// - defuses raw `@` mentions (`@user`, `@org/team`) with U+200B so prompt
-///   injection cannot ping users or teams;
-/// - defuses markdown inline links/images (`[text](url)`, `![alt](url)`),
-///   reference definitions (`[ref]: url`), and bare URL/mailto autolinks so
-///   model text cannot render clickable links or remote images under the bot
-///   identity. Daemon-generated code links are constructed after this pass.
+/// Neutralise model-supplied text for embedding in sticky comments and
+/// check-run summaries: breaks caduceus markers, structural/formatting HTML
+/// tags (excluding single-letter generics like `<T>`), mentions, and links.
 pub(super) fn neutralise_model_text(text: &str) -> String {
     static HTML_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static MENTION_RE: OnceLock<Regex> = OnceLock::new();
@@ -103,7 +163,7 @@ pub(super) fn neutralise_model_text(text: &str) -> String {
 
     let html_tag = HTML_TAG_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)<(/?(?:details|summary|img|picture|source)(?:\s|/|>|$)|/a(?:\s|/|>|$)|a(?:\s|/))",
+            r"(?i)<(/?(?:details|summary|img|picture|source|h[1-6]|sub|sup|strong|em|code|pre|br|hr|div|blockquote|table|thead|tbody|tr|td|th)(?:\s|/|>|$)|/?a(?:\s|/|>|$))",
         )
         .expect("html tag regex must compile")
     });
@@ -146,23 +206,15 @@ pub(super) fn neutralise_model_text(text: &str) -> String {
     out
 }
 
-/// Details-block text preparation: extended credential-pattern
-/// redaction first (mirroring [`escape_table_cell`]'s order),
-/// then marker/HTML neutralisation and fence sanitisation.
-/// The redaction is load-bearing for migrated v1 rows, whose
-/// text was minted under the pre-extension narrow set and
-/// reaches this renderer verbatim via migration.
+/// Redact credential patterns, neutralise markers/HTML/links, and sanitise
+/// code fences for untrusted model text.
 pub(crate) fn neutralised(text: &str) -> String {
     let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(text);
     crate::worker::prompt::sanitise_fences(&neutralise_model_text(&redacted))
 }
 
-/// Bare degraded note for the alert body: strip a leading
-/// `incomplete review:` prefix (case-insensitive) the engine
-/// embeds in loop-exhaustion notes today, so the renderer's
-/// bold `Incomplete review:` lead never doubles up — correct
-/// with legacy-prefixed notes and with bare notes alike (the
-/// engine follow-up drops the prefix at source).
+/// Strip a leading case-insensitive `incomplete review:` prefix so the alert
+/// lead never doubles up.
 pub(crate) fn bare_degraded_note(note: &str) -> &str {
     const PREFIX: &str = "incomplete review:";
     let trimmed = note.trim_start();
@@ -172,14 +224,29 @@ pub(crate) fn bare_degraded_note(note: &str) -> &str {
     }
 }
 
-/// Percent-encode one path segment for a blob URL: unreserved
-/// bytes pass through, everything else (space, `#`, `?`, `%`,
-/// backtick, `|`, parens, non-ASCII) is %XX-encoded so model
-/// text can never corrupt the URL or the `#L` anchor.
+/// Prefix every line of multi-line neutralised callout text with `> ` so
+/// model newlines cannot break out of the blockquote.
+fn render_blockquote_callout(label: &str, detail: &str) -> String {
+    let mut out = String::new();
+    let mut lines = detail.lines();
+    if let Some(first) = lines.next() {
+        out.push_str(&format!("> **{label}** {first}\n"));
+        for line in lines {
+            if line.is_empty() {
+                out.push_str(">\n");
+            } else {
+                out.push_str(&format!("> {line}\n"));
+            }
+        }
+    } else {
+        out.push_str(&format!("> **{label}**\n"));
+    }
+    out.push('\n');
+    out
+}
+
 fn encode_path_segment(segment: &str) -> String {
-    // Defuse dot segments: a literal "." or ".." would resolve
-    // outside the tree on github.com. Minting validation
-    // already rejects them; the renderer does not rely on it.
+    // Defuse dot segments so a literal "." or ".." cannot resolve outside the tree.
     if segment == "." || segment == ".." {
         return segment.replace('.', "%2E");
     }
@@ -195,9 +262,6 @@ fn encode_path_segment(segment: &str) -> String {
     out
 }
 
-/// GitHub code-browser URL for a location at the reviewed SHA:
-/// per-segment encoded path plus a `#L<start>[-L<end>]` anchor
-/// when a line is present (range form only when `end > start`).
 fn blob_url(repo: &str, sha: &str, path: &str, start: Option<u32>, end: Option<u32>) -> String {
     let encoded = path
         .split('/')
@@ -213,8 +277,6 @@ fn blob_url(repo: &str, sha: &str, path: &str, start: Option<u32>, end: Option<u
     url
 }
 
-/// Blob URL for a finding's own location, built from the
-/// redacted path; `None` when the finding cites no path.
 fn finding_blob_url(finding: &Finding, repo: &str, sha: &str) -> Option<String> {
     let path = finding.path.as_deref()?;
     let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(path);
@@ -227,8 +289,6 @@ fn finding_blob_url(finding: &Finding, repo: &str, sha: &str) -> Option<String> 
     ))
 }
 
-/// Line-range suffix shared by the location displays
-/// (`:12`, `:12-15`, or empty).
 fn location_line_suffix(finding: &Finding) -> String {
     match (finding.line, finding.line_end) {
         (Some(line), Some(end)) if end > line => format!(":{line}-{end}"),
@@ -237,74 +297,12 @@ fn location_line_suffix(finding: &Finding) -> String {
     }
 }
 
-fn finding_location(finding: &Finding) -> String {
-    // Display shares the redacted path with the blob URL
-    // (`finding_blob_url`), so link text and target cannot diverge
-    // and credential-shaped path text never renders raw.
-    let path = finding
-        .path
-        .as_deref()
-        .map(crate::review::engine::static_analysis::redact_all_credential_patterns);
-    match &path {
-        Some(path) => format!("{path}{}", location_line_suffix(finding)),
-        None => "—".to_string(),
+fn evidence_line_anchor(evidence: &Evidence) -> String {
+    if evidence.line_end > evidence.line_start {
+        format!("#L{}-L{}", evidence.line_start, evidence.line_end)
+    } else {
+        format!("#L{}", evidence.line_start)
     }
-}
-
-/// Table-cell location display: basename + line range only. The
-/// full path sets the cell's min-content width and crushes the
-/// Issue column under email fixed layout; it stays in the
-/// expander (and the href) where width is plentiful.
-fn finding_location_table(finding: &Finding) -> String {
-    let path = finding
-        .path
-        .as_deref()
-        .map(crate::review::engine::static_analysis::redact_all_credential_patterns);
-    match &path {
-        Some(path) => {
-            let base = path
-                .rsplit('/')
-                .next()
-                .filter(|b| !b.is_empty())
-                .unwrap_or(path.as_str());
-            format!("{base}{}", location_line_suffix(finding))
-        }
-        None => "—".to_string(),
-    }
-}
-
-/// Soft-break opportunities for over-long tokens in table cells:
-/// insert U+200B after `_`/`/` inside whitespace-delimited
-/// tokens longer than 20 chars, so squeezed columns can break
-/// snake_case identifiers and paths instead of overflowing.
-/// ZWSP is invisible plain text (sanitizer-safe, unlike `<wbr>`);
-/// short tokens render byte-identical.
-fn break_long_tokens(cell: &str) -> String {
-    fn push_token(out: &mut String, token: &str) {
-        if token.chars().count() > 20 {
-            for ch in token.chars() {
-                out.push(ch);
-                if ch == '_' || ch == '/' {
-                    out.push('\u{200b}');
-                }
-            }
-        } else {
-            out.push_str(token);
-        }
-    }
-    let mut out = String::with_capacity(cell.len());
-    let mut token = String::new();
-    for ch in cell.chars() {
-        if ch.is_whitespace() {
-            push_token(&mut out, &token);
-            token.clear();
-            out.push(ch);
-        } else {
-            token.push(ch);
-        }
-    }
-    push_token(&mut out, &token);
-    out
 }
 
 fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
@@ -316,134 +314,134 @@ fn repro_kind_label(kind: crate::review::ReproKind) -> &'static str {
     }
 }
 
-/// One finding's table row (rendered contiguously with all
-/// other rows — an interleaved `<details>` block would
-/// terminate the GFM table after row 1).
-pub(super) fn render_finding_row(finding: &Finding, link: Option<(&str, &str)>) -> String {
-    let location = break_long_tokens(&escape_table_cell(&finding_location_table(finding)));
-    let location_cell = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
-        Some(url) => format!(
-            "[{}]({url})",
-            // Backslashes first: escaping brackets alone lets a
-            // model-cited `\]` terminate the link text early and
-            // inject an arbitrary destination.
-            location
-                .replace('\\', "\\\\")
-                .replace('[', "\\[")
-                .replace(']', "\\]")
-        ),
-        None => location,
-    };
-    format!(
-        "| {} **{}** | {} | {} |\n",
-        severity_emoji(finding.severity),
-        severity_label(finding.severity),
-        location_cell,
-        break_long_tokens(&escape_table_cell(&truncate_title(
-            &finding.title,
-            TABLE_TITLE_MAX_CHARS,
-        ))),
-    )
+fn safe_html_title(title: &str) -> String {
+    let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(title);
+    escape_html_text(&neutralise_model_text(&redacted).replace(['\n', '\r'], " "))
 }
 
-/// One finding's details block, emitted after the full table.
-/// Row+block are budgeted as one unit (see renderer): a
-/// finding appears in both or neither. `display_only_confidence`
-/// marks the confidence figure as display-only (severity-verdict
-/// gate); off keeps the pre-mode summary byte-identical.
-pub(super) fn render_finding_details(
+fn render_evidence_card(
     finding: &Finding,
-    link: Option<(&str, &str)>,
-    display_only_confidence: bool,
+    evidence: &Evidence,
+    ctx: &CardRenderContext<'_>,
 ) -> String {
-    let location = escape_table_cell(&finding_location(finding));
-    let location_html = match link.and_then(|(repo, sha)| finding_blob_url(finding, repo, sha)) {
-        Some(url) => format!("<a href=\"{url}\">{location}</a>"),
-        None => location,
-    };
-    // Title-first summary (emoji lives in the table only): the
-    // truncated title leads bold, meta demotes to a `<br>` second
-    // line that fits one visual line even at worst-case paths.
-    // The full title repeats at the body top, so truncation in
-    // the header (and the table cell) loses nothing.
-    let confidence_note = if display_only_confidence {
-        " (display-only)"
-    } else {
-        ""
-    };
-    let mut block = format!(
-        "<details><summary><strong>{}</strong><br><strong>{}</strong> · {} · {} · \
-         confidence {}%{}</summary>\n\n",
-        escape_table_cell(&neutralise_model_text(&truncate_title(
-            &finding.title,
-            SUMMARY_TITLE_MAX_CHARS
-        ))),
-        severity_label(finding.severity),
-        location_html,
-        category_wire_name(finding.category),
-        finding.confidence,
-        confidence_note,
+    let redacted_path =
+        crate::review::engine::static_analysis::redact_all_credential_patterns(&evidence.path);
+    let safe_path = escape_html_text(
+        &neutralise_model_text(&redacted_path)
+            .replace('`', "'")
+            .replace(['\n', '\r'], " "),
     );
-    block.push_str(&format!(
-        "**Finding — {}**\n\n",
-        escape_table_cell(&neutralise_model_text(&finding.title))
-    ));
-    block.push_str(&neutralised(&finding.body));
-    block.push_str("\n\n");
-    if !finding.evidence.is_empty() {
-        block.push_str("**Evidence**\n\n");
-        for evidence in &finding.evidence {
-            // Evidence paths are model-cited: neutralise, and
-            // swap backticks so the code span cannot break out.
-            let redacted_path =
-                crate::review::engine::static_analysis::redact_all_credential_patterns(
-                    &evidence.path,
-                );
-            let safe_path = neutralise_model_text(&redacted_path).replace('`', "'");
-            match link {
-                Some((repo, sha)) => {
-                    let url = blob_url(
-                        repo,
-                        sha,
-                        &redacted_path,
-                        Some(evidence.line_start),
-                        Some(evidence.line_end),
-                    );
-                    block.push_str(&format!(
-                        "**[`{}:{}-{}`]({url})**\n\n```\n{}\n```\n\n",
-                        safe_path,
-                        evidence.line_start,
-                        evidence.line_end,
-                        neutralised(&evidence.snippet),
-                    ));
-                }
-                None => {
-                    block.push_str(&format!(
-                        "`{}:{}-{}`\n\n```\n{}\n```\n\n",
-                        safe_path,
-                        evidence.line_start,
-                        evidence.line_end,
-                        neutralised(&evidence.snippet),
-                    ));
-                }
-            }
+    let anchor = evidence_line_anchor(evidence);
+    let valid_bounds = evidence.line_start > 0 && evidence.line_end >= evidence.line_start;
+    let must_redact = evidence_requires_redacted_fallback(finding, evidence);
+
+    let mut out =
+        format!("<details open>\n<summary><code>{safe_path}{anchor}</code></summary>\n\n");
+    if !must_redact && !ctx.is_fork && valid_bounds {
+        if let Some(repo) = ctx.repo_full_name {
+            let url = blob_url(
+                repo,
+                ctx.reviewed_head_sha,
+                &redacted_path,
+                Some(evidence.line_start),
+                Some(evidence.line_end),
+            );
+            out.push_str(&format!("{url}\n\n</details>\n\n"));
+            return out;
         }
     }
-    if let Some(repro) = &finding.repro {
-        block.push_str(&format!(
-            "**Repro ({}):**\n\n{}\n\n",
-            repro_kind_label(repro.kind),
-            neutralised(&repro.detail),
-        ));
+    let lang = code_fence_lang(&redacted_path);
+    out.push_str(&format!(
+        "```{lang}\n{}\n```\n\n",
+        neutralised(&evidence.snippet)
+    ));
+    if must_redact {
+        out.push_str("<sub><em>Snippet redacted for safety</em></sub>\n\n");
+    }
+    out.push_str("</details>\n\n");
+    out
+}
+
+fn render_finding_meta_line(finding: &Finding, ctx: &CardRenderContext<'_>) -> String {
+    let mut parts = vec![
+        category_display_name(finding.category).to_string(),
+        confidence_display(finding.confidence),
+    ];
+    if let Some(path) = finding.path.as_deref() {
+        let redacted = crate::review::engine::static_analysis::redact_all_credential_patterns(path);
+        let loc_text = format!("{redacted}{}", location_line_suffix(finding));
+        let safe_loc = escape_html_text(
+            &neutralise_model_text(&loc_text)
+                .replace('`', "'")
+                .replace(['\n', '\r'], " "),
+        );
+        let rendered_loc = if !ctx.is_fork {
+            match ctx
+                .repo_full_name
+                .and_then(|repo| finding_blob_url(finding, repo, ctx.reviewed_head_sha))
+            {
+                Some(url) => format!("<a href=\"{url}\"><code>{safe_loc}</code></a>"),
+                None => format!("<code>{safe_loc}</code>"),
+            }
+        } else {
+            format!("<code>{safe_loc}</code>")
+        };
+        parts.push(rendered_loc);
+    }
+    format!("<sub>{}</sub>\n\n", parts.join(" · "))
+}
+
+fn render_finding_body_sections(out: &mut String, finding: &Finding, ctx: &CardRenderContext<'_>) {
+    out.push_str(&neutralised(&finding.body));
+    out.push_str("\n\n");
+    for evidence in &finding.evidence {
+        out.push_str(&render_evidence_card(finding, evidence, ctx));
     }
     if let Some(remediation) = &finding.remediation {
-        block.push_str(&format!(
-            "**Remediation:**\n\n{}\n\n",
-            neutralised(remediation)
+        out.push_str(&render_blockquote_callout(
+            "Remediation:",
+            &neutralised(remediation),
         ));
     }
-    block.push_str("</details>\n\n");
-    block
+    if let Some(repro) = &finding.repro {
+        let label = format!("Repro ({}):", repro_kind_label(repro.kind));
+        out.push_str(&render_blockquote_callout(
+            &label,
+            &neutralised(&repro.detail),
+        ));
+    }
+    out.push_str(&render_finding_meta_line(finding, ctx));
+}
+
+pub(super) fn render_primary_card(finding: &Finding, ctx: &CardRenderContext<'_>) -> String {
+    let mut out = format!(
+        "<details open>\n<summary><h3>{} {} · {}</h3></summary>\n\n",
+        severity_emoji(finding.severity),
+        severity_label(finding.severity),
+        safe_html_title(&finding.title),
+    );
+    render_finding_body_sections(&mut out, finding, ctx);
+    out.push_str("</details>\n\n");
+    out
+}
+
+pub(super) fn render_drawer_finding_item(
+    finding: &Finding,
+    ctx: &CardRenderContext<'_>,
+    show_severity_badge: bool,
+) -> String {
+    let mut out = if show_severity_badge {
+        format!(
+            "<h4>{} {} · {}</h4>\n\n",
+            severity_emoji(finding.severity),
+            severity_label(finding.severity),
+            safe_html_title(&finding.title),
+        )
+    } else {
+        format!("<h4>{}</h4>\n\n", safe_html_title(&finding.title))
+    };
+    render_finding_body_sections(&mut out, finding, ctx);
+    out
 }
 
 pub(super) fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {
@@ -456,21 +454,11 @@ pub(super) fn findings_in_severity_order(review: &Review) -> Vec<&Finding> {
     ordered
 }
 
-/// Per-stage token figure for a spend-footer stage row:
-/// the stage aggregate's reported total, else its
-/// prompt/completion parts prefixed with a partial
-/// qualifier (`≥`); `—` when the stage leg is absent or
-/// reported nothing (never a fabricated zero). Totals are
-/// normalized at meta build (`synth::stage_legs` drops a
-/// subset/disjoint-sum total), so a rendered total is
-/// complete. A leg with no total is known-incomplete —
-/// some reporting response lacked a total, so the parts
-/// may undercount the stage (a blind total-only call
-/// contributes nothing to the parts) — hence the qualifier
-/// rather than a bare figure.
+/// Per-stage token figure for spend rows: reported total, else `≥` partial
+/// prompt/completion sum, else `-` when absent.
 pub(super) fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> String {
     let Some(usage) = usage else {
-        return "—".to_string();
+        return "-".to_string();
     };
     if let Some(total) = usage.total_tokens {
         return crate::review::engine::usd::group_thousands(total);
@@ -489,21 +477,17 @@ pub(super) fn stage_token_cell(usage: Option<&crate::review::TokenUsage>) -> Str
         ));
     }
     if parts.is_empty() {
-        "—".to_string()
+        "-".to_string()
     } else {
         format!("≥ {}", parts.join(", "))
     }
 }
 
-/// Token figure for the footer: partial
-/// iff any per-field count is below `usage_calls_total`.
-/// Migrated rows carry `0/0` counts (denominator unknown) and
-/// keep the legacy bare rendering — native v3 writers always
-/// stamp real counts, so `total == 0` with usage present only
-/// arises from migration.
+/// Pooled token figure for spend totals; marks partial sums when reporting
+/// call counts fall below `usage_calls_total`.
 pub(super) fn token_summary(meta: &RunMeta) -> String {
     let Some(usage) = &meta.usage else {
-        return "—".to_string();
+        return "-".to_string();
     };
     let total_calls = meta.usage_calls_total;
     let partial = total_calls > 0
@@ -552,7 +536,7 @@ pub(super) fn token_summary(meta: &RunMeta) -> String {
         }
     }
     if parts.is_empty() {
-        "—".to_string()
+        "-".to_string()
     } else if partial && total_calls > 0 {
         format!("{} (partial sum over reporting calls)", parts.join(", "))
     } else if total_calls > 0 {

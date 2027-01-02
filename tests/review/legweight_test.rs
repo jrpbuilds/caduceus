@@ -463,6 +463,8 @@ fn render(meta: &RunMeta) -> String {
         repo_full_name: None,
         show_spend: true,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     })
 }
 
@@ -549,7 +551,7 @@ fn legweight_tokens_line_untracked_fields_render_dash() {
         .prompt_tokens = None;
     let out = render(&no_prompt);
     assert!(
-        out.contains("Input — · Output 50 · Cached 2,470,000"),
+        out.contains("Input - · Output 50 · Cached 2,470,000"),
         "untracked prompt renders dash:\n{out}"
     );
     assert!(!out.contains("Input 0"), "never a synthesized zero:\n{out}");
@@ -569,7 +571,7 @@ fn legweight_tokens_line_untracked_fields_render_dash() {
         .completion_tokens = None;
     let out = render(&no_completion);
     assert!(
-        out.contains("Input 100 · Output — · Cached 2,470,000"),
+        out.contains("Input 100 · Output - · Cached 2,470,000"),
         "untracked completion renders dash:\n{out}"
     );
     assert!(

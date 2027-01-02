@@ -845,6 +845,8 @@ fn input<'a>(review: &'a Review, meta: Option<&'a RunMeta>) -> RenderInput<'a> {
         repo_full_name: None,
         show_spend: false,
         min_display_confidence: None,
+        is_fork: false,
+        rerun_command: None,
     }
 }
 
@@ -856,37 +858,34 @@ fn sticky_severity_verdict_fail_renders_rationale_and_display_only_confidence() 
     ]);
     let m = meta(Some("severity_verdict"));
     let out = render_sticky_comment(&input(&r, Some(&m)));
+    assert!(out.contains("## ❌ Auto review: FAIL"), "heading:\n{out}");
     assert!(
-        out.contains("## ❌ Auto review: FAIL — **1 blocking, 1 warning**"),
-        "heading:\n{out}"
+        out.contains("**1 blocking** · **1 warning**"),
+        "subtitle counts:\n{out}"
     );
     assert!(
         out.contains(
-            "Blocking verdict by severity: persisted blocking findings fail the review; \
-             confidence is display-only.\n"
+            "_Verdict is driven by severity (blocking findings fail the review); \
+             confidence scores are informational._"
         ),
-        "fail rationale under the severity-verdict gate:\n{out}"
+        "severity note in details drawer:\n{out}"
     );
     assert_eq!(
-        out.matches("confidence is display-only").count(),
+        out.matches("confidence scores are informational").count(),
         1,
-        "rationale renders once, not per finding:\n{out}"
+        "note renders once in details drawer:\n{out}"
     );
-    let details: Vec<&str> = out
-        .lines()
-        .filter(|line| line.starts_with("<details><summary><strong>"))
-        .collect();
-    assert_eq!(details.len(), 2, "both findings render details");
-    for line in details {
-        assert!(
-            line.contains("confidence 55% (display-only)")
-                || line.contains("confidence 65% (display-only)"),
-            "details mark confidence display-only:\n{line}"
-        );
-    }
     assert!(
-        !out.contains("confidence 55%</summary>"),
-        "bare confidence summary is gone"
+        !out.contains("(display-only)"),
+        "no per-finding display-only suffix:\n{out}"
+    );
+    assert!(
+        out.contains("Moderate confidence (55%) - worth a closer look"),
+        "banded confidence label:\n{out}"
+    );
+    assert!(
+        out.contains("Moderate confidence (65%) - worth a closer look"),
+        "banded confidence label:\n{out}"
     );
 }
 
@@ -900,19 +899,17 @@ fn sticky_severity_verdict_pass_renders_no_rationale() {
         "pass heading:\n{out}"
     );
     assert!(
-        !out.contains("Blocking verdict by severity"),
-        "no rationale on pass:\n{out}"
+        out.contains("confidence scores are informational"),
+        "details drawer note on severity_verdict pass:\n{out}"
     );
     assert!(
-        out.contains("confidence 65% (display-only)"),
-        "details still mark display-only:\n{out}"
+        !out.contains("(display-only)"),
+        "no per-finding display-only suffix:\n{out}"
     );
 }
 
 #[test]
 fn sticky_confidence_bands_and_unstamped_render_byte_identical_to_legacy() {
-    // The rollback and pre-mode rows keep the legacy shape: no
-    // rationale line, bare confidence summary, identical bytes.
     let r = review(vec![
         finding("hardcoded secret", Severity::Blocking, 55),
         finding("weak hash", Severity::Warning, 65),
@@ -924,20 +921,12 @@ fn sticky_confidence_bands_and_unstamped_render_byte_identical_to_legacy() {
         "banded and unstamped renders are identical"
     );
     assert!(
-        !banded.contains("Blocking verdict by severity"),
-        "no rationale:\n{banded}"
+        !banded.contains("confidence scores are informational"),
+        "no severity-verdict note:\n{banded}"
     );
     assert!(
         !banded.contains("display-only"),
         "no display-only note:\n{banded}"
-    );
-    assert!(
-        banded.contains("confidence 55%</summary>"),
-        "bare confidence summary:\n{banded}"
-    );
-    assert!(
-        banded.contains("confidence 65%</summary>"),
-        "bare confidence summary:\n{banded}"
     );
 }
 
