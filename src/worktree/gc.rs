@@ -36,6 +36,56 @@ use crate::repo::review_worktree::parse_watched_repo;
 /// Returns the number of worktrees actually removed (always
 /// `0` when `dry_run = true`).
 pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> CaduceusResult<u64> {
+    gc_with_report(config, older_than_days, dry_run)
+        .await
+        .map(|report| report.removed)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GcEvent {
+    SkippedForeign {
+        path: PathBuf,
+        repo_dir: PathBuf,
+    },
+    SkippedSymlink {
+        path: PathBuf,
+    },
+    WouldRemoveWorktree {
+        path: PathBuf,
+        branch: String,
+        older_than_days: u64,
+    },
+    RemovedWorktree {
+        path: PathBuf,
+        branch: String,
+    },
+    RemoveWorktreeFailed {
+        path: PathBuf,
+        error: String,
+    },
+    WouldRemoveOrphan {
+        path: PathBuf,
+    },
+    RemovedOrphan {
+        path: PathBuf,
+    },
+    RemoveOrphanFailed {
+        path: PathBuf,
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GcReport {
+    pub removed: u64,
+    pub events: Vec<GcEvent>,
+}
+
+pub async fn gc_with_report(
+    config: &Config,
+    older_than_days: u64,
+    dry_run: bool,
+) -> CaduceusResult<GcReport> {
     let state_dir = &config.state_dir;
     let now = Utc::now();
     let age_cutoff = gc_age_cutoff(now, older_than_days)?;
@@ -52,6 +102,7 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
     // so the GC is consistent with the worker-side path
     // resolution.
     let mut total_removed: u64 = 0;
+    let mut events: Vec<GcEvent> = Vec::new();
     for repo in &config.watched_repos {
         let (owner, name) = parse_watched_repo(repo).ok_or_else(|| CaduceusError::Worktree {
             context: "gc",
@@ -101,11 +152,15 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
                 Err(_) => entry.path.clone(),
             };
             if !canonical_wt.starts_with(&canonical_repo_dir) {
-                eprintln!(
-                    "caduceus worktree-gc: refusing to remove {}: path escapes {}",
-                    entry.path.display(),
-                    canonical_repo_dir.display()
+                tracing::debug!(
+                    path = %entry.path.display(),
+                    repo_dir = %canonical_repo_dir.display(),
+                    "worktree gc: skipping foreign worktree outside state dir"
                 );
+                events.push(GcEvent::SkippedForeign {
+                    path: entry.path.clone(),
+                    repo_dir: canonical_repo_dir.clone(),
+                });
                 continue;
             }
 
@@ -124,12 +179,17 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
             }
 
             if dry_run {
-                println!(
-                    "would remove {} (branch {}, age {} days)",
-                    entry.path.display(),
-                    entry.branch,
-                    older_than_days
+                tracing::debug!(
+                    path = %entry.path.display(),
+                    branch = %entry.branch,
+                    older_than_days,
+                    "worktree gc: would remove worktree"
                 );
+                events.push(GcEvent::WouldRemoveWorktree {
+                    path: entry.path.clone(),
+                    branch: entry.branch.clone(),
+                    older_than_days,
+                });
                 continue;
             }
 
@@ -154,17 +214,26 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
             match remove(&wt, &repo_dir).await {
                 Ok(()) => {
                     total_removed += 1;
-                    println!(
-                        "removed worktree {} (branch {})",
-                        entry.path.display(),
-                        entry.branch
+                    tracing::info!(
+                        path = %entry.path.display(),
+                        branch = %entry.branch,
+                        "worktree gc: removed worktree"
                     );
+                    events.push(GcEvent::RemovedWorktree {
+                        path: entry.path.clone(),
+                        branch: entry.branch.clone(),
+                    });
                 }
                 Err(err) => {
-                    eprintln!(
-                        "caduceus worktree-gc: remove {} failed: {err}",
-                        entry.path.display()
+                    tracing::warn!(
+                        path = %entry.path.display(),
+                        error = %err,
+                        "worktree gc: remove worktree failed"
                     );
+                    events.push(GcEvent::RemoveWorktreeFailed {
+                        path: entry.path.clone(),
+                        error: err.to_string(),
+                    });
                 }
             }
         }
@@ -176,27 +245,53 @@ pub async fn gc(config: &Config, older_than_days: u64, dry_run: bool) -> Caduceu
         // Unlike registered worktrees, orphans are removed with a
         // direct `fs::remove_dir_all` because `git worktree remove
         // --force` refuses on a path that git does not know about.
-        let orphans = collect_orphan_worktrees(&repo_dir, &registered_paths, &in_use, age_cutoff);
+        let orphans = collect_orphan_worktrees(
+            &repo_dir,
+            &registered_paths,
+            &in_use,
+            age_cutoff,
+            &mut events,
+        );
         for orphan in orphans {
             if dry_run {
-                println!("would remove orphan {}", orphan.display());
+                tracing::debug!(
+                    path = %orphan.display(),
+                    "worktree gc: would remove orphan"
+                );
+                events.push(GcEvent::WouldRemoveOrphan {
+                    path: orphan.clone(),
+                });
                 continue;
             }
             match std::fs::remove_dir_all(&orphan) {
                 Ok(()) => {
                     total_removed += 1;
-                    println!("removed orphan {}", orphan.display());
+                    tracing::info!(
+                        path = %orphan.display(),
+                        "worktree gc: removed orphan"
+                    );
+                    events.push(GcEvent::RemovedOrphan {
+                        path: orphan.clone(),
+                    });
                 }
                 Err(err) => {
-                    eprintln!(
-                        "caduceus worktree-gc: orphan remove {} failed: {err}",
-                        orphan.display()
+                    tracing::warn!(
+                        path = %orphan.display(),
+                        error = %err,
+                        "worktree gc: remove orphan failed"
                     );
+                    events.push(GcEvent::RemoveOrphanFailed {
+                        path: orphan.clone(),
+                        error: err.to_string(),
+                    });
                 }
             }
         }
     }
-    Ok(total_removed)
+    Ok(GcReport {
+        removed: total_removed,
+        events,
+    })
 }
 
 /// One entry of `git worktree list --porcelain`. We extract
@@ -360,6 +455,7 @@ fn collect_orphan_worktrees(
     registered_paths: &std::collections::HashSet<PathBuf>,
     in_use: &std::collections::HashSet<PathBuf>,
     age_cutoff: DateTime<Utc>,
+    events: &mut Vec<GcEvent>,
 ) -> Vec<PathBuf> {
     if !repo_dir.is_dir() {
         return Vec::new();
@@ -377,10 +473,11 @@ fn collect_orphan_worktrees(
             Err(_) => continue,
         };
         if meta.file_type().is_symlink() {
-            eprintln!(
-                "caduceus worktree-gc: refusing orphan {}: is a symlink",
-                path.display()
+            tracing::warn!(
+                path = %path.display(),
+                "worktree gc: skipping symlink orphan"
             );
+            events.push(GcEvent::SkippedSymlink { path: path.clone() });
             continue;
         }
         if !meta.is_dir() {
@@ -473,7 +570,7 @@ pub async fn prune_legacy_registrations(config: &Config) {
             // Foreign registrations outside the known legacy area
             // are unexpected; leave them for an operator.
             if !canonical.starts_with(&legacy_worktrees_dir) {
-                tracing::warn!(
+                tracing::debug!(
                     path = %entry.path.display(),
                     repo = %repo,
                     "legacy worktree sweep: refusing to prune foreign worktree registration"

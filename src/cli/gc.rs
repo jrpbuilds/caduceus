@@ -74,16 +74,30 @@ pub(super) fn run_worktree_gc(
             context: "gc",
             stderr: format!("build tokio runtime: {err}"),
         })?;
-    let removed = rt.block_on(caduceus::worktree::gc(&config, older_than_days, dry_run))?;
-    let review_removed = {
+    let report = rt.block_on(caduceus::worktree::gc_with_report(
+        &config,
+        older_than_days,
+        dry_run,
+    ))?;
+    for event in &report.events {
+        render_gc_event(event);
+    }
+    let removed = report.removed;
+    let review_report = {
         let runner = caduceus::worktree::GitRunner::new(&config);
-        rt.block_on(caduceus::repo::review_worktree::gc_review_worktrees(
-            &config,
-            &runner,
-            older_than_days,
-            dry_run,
-        ))?
+        rt.block_on(
+            caduceus::repo::review_worktree::gc_review_worktrees_with_report(
+                &config,
+                &runner,
+                older_than_days,
+                dry_run,
+            ),
+        )?
     };
+    for event in &review_report.events {
+        render_review_gc_event(event);
+    }
+    let review_removed = review_report.removed;
     if dry_run {
         if out_caps.layout == LayoutMode::Rich {
             print!(
@@ -109,4 +123,122 @@ pub(super) fn run_worktree_gc(
         );
     }
     Ok(())
+}
+
+fn safe_path(path: &std::path::Path) -> String {
+    neutralize_controls(&path.display().to_string())
+}
+
+fn render_gc_event(event: &caduceus::worktree::GcEvent) {
+    use caduceus::worktree::GcEvent;
+    match event {
+        GcEvent::SkippedForeign { path, repo_dir } => {
+            eprintln!(
+                "caduceus worktree-gc: refusing to remove {}: path escapes {}",
+                safe_path(path),
+                safe_path(repo_dir)
+            );
+        }
+        GcEvent::SkippedSymlink { path } => {
+            eprintln!(
+                "caduceus worktree-gc: refusing orphan {}: is a symlink",
+                safe_path(path)
+            );
+        }
+        GcEvent::WouldRemoveWorktree {
+            path,
+            branch,
+            older_than_days,
+        } => {
+            println!(
+                "would remove {} (branch {}, age {} days)",
+                safe_path(path),
+                neutralize_controls(branch),
+                older_than_days
+            );
+        }
+        GcEvent::RemovedWorktree { path, branch } => {
+            println!(
+                "removed worktree {} (branch {})",
+                safe_path(path),
+                neutralize_controls(branch)
+            );
+        }
+        GcEvent::RemoveWorktreeFailed { path, error } => {
+            eprintln!(
+                "caduceus worktree-gc: remove {} failed: {}",
+                safe_path(path),
+                neutralize_controls(error)
+            );
+        }
+        GcEvent::WouldRemoveOrphan { path } => {
+            println!("would remove orphan {}", safe_path(path));
+        }
+        GcEvent::RemovedOrphan { path } => {
+            println!("removed orphan {}", safe_path(path));
+        }
+        GcEvent::RemoveOrphanFailed { path, error } => {
+            eprintln!(
+                "caduceus worktree-gc: orphan remove {} failed: {}",
+                safe_path(path),
+                neutralize_controls(error)
+            );
+        }
+    }
+}
+
+fn render_review_gc_event(event: &caduceus::repo::review_worktree::ReviewGcEvent) {
+    use caduceus::repo::review_worktree::ReviewGcEvent;
+    match event {
+        ReviewGcEvent::MissingMirror { path } => {
+            eprintln!(
+                "caduceus worktree-gc: cannot remove {} without its mirror",
+                safe_path(path)
+            );
+        }
+        ReviewGcEvent::SkippedSymlink { path } => {
+            eprintln!(
+                "caduceus worktree-gc: refusing review orphan {}: is a symlink",
+                safe_path(path)
+            );
+        }
+        ReviewGcEvent::WouldRemoveWorktree {
+            path,
+            head,
+            older_than_days: _,
+        } => {
+            println!(
+                "would remove review worktree {} (head {})",
+                safe_path(path),
+                neutralize_controls(head)
+            );
+        }
+        ReviewGcEvent::RemovedWorktree { path, head } => {
+            println!(
+                "removed review worktree {} (head {})",
+                safe_path(path),
+                neutralize_controls(head)
+            );
+        }
+        ReviewGcEvent::RemoveWorktreeFailed { path, error } => {
+            eprintln!(
+                "caduceus worktree-gc: remove {} failed: {}",
+                safe_path(path),
+                neutralize_controls(error)
+            );
+        }
+        ReviewGcEvent::WouldRemoveOrphan { path } => {
+            println!("would remove review orphan {}", safe_path(path));
+        }
+        ReviewGcEvent::RemovedOrphan { path } => {
+            println!("removed review orphan {}", safe_path(path));
+        }
+        ReviewGcEvent::RemoveOrphanFailed { path, error } => {
+            eprintln!(
+                "caduceus worktree-gc: review orphan remove {} failed: {}",
+                safe_path(path),
+                neutralize_controls(error)
+            );
+        }
+    }
 }

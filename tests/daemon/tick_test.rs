@@ -350,6 +350,19 @@ async fn make_worktree(cfg: &Config, key: IssueKey, run_id: &str) -> Worktree {
         .expect("create worktree")
 }
 
+fn seed_stale_review_orphan(cfg: &Config, run_id: &str) -> std::path::PathBuf {
+    let dir = cfg
+        .repo_storage_root
+        .join("worktrees")
+        .join("review")
+        .join("owner")
+        .join("r")
+        .join(run_id);
+    std::fs::create_dir_all(&dir).expect("review orphan dir");
+    backdate_to_older_than(&dir, 2);
+    dir
+}
+
 fn backdate_to_older_than(path: &Path, days: i64) {
     let past = Utc::now() - chrono::Duration::days(days);
     let stamp = past.format("%Y%m%d%H%M.%S").to_string();
@@ -421,18 +434,12 @@ async fn auto_gc_removes_stale_worktree_on_tick() {
     let cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
     let server = MockServer::start().await;
 
-    let key = IssueKey {
-        owner: "owner".to_string(),
-        repo: "r".to_string(),
-        number: 1,
-    };
-    let wt = make_worktree(&cfg, key, "run-stale").await;
-    backdate_to_older_than(&wt.path, 2);
-    assert!(wt.path.exists(), "stale worktree should exist before tick");
+    let wt = seed_stale_review_orphan(&cfg, "run-stale");
+    assert!(wt.exists(), "stale worktree should exist before tick");
 
     let outcome = run_tick(cfg.clone(), &server).await.expect("tick");
     assert_eq!(outcome, TickOutcome::IdleEmpty);
-    assert!(!wt.path.exists(), "stale worktree should be removed");
+    assert!(!wt.exists(), "stale worktree should be removed");
     assert!(
         DaemonLock::try_acquire(&cfg.state_dir).unwrap().is_some(),
         "daemon lock must be released after GC"
@@ -876,17 +883,11 @@ async fn auto_gc_disabled_leaves_stale_worktree_intact() {
     let cfg = tick_config(base.path(), vec!["owner/r".to_string()], Some(true), None);
     let server = MockServer::start().await;
 
-    let key = IssueKey {
-        owner: "owner".to_string(),
-        repo: "r".to_string(),
-        number: 2,
-    };
-    let wt = make_worktree(&cfg, key, "run-disabled").await;
-    backdate_to_older_than(&wt.path, 2);
+    let wt = seed_stale_review_orphan(&cfg, "run-disabled");
 
     let outcome = run_tick(cfg, &server).await.expect("tick");
     assert_eq!(outcome, TickOutcome::IdleEmpty);
-    assert!(wt.path.exists(), "disabled GC must not remove worktree");
+    assert!(wt.exists(), "disabled GC must not remove worktree");
 }
 
 #[tokio::test]
@@ -903,20 +904,14 @@ async fn auto_gc_skips_when_daemon_lock_is_contended() {
     let cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
     let server = MockServer::start().await;
 
-    let key = IssueKey {
-        owner: "owner".to_string(),
-        repo: "r".to_string(),
-        number: 3,
-    };
-    let wt = make_worktree(&cfg, key, "run-contended").await;
-    backdate_to_older_than(&wt.path, 2);
+    let wt = seed_stale_review_orphan(&cfg, "run-contended");
 
     let _lock = DaemonLock::try_acquire(&cfg.state_dir)
         .expect("try_acquire")
         .expect("lock is free");
     let outcome = run_tick(cfg.clone(), &server).await.expect("tick");
     assert_eq!(outcome, TickOutcome::IdleEmpty);
-    assert!(wt.path.exists(), "contended lock must skip GC");
+    assert!(wt.exists(), "contended lock must skip GC");
 }
 
 #[tokio::test]
@@ -938,18 +933,12 @@ async fn auto_gc_does_not_run_on_cadence_skipped_tick() {
     assert_eq!(outcome, TickOutcome::IdleEmpty);
 
     // Create a stale worktree between ticks.
-    let key = IssueKey {
-        owner: "owner".to_string(),
-        repo: "r".to_string(),
-        number: 4,
-    };
-    let wt = make_worktree(&cfg, key, "run-cadence").await;
-    backdate_to_older_than(&wt.path, 2);
+    let wt = seed_stale_review_orphan(&cfg, "run-cadence");
 
     // Second tick should be skipped by the cadence gate before GC runs.
     let outcome = run_tick(cfg, &server).await.expect("second tick");
     assert_eq!(outcome, TickOutcome::SkippedCadence);
-    assert!(wt.path.exists(), "cadence skip must leave worktree intact");
+    assert!(wt.exists(), "cadence skip must leave worktree intact");
 }
 
 #[tokio::test]
@@ -966,22 +955,159 @@ async fn auto_gc_error_path_returns_normal_tick_outcome() {
     let cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
     let server = MockServer::start().await;
 
-    let key = IssueKey {
-        owner: "owner".to_string(),
-        repo: "r".to_string(),
-        number: 5,
-    };
-    let wt = make_worktree(&cfg, key, "run-error").await;
-    backdate_to_older_than(&wt.path, 2);
+    let wt = seed_stale_review_orphan(&cfg, "run-error");
 
-    // Remove the main clone's .git directory so the GC's git
-    // worktree list fails, forcing the error path.
-    let dot_git = cfg.workdir_base.join("owner").join("r").join(".git");
-    std::fs::remove_dir_all(&dot_git).expect("remove .git");
+    // A bogus mirror directory makes the review GC's
+    // `git worktree list` fail, forcing the error path.
+    let bogus_mirror = cfg
+        .repo_storage_root
+        .join("mirrors")
+        .join("owner")
+        .join("r.git");
+    std::fs::create_dir_all(&bogus_mirror).expect("bogus mirror dir");
 
     let outcome = run_tick(cfg, &server).await.expect("tick");
     assert_eq!(outcome, TickOutcome::IdleEmpty);
-    assert!(wt.path.exists(), "GC error must not remove worktree");
+    assert!(wt.exists(), "GC error must not remove worktree");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn tick_ignores_foreign_worktrees_under_workdir_base_without_log_spam() {
+    use caduceus::infra::logging::build_test_subscriber;
+
+    let base = tempfile::Builder::new()
+        .prefix("caduceus-tick-foreign-")
+        .tempdir()
+        .expect("base");
+    let bare = base.path().join("owner.git");
+    let clone = base.path().join("owner").join("r");
+    init_bare(&bare);
+    init_clone(&bare, &clone);
+
+    let mut cfg = tick_config(base.path(), vec!["owner/r".to_string()], None, None);
+    cfg.github_token = Some("ghp_tick_foreign_test_token".to_string());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+
+    let foreign = base.path().join("foreign-wt");
+    let add = Command::new("git")
+        .args(["-C", clone.to_str().expect("utf8 clone")])
+        .args(["worktree", "add", "-b", "foreign-branch"])
+        .arg(&foreign)
+        .output()
+        .expect("git worktree add foreign");
+    assert!(
+        add.status.success(),
+        "foreign worktree add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let key = IssueKey {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+        number: 9,
+    };
+    let legacy = make_worktree(&cfg, key, "run-legacy-foreign").await;
+    backdate_to_older_than(&legacy.path, 2);
+    backdate_to_older_than(&foreign, 2);
+    // Positive control: a stale review orphan must be swept by the
+    // same tick, proving reap actually ran.
+    let reap_proof = seed_stale_review_orphan(&cfg, "run-reap-proof");
+
+    let capture = base.path().join("events.log");
+    let file = std::fs::File::create(&capture).expect("capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+    let outcome = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        // first_iteration=false: startup OCI reconciliation is
+        // unrelated to reap and warns based on host sandbox/docker
+        // state; the legacy registration sweep and reap still run.
+        mount_empty_issue_list(&server).await;
+        let mut tick_cfg = cfg.clone();
+        tick_cfg.api_base = server.uri();
+        let cache = HttpCache::open(&tick_cfg.state_dir).expect("cache opens");
+        let client = Client::with_cache(&tick_cfg, cache).expect("client builds");
+        let clock: Arc<dyn caduceus::orchestration::Clock> = Arc::new(SystemClock);
+        let pool = Arc::new(
+            Pool::new(
+                tick_cfg.worker_parallelism,
+                DrainConfig::from_seconds_and_ms(
+                    tick_cfg.drain_timeout_seconds,
+                    tick_cfg.backpressure_budget_ms,
+                ),
+            )
+            .with_lease_store_dir(
+                tick_cfg.state_dir.clone(),
+                Duration::from_secs(tick_cfg.worker_lease_ttl_seconds),
+            ),
+        );
+        let services = caduceus::orchestration::Services::production(
+            &tick_cfg,
+            clock,
+            Arc::new(client),
+            GitRunner::new(&tick_cfg),
+            Arc::clone(&pool),
+            std::sync::Arc::new(caduceus::infra::disk::DiskPressureGuard::disabled()),
+        );
+        let mut set: tokio::task::JoinSet<(
+            caduceus::error::CaduceusResult<TickOutcome>,
+            Option<u16>,
+        )> = tokio::task::JoinSet::new();
+        let outcome = caduceus::tick::tick_inner(
+            tick_cfg,
+            services,
+            pool,
+            CancellationToken::new(),
+            &mut set,
+            true,
+            false,
+        )
+        .await
+        .expect("tick");
+        outcome
+    };
+    tracing::callsite::rebuild_interest_cache();
+
+    assert_eq!(outcome, TickOutcome::IdleEmpty);
+    assert!(foreign.exists(), "foreign worktree must survive the tick");
+    assert!(
+        legacy.path.exists(),
+        "legacy worktree must survive the tick"
+    );
+    assert!(
+        !reap_proof.exists(),
+        "stale review orphan must be swept, proving reap ran"
+    );
+
+    let body = std::fs::read_to_string(&capture).expect("read capture");
+    let mut saw_review_gc = false;
+    for line in body.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("JSON log line");
+        let level = value["level"].as_str().unwrap_or("");
+        assert!(
+            level != "WARN" && level != "ERROR",
+            "tick must not log WARN/ERROR for foreign worktrees: {line}"
+        );
+        let message = value["fields"]["message"].as_str().unwrap_or("");
+        let legacy_gc_spam = value["target"].as_str() == Some("caduceus::worktree::gc")
+            && message.starts_with("worktree gc:");
+        assert!(
+            !line.contains("refusing to remove")
+                && !line.contains("path escapes")
+                && !legacy_gc_spam,
+            "tick must not spam legacy gc lines: {line}"
+        );
+        if line.contains("review worktree gc completed") {
+            saw_review_gc = true;
+        }
+    }
+    assert!(saw_review_gc, "review worktree gc must run on the tick");
 }
 
 fn read_state_meta(state_dir: &std::path::Path) -> caduceus::meta::StateMeta {

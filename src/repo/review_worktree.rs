@@ -526,6 +526,56 @@ pub async fn gc_review_worktrees(
     older_than_days: u64,
     dry_run: bool,
 ) -> CaduceusResult<u64> {
+    gc_review_worktrees_with_report(cfg, runner, older_than_days, dry_run)
+        .await
+        .map(|report| report.removed)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReviewGcEvent {
+    MissingMirror {
+        path: PathBuf,
+    },
+    SkippedSymlink {
+        path: PathBuf,
+    },
+    WouldRemoveWorktree {
+        path: PathBuf,
+        head: String,
+        older_than_days: u64,
+    },
+    RemovedWorktree {
+        path: PathBuf,
+        head: String,
+    },
+    RemoveWorktreeFailed {
+        path: PathBuf,
+        error: String,
+    },
+    WouldRemoveOrphan {
+        path: PathBuf,
+    },
+    RemovedOrphan {
+        path: PathBuf,
+    },
+    RemoveOrphanFailed {
+        path: PathBuf,
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReviewGcReport {
+    pub removed: u64,
+    pub events: Vec<ReviewGcEvent>,
+}
+
+pub async fn gc_review_worktrees_with_report(
+    cfg: &Config,
+    runner: &GitRunner,
+    older_than_days: u64,
+    dry_run: bool,
+) -> CaduceusResult<ReviewGcReport> {
     // TOCTOU: validate the storage root before any sweep work.
     Storage::new(cfg.repo_storage_root.clone()).validate_root()?;
 
@@ -533,6 +583,7 @@ pub async fn gc_review_worktrees(
     let age_cutoff = crate::worktree::gc_age_cutoff(now, older_than_days)?;
 
     let mut total_removed: u64 = 0;
+    let mut events: Vec<ReviewGcEvent> = Vec::new();
     for repo in &cfg.watched_repos {
         let (owner, repo_name) = match parse_watched_repo(repo) {
             Some(p) => p,
@@ -630,11 +681,17 @@ pub async fn gc_review_worktrees(
             }
 
             if dry_run {
-                println!(
-                    "would remove review worktree {} (head {})",
-                    entry.path.display(),
-                    entry.head
+                tracing::debug!(
+                    path = %entry.path.display(),
+                    head = %entry.head,
+                    older_than_days,
+                    "review worktree gc: would remove worktree"
                 );
+                events.push(ReviewGcEvent::WouldRemoveWorktree {
+                    path: entry.path.clone(),
+                    head: entry.head.clone(),
+                    older_than_days,
+                });
                 continue;
             }
 
@@ -644,10 +701,13 @@ pub async fn gc_review_worktrees(
             let mirror = match &mirror_opt {
                 Some(m) => m.clone(),
                 None => {
-                    eprintln!(
-                        "caduceus worktree-gc: cannot remove {} without its mirror",
-                        entry.path.display()
+                    tracing::warn!(
+                        path = %entry.path.display(),
+                        "review worktree gc: cannot remove worktree without its mirror"
                     );
+                    events.push(ReviewGcEvent::MissingMirror {
+                        path: entry.path.clone(),
+                    });
                     continue;
                 }
             };
@@ -672,17 +732,26 @@ pub async fn gc_review_worktrees(
             match ReviewWorktree::remove(runner, &handle).await {
                 Ok(()) => {
                     total_removed += 1;
-                    println!(
-                        "removed review worktree {} (head {})",
-                        entry.path.display(),
-                        entry.head
+                    tracing::info!(
+                        path = %entry.path.display(),
+                        head = %entry.head,
+                        "review worktree gc: removed worktree"
                     );
+                    events.push(ReviewGcEvent::RemovedWorktree {
+                        path: entry.path.clone(),
+                        head: entry.head.clone(),
+                    });
                 }
                 Err(err) => {
-                    eprintln!(
-                        "caduceus worktree-gc: remove {} failed: {err}",
-                        entry.path.display()
+                    tracing::warn!(
+                        path = %entry.path.display(),
+                        error = %err,
+                        "review worktree gc: remove worktree failed"
                     );
+                    events.push(ReviewGcEvent::RemoveWorktreeFailed {
+                        path: entry.path.clone(),
+                        error: err.to_string(),
+                    });
                 }
             }
         }
@@ -690,28 +759,53 @@ pub async fn gc_review_worktrees(
         // Orphan sweep: unregistered directories under the per-repo
         // review dir. Git cannot remove what it does not know, so
         // orphans are removed with a direct `fs::remove_dir_all`.
-        let orphans =
-            collect_review_orphans(&review_repo_dir, &registered_paths, &in_use, age_cutoff);
+        let orphans = collect_review_orphans(
+            &review_repo_dir,
+            &registered_paths,
+            &in_use,
+            age_cutoff,
+            &mut events,
+        );
         for orphan in orphans {
             if dry_run {
-                println!("would remove review orphan {}", orphan.display());
+                tracing::debug!(
+                    path = %orphan.display(),
+                    "review worktree gc: would remove orphan"
+                );
+                events.push(ReviewGcEvent::WouldRemoveOrphan {
+                    path: orphan.clone(),
+                });
                 continue;
             }
             match std::fs::remove_dir_all(&orphan) {
                 Ok(()) => {
                     total_removed += 1;
-                    println!("removed review orphan {}", orphan.display());
+                    tracing::info!(
+                        path = %orphan.display(),
+                        "review worktree gc: removed orphan"
+                    );
+                    events.push(ReviewGcEvent::RemovedOrphan {
+                        path: orphan.clone(),
+                    });
                 }
                 Err(err) => {
-                    eprintln!(
-                        "caduceus worktree-gc: review orphan remove {} failed: {err}",
-                        orphan.display()
+                    tracing::warn!(
+                        path = %orphan.display(),
+                        error = %err,
+                        "review worktree gc: remove orphan failed"
                     );
+                    events.push(ReviewGcEvent::RemoveOrphanFailed {
+                        path: orphan.clone(),
+                        error: err.to_string(),
+                    });
                 }
             }
         }
     }
-    Ok(total_removed)
+    Ok(ReviewGcReport {
+        removed: total_removed,
+        events,
+    })
 }
 
 /// Parse `git worktree list --porcelain` output into detached review
@@ -883,6 +977,7 @@ fn collect_review_orphans(
     registered_paths: &std::collections::HashSet<PathBuf>,
     in_use: &std::collections::HashSet<PathBuf>,
     age_cutoff: DateTime<Utc>,
+    events: &mut Vec<ReviewGcEvent>,
 ) -> Vec<PathBuf> {
     if !review_repo_dir.is_dir() {
         return Vec::new();
@@ -900,10 +995,11 @@ fn collect_review_orphans(
             Err(_) => continue,
         };
         if meta.file_type().is_symlink() {
-            eprintln!(
-                "caduceus worktree-gc: refusing review orphan {}: is a symlink",
-                path.display()
+            tracing::warn!(
+                path = %path.display(),
+                "review worktree gc: skipping symlink orphan"
             );
+            events.push(ReviewGcEvent::SkippedSymlink { path: path.clone() });
             continue;
         }
         if !meta.is_dir() {

@@ -226,3 +226,145 @@ fn run_resolves_pat_and_allows_app_auth_without_pat() {
         .expect("spawn caduceus run with app auth");
     assert_exit_zero(&app_out);
 }
+
+#[tokio::test]
+async fn run_tick_with_foreign_workdir_worktree_produces_no_stderr() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git spawn");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let root = tempdir("run-logging-foreign");
+    let home = root.join("home");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+
+    let bare = root.join("bare.git");
+    fs::create_dir_all(&bare).expect("bare dir");
+    let out = Command::new("git")
+        .args(["init", "--bare", "--initial-branch=main"])
+        .arg(&bare)
+        .output()
+        .expect("git init bare");
+    assert!(out.status.success(), "git init bare failed");
+
+    let clone = home.join("projects").join("owner").join("r");
+    fs::create_dir_all(&clone).expect("clone dir");
+    let out = Command::new("git")
+        .args(["clone", "--quiet"])
+        .arg(&bare)
+        .arg(&clone)
+        .output()
+        .expect("git clone");
+    assert!(out.status.success(), "git clone failed");
+    git(&clone, &["config", "user.email", "test@example.com"]);
+    git(&clone, &["config", "user.name", "Tester"]);
+    git(&clone, &["config", "commit.gpgsign", "false"]);
+    git(&clone, &["checkout", "-q", "-b", "main"]);
+    fs::write(clone.join("README.md"), "base\n").expect("write readme");
+    git(&clone, &["add", "."]);
+    git(
+        &clone,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "init"],
+    );
+    git(&clone, &["push", "-u", "origin", "main"]);
+
+    let foreign = home.join("foreign-wt");
+    let out = Command::new("git")
+        .args(["-C", clone.to_str().expect("utf8 clone")])
+        .args(["worktree", "add", "-b", "foreign-branch"])
+        .arg(&foreign)
+        .output()
+        .expect("git worktree add");
+    assert!(
+        out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let past = Utc::now() - chrono::Duration::days(30);
+    let stamp = past.format("%Y%m%d%H%M.%S").to_string();
+    let out = Command::new("touch")
+        .args(["-t", &stamp])
+        .arg(&foreign)
+        .output()
+        .expect("touch foreign");
+    assert!(out.status.success(), "touch foreign failed");
+
+    let server = MockServer::start().await;
+    for endpoint in ["/repos/owner/r/pulls", "/repos/owner/r/issues"] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+    }
+
+    let yaml = format!(
+        "state_dir: \"{}\"\napi_base: \"{}\"\npoll_interval_seconds: 3600\nwatched_repos:\n  - \"owner/r\"\nsandbox:\n  image: caduceus-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        state_dir.display(),
+        server.uri()
+    );
+    let config = state_dir.join("config.yaml");
+    fs::write(&config, yaml).expect("write config");
+
+    // Keep routine INFO and unrelated host warnings off stderr, but
+    // let WARN/ERROR from the worktree GC modules (and any raw
+    // unconditional print) through so the assertions below catch it.
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_caduceus"))
+            .env("CADUCEUS_CONFIG", &config)
+            .env("HOME", &home)
+            .env("CADUCEUS_GITHUB_TOKEN", "ghp_run_logging_test_token")
+            .env(
+                "RUST_LOG",
+                "error,caduceus::worktree=warn,caduceus::repo::review_worktree=warn",
+            )
+            .arg("run")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn caduceus run")
+    })
+    .await
+    .expect("run task panicked");
+
+    assert!(
+        output.status.success(),
+        "expected exit 0; got {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr; got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(foreign.exists(), "foreign worktree must survive the tick");
+
+    let log_body = fs::read_to_string(state_dir.join("processor.log")).expect("read processor.log");
+    for line in log_body.lines() {
+        assert!(
+            !line.contains("refusing to remove") && !line.contains("path escapes"),
+            "processor.log must not contain legacy gc spam: {line}"
+        );
+        if line.contains("foreign") {
+            assert!(
+                !line.contains("\"WARN\""),
+                "processor.log must not WARN about the foreign worktree: {line}"
+            );
+        }
+    }
+}

@@ -74,9 +74,10 @@ reports `Unavailable` — verify that path with `--config-check` and
 ## Maintenance
 
 - `caduceus worktree-gc [--older-than-days N] [--dry-run]` sweeps stale
-  worktrees; omitting the flag uses `worktree_gc_older_than_days`
-  (default 1). It takes the daemon lock and refuses while a tick runs.
-  The tick also GCs automatically at that same age;
+  legacy and review worktrees; omitting the flag uses
+  `worktree_gc_older_than_days` (default 1). It takes the daemon lock
+  and refuses while a tick runs. The tick also sweeps review
+  worktrees automatically at that same age;
   `worktree_gc_disabled: true` turns both the tick sweep and the
   manual command off.
 - Retention sweeps run on the tick: `run_retention_days` (default 30)
