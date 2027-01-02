@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 
 use caduceus::config::PublicationMode;
 use caduceus::infra::config::{review_usd_rates, Config, RawEnv, UsdRateSource, UsdRates};
@@ -28,8 +27,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
 
 use caduceus::review::sticky_comment::{
     marker_for_generation, render_sticky_comment, RenderInput, STICKY_COMMENT_MAX_BYTES,
@@ -39,7 +36,6 @@ use caduceus::review::{
     ReviewTarget, RunMeta, Severity, TokenUsage, Verdict,
 };
 use fixtures::{tempdir, FakeClient};
-use git_commit::run_command as run824_command;
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -973,26 +969,6 @@ fn table_cells_break_long_tokens_and_show_basename() {
 // mini-harness below duplicates the engine-loop home's
 // construction (separate test crate; same fixture modules).
 
-fn commit824_all(dir: &Path, message: &str) -> String {
-    run824_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
-    run824_command(Command::new("git").current_dir(dir).args([
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=t@t",
-        "commit",
-        "-q",
-        "-m",
-        message,
-    ]));
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("rev-parse");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
 struct Harness824 {
     runner: GitRunner,
     mirror: BareMirror,
@@ -1001,38 +977,13 @@ struct Harness824 {
 }
 
 async fn harness824(root: &Path) -> Harness824 {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run824_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
-    let base = commit824_all(&work, "base");
-    std::fs::write(
-        work.join("src/main.rs"),
-        "fn main() {\n    println!(\"world\");\n}\n",
-    )
-    .expect("write head");
-    let head = commit824_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run824_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
+    builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
 
     let cfg = Config::test_defaults(root);
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");

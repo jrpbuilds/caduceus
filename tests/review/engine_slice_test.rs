@@ -15,14 +15,10 @@ use caduceus::review::{validate_review_result, RepositoryId, ReviewTarget, Sever
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
 
 use fixtures::tempdir;
 use fixtures::FakeClient;
-use git_commit::{commit_all, run_command};
 use std::path::Path;
-use std::process::Command;
 
 /// Shared-fake construction with this home's exhausted-
 /// finder template (usage-carrying), migrated in eval core C1.
@@ -87,41 +83,20 @@ struct Harness {
 }
 
 async fn harness(root: &Path, marker: bool) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
-    let base = commit_all(&work, "base");
     let head_content = if marker {
         "fn main() {\n<<<<<<< HEAD\n    println!(\"world\");\n=======\n    println!(\"mars\");\n>>>>>>> branch\n}\n"
     } else {
         "fn main() {\n    println!(\"world\");\n}\n"
     };
-    std::fs::write(work.join("src/main.rs"), head_content).expect("write head");
-    let head = commit_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
+    builder.head_file("src/main.rs", head_content);
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
 
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");
@@ -691,42 +666,21 @@ async fn static_lane_merges_even_when_llm_finds_nothing() {
 /// triple is written, committed as base, then rewritten and
 /// committed as head.
 async fn harness_multi(root: &Path, files: &[(&str, &str, &str)]) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
+    let mut builder = fixtures::BareRepoBuilder::new();
     for (path, base, _) in files {
-        let full = work.join(path);
-        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir parent");
-        std::fs::write(&full, base).expect("write base");
+        builder.base_file(path, base);
     }
-    let base = commit_all(&work, "base");
-    for (path, _, head) in files {
-        std::fs::write(work.join(path), head).expect("write head");
+    for (path, base, head) in files {
+        if head != base {
+            builder.head_file(path, head);
+        }
     }
-    let head = commit_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
 
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");

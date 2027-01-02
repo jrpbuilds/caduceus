@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::process::Command;
 use std::sync::Mutex;
 
 use caduceus::infra::config::{Config, UsdLongContextRates, UsdRates};
@@ -705,35 +704,6 @@ fn empty_finder() -> ChatResponse {
 
 const FINDING_JSON: &str = r#"{"findings":[{"severity":"warning","category":"correctness","confidence":80,"title":"loud print","body":"println in library code","path":"src/main.rs","line":2,"line_end":2,"symbol":null,"evidence":[{"path":"src/main.rs","line_start":2,"line_end":2}],"repro":null,"remediation":null}]}"#;
 
-fn run_command(cmd: &mut Command) {
-    let output = cmd.output().expect("run command");
-    assert!(
-        output.status.success(),
-        "command failed: {:?}\n{}",
-        cmd,
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn commit_all(dir: &Path, message: &str) -> String {
-    run_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
-    run_command(Command::new("git").current_dir(dir).args([
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "user.name=t",
-        "commit",
-        "-qm",
-        message,
-    ]));
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("rev-parse");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
 struct Harness {
     cfg: Config,
     _runner: GitRunner,
@@ -743,38 +713,14 @@ struct Harness {
 }
 
 async fn harness(root: &Path) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
-    let base = commit_all(&work, "base");
-    std::fs::write(
-        work.join("src/main.rs"),
-        "fn main() {\n    println!(\"world\");\n}\n",
-    )
-    .expect("write head");
-    let head = commit_all(&work, "head");
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
+    builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");

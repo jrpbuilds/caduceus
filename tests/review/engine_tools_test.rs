@@ -10,47 +10,30 @@ use caduceus::review::engine::tools::{
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
 
 use fixtures::tempdir;
-use git_commit::{commit_all, run_command};
 use std::path::Path;
-use std::process::Command;
 
-/// `(remote_dir, base_sha, head_sha)` with src/main.rs, a symlink,
+/// `(mirror, base_sha, head_sha)` with src/main.rs, a symlink,
 /// a spaced path, a `.env`, and `.env.example`.
-fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
+fn init_remote(root: &Path) -> (BareMirror, String, String) {
     // Token-named file present unchanged at base and head, so
     // file_diff exercises its no-diff notice on a
-    // credential-shaped path (scan disposition).
-    std::fs::write(
-        work.join("sk-1234567890abcdef.txt"),
-        "plain listing canary\n",
-    )
-    .expect("write token-named base file");
-    let base = commit_all(&work, "base");
-
-    std::fs::write(
-        work.join("src/main.rs"),
-        "fn main() {\n    println!(\"world\");\n}\n",
-    )
-    .expect("rewrite main");
-    std::os::unix::fs::symlink("src/main.rs", work.join("link.rs")).expect("symlink");
-    std::fs::create_dir_all(work.join("dir with space")).expect("mkdir spaced");
-    std::fs::write(work.join("dir with space/a file.txt"), "world again\n").expect("write spaced");
-    std::fs::write(work.join(".env"), "API_KEY=supersecretvalue\n").expect("write env");
-    std::fs::write(work.join(".env.example"), "API_KEY=\n").expect("write env example");
-    std::fs::write(
-        work.join("notes.txt"),
+    // credential-shaped path (scan disposition); it needs no
+    // head re-put. Credential-shaped filename: the list_files
+    // path-masking canary. Content stays innocent so
+    // content-keyed pins (search sweeps, read caps) are
+    // unaffected.
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
+    builder.base_file("sk-1234567890abcdef.txt", "plain listing canary\n");
+    builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    builder.head_symlink("link.rs", b"src/main.rs");
+    builder.head_file("dir with space/a file.txt", "world again\n");
+    builder.head_file(".env", "API_KEY=supersecretvalue\n");
+    builder.head_file(".env.example", "API_KEY=\n");
+    builder.head_file(
+        "notes.txt",
         "example config notes\n\
          token one sk-1234567890abcdef end\n\
          token two ghp_1234567890abcdef end\n\
@@ -58,31 +41,20 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
          auth line Bearer abcdefgh12345678 end\n\
          plain prose line stays visible\n\
          -----BEGIN PRIVATE KEY-----MIISECRETLINE-----END PRIVATE KEY-----trailing\n",
-    )
-    .expect("write notes");
-    // Credential-shaped filename: the list_files path-masking
-    // canary. Content stays innocent so content-keyed
-    // pins (search sweeps, read caps) are unaffected.
-    std::fs::write(
-        work.join("sk-1234567890abcdef.txt"),
-        "plain listing canary\n",
-    )
-    .expect("write token-named file");
+    );
     // Multi-line credential shape (Bearer token split across
     // lines 1-2): read_file masking must preserve the source
     // line numbering of following lines (scan disposition).
-    std::fs::write(
-        work.join("split-credential.txt"),
+    builder.head_file(
+        "split-credential.txt",
         "Authorization: Bearer\nabcdefgh12345678\nafter\n",
-    )
-    .expect("write split credential");
+    );
     // Multi-line PEM: a window that skips the BEGIN marker
     // must still mask the body (full-blob redaction).
-    std::fs::write(
-        work.join("split-pem.txt"),
+    builder.head_file(
+        "split-pem.txt",
         "-----BEGIN PRIVATE KEY-----\nMIISECRETBODYLINE\n-----END PRIVATE KEY-----\nafter-pem\n",
-    )
-    .expect("write split pem");
+    );
     let bulk: String = (1..=101)
         .map(|i| {
             if i == 51 {
@@ -92,23 +64,23 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
             }
         })
         .collect();
-    std::fs::write(work.join("bulk.txt"), bulk).expect("write bulk");
+    builder.head_file("bulk.txt", bulk);
     // Marker fixtures (root level, unique strings): each
     // file isolates one read_file cap combination.
     let many_lines: String = (1..=2000).map(|i| format!("cad57-many-{i:04}\n")).collect();
-    std::fs::write(work.join("many-lines.txt"), many_lines).expect("write many-lines");
+    builder.head_file("many-lines.txt", many_lines);
     let long_lines: String = (1..=500)
         .map(|i| format!("cad57-long-{i:04}-{}\n", "x".repeat(385)))
         .collect();
-    std::fs::write(work.join("long-lines.txt"), long_lines).expect("write long-lines");
+    builder.head_file("long-lines.txt", long_lines);
     let both_caps: String = (1..=1000)
         .map(|i| format!("cad57-both-{i:04}-{}\n", "y".repeat(84)))
         .collect();
-    std::fs::write(work.join("both-caps.txt"), both_caps).expect("write both-caps");
+    builder.head_file("both-caps.txt", both_caps);
     let exact_64k: String = (1..=8).map(|_| format!("{}\n", "z".repeat(8191))).collect();
-    std::fs::write(work.join("exact-64k.txt"), exact_64k).expect("write exact-64k");
+    builder.head_file("exact-64k.txt", exact_64k);
     let exact_400: String = (1..=400).map(|i| format!("cad57-exact-{i:04}\n")).collect();
-    std::fs::write(work.join("exact-400.txt"), exact_400).expect("write exact-400");
+    builder.head_file("exact-400.txt", exact_400);
     // Search-completeness fixtures (root level, unique
     // needles): exactly-100 hits (complete), 101 hits, exactly-100
     // hits inside a secret path, one >300-char hit line with the
@@ -117,64 +89,37 @@ fn init_remote(root: &Path) -> (std::path::PathBuf, String, String) {
     let century: String = (1..=100)
         .map(|i| format!("cad57-century-{i:03}\n"))
         .collect();
-    std::fs::write(work.join("century.txt"), century).expect("write century");
+    builder.head_file("century.txt", century);
     let century_plus: String = (1..=101)
         .map(|i| format!("cad57-centuryplus-{i:03}\n"))
         .collect();
-    std::fs::write(work.join("century-plus.txt"), century_plus).expect("write century-plus");
+    builder.head_file("century-plus.txt", century_plus);
     let secret_century: String = (1..=100)
         .map(|i| format!("cad57-secretcentury-{i:03}\n"))
         .collect();
-    std::fs::write(work.join(".env.cad57"), secret_century).expect("write secret century");
+    builder.head_file(".env.cad57", secret_century);
     let secret_overflow: String = (1..=101)
         .map(|i| format!("cad57-secretoverflow-{i:03}\n"))
         .collect();
-    std::fs::write(work.join("prod.env"), secret_overflow).expect("write secret overflow");
-    std::fs::write(
-        work.join("visible-overflow.txt"),
-        "cad57-secretoverflow-vis\n",
-    )
-    .expect("write visible overflow");
-    std::fs::write(
-        work.join("long-hit.txt"),
+    builder.head_file("prod.env", secret_overflow);
+    builder.head_file("visible-overflow.txt", "cad57-secretoverflow-vis\n");
+    builder.head_file(
+        "long-hit.txt",
         format!("{} cad57longneedle\n", "x".repeat(350)),
-    )
-    .expect("write long-hit");
+    );
     let huge_hits: String = (1..=3)
         .map(|_| format!("cad57huge {}\n", "y".repeat(40_000)))
         .collect();
-    std::fs::write(work.join("huge-hits.txt"), huge_hits).expect("write huge-hits");
-    let head = commit_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
-    (remote, base, head)
+    builder.head_file("huge-hits.txt", huge_hits);
+    builder.build_mirror(&root.join("mirror.git"), "test-owner", "test-repo")
 }
 
 async fn setup_tools_full(root: &Path) -> (RepoTools, BareMirror, GitRunner, String, String) {
-    let (remote, base, head) = init_remote(root);
-    let remote_url = format!("file://{}", remote.display());
+    let (mirror, base, head) = init_remote(root);
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let mirror = BareMirror::ensure(
-        &runner,
-        &cfg,
-        "test-owner",
-        "test-repo",
-        &remote_url,
-        "main",
-    )
-    .await
-    .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("repo tools");
@@ -948,53 +893,23 @@ async fn blob_cache_never_bypasses_deny_or_validation() {
 #[tokio::test]
 async fn renamed_from_secret_is_denied_by_all_content_tools() {
     let root = tempdir("tools-renamed-secret");
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
     let env_body: String = (0..20)
         .map(|i| format!("KEY_{i}=canaryvalue{i:02}\n"))
         .collect();
-    std::fs::write(work.join(".env"), &env_body).expect("write env");
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
-    let base = commit_all(&work, "base");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["mv", ".env", "visible.txt"]),
-    );
     let mut tweaked = env_body.clone();
     tweaked.push_str("EXTRA=canaryvalue99\n");
-    std::fs::write(work.join("visible.txt"), &tweaked).expect("tweak renamed");
-    let head = commit_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
-    let remote_url = format!("file://{}", remote.display());
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder
+        .base_file(".env", env_body.as_str())
+        .base_file("src/main.rs", "fn main() {}\n")
+        .head_rename(".env", "visible.txt")
+        .head_file("visible.txt", tweaked.as_str());
+    let (mirror, base, head) =
+        builder.build_mirror(&root.join("mirror.git"), "test-owner", "test-repo");
     let mut cfg = Config::test_defaults(&root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let mirror = BareMirror::ensure(
-        &runner,
-        &cfg,
-        "test-owner",
-        "test-repo",
-        &remote_url,
-        "main",
-    )
-    .await
-    .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror, runner, &base, &head)
         .await
         .expect("repo tools (deny-set construction must succeed here)");
@@ -1047,54 +962,24 @@ async fn file_diff_withholds_deleted_content_and_redacts_credentials() {
     // Deleted paths now serve a withheld stub, and served diff
     // text is credential-redacted.
     let root = tempdir("tools-deleted-diff");
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
-    std::fs::write(
-        work.join("src/gone.rs"),
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
+    builder.base_file(
+        "src/gone.rs",
         "const OLD_KEY: &str = \"AKIAIOSFODNN7EXAMPLE\";\nfn gone() {}\n",
-    )
-    .expect("write gone");
-    std::fs::write(work.join("src/leak.rs"), "fn leak() {}\n").expect("write leak");
-    let base = commit_all(&work, "base");
-
-    std::fs::remove_file(work.join("src/gone.rs")).expect("delete gone");
-    std::fs::write(
-        work.join("src/leak.rs"),
+    );
+    builder.base_file("src/leak.rs", "fn leak() {}\n");
+    builder.head_delete("src/gone.rs");
+    builder.head_file(
+        "src/leak.rs",
         "fn leak() {}\nconst K: &str = \"AKIAIOSFODNN7EXAMPLE\";\n",
-    )
-    .expect("rewrite leak");
-    let head = commit_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    );
+    let (mirror, base, head) =
+        builder.build_mirror(&root.join("mirror.git"), "test-owner", "test-repo");
     let mut cfg = Config::test_defaults(&root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(
-        &runner,
-        &cfg,
-        "test-owner",
-        "test-repo",
-        &remote_url,
-        "main",
-    )
-    .await
-    .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror, runner, &base, &head)
         .await
         .expect("repo tools");
@@ -1655,53 +1540,22 @@ async fn setup_custom_repo(
     head_files: Vec<(String, Vec<u8>)>,
     deleted_at_head: &[&str],
 ) -> (BareMirror, GitRunner, String, String) {
-    let work = root.join("work");
-    std::fs::create_dir_all(&work).expect("mkdir work");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    let write_files = |files: &[(String, Vec<u8>)]| {
-        for (path, bytes) in files {
-            let full = work.join(path);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent).expect("mkdir parent");
-            }
-            std::fs::write(&full, bytes).expect("write file");
-        }
-    };
-    write_files(&base_files);
-    let base = commit_all(&work, "base");
-    write_files(&head_files);
-    for path in deleted_at_head {
-        std::fs::remove_file(work.join(path)).expect("delete file");
+    let mut builder = fixtures::BareRepoBuilder::new();
+    for (path, bytes) in &base_files {
+        builder.base_file(path, bytes);
     }
-    let head = commit_all(&work, "head");
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
-    let remote_url = format!("file://{}", remote.display());
+    for (path, bytes) in &head_files {
+        builder.head_file(path, bytes);
+    }
+    for path in deleted_at_head {
+        builder.head_delete(path);
+    }
+    let (mirror, base, head) =
+        builder.build_mirror(&root.join("mirror.git"), "test-owner", "test-repo");
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let mirror = BareMirror::ensure(
-        &runner,
-        &cfg,
-        "test-owner",
-        "test-repo",
-        &remote_url,
-        "main",
-    )
-    .await
-    .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     (mirror, runner, base, head)
 }
 
