@@ -1,17 +1,15 @@
 # Configuration
 
-Caduceus reads one flat YAML file: top-level keys, no `caduceus:` wrapper
-(the wrapper is cut in 3.0 and fails load). Unknown keys fail load
-(`deny_unknown_fields`), so every supported key is listed here.
+Caduceus reads one flat YAML file with no `caduceus:` wrapper (cut in 3.0; fails load).
+Unknown keys fail load (`deny_unknown_fields`), so every supported key is listed here.
 
 Resolution order, first wins:
 
 1. `$CADUCEUS_CONFIG` — explicit path; a set-but-missing file is a hard error.
 2. `~/.config/caduceus/config.yaml`
 
-Config changes take effect on the next tick (or restart of `run --loop`).
-`caduceus setup` writes a non-secret skeleton at the standalone path and
-never overwrites an existing file — see [install.md](install.md).
+Config changes apply next tick (or restart of `run --loop`). `caduceus setup` writes a
+non-secret skeleton and never overwrites an existing file — see [install.md](install.md).
 
 ## Minimal configuration
 
@@ -132,6 +130,7 @@ Without a `github_app:` block the token chain resolves a PAT:
 | `budget_preset` | `recommended` | `recommended`, `frugal`, or `expert`. |
 | `token_ceiling` | `20000000` | Per-review token ceiling. |
 | `max_changed_files` | `300` | Prep non-deleted file cap (`1..=1000`). |
+| `context_window_tokens` | auto (`200000`) | Context window override (`0` disables guard). |
 | `limits` | — | Expert overrides (see below). |
 | `fork_policy.allow_fork_prs` | `[]` (off) | Repos opted into fork-PR review. |
 | `publication_mode` | `update` | Sticky-comment publication mode. |
@@ -155,15 +154,16 @@ Without a `github_app:` block the token chain resolves a PAT:
   recommended walls + `limits:` (`rounds`/`calls`/`tokens`/`tool_bytes`); explicit ceiling wins.
 - `max_changed_files`: raising the file cap does not by itself cover unseen files; expect
   to raise `token_ceiling` alongside it (raw changed-file listing stays hard-capped at `1000`).
+- `context_window_tokens`: precedence is override > gateway `/models` > models.dev > `200000`
+  fallback; non-zero values must exceed `24576`, and `0` disables the prompt guard.
 - `fork_policy.allow_fork_prs` names watched base repos; every entry must also appear in
   `watched_repos`, and an empty list blocks all fork PRs.
 - `publication_mode`: `update` PATCHes one sticky comment, `new_comment` publishes per generation,
   `update_notify_on_change` PATCHes the sticky and adds a fresh comment when the verdict changes.
-- `gate_mode`: `severity_verdict` (default) persists a verifier-confirmed blocking finding at
-  its severity when evidence resolved and category agrees; confidence is display-only above
-  the drop floor. `confidence_bands` rolls back to the legacy banded gate (confirmed rows
-  capped below 70%). Unknown values fail load. Under `oci`, a worker whose stamped gate signal
-  differs from the host mode is rejected (worker error): roll worker image and host together.
+- `gate_mode`: `severity_verdict` (default) persists confirmed blocking findings at severity when
+  evidence resolves and category agrees (confidence display-only above floor). `confidence_bands`
+  rolls back to the banded gate (caps below 70%). Unknown values fail load. Under `oci`, a
+  mismatched worker gate signal fails as a worker error: roll worker image and host together.
 - `require_ci_pass` admits pending or absent CI immediately; `false` admits
   every head. `min_display_confidence` is display-only (no verdict effect).
 - `checks_enabled` gates the check lane (App auth, non-fork PR). `check_conclusions` keys:
@@ -230,13 +230,10 @@ at all. Not required (and unused) by the in-process engine.
 | `CADUCEUS_LLM_API_KEY` | Gateway secret; never in YAML or logs. |
 | `CADUCEUS_WORKER_LLM_API_KEY` | OCI worker LLM key, via `sandbox.pass_env`. |
 
-The `CADUCEUS_LLM_*` variables are env-only by design (no YAML key, no
-silent default model); unset `CADUCEUS_LLM_BASE_URL` or
-`CADUCEUS_LLM_MODEL` fails terminally at in-process engine entry.
-`https` is required for public gateway hosts. The OCI engine never
-inherits the host `CADUCEUS_LLM_*` values: the worker reads
-`CADUCEUS_WORKER_LLM_API_KEY` (copied from `CADUCEUS_LLM_API_KEY` when
-unset) plus the `sandbox.model` / `sandbox.base_url` keys.
+The `CADUCEUS_LLM_*` vars are env-only (no YAML key or default model); unset base URL or model
+fails at in-process engine entry. Public gateway hosts require `https`. The OCI engine never
+inherits host `CADUCEUS_LLM_*` values; the worker reads `CADUCEUS_WORKER_LLM_API_KEY` (copied
+from `CADUCEUS_LLM_API_KEY` when unset) plus `sandbox.model` / `sandbox.base_url`.
 
 ## Upgrading a 2.x config
 
