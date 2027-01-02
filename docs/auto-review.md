@@ -295,19 +295,17 @@ contains:
 1. Hidden marker `<!-- caduceus-auto-review gen=N -->` and, on generation `≥ 2` in `update` or
    `update_notify_on_change` mode, a `> [!IMPORTANT]` updated-commit banner.
 2. Verdict heading (`## ✅ Auto review: PASS`, `## ⚠️ Auto review: PASS (partial coverage)`,
-   `## ⏭️ Auto review: SKIPPED`, or `## ❌ Auto review: FAIL`) with severity counts, linked short
-   SHA, stopped lanes only when a lane stopped, stale-head notice, and degraded alert as needed.
-3. Summary, severity-ordered findings table (`Blocking`, `Warning`, `Suggestion`), and collapsible
-   `<details>` blocks with category, confidence, explanation, and remediation.
-4. Optional collapsed section for findings below `review.min_display_confidence` (default `40` —
-   Medium and above; set `70` for High only; display-only with no verdict effect).
-5. **Spend footer (opt-in):** rendered **only when `review.show_spend: true`** (default `false`).
-   Emits `### 💰 Spend & tokens` with per-stage model/token/cached/tool-call/USD rows, a compact
-   cost line (`Cost $X.XX / $Y.YY` when `usd_ceiling` is set, or `Cost $X.XX` when spend was
-   recorded without a ceiling), and a pooled `Input ... · Output ... · Cached ...` line. When
-   `show_spend` is `false`, token, tool-call, and USD figures remain in logs and capture only.
-6. Provenance line (`Engine <version> · N tool calls`), always rendered. The `· ⏱ <duration>` tail
-   is omitted when either start or finish stamp is absent or the span is negative.
+   `## ⚠️ Auto review: Incomplete`, `## ⏭️ Auto review: SKIPPED`, or `## ❌ Auto review: FAIL`) above
+   a `<sub>` subtitle with linked short SHA, severity counts, diffs reviewed, and stopped lanes
+   when present, plus stale-head or degraded alerts as needed.
+3. Executive summary prose (telemetry split out), `<details open>` cards for `Blocking` and
+   `Warning` (native permalinks on non-fork PRs, fenced fallbacks for forks or redacted secrets,
+   remediation/repro blockquotes, warm confidence notes), and collapsed `🟡 Suggestions (N)` plus
+   below-threshold `review.min_display_confidence` drawers (`40` default, `70` High; display-only).
+4. Collapsed `Review details & coverage` drawer (coverage, scope, skips, drops, and ceiling notes).
+5. **Spend drawer (opt-in):** only when `review.show_spend: true` (default `false`), collapsed with
+   right-aligned per-stage rows and a compact summary.
+6. Provenance `<sub>` footer (`` `<engine>` · N tool call(s) ``, optional duration, and rerun hint).
 
 ### Publication modes (`review.publication_mode`)
 
