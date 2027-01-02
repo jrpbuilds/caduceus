@@ -209,6 +209,116 @@ async fn conserve_skips_ci_rechecks_but_admits_new_heads() {
 }
 
 #[tokio::test]
+async fn conserve_sheds_updated_at_early_recheck() {
+    let root = tempdir("shed-conserve-updated");
+    let server = MockServer::start().await;
+    let remote_dir = root.join("origin.git");
+    let (base, tip) = init_bare_remote(&remote_dir);
+    let (client, cfg, store) = pat_client(&root, &server.uri());
+    let now = chrono::Utc::now();
+    let reset = (now.timestamp() + 600).to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-remaining", "900")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset.clone())
+                .set_body_json(serde_json::json!({"full_name": "owner/r"})),
+        )
+        .mount(&server)
+        .await;
+    observe_budget(&client).await;
+    assert_eq!(
+        client.rate_limit_budget_tier("owner", "r", chrono::Utc::now()),
+        RateLimitBudgetTier::Conserve
+    );
+
+    // Rejection recorded a minute ago with an older PR updated_at;
+    // the row's updated_at has since advanced, which would normally
+    // trigger an immediate recheck inside the backoff window.
+    let repo = RepositoryId {
+        owner: "owner".to_string(),
+        repo: "r".to_string(),
+    };
+    let recorded_at = now;
+    let stored_updated = now - chrono::Duration::seconds(3600);
+    store
+        .record_ci_rejection_with_pr_updated_at(&repo, 7, &tip, recorded_at, Some(stored_updated))
+        .expect("seed rejection");
+    let observed_updated = stored_updated + chrono::Duration::seconds(600);
+    let mut recheck_row = pr_row(7, &tip, &base, "owner/r");
+    recheck_row["updated_at"] =
+        serde_json::json!(observed_updated.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/r/pulls"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-ratelimit-remaining", "900")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", reset)
+                .set_body_json(vec![recheck_row, pr_row(8, &base, &base, "owner/r")]),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/r/commits/{base}/status")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "state": "success",
+            "total_count": 1,
+            "statuses": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            r"^/repos/owner/r/commits/{base}/check-runs"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 0,
+            "check_runs": []
+        })))
+        .mount(&server)
+        .await;
+
+    let remote = format!("file://{}", remote_dir.display());
+    let clock = FakeClock::at(now.timestamp() + 60);
+    let mut cache = PrListCache::new();
+    let stats = poll_review_step_for_tests_with_surface(
+        &["owner/r".to_string()],
+        &client,
+        &cfg,
+        &store,
+        &GitRunner::new(&cfg),
+        &move |_o, _r| Ok(remote.clone()),
+        &|_repository: &RepositoryId, _head_repo: &str| {
+            Box::pin(async { None })
+                as Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>
+        },
+        None,
+        &clock,
+        &mut cache,
+    )
+    .await
+    .expect("conserve poll");
+    assert_eq!(
+        stats.skipped_ci_failed, 1,
+        "updated_at early recheck is shed under Conserve"
+    );
+    assert_eq!(
+        stats.ci_lookup_failed, 0,
+        "no CI lookup for the shed recheck"
+    );
+    assert_eq!(stats.admitted, 1, "new heads still admit under Conserve");
+    assert!(
+        store.ci_rejection(&repo, 7, &tip).unwrap().is_some(),
+        "shed recheck retains the rejection"
+    );
+}
+
+#[tokio::test]
 async fn reserve_for_publish_skips_discovery() {
     let root = tempdir("shed-reserve");
     let server = MockServer::start().await;

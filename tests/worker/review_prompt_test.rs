@@ -33,6 +33,7 @@ fn pr() -> PullRequestDetail {
         state: Some("open".to_string()),
         merged: Some(false),
         merged_at: None,
+        updated_at: None,
         base: None,
         head: None,
     }
@@ -217,6 +218,7 @@ fn none_valued_pr_fields_render_unknown_deterministically() {
         state: None,
         merged: None,
         merged_at: None,
+        updated_at: None,
         base: None,
         head: None,
     };

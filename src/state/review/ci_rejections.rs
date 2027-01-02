@@ -12,7 +12,7 @@
 //! field means a review finished and would bump generation on the
 //! first real review).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,8 @@ pub struct CiRejection {
     pub recheck_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_recheck_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_updated_at: Option<DateTime<Utc>>,
 }
 
 /// Versioned `review_ci_rejections.json` envelope.
@@ -56,10 +58,10 @@ pub struct CiRejectionFile {
 /// Delay after a still-red recheck, keyed by the post-increment count.
 pub fn ci_recheck_delay(recheck_count: u32) -> Duration {
     match recheck_count {
-        0 => Duration::minutes(5),
-        1 => Duration::minutes(15),
-        2 => Duration::minutes(30),
-        _ => Duration::minutes(60),
+        0 => Duration::minutes(2),
+        1 => Duration::minutes(5),
+        2 => Duration::minutes(15),
+        _ => Duration::minutes(30),
     }
 }
 
@@ -68,6 +70,24 @@ impl CiRejection {
     /// Legacy rows with `None` stay immediately eligible.
     pub fn backoff_active(&self, now: DateTime<Utc>) -> bool {
         self.next_recheck_at.is_some_and(|at| at > now)
+    }
+
+    pub fn backoff_active_for(
+        &self,
+        now: DateTime<Utc>,
+        observed_pr_updated_at: Option<DateTime<Utc>>,
+    ) -> bool {
+        if !self.backoff_active(now) {
+            return false;
+        }
+        if let Some(observed) = observed_pr_updated_at {
+            if let Some(previous) = self.pr_updated_at.or(self.last_checked_at) {
+                if observed > previous {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -120,7 +140,7 @@ impl CiRejectionFile {
 
     /// Record a CI Failure for `(repo, pr, head_sha)`.
     ///
-    /// First observation stamps `recheck_count = 0` and a 5-minute
+    /// First observation stamps `recheck_count = 0` and a 2-minute
     /// backoff. A later Failure on the same key keeps
     /// `first_rejected_at`, increments `recheck_count` (saturating),
     /// and schedules the next recheck from the post-increment count.
@@ -133,6 +153,13 @@ impl CiRejectionFile {
             .find(|r| same_rejection_key(r, &rejection))
         {
             existing.first_rejected_at = existing.first_rejected_at.or(Some(now));
+            if let Some(observed) = rejection.pr_updated_at {
+                existing.pr_updated_at = Some(
+                    existing
+                        .pr_updated_at
+                        .map_or(observed, |previous| previous.max(observed)),
+                );
+            }
             existing.last_checked_at = Some(now);
             existing.recheck_count = existing.recheck_count.saturating_add(1);
             existing.next_recheck_at = Some(now + ci_recheck_delay(existing.recheck_count));
@@ -179,6 +206,38 @@ impl CiRejectionFile {
             !(review_state_key(&r.repository, r.pull_request) == want && r.head_sha == head_sha)
         });
         self.rejections.len() != before
+    }
+
+    pub fn prune_for_repo_open_prs(
+        &mut self,
+        repository: &RepositoryId,
+        open_pr_heads: &BTreeMap<u64, Option<String>>,
+        allow_prune_missing_prs: bool,
+    ) -> usize {
+        let before = self.rejections.len();
+        self.rejections.retain(|row| {
+            let same_repo = row.repository.owner.eq_ignore_ascii_case(&repository.owner)
+                && row.repository.repo.eq_ignore_ascii_case(&repository.repo);
+            if !same_repo {
+                return true;
+            }
+            match open_pr_heads.get(&row.pull_request) {
+                None => !allow_prune_missing_prs,
+                Some(Some(head)) => row.head_sha == *head,
+                Some(None) => true,
+            }
+        });
+        before - self.rejections.len()
+    }
+
+    pub fn prune_expired(&mut self, cutoff: DateTime<Utc>) -> usize {
+        let before = self.rejections.len();
+        self.rejections.retain(|row| {
+            row.last_checked_at
+                .or(row.first_rejected_at)
+                .is_none_or(|ts| ts >= cutoff)
+        });
+        before - self.rejections.len()
     }
 }
 

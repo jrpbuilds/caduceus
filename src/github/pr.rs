@@ -49,6 +49,8 @@ pub struct PullRequestDetail {
     pub state: Option<String>,
     pub merged: Option<bool>,
     pub merged_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
     pub base: Option<PullRequestBranch>,
     /// `head.repo: null` (deleted head branch) lands here as
     /// `repo: None` — never a parse failure.

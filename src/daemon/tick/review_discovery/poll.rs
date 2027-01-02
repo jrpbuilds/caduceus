@@ -1,5 +1,6 @@
 //! The discovery loop: per-repo PR polling and admission.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use tracing::{info, warn};
@@ -137,6 +138,47 @@ pub(crate) async fn poll_review_step(
             Err(err) => return Err(err),
         };
 
+        // Prune stale rejections for this repo from the successful
+        // open-PR list before any row is classified. A malformed
+        // row (no number) disables missing-PR pruning for this poll
+        // so a partial list can never drop live rejections.
+        let repo_id = RepositoryId {
+            owner: owner.to_string(),
+            repo: name.to_string(),
+        };
+        let mut open_pr_heads: BTreeMap<u64, Option<String>> = BTreeMap::new();
+        let mut allow_prune_missing_prs = true;
+        for row in &pulls {
+            match row.number {
+                Some(number) => {
+                    let head = row
+                        .head
+                        .as_ref()
+                        .and_then(|head| head.sha.as_deref())
+                        .filter(|sha| !sha.is_empty())
+                        .map(str::to_string);
+                    open_pr_heads.insert(number, head);
+                }
+                None => {
+                    allow_prune_missing_prs = false;
+                }
+            }
+        }
+        let pruned = review_store.prune_ci_rejections_for_repo(
+            &repo_id,
+            &open_pr_heads,
+            allow_prune_missing_prs,
+        )?;
+        if pruned > 0 {
+            stats.pruned_ci_rejections += pruned as u32;
+            info!(
+                target: "caduceus",
+                repo = repo,
+                pruned,
+                "review discovery: pruned stale CI rejections"
+            );
+        }
+
         for row in &pulls {
             // Budget check BEFORE any per-row work so an exhausted
             // budget does no git work. Deferred candidates are
@@ -179,6 +221,7 @@ pub(crate) async fn poll_review_step(
                                 pr_number,
                                 &decision.head_sha,
                                 clock.now(),
+                                row.updated_at,
                             )?)
                     {
                         emit_skipped_ci_failed(repo, pr_number, &decision.head_sha);
@@ -200,6 +243,7 @@ pub(crate) async fn poll_review_step(
                         &decision.head_sha,
                         ci_recheck_head,
                         clock.now(),
+                        row.updated_at,
                         &mut stats,
                     )
                     .await
@@ -360,6 +404,7 @@ pub(crate) async fn poll_review_step(
                                 pr_number,
                                 &decision.head_sha,
                                 clock.now(),
+                                row.updated_at,
                             )?)
                     {
                         emit_skipped_ci_failed(repo, pr_number, &decision.head_sha);
@@ -377,6 +422,7 @@ pub(crate) async fn poll_review_step(
                         &decision.head_sha,
                         ci_recheck_fork,
                         clock.now(),
+                        row.updated_at,
                         &mut stats,
                     )
                     .await
@@ -583,6 +629,7 @@ fn ci_backoff_active(
     pr_number: u64,
     head_sha: &str,
     now: chrono::DateTime<chrono::Utc>,
+    pr_updated_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> CaduceusResult<bool> {
     let repository = RepositoryId {
         owner: owner.to_string(),
@@ -590,5 +637,5 @@ fn ci_backoff_active(
     };
     Ok(review_store
         .ci_rejection(&repository, pr_number, head_sha)?
-        .is_some_and(|row| row.backoff_active(now)))
+        .is_some_and(|row| row.backoff_active_for(now, pr_updated_at)))
 }

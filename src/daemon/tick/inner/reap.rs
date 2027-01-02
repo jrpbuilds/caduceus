@@ -78,18 +78,12 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         }
     }
 
-    // Reclaim stale, unclaimed worktrees.
+    // Reclaim stale review worktrees on the tick; the legacy
+    // state-dir sweep stays manual-only via `caduceus worktree-gc`
+    // so foreign developer checkouts never trigger tick log spam.
     if !cfg.worktree_gc_disabled {
         match DaemonLock::try_acquire(state_dir) {
             Ok(Some(_gc_lock)) => {
-                match crate::worktree::gc::gc(cfg, cfg.worktree_gc_older_than_days, false).await {
-                    Ok(removed) => info!(removed, "auto worktree gc completed"),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "auto worktree gc failed; continuing tick")
-                    }
-                }
-                // Review worktree sweep: same lock, same
-                // log-and-continue contract.
                 let review_runner = GitRunner::new(cfg);
                 match crate::repo::review_worktree::gc_review_worktrees(
                     cfg,
@@ -291,6 +285,20 @@ pub(super) async fn reap(cfg: &Config, services: &Services, state_dir: &Path, us
         Err(err) => tracing::warn!(
             error = %err,
             "review history retention sweep failed; continuing tick"
+        ),
+    }
+
+    match crate::state::review::prune_expired_ci_rejections(
+        state_dir,
+        services.clock.now(),
+        cfg.run_retention_days,
+        use_sqlite,
+    ) {
+        Ok(0) => {}
+        Ok(pruned) => info!(pruned, "ci rejection retention sweep completed"),
+        Err(err) => tracing::warn!(
+            error = %err,
+            "ci rejection retention sweep failed; continuing tick"
         ),
     }
 

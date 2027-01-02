@@ -594,6 +594,135 @@ fn gc_config_rejects_zero_threshold() {
     );
 }
 
+#[test]
+#[serial_test::serial]
+fn gc_with_report_logs_foreign_worktree_at_debug_without_stderr() {
+    use caduceus::infra::logging::build_test_subscriber;
+    use caduceus::worktree::{gc_with_report, GcEvent};
+
+    let base = tempfile::tempdir().expect("base");
+    let bare = base.path().join("owner.git");
+    let clone = base.path().join("owner").join("r");
+    fs::create_dir_all(&clone).expect("clone dir");
+    init_bare(&bare);
+    init_clone(&bare, &clone);
+
+    let cfg = gc_test_config(base.path(), vec!["owner/r".to_string()]);
+
+    let foreign = base.path().join("foreign-wt");
+    let add = Command::new("git")
+        .args(["-C", clone.to_str().expect("utf8 clone")])
+        .args(["worktree", "add", "-b", "foreign-branch"])
+        .arg(&foreign)
+        .output()
+        .expect("git worktree add foreign");
+    assert!(
+        add.status.success(),
+        "foreign worktree add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    backdate_to_older_than(&foreign, 30);
+
+    let capture = base.path().join("events.log");
+    let file = fs::File::create(&capture).expect("capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+    let report = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let report = drive(gc_with_report(&cfg, 7, false)).expect("gc_with_report");
+        report
+    };
+    tracing::callsite::rebuild_interest_cache();
+
+    assert_eq!(report.removed, 0);
+    assert!(foreign.exists(), "foreign worktree must remain");
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|event| matches!(event, GcEvent::SkippedForeign { .. })),
+        "expected SkippedForeign event, got: {:?}",
+        report.events
+    );
+
+    let body = fs::read_to_string(&capture).expect("read capture");
+    let mut saw_debug = false;
+    for line in body.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("JSON log line");
+        let level = value["level"].as_str().unwrap_or("");
+        assert!(
+            level != "WARN" && level != "ERROR",
+            "foreign skip must not log WARN/ERROR: {line}"
+        );
+        if level == "DEBUG"
+            && value["fields"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("skipping foreign worktree"))
+        {
+            saw_debug = true;
+        }
+    }
+    assert!(saw_debug, "expected DEBUG foreign-skip event: {body}");
+}
+
+#[test]
+#[serial_test::serial]
+fn prune_legacy_registrations_logs_foreign_worktree_at_debug_and_leaves_it() {
+    use caduceus::infra::logging::build_test_subscriber;
+
+    let base = tempfile::tempdir().expect("base");
+    let bare = base.path().join("owner.git");
+    let clone = base.path().join("owner").join("r");
+    fs::create_dir_all(&clone).expect("clone dir");
+    init_bare(&bare);
+    init_clone(&bare, &clone);
+
+    let cfg = gc_test_config(base.path(), vec!["owner/r".to_string()]);
+
+    let foreign = base.path().join("foreign-wt");
+    let add = Command::new("git")
+        .args(["-C", clone.to_str().expect("utf8 clone")])
+        .args(["worktree", "add", "-b", "foreign-branch"])
+        .arg(&foreign)
+        .output()
+        .expect("git worktree add foreign");
+    assert!(
+        add.status.success(),
+        "foreign worktree add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let capture = base.path().join("events.log");
+    let file = fs::File::create(&capture).expect("capture file");
+    let subscriber = build_test_subscriber(std::sync::Mutex::new(file));
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        drive(caduceus::worktree::prune_legacy_registrations(&cfg));
+    }
+    tracing::callsite::rebuild_interest_cache();
+
+    assert!(foreign.exists(), "foreign worktree must remain untouched");
+    let body = fs::read_to_string(&capture).expect("read capture");
+    let mut saw_debug = false;
+    for line in body.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("JSON log line");
+        let level = value["level"].as_str().unwrap_or("");
+        assert!(
+            level != "WARN" && level != "ERROR",
+            "foreign legacy registration must not log WARN/ERROR: {line}"
+        );
+        if level == "DEBUG"
+            && value["fields"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("refusing to prune foreign"))
+        {
+            saw_debug = true;
+        }
+    }
+    assert!(saw_debug, "expected DEBUG foreign-skip event: {body}");
+}
+
 fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
