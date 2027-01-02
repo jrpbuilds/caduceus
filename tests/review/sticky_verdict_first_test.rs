@@ -315,10 +315,10 @@ fn findings_table_is_three_columns_and_contiguous() {
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     let first = a
-        .find("<details open>\n<summary><h3>🔴 Blocking · first bug</h3></summary>")
+        .find("<details open>\n<summary>🔴 <strong>Blocking · first bug</strong> · <code>src/main.rs:12</code></summary>")
         .expect("blocking card");
     let second = a
-        .find("<details open>\n<summary><h3>🟠 Warning · second bug</h3></summary>")
+        .find("<details open>\n<summary>🟠 <strong>Warning · second bug</strong> · <code>src/main.rs:12</code></summary>")
         .expect("warning card");
     assert!(first < second, "blocking precedes warning:\n{a}");
     assert!(
@@ -333,7 +333,7 @@ fn details_summary_carries_category_and_confidence() {
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains("<summary><h3>🟠 Warning · leased conn</h3></summary>"),
+        a.contains("<summary>🟠 <strong>Warning · leased conn</strong> · <code>src/main.rs:12</code></summary>"),
         "card heading:\n{a}"
     );
     assert!(
@@ -352,13 +352,14 @@ fn no_thematic_breaks_between_details_blocks() {
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert_eq!(
-        a.matches("<details open>\n<summary><h3>").count(),
+        a.matches("<details>\n<summary>🟠 <strong>Warning · ")
+            .count(),
         3,
-        "all cards render"
+        "3+ warnings collapse"
     );
     assert!(
-        a.contains("</details>\n\n---\n\n<details open>\n<summary><h3>🟠 Warning · two</h3>"),
-        "cards separated by horizontal rules:\n{a}"
+        a.contains("</details>\n\n<details>\n<summary>🟠 <strong>Warning · two</strong> · <code>src/main.rs:12</code></summary>"),
+        "no horizontal rule between cards:\n{a}"
     );
 }
 
@@ -728,7 +729,7 @@ fn byte_budget_truncation_still_holds() {
         "truncation notice present"
     );
     let cards = a
-        .matches("<details open>\n<summary><h3>🟠 Warning · ")
+        .matches("<details>\n<summary>🟠 <strong>Warning · ")
         .count();
     assert!(cards > 0 && cards < 40, "cards dropped whole: {cards}");
 }
@@ -830,7 +831,9 @@ fn long_titles_truncate_in_table_and_summary_but_not_body() {
     let m = gated_meta();
     let a = render_sticky_comment(&input(&review, Some(&m)));
     assert!(
-        a.contains(&format!("<summary><h3>🟠 Warning · {title}</h3></summary>")),
+        a.contains(&format!(
+            "<summary>🟠 <strong>Warning · {title}</strong> · <code>src/main.rs:12</code></summary>"
+        )),
         "full title renders in card heading without truncation:\n{a}"
     );
 }
