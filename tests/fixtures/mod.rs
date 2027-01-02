@@ -43,8 +43,13 @@ mod tempdir;
 #[cfg(test)]
 mod app_key;
 #[cfg(test)]
+mod bare_repo;
+#[cfg(test)]
 #[allow(unused_imports)]
 pub use app_key::test_private_key_pem;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use bare_repo::{BareRepoBuilder, BareRepoFixture, GitMode};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use canonical::{canonical_bytes, canonical_cases_bytes, sha256_hex, CanonError};

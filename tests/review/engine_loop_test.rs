@@ -32,21 +32,17 @@ use caduceus::review::{RepositoryId, ReviewTarget, Severity, TokenUsage};
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
 #[path = "../fixtures/review_support.rs"]
 pub mod review_support;
 
 use fixtures::refusal_response;
 use fixtures::tempdir;
 use fixtures::{FakeClient, FakeStep};
-use git_commit::{commit_all, run_command};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,46 +119,21 @@ async fn harness(root: &Path) -> Harness {
 }
 
 /// Shared harness setup: `extra_files` are additional
-/// unchanged files (path under the work tree, body) written
+/// unchanged files (repo-relative path, body) written
 /// before the base commit.
 async fn harness_inner(root: &Path, extra_files: &[(&str, &str)]) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
     for (name, body) in extra_files {
-        std::fs::write(work.join(name), body).expect("write extra file");
+        builder.base_file(name, body);
     }
-    let base = commit_all(&work, "base");
-    std::fs::write(
-        work.join("src/main.rs"),
-        "fn main() {\n    println!(\"world\");\n}\n",
-    )
-    .expect("write head");
-    let head = commit_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
 
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");
@@ -205,48 +176,23 @@ async fn harness_with_changed_wide_files(root: &Path) -> Harness {
 /// Twenty changed files of ~20 KiB each: prime trim stubs the
 /// tail, leaving unseen files for coverage nudges and the guard.
 async fn harness_with_trimmed_prime(root: &Path) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
     for n in 0..20 {
         let body = format!("fn f{n}() {{}}\n{}", "x".repeat(20 * 1024));
-        std::fs::write(work.join(format!("src/f{n}.rs")), body).expect("write file");
+        builder.base_file(&format!("src/f{n}.rs"), body);
     }
-    let base = commit_all(&work, "base");
-    std::fs::write(
-        work.join("src/main.rs"),
-        "fn main() {\n    println!(\"world\");\n}\n",
-    )
-    .expect("write head main");
+    builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
     for n in 0..20 {
         let body = format!("fn f{n}() {{ 1 }}\n{}", "y".repeat(20 * 1024));
-        std::fs::write(work.join(format!("src/f{n}.rs")), body).expect("rewrite file");
+        builder.head_file(&format!("src/f{n}.rs"), body);
     }
-    let head = commit_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
 
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");
@@ -306,51 +252,26 @@ async fn harness_with_big_files_inner(
     pad_chars: usize,
     changed_at_head: bool,
 ) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write base");
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
     for n in 0..6 {
         let body = big_file_body(n, marker_first_file, lines_per_file, pad_chars);
-        std::fs::write(work.join(format!("src/big{n}.txt")), body).expect("write big file");
+        builder.base_file(&format!("src/big{n}.txt"), body);
     }
-    let base = commit_all(&work, "base");
-    std::fs::write(
-        work.join("src/main.rs"),
-        "fn main() {\n    println!(\"world\");\n}\n",
-    )
-    .expect("write head");
+    builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
     if changed_at_head {
         for n in 0..6 {
             let mut body = big_file_body(n, marker_first_file, lines_per_file, pad_chars);
             body.push_str("head change line\n");
-            std::fs::write(work.join(format!("src/big{n}.txt")), body).expect("rewrite big file");
+            builder.head_file(&format!("src/big{n}.txt"), body);
         }
     }
-    let head = commit_all(&work, "head");
-
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
 
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");

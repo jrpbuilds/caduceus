@@ -37,11 +37,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
 
 use fixtures::tempdir;
-use git_commit::run_command;
 
 const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
 const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -496,57 +493,17 @@ fn ladder_seed_parity_derivation_to_client() {
 
 // ---------- git-backed fixtures ----------
 
-fn commit_all(dir: &Path, message: &str) -> String {
-    run_command(Command::new("git").current_dir(dir).args(["add", "-A"]));
-    run_command(Command::new("git").current_dir(dir).args([
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "user.useConfigOnly=true",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-q",
-        "-m",
-        message,
-    ]));
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("rev-parse");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
 /// `(bare_dir, base_sha, head_sha)`: `code.txt` gains the
 /// SECRET line between base and head (matches `DIFF`).
 fn init_v2_remote(root: &Path) -> (PathBuf, String, String) {
-    let work = root.join("work");
-    std::fs::create_dir_all(&work).expect("mkdir work");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("code.txt"), "line one\nline three\n").expect("write base");
-    let base = commit_all(&work, "base");
-    std::fs::write(
-        work.join("code.txt"),
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("code.txt", "line one\nline three\n");
+    builder.head_file(
+        "code.txt",
         format!("line one\n{SECRET}\n{PLAIN_MARKER}\nline three\n"),
-    )
-    .expect("write head");
-    let head = commit_all(&work, "head");
-    let bare = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &bare.to_string_lossy(),
-    ]));
-    (bare, base, head)
+    );
+    let fixture = builder.build(&root.join("remote.git"));
+    (fixture.path, fixture.base_sha, fixture.head_sha)
 }
 
 fn real_envelope(base: &str, head: &str) -> WorkerInputEnvelope {

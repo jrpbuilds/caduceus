@@ -530,3 +530,139 @@ fn fake_clock_contract() {
     // (`from_timestamp(...).unwrap_or_default()`).
     assert_eq!(FakeClock::at(i64::MAX).now().timestamp(), 0);
 }
+
+#[tokio::test]
+async fn bare_repo_fixture_supports_modes_binary_deletions_renames_and_special_paths() {
+    use caduceus::infra::config::Config;
+    use caduceus::worktree::GitRunner;
+    use fixtures::{BareRepoBuilder, GitMode};
+
+    let root = fixtures::tempdir("bare-repo-full");
+    let binary: Vec<u8> = vec![0x50, 0x4B, 0x00, 0xFF, 0xFE];
+    let mut builder = BareRepoBuilder::new();
+    builder
+        .base_file("src/main.rs", "fn main() {}\n")
+        .base_file_with_mode("src/run.sh", GitMode::Executable, "#!/bin/sh\necho hi\n")
+        .base_symlink("link.rs", b"src/main.rs")
+        .base_file("blob.bin", binary.as_slice())
+        .base_file(".env", "API_KEY=canary\n")
+        .base_file("gone.txt", "gone\n")
+        .head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n")
+        .head_delete("gone.txt")
+        .head_rename(".env", "visible.txt")
+        .head_file("visible.txt", "API_KEY=canary\nEXTRA=1\n")
+        .head_file("dir with space/a file.txt", "spaced\n")
+        .head_file("src/zdir/-flag.rs", "fn flag() {}\n");
+    let fixture = builder.build(&root.join("mirror.git"));
+    assert_ne!(fixture.base_sha, fixture.head_sha);
+
+    let mirror = fixture.mirror("o", "r");
+    let cfg = Config::test_defaults(&root);
+    let runner = GitRunner::new(&cfg);
+    let merge_base = mirror
+        .merge_base(&runner, &fixture.base_sha, &fixture.head_sha)
+        .await
+        .expect("merge base");
+    assert_eq!(merge_base, fixture.base_sha);
+
+    let head_tree = mirror
+        .list_tree(&runner, &fixture.head_sha)
+        .await
+        .expect("head tree");
+    let mode_of = |path: &str| {
+        head_tree
+            .iter()
+            .find(|entry| entry.path == path)
+            .expect("tree entry")
+            .mode
+            .clone()
+    };
+    assert_eq!(mode_of("src/main.rs"), "100644");
+    assert_eq!(mode_of("src/run.sh"), "100755");
+    assert_eq!(mode_of("link.rs"), "120000");
+    assert!(!head_tree.iter().any(|entry| entry.path == ".env"));
+    assert!(!head_tree.iter().any(|entry| entry.path == "gone.txt"));
+    assert!(head_tree.iter().any(|entry| entry.path == "visible.txt"));
+    assert!(head_tree
+        .iter()
+        .any(|entry| entry.path == "dir with space/a file.txt"));
+    assert!(head_tree
+        .iter()
+        .any(|entry| entry.path == "src/zdir/-flag.rs"));
+
+    let base_tree = mirror
+        .list_tree(&runner, &fixture.base_sha)
+        .await
+        .expect("base tree");
+    assert!(base_tree.iter().any(|entry| entry.path == ".env"));
+    assert!(base_tree.iter().any(|entry| entry.path == "gone.txt"));
+
+    let link_entry = head_tree
+        .iter()
+        .find(|entry| entry.path == "link.rs")
+        .expect("link entry");
+    let link_bytes = mirror
+        .read_blob(&runner, &link_entry.oid)
+        .await
+        .expect("read symlink blob");
+    assert_eq!(link_bytes, b"src/main.rs");
+
+    let blob_entry = base_tree
+        .iter()
+        .find(|entry| entry.path == "blob.bin")
+        .expect("blob entry");
+    let blob_bytes = mirror
+        .read_blob(&runner, &blob_entry.oid)
+        .await
+        .expect("read binary blob");
+    assert_eq!(blob_bytes, binary);
+
+    let names = mirror
+        .diff_names(&runner, &fixture.base_sha, &fixture.head_sha)
+        .await
+        .expect("diff names");
+    let status_of = |path: &str| {
+        names
+            .iter()
+            .find(|name| name.path == path)
+            .unwrap_or_else(|| panic!("diff entry for {path}"))
+            .status
+    };
+    assert_eq!(status_of("src/main.rs"), 'M');
+    assert_eq!(status_of("gone.txt"), 'D');
+    assert_eq!(status_of("visible.txt"), 'R');
+    assert_eq!(status_of("dir with space/a file.txt"), 'A');
+    assert_eq!(status_of("src/zdir/-flag.rs"), 'A');
+    let renamed = names
+        .iter()
+        .find(|name| name.path == "visible.txt")
+        .expect("rename entry");
+    assert_eq!(renamed.orig_path.as_deref(), Some(".env"));
+}
+
+#[tokio::test]
+async fn bare_repo_fixture_empty_head_commit_produces_distinct_shas() {
+    use caduceus::infra::config::Config;
+    use caduceus::worktree::GitRunner;
+    use fixtures::BareRepoBuilder;
+
+    let root = fixtures::tempdir("bare-repo-empty-head");
+    let mut builder = BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
+    let fixture = builder.build(&root.join("mirror.git"));
+    assert_ne!(fixture.base_sha, fixture.head_sha);
+
+    let mirror = fixture.mirror("o", "r");
+    let cfg = Config::test_defaults(&root);
+    let runner = GitRunner::new(&cfg);
+    let merge_base = mirror
+        .merge_base(&runner, &fixture.base_sha, &fixture.head_sha)
+        .await
+        .expect("merge base");
+    assert_eq!(merge_base, fixture.base_sha);
+    let names = mirror
+        .diff_names(&runner, &fixture.base_sha, &fixture.head_sha)
+        .await
+        .expect("diff names");
+    assert!(names.is_empty(), "empty head diffs nothing: {names:?}");
+}

@@ -15,15 +15,11 @@ use caduceus::review::{validate_review_result, RepositoryId, ReviewTarget, RunMe
 use caduceus::worktree::GitRunner;
 #[path = "../fixtures/mod.rs"]
 mod fixtures;
-#[path = "../fixtures/git_commit.rs"]
-pub mod git_commit;
 
 use fixtures::tempdir;
 use fixtures::FakeClient;
-use git_commit::{commit_all, run_command};
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 
 fn bundle(files: Vec<ChangedFile>) -> PrepBundle {
     PrepBundle {
@@ -381,38 +377,16 @@ struct Harness {
 
 async fn harness_repo(
     root: &Path,
-    write_base: impl FnOnce(&Path),
-    write_head: impl FnOnce(&Path),
+    configure: impl FnOnce(&mut fixtures::BareRepoBuilder),
 ) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
-    std::fs::write(work.join("src/main.rs"), "fn main() {}\n").expect("write main");
-    write_base(&work);
-    let base = commit_all(&work, "base");
-    write_head(&work);
-    let head = commit_all(&work, "head");
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    let mut builder = fixtures::BareRepoBuilder::new();
+    builder.base_file("src/main.rs", "fn main() {}\n");
+    configure(&mut builder);
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");
@@ -508,27 +482,14 @@ fn verifier_confirmed() -> ChatResponse {
     )
 }
 
-fn write_main_head(work: &Path) {
-    std::fs::write(
-        work.join("src/main.rs"),
-        "fn main() {\n    println!(\"world\");\n}\n",
-    )
-    .expect("write main");
-}
-
 #[tokio::test]
 async fn deleted_file_surviving_turn_one_is_clean_and_withheld_diff_is_not_deep_read() {
     let root = tempdir("coverage-deleted-survives");
-    let h = harness_repo(
-        &root,
-        |work| {
-            std::fs::write(work.join("src/gone.rs"), "fn gone() {}\n").expect("write gone");
-        },
-        |work| {
-            std::fs::remove_file(work.join("src/gone.rs")).expect("delete gone");
-            write_main_head(work);
-        },
-    )
+    let h = harness_repo(&root, |builder| {
+        builder.base_file("src/gone.rs", "fn gone() {}\n");
+        builder.head_delete("src/gone.rs");
+        builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    })
     .await;
     let prep = prep_for(&h).await;
     assert!(
@@ -570,20 +531,11 @@ async fn deleted_file_surviving_turn_one_is_clean_and_withheld_diff_is_not_deep_
 #[tokio::test]
 async fn rename_orig_path_file_diff_credits_canonical_path() {
     let root = tempdir("coverage-rename-orig");
-    let h = harness_repo(
-        &root,
-        |work| {
-            std::fs::write(work.join("src/old.rs"), "fn old() {}\n").expect("write old");
-        },
-        |work| {
-            run_command(Command::new("git").current_dir(work).args([
-                "mv",
-                "src/old.rs",
-                "src/new.rs",
-            ]));
-            write_main_head(work);
-        },
-    )
+    let h = harness_repo(&root, |builder| {
+        builder.base_file("src/old.rs", "fn old() {}\n");
+        builder.head_rename("src/old.rs", "src/new.rs");
+        builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    })
     .await;
     let prep = prep_for(&h).await;
     let renamed = prep
@@ -624,20 +576,11 @@ async fn rename_orig_path_file_diff_credits_canonical_path() {
 #[tokio::test]
 async fn secret_rename_denial_still_holds() {
     let root = tempdir("coverage-secret-rename");
-    let h = harness_repo(
-        &root,
-        |work| {
-            std::fs::write(work.join(".env"), "SECRET=1\n").expect("write env");
-        },
-        |work| {
-            run_command(
-                Command::new("git")
-                    .current_dir(work)
-                    .args(["mv", ".env", "visible.txt"]),
-            );
-            write_main_head(work);
-        },
-    )
+    let h = harness_repo(&root, |builder| {
+        builder.base_file(".env", "SECRET=1\n");
+        builder.head_rename(".env", "visible.txt");
+        builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    })
     .await;
     let err = h
         .tools
@@ -659,28 +602,21 @@ async fn secret_rename_denial_still_holds() {
 #[tokio::test]
 async fn mega_pr_unread_stubs_stay_partial() {
     let root = tempdir("coverage-mega-stubs");
-    let h = harness_repo(
-        &root,
-        |work| {
-            for n in 0..20 {
-                std::fs::write(
-                    work.join(format!("src/f{n}.rs")),
-                    format!("fn f{n}() {{}}\n{}", "x".repeat(20 * 1024)),
-                )
-                .expect("write file");
-            }
-        },
-        |work| {
-            for n in 0..20 {
-                std::fs::write(
-                    work.join(format!("src/f{n}.rs")),
-                    format!("fn f{n}() {{ 1 }}\n{}", "y".repeat(20 * 1024)),
-                )
-                .expect("rewrite file");
-            }
-            write_main_head(work);
-        },
-    )
+    let h = harness_repo(&root, |builder| {
+        for n in 0..20 {
+            builder.base_file(
+                &format!("src/f{n}.rs"),
+                format!("fn f{n}() {{}}\n{}", "x".repeat(20 * 1024)),
+            );
+        }
+        for n in 0..20 {
+            builder.head_file(
+                &format!("src/f{n}.rs"),
+                format!("fn f{n}() {{ 1 }}\n{}", "y".repeat(20 * 1024)),
+            );
+        }
+        builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    })
     .await;
     let prep = prep_for(&h).await;
     let visible = visible_set(&prep);
@@ -715,16 +651,11 @@ async fn mega_pr_unread_stubs_stay_partial() {
 #[tokio::test]
 async fn verbatim_turn_one_partial_tool_reads_stay_clean_scope() {
     let root = tempdir("coverage-verbatim-partial-reads");
-    let h = harness_repo(
-        &root,
-        |work| {
-            std::fs::write(work.join("src/extra.rs"), "fn extra() {}\n").expect("write extra");
-        },
-        |work| {
-            std::fs::write(work.join("src/extra.rs"), "fn extra() { 1 }\n").expect("rewrite extra");
-            write_main_head(work);
-        },
-    )
+    let h = harness_repo(&root, |builder| {
+        builder.base_file("src/extra.rs", "fn extra() {}\n");
+        builder.head_file("src/extra.rs", "fn extra() { 1 }\n");
+        builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    })
     .await;
     let prep = prep_for(&h).await;
     assert_eq!(prep.changed_files.len(), 2);
@@ -783,24 +714,14 @@ async fn verbatim_turn_one_partial_tool_reads_stay_clean_scope() {
 #[tokio::test]
 async fn live_file_containing_withheld_phrase_still_credits_deep_read() {
     let root = tempdir("coverage-withheld-phrase");
-    let h = harness_repo(
-        &root,
-        |work| {
-            std::fs::write(
-                work.join("src/note.rs"),
-                "fn note() { /* content withheld */ }\n",
-            )
-            .expect("write note");
-        },
-        |work| {
-            std::fs::write(
-                work.join("src/note.rs"),
-                "fn note() { /* content withheld from logs */ }\n",
-            )
-            .expect("rewrite note");
-            write_main_head(work);
-        },
-    )
+    let h = harness_repo(&root, |builder| {
+        builder.base_file("src/note.rs", "fn note() { /* content withheld */ }\n");
+        builder.head_file(
+            "src/note.rs",
+            "fn note() { /* content withheld from logs */ }\n",
+        );
+        builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    })
     .await;
     let prep = prep_for(&h).await;
     let read = h
@@ -887,35 +808,23 @@ fn dash_prefixed_unseen_path_is_omitted_from_persisted_list() {
 #[tokio::test]
 async fn unseen_dash_prefixed_git_file_does_not_fail_result_validation() {
     let root = tempdir("coverage-dash-unseen");
-    let h = harness_repo(
-        &root,
-        |work| {
-            for i in 0..20 {
-                std::fs::write(
-                    work.join(format!("src/f{i}.rs")),
-                    format!("fn f{i}() {{}}\n"),
-                )
-                .expect("write filler");
-            }
-            std::fs::create_dir_all(work.join("src/zdir")).expect("mkdir zdir");
-            std::fs::write(work.join("src/zdir/-flag.rs"), "fn flag() {}\n").expect("write flag");
-        },
-        |work| {
-            for i in 0..20 {
-                std::fs::write(
-                    work.join(format!("src/f{i}.rs")),
-                    format!("fn f{i}() {{ /* {} */ }}\n", "x".repeat(20 * 1024)),
-                )
-                .expect("rewrite filler");
-            }
-            std::fs::write(
-                work.join("src/zdir/-flag.rs"),
-                format!("fn flag() {{ /* {} */ }}\n", "y".repeat(20 * 1024)),
-            )
-            .expect("rewrite flag");
-            write_main_head(work);
-        },
-    )
+    let h = harness_repo(&root, |builder| {
+        for i in 0..20 {
+            builder.base_file(&format!("src/f{i}.rs"), format!("fn f{i}() {{}}\n"));
+        }
+        builder.base_file("src/zdir/-flag.rs", "fn flag() {}\n");
+        for i in 0..20 {
+            builder.head_file(
+                &format!("src/f{i}.rs"),
+                format!("fn f{i}() {{ /* {} */ }}\n", "x".repeat(20 * 1024)),
+            );
+        }
+        builder.head_file(
+            "src/zdir/-flag.rs",
+            format!("fn flag() {{ /* {} */ }}\n", "y".repeat(20 * 1024)),
+        );
+        builder.head_file("src/main.rs", "fn main() {\n    println!(\"world\");\n}\n");
+    })
     .await;
     let prep = prep_for(&h).await;
     assert!(

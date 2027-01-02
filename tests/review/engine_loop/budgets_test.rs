@@ -1229,46 +1229,25 @@ async fn harness_with_synthetic_bucket(
     file_count: usize,
     total_churn: usize,
 ) -> Harness {
-    let work = root.join("work");
-    std::fs::create_dir_all(work.join("src")).expect("mkdir src");
-    run_command(
-        Command::new("git")
-            .current_dir(&work)
-            .args(["init", "-q", "-b", "main"]),
-    );
     let base_per = total_churn / file_count;
     let rem = total_churn % file_count;
+    let mut builder = fixtures::BareRepoBuilder::new();
     for i in 0..file_count {
-        std::fs::write(work.join(format!("src/m{i}.rs")), format!("// base {i}\n"))
-            .expect("write base file");
+        builder.base_file(&format!("src/m{i}.rs"), format!("// base {i}\n"));
     }
-    let base = commit_all(&work, "base");
     for i in 0..file_count {
         let lines = base_per + usize::from(i < rem);
         let mut body = format!("// head {i}\n");
         for l in 0..lines.saturating_sub(1) {
             body.push_str(&format!("pub fn f_{i}_{l}() {{}}\n"));
         }
-        std::fs::write(work.join(format!("src/m{i}.rs")), body).expect("write head file");
+        builder.head_file(&format!("src/m{i}.rs"), body);
     }
-    let head = commit_all(&work, "head");
-    let remote = root.join("remote.git");
-    run_command(Command::new("git").args([
-        "clone",
-        "--bare",
-        "-q",
-        &work.to_string_lossy(),
-        &remote.to_string_lossy(),
-    ]));
+    let (mirror, base, head) = builder.build_mirror(&root.join("mirror.git"), "o", "r");
     let mut cfg = Config::test_defaults(root);
     cfg.repo_storage_root = root.join("repos");
     cfg.git_timeout_seconds = 30;
     let runner = GitRunner::new(&cfg);
-    let remote_url = format!("file://{}", remote.display());
-    let mirror = BareMirror::ensure(&runner, &cfg, "o", "r", &remote_url, "main")
-        .await
-        .expect("ensure mirror");
-    mirror.fetch_sha(&runner, &head).await.expect("fetch head");
     let tools = RepoTools::new(mirror.clone(), runner.clone(), &base, &head)
         .await
         .expect("tools");
