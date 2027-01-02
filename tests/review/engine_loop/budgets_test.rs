@@ -1541,3 +1541,328 @@ async fn calibrated_context_window_breaks_on_sudden_large_append() {
         review.summary
     );
 }
+
+#[tokio::test]
+async fn context_window_80pct_nudge_fires_once_keeps_tools_and_skips_when_disabled() {
+    let root = tempdir("loop-ctx-nudge-80");
+    let h = harness_with_big_files_inner(&root, false, 120, 40, false).await;
+    let prep = prep_for(&h).await;
+
+    // 80% of 100_000 is 80_000; 85_000 triggers the one-shot nudge without breaking.
+    let client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "read_file", r#"{"path":"src/main.rs"}"#, 85_000),
+            tool_response_with_usage("c2", "read_file", r#"{"path":"src/main.rs"}"#, 86_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 10_000_000,
+        max_prompt_tokens: 100_000,
+        diet_retain_bytes: 256 * 1024,
+        ..LoopBudgets::default()
+    };
+    let (_result, capture) = run_engine(&client, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("lane completes cleanly");
+    let stats = correctness_stats(&capture);
+    assert!(stats.context_window_nudge_fired);
+    assert!(!stats.token_nudge_50_fired);
+    assert!(!stats.token_nudge_80_fired);
+    assert_eq!(stats.break_reason, CaptureLoopBreakReason::Clean);
+
+    let lane_reqs = correctness_lane_requests(&client);
+    assert_eq!(lane_reqs.len(), 3);
+    // Tools remain open on the nudged round.
+    assert!(!lane_reqs[1].tools.is_empty());
+    let nudge_count = lane_reqs
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("Context window nearly full"))
+        })
+        .count();
+    assert_eq!(nudge_count, 1, "wrap-up nudge must fire exactly once");
+
+    // Disabled guard (max_prompt_tokens == 0) never fires the nudge.
+    let disabled_client = FakeClient::laned(
+        vec![
+            tool_response_with_usage("c1", "read_file", r#"{"path":"src/main.rs"}"#, 85_000),
+            json_response(FINDING_JSON),
+        ],
+        vec![],
+        vec![],
+        vec![verifier_confirmed()],
+    );
+    let disabled_budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 10_000_000,
+        max_prompt_tokens: 0,
+        diet_retain_bytes: 256 * 1024,
+        ..LoopBudgets::default()
+    };
+    let (_res2, cap2) = run_engine(
+        &disabled_client,
+        &prep,
+        &h.tools,
+        &inputs(&h.cfg, disabled_budgets),
+    )
+    .await
+    .expect("disabled lane completes");
+    assert!(!correctness_stats(&cap2).context_window_nudge_fired);
+}
+
+#[tokio::test]
+async fn reactive_context_length_400_on_tool_round_and_tier1_compacts_safely() {
+    use caduceus::llm::types::Role;
+    use std::sync::{Arc, Mutex};
+
+    struct ContextOverflowClient {
+        fallback: FakeClient,
+        requests: Arc<Mutex<Vec<ChatRequest>>>,
+        calls: Arc<Mutex<usize>>,
+        fail_tier1: bool,
+    }
+
+    impl ChatClient for ContextOverflowClient {
+        fn complete<'a>(
+            &'a self,
+            request: ChatRequest,
+            _cancel: Option<tokio_util::sync::CancellationToken>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = CaduceusResult<ChatResponse>> + Send + 'a>,
+        > {
+            if self.fallback.route(&request).finder_index() != Some(0) {
+                return self.fallback.complete(request, None);
+            }
+            self.requests.lock().unwrap().push(request);
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            let fail_tier1 = self.fail_tier1;
+            match *calls {
+                1 => Box::pin(async move {
+                    Ok(tool_response(
+                        "c1",
+                        "read_file",
+                        r#"{"path":"src/main.rs"}"#,
+                    ))
+                }),
+                2 => Box::pin(async move {
+                    Err(CaduceusError::LlmApi {
+                        status: 400,
+                        message: "maximum context length exceeded".to_string(),
+                    })
+                }),
+                3 if fail_tier1 => Box::pin(async move {
+                    Err(CaduceusError::LlmApi {
+                        status: 400,
+                        message: "context_length_exceeded on forced final".to_string(),
+                    })
+                }),
+                _ => Box::pin(async move { Ok(json_response(FINDING_JSON)) }),
+            }
+        }
+    }
+
+    let root = tempdir("loop-reactive-ctx-400");
+    let h = harness_with_big_files_inner(&root, false, 120, 40, false).await;
+    let prep = prep_for(&h).await;
+
+    // Case A: tool-round 400 compacts and recovers in Tier 1.
+    let reqs_a = Arc::new(Mutex::new(Vec::new()));
+    let client_a = ContextOverflowClient {
+        fallback: FakeClient::laned(vec![], vec![], vec![], vec![verifier_confirmed()]),
+        requests: Arc::clone(&reqs_a),
+        calls: Arc::new(Mutex::new(0)),
+        fail_tier1: false,
+    };
+    let budgets = LoopBudgets {
+        max_rounds: 16,
+        max_tokens: 1_000_000,
+        max_prompt_tokens: 175_424,
+        diet_retain_bytes: 256 * 1024,
+        ..LoopBudgets::default()
+    };
+    let (res_a, cap_a) = run_engine(&client_a, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("tier1 recovers");
+    let stats_a = correctness_stats(&cap_a);
+    assert_eq!(stats_a.break_reason, CaptureLoopBreakReason::ContextWindow);
+    assert!(stats_a.final_pass_ran);
+    assert!(!stats_a.forced_final_fallback_used);
+    assert_eq!(res_a.review.unwrap().findings.len(), 1);
+    assert_eq!(reqs_a.lock().unwrap().len(), 3);
+
+    // Case B: Tier 1 context-length 400 triggers aggressive compaction + Tier 2
+    // with zero tool-role messages and no duplicated forced-final prompt.
+    let reqs_b = Arc::new(Mutex::new(Vec::new()));
+    let client_b = ContextOverflowClient {
+        fallback: FakeClient::laned(vec![], vec![], vec![], vec![verifier_confirmed()]),
+        requests: Arc::clone(&reqs_b),
+        calls: Arc::new(Mutex::new(0)),
+        fail_tier1: true,
+    };
+    let (res_b, cap_b) = run_engine(&client_b, &prep, &h.tools, &inputs(&h.cfg, budgets))
+        .await
+        .expect("tier2 recovers");
+    let stats_b = correctness_stats(&cap_b);
+    assert_eq!(stats_b.break_reason, CaptureLoopBreakReason::ContextWindow);
+    assert!(stats_b.final_pass_ran);
+    assert!(stats_b.forced_final_fallback_used);
+    assert_eq!(res_b.review.unwrap().findings.len(), 1);
+
+    let recorded_b = reqs_b.lock().unwrap();
+    // 1 tool ok + 1 tool 400 + 1 tier1 400 (no retry!) + 1 tier2 ok = 4 sends.
+    assert_eq!(recorded_b.len(), 4);
+    let tier2 = &recorded_b[3];
+    assert!(tier2.tools.is_empty());
+    assert!(
+        tier2.messages.iter().all(|m| m.role != Role::Tool),
+        "tier2 must have zero tool-role messages after aggressive compaction"
+    );
+    let ff_count = tier2
+        .messages
+        .iter()
+        .filter(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("Tool budget exhausted."))
+        })
+        .count();
+    assert_eq!(ff_count, 1, "forced-final prompt must not be duplicated");
+}
+
+#[test]
+fn compact_messages_for_forced_final_stages_1_2_and_3() {
+    use caduceus::llm::types::{ChatMessage, Role, ToolCall};
+    use caduceus::review::engine::r#loop::compact_messages_for_forced_final;
+
+    let assistant_with_call = |id: &str| ChatMessage {
+        role: Role::Assistant,
+        content: None,
+        tool_calls: Some(vec![ToolCall {
+            id: id.to_string(),
+            name: "read_file".to_string(),
+            arguments: r#"{"path":"a.rs"}"#.to_string(),
+        }]),
+        tool_call_id: None,
+        extra: Default::default(),
+    };
+    let tool_msg = |id: &str, body: String| ChatMessage {
+        role: Role::Tool,
+        content: Some(body),
+        tool_calls: None,
+        tool_call_id: Some(id.to_string()),
+        extra: Default::default(),
+    };
+
+    // Stage 1: large tool result shrinks with zero lost pairs.
+    let mut msgs_s1 = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("prime"),
+        assistant_with_call("c1"),
+        tool_msg("c1", "x".repeat(40_000)),
+        ChatMessage::user("trailing nudge"),
+    ];
+    let changed = compact_messages_for_forced_final(&mut msgs_s1, 2, 100_000, false);
+    assert!(changed);
+    assert_eq!(msgs_s1.len(), 4, "pair kept, trailing user nudge stripped");
+    assert_eq!(msgs_s1[2].role, Role::Assistant);
+    assert_eq!(msgs_s1[3].role, Role::Tool);
+    assert!(msgs_s1[3].content.as_deref().unwrap().len() < 10_000);
+
+    // Stage 2: aggressive mode drops all groups leaving only prime.
+    let mut msgs_s2 = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("prime"),
+        tool_msg("orphan", "orphan".to_string()),
+        ChatMessage::user("leading nudge"),
+        assistant_with_call("c1"),
+        tool_msg("c1", "a".repeat(200)),
+        assistant_with_call("c2"),
+        tool_msg("c2", "b".repeat(200)),
+        ChatMessage::user("trailing nudge"),
+    ];
+    assert!(compact_messages_for_forced_final(
+        &mut msgs_s2,
+        2,
+        100_000,
+        true
+    ));
+    assert_eq!(msgs_s2.len(), 2);
+
+    // Stage 2 non-aggressive preserves atomic (Assistant, Tool+) groups,
+    // no orphan Tool messages, and no adjacent User messages.
+    let mut msgs_atomic = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("prime"),
+        assistant_with_call("c1"),
+        tool_msg("c1", "a".repeat(5_000)),
+        ChatMessage::user("mid nudge"),
+        assistant_with_call("c2"),
+        tool_msg("c2", "b".repeat(2_000)),
+    ];
+    compact_messages_for_forced_final(&mut msgs_atomic, 2, 2_000, false);
+    for (idx, m) in msgs_atomic.iter().enumerate() {
+        if m.role == Role::Tool {
+            assert!(idx > 0 && msgs_atomic[idx - 1].role == Role::Assistant);
+        }
+        if idx > 0 {
+            assert!(
+                !(m.role == Role::User && msgs_atomic[idx - 1].role == Role::User),
+                "no adjacent User messages at {idx}"
+            );
+        }
+    }
+
+    // Stage 2 trims trailing User inside a surviving [Assistant(text), User] repair pair.
+    let mut msgs_repair_tail = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("prime"),
+        assistant_with_call("c1"),
+        tool_msg("c1", "a".repeat(20_000)),
+        ChatMessage::assistant("bad json reply"),
+        ChatMessage::user("repair prompt"),
+    ];
+    assert!(compact_messages_for_forced_final(
+        &mut msgs_repair_tail,
+        2,
+        100,
+        false
+    ));
+    assert_eq!(msgs_repair_tail.len(), 3);
+    assert_eq!(msgs_repair_tail[2].role, Role::Assistant);
+    assert_eq!(
+        msgs_repair_tail[2].content.as_deref(),
+        Some("bad json reply")
+    );
+
+    // Stage 3: oversized prime truncates at section boundary and keeps system.
+    let prime_body = format!(
+        "header{}\n\n## Untrusted data: tail\n```rust\n{}",
+        "h".repeat(6_000),
+        "z".repeat(40_000)
+    );
+    let mut msgs_s3 = vec![
+        ChatMessage::system("sys-schema"),
+        ChatMessage::user(prime_body),
+    ];
+    assert!(compact_messages_for_forced_final(
+        &mut msgs_s3,
+        2,
+        2_000,
+        true
+    ));
+    assert_eq!(msgs_s3[0].content.as_deref(), Some("sys-schema"));
+    let trimmed = msgs_s3[1].content.as_deref().unwrap();
+    assert!(trimmed.contains("Prime diff truncated after context-window overflow"));
+    assert!(trimmed.len() < 12_000);
+}

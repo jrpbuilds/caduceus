@@ -689,6 +689,22 @@ impl ReqwestChatClient {
                     reason: self.error_message(&error_body),
                 }));
             }
+            if is_context_length_400_body(&error_body) {
+                let mut message = self.error_message(&error_body);
+                // Keep a matching marker even when error_message truncates a huge body.
+                if !is_context_length_400_str(&message) {
+                    const PREFIX: &str = "context_length_exceeded: ";
+                    let mut end = 512usize.saturating_sub(PREFIX.len()).min(message.len());
+                    while !message.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    message = format!("{PREFIX}{}", &message[..end]);
+                }
+                return Err(SendOutcome::Terminal(CaduceusError::LlmApi {
+                    status: 400,
+                    message,
+                }));
+            }
         }
         if status_code == 400 && is_format_rejection_400(&error_body) {
             if let Some(schema_name) = requested_format
@@ -722,6 +738,65 @@ enum SendOutcome {
     },
     Downgrade,
     Terminal(CaduceusError),
+}
+
+const CONTEXT_LENGTH_NEEDLES: &[&str] = &[
+    "context_length_exceeded",
+    "maximum context length",
+    "context length exceeded",
+    "context limit exceeded",
+    "context size exceeded",
+    "context window exceeded",
+    "exceeds the context window",
+    "exceeds context window",
+    "exceeded the context window",
+    "exceeds maximum context",
+    "exceeds the model's context",
+    "exceeds the available context size",
+    "exceeds max_model_len",
+    "greater than max_model_len",
+    "prompt is too long",
+    "input is too long",
+    "maximum prompt length",
+    "input length exceeds",
+    "prompt exceeds",
+    "too many tokens",
+    "token count exceeds",
+    "exceeds the maximum number of tokens",
+    "reduce the length of the messages",
+];
+
+pub fn is_context_length_400_str(message: &str) -> bool {
+    let lowered = message.to_ascii_lowercase();
+    CONTEXT_LENGTH_NEEDLES
+        .iter()
+        .any(|needle| lowered.contains(needle))
+}
+
+pub fn is_context_length_400_body(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    let code_matches = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|json| {
+            json.get("error")
+                .and_then(|err| err.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .map(|code| code.eq_ignore_ascii_case("context_length_exceeded"))
+        })
+        .unwrap_or(false);
+    code_matches || is_context_length_400_str(&String::from_utf8_lossy(body))
+}
+
+pub fn is_context_length_error(err: &CaduceusError) -> bool {
+    matches!(
+        err,
+        CaduceusError::LlmApi {
+            status: 400,
+            message
+        } if is_context_length_400_str(message)
+    )
 }
 
 /// True when an HTTP 400 body signals a `response_format` /

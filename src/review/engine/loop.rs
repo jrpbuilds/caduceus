@@ -1132,6 +1132,7 @@ struct LoopTaps {
     coverage_token_nudge_35_fired: bool,
     coverage_token_nudge_65_fired: bool,
     saturation_guard_fired: bool,
+    context_window_nudge_fired: bool,
     forced_final_fallback_used: bool,
     // Per-lane system-message stamp, seeded once at
     // prime-build (right after `build_messages`) and folded
@@ -1236,6 +1237,7 @@ impl LoopTaps {
             duplicate_reads_stubbed: self.duplicate_reads_stubbed,
             token_nudge_50_fired: tokens_50,
             token_nudge_80_fired: tokens_80,
+            context_window_nudge_fired: self.context_window_nudge_fired,
             pool_nudge_fired: pool_nudged,
             coverage_token_nudge_35_fired: self.coverage_token_nudge_35_fired,
             coverage_token_nudge_65_fired: self.coverage_token_nudge_65_fired,
@@ -1628,6 +1630,166 @@ fn prompt_part_bytes(messages: &[ChatMessage], prime_len: usize) -> (u32, u32) {
     (sum(&messages[..split]), sum(&messages[split..]))
 }
 
+fn total_message_bytes(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(message_bytes(m)))
+}
+
+fn is_standalone_user(group: &[ChatMessage]) -> bool {
+    group.len() == 1 && group[0].role == crate::llm::types::Role::User
+}
+
+/// Pair-safe 3-stage compaction after context-window overflow:
+/// 1) retroactively diet `Tool` bodies in history,
+/// 2) drop oldest atomic `(Assistant(tool_calls), Tool+)` groups (all if `aggressive`),
+/// 3) truncate `messages[1]` at a section/fence boundary while keeping `messages[0]`.
+pub fn compact_messages_for_forced_final(
+    messages: &mut Vec<ChatMessage>,
+    prime_len: usize,
+    max_prompt_tokens: u64,
+    aggressive: bool,
+) -> bool {
+    use crate::llm::types::Role;
+
+    let prime_end = prime_len.min(messages.len());
+    let current_bytes = total_message_bytes(messages);
+    let target_frac = if aggressive {
+        current_bytes / 3
+    } else {
+        current_bytes / 2
+    };
+    let budget_cap = if max_prompt_tokens > 0 {
+        ((max_prompt_tokens as u128) * (PROMPT_BYTES_PER_TOKEN as u128) * 60 / 100)
+            .min(usize::MAX as u128) as usize
+    } else {
+        usize::MAX
+    };
+    let target_bytes = target_frac.min(budget_cap);
+    let mut changed = false;
+
+    // Stage 1: retroactively diet every tool-result body in history.
+    for msg in &mut messages[prime_end..] {
+        if msg.role == Role::Tool {
+            if let Some(content) = msg.content.take() {
+                let dieted = diet_one_tool_message(&content);
+                if dieted.len() < content.len() {
+                    changed = true;
+                }
+                msg.content = Some(dieted);
+            }
+        }
+    }
+    if !aggressive && total_message_bytes(messages) <= target_bytes {
+        while messages.len() > prime_end && messages.last().is_some_and(|m| m.role == Role::User) {
+            messages.pop();
+            changed = true;
+        }
+        return changed;
+    }
+
+    // Stage 2: partition history into indivisible groups and drop oldest first.
+    let prime: Vec<ChatMessage> = messages.drain(..prime_end).collect();
+    let history: Vec<ChatMessage> = std::mem::take(messages);
+    let mut groups: Vec<Vec<ChatMessage>> = Vec::new();
+    let mut i = 0;
+    while i < history.len() {
+        let role = history[i].role;
+        let has_tool_calls = history[i]
+            .tool_calls
+            .as_ref()
+            .is_some_and(|c| !c.is_empty());
+        if role == Role::Assistant && has_tool_calls {
+            let start = i;
+            i += 1;
+            while i < history.len() && history[i].role == Role::Tool {
+                i += 1;
+            }
+            groups.push(history[start..i].to_vec());
+        } else if role == Role::Tool {
+            // Orphan tool message: discard unconditionally.
+            changed = true;
+            i += 1;
+        } else if role == Role::Assistant
+            && i + 1 < history.len()
+            && history[i + 1].role == Role::User
+        {
+            groups.push(history[i..i + 2].to_vec());
+            i += 2;
+        } else {
+            groups.push(vec![history[i].clone()]);
+            i += 1;
+        }
+    }
+
+    let prime_bytes = total_message_bytes(&prime);
+    let mut group_bytes: usize = groups.iter().map(|g| total_message_bytes(g)).sum();
+    let mut drop_from = 0usize;
+    if aggressive {
+        if drop_from < groups.len() {
+            changed = true;
+        }
+        drop_from = groups.len();
+    } else {
+        while drop_from < groups.len() && prime_bytes.saturating_add(group_bytes) > target_bytes {
+            group_bytes = group_bytes.saturating_sub(total_message_bytes(&groups[drop_from]));
+            drop_from += 1;
+            changed = true;
+        }
+    }
+    let mut surviving = &groups[drop_from..];
+    while surviving.first().is_some_and(|g| is_standalone_user(g)) {
+        surviving = &surviving[1..];
+        changed = true;
+    }
+    *messages = prime;
+    for group in surviving {
+        messages.extend(group.iter().cloned());
+    }
+    while messages.len() > prime_end && messages.last().is_some_and(|m| m.role == Role::User) {
+        messages.pop();
+        changed = true;
+    }
+
+    // Stage 3: fence-safe prime truncation if still over target.
+    if total_message_bytes(messages) > target_bytes && messages.len() >= 2 {
+        let prime_cap = target_bytes
+            .saturating_sub(message_bytes(&messages[0]))
+            .max(4096);
+        if let Some(content) = messages[1].content.as_deref() {
+            if content.len() > prime_cap {
+                let mut cut = prime_cap.min(content.len());
+                while !content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let marker = "\n\n## Untrusted data:";
+                let mut trimmed = if let Some(pos) = content[..cut].rfind(marker) {
+                    if pos > 0 {
+                        content[..pos].to_string()
+                    } else {
+                        truncate_bytes(content, cut)
+                    }
+                } else {
+                    let prefix = truncate_bytes(content, cut);
+                    let fence_count = prefix.lines().filter(|l| l.starts_with("```")).count();
+                    if fence_count % 2 == 1 {
+                        format!("{prefix}\n```")
+                    } else {
+                        prefix
+                    }
+                };
+                trimmed.push_str(
+                    "\n\n[Prime diff truncated after context-window overflow; \
+                     emit findings from visible sections only.]",
+                );
+                messages[1].content = Some(trimmed);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Stamp one send's telemetry onto its usage row (the
 /// per-response tool-call count from the consumed response —
 /// covering non-wire clients the parse seam cannot see — and
@@ -1893,6 +2055,8 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
     let mut salvage_suspects: u32 = 0;
     let mut token_nudged_50 = false;
     let mut token_nudged_80 = false;
+    let mut context_window_nudged = false;
+    let mut reactive_context_overflow = false;
     let mut pool_nudged = false;
     let mut coverage_nudged = false;
     // Token-keyed coverage nudges + clean-exit guard:
@@ -2149,7 +2313,7 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
         shape_from = messages.len();
         let diet_rewrote = dieted_ids.len() > dieted_before;
         let (prime_bytes, history_bytes) = prompt_part_bytes(&messages, prime_len);
-        let send_bytes = (prime_bytes as u64)
+        let mut send_bytes = (prime_bytes as u64)
             .saturating_add(history_bytes as u64)
             .saturating_add(schema_bytes as u64);
         let projected_prompt_tokens = project_prompt_tokens(
@@ -2161,6 +2325,25 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             exhausted_reason = Some("context window prompt limit reached".to_string());
             break_reason = LoopBreakReason::ContextWindow;
             break;
+        }
+        if budgets.max_prompt_tokens > 0
+            && !context_window_nudged
+            && (projected_prompt_tokens as u128) * 100 >= (budgets.max_prompt_tokens as u128) * 80
+        {
+            context_window_nudged = true;
+            taps.context_window_nudge_fired = true;
+            messages.push(ChatMessage::user(format!(
+                "Context window nearly full: ~80% of the model's prompt limit is used. {} \
+                 Stop reading new files and emit your findings now as exactly one JSON object \
+                 matching the schema, citing only evidence already served to you. If you have \
+                 no supported findings, reply {{\"findings\":[]}}.",
+                scaffold_inventory(&paths_read, searches_run, candidates_emitted)
+            )));
+            shape_from = messages.len();
+            let (prime_bytes, history_bytes) = prompt_part_bytes(&messages, prime_len);
+            send_bytes = (prime_bytes as u64)
+                .saturating_add(history_bytes as u64)
+                .saturating_add(schema_bytes as u64);
         }
         taps.rounds_run += 1;
         let mut request = ChatRequest::new(model, messages.clone());
@@ -2211,6 +2394,13 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 if past_deadline(&budgets) {
                     exhausted_reason = Some("wall-clock deadline reached".to_string());
                     break_reason = LoopBreakReason::Deadline;
+                    break;
+                }
+                if crate::llm::client::is_context_length_error(&error) {
+                    exhausted_reason =
+                        Some("context window limit exceeded by provider".to_string());
+                    break_reason = LoopBreakReason::ContextWindow;
+                    reactive_context_overflow = true;
                     break;
                 }
                 return Err(super::LaneFailure::new(
@@ -3013,17 +3203,35 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             )),
         });
     }
-    messages.push(ChatMessage::user(format!(
-        "Tool budget exhausted. Emit your findings now as exactly one JSON \
-         object matching the schema, citing only evidence already served \
-         to you. {} If you have no supported findings, reply {{\"findings\":[]}}.",
-        scaffold_inventory(&paths_read, searches_run, candidates_emitted)
-    )));
+    let mut compacted = false;
+    if reactive_context_overflow {
+        compacted = compact_messages_for_forced_final(
+            &mut messages,
+            prime_len,
+            budgets.max_prompt_tokens,
+            false,
+        );
+    }
+    let forced_final_prompt = |compacted: bool| {
+        let note = if compacted {
+            " Earlier tool rounds were compacted to fit the model's context window."
+        } else {
+            ""
+        };
+        format!(
+            "Tool budget exhausted. Emit your findings now as exactly one JSON \
+             object matching the schema, citing only evidence already served \
+             to you. {} If you have no supported findings, reply {{\"findings\":[]}}.{note}",
+            scaffold_inventory(&paths_read, searches_run, candidates_emitted)
+        )
+    };
+    messages.push(ChatMessage::user(forced_final_prompt(compacted)));
     // Tier 1 allows one bounded retry on transient transport errors; terminal
     // errors degrade at once except HTTP 400, which falls through to Tier 2.
     let mut tier1_response: Option<ChatResponse> = None;
     let mut final_cause: Option<String> = None;
     let mut tier1_http_400 = false;
+    let mut tier1_context_overflow = false;
     for _attempt in 0..2 {
         if cancelled(inputs) {
             return Err(super::LaneFailure::new(
@@ -3073,8 +3281,9 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
             Err(err) => {
                 let transient = super::verifier::is_transient(&err);
                 tier1_http_400 = matches!(err, CaduceusError::LlmApi { status: 400, .. });
+                tier1_context_overflow = crate::llm::client::is_context_length_error(&err);
                 final_cause = Some(final_failure_cause(&err));
-                if !transient {
+                if !transient || tier1_http_400 {
                     break;
                 }
             }
@@ -3229,6 +3438,20 @@ pub async fn run_finder_loop_with<C: ChatClient, E: ToolExecutor + 'static>(
                 });
             }
             taps.forced_final_fallback_used = true;
+            if tier1_context_overflow {
+                // Pop Tier 1's forced-final prompt before aggressive compaction
+                // so Tier 2 never sends duplicated or adjacent user messages.
+                messages.pop();
+                let tier2_compacted = compact_messages_for_forced_final(
+                    &mut messages,
+                    prime_len,
+                    budgets.max_prompt_tokens,
+                    true,
+                );
+                messages.push(ChatMessage::user(forced_final_prompt(
+                    compacted || tier2_compacted,
+                )));
+            }
             let mut fallback_request = ChatRequest::new(model, messages.clone());
             fallback_request.response_format = Some(super::finder::strict_response_format());
             // Strict proxies reject tool_choice: "none" when tools is empty.

@@ -443,6 +443,8 @@ pub struct CaptureLaneLoopStats {
     pub results_truncated: u32,
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub context_window_nudge_fired: bool,
     /// Serde-defaulted so pre-existing rows decode.
     #[serde(default)]
     pub pool_nudge_fired: bool,
@@ -569,6 +571,7 @@ impl CaptureLaneLoopStats {
             results_truncated: stats.results_truncated,
             token_nudge_50_fired: stats.token_nudge_50_fired,
             token_nudge_80_fired: stats.token_nudge_80_fired,
+            context_window_nudge_fired: stats.context_window_nudge_fired,
             pool_nudge_fired: stats.pool_nudge_fired,
             coverage_token_nudge_35_fired: stats.coverage_token_nudge_35_fired,
             coverage_token_nudge_65_fired: stats.coverage_token_nudge_65_fired,

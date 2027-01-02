@@ -1740,3 +1740,86 @@ async fn idless_and_nameless_tool_calls_are_isolated_not_fatal() {
     assert_eq!(response.tool_calls[2].id, "");
     assert_eq!(response.tool_calls[2].name, "list_files");
 }
+
+#[test]
+fn context_length_classifier_positive_and_negative_matrix() {
+    use caduceus::llm::client::{
+        is_context_length_400_body, is_context_length_400_str, is_context_length_error,
+    };
+
+    for positive in [
+        r#"{"error":{"code":"context_length_exceeded","message":"too big"}}"#,
+        r#"{"error":{"message":"This model's maximum context length is 128000 tokens"}}"#,
+        r#"{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+        r#"{"error":{"message":"Request exceeds max_model_len of 65536"}}"#,
+        r#"{"error":{"message":"Input is too long for requested model"}}"#,
+        r#"{"error":{"message":"exceeds the available context size (32768)"}}"#,
+        r#"{"error":{"message":"Please reduce the length of the messages or completion"}}"#,
+        r#"{"error":{"message":"token count exceeds limit"}}"#,
+    ] {
+        assert!(
+            is_context_length_400_body(positive.as_bytes()),
+            "expected positive match: {positive}"
+        );
+        assert!(is_context_length_400_str(positive));
+    }
+
+    for negative in [
+        r#"{"error":{"param":"response_format","message":"json_schema unsupported"}}"#,
+        r#"{"error":{"param":"tools","message":"Invalid tool_calls argument"}}"#,
+        r#"{"error":{"message":"unexpected tool_call_id call_1"}}"#,
+        r#"{"error":{"message":"unknown model test-model"}}"#,
+        r#"{"error":{"message":"max_tokens exceeds maximum allowed output tokens"}}"#,
+        "",
+    ] {
+        assert!(
+            !is_context_length_400_body(negative.as_bytes()),
+            "expected negative match: {negative}"
+        );
+    }
+
+    // Error helper matches only status 400 with context-length marker.
+    assert!(is_context_length_error(&CaduceusError::LlmApi {
+        status: 400,
+        message: "maximum context length exceeded".to_string(),
+    }));
+    assert!(!is_context_length_error(&CaduceusError::LlmApi {
+        status: 500,
+        message: "maximum context length exceeded".to_string(),
+    }));
+    assert!(!is_context_length_error(&CaduceusError::LlmApi {
+        status: 400,
+        message: "unknown model".to_string(),
+    }));
+}
+
+#[tokio::test]
+async fn context_length_400_with_late_marker_and_json_schema_does_not_walk_ladder() {
+    let server = MockServer::start().await;
+    let padding = "x".repeat(700);
+    let body = json!({
+        "error": {
+            "param": "response_format",
+            "message": format!("{padding} json_schema rejected: context_length_exceeded")
+        }
+    })
+    .to_string();
+    mount_completion(&server, ResponseTemplate::new(400).set_body_string(body)).await;
+
+    let client = client_for(&server);
+    let mut request = ChatRequest::new("test-model", vec![ChatMessage::user("hi")]);
+    request.response_format = Some(ResponseFormat::JsonSchemaStrict {
+        name: "findings".to_string(),
+        schema: json!({"type": "object"}),
+    });
+    let err = client
+        .complete(request, None)
+        .await
+        .expect_err("context-length 400 must fail immediately");
+    assert!(
+        caduceus::llm::client::is_context_length_error(&err),
+        "marker must survive truncation: {err}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(client.model_ladder_level("test-model"), 0);
+}

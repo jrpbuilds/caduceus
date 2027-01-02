@@ -311,6 +311,8 @@ pub struct FinderLoopStats {
     pub duplicate_reads_stubbed: u32,
     pub token_nudge_50_fired: bool,
     pub token_nudge_80_fired: bool,
+    /// One-shot ~80% prompt-window wrap-up nudge fired.
+    pub context_window_nudge_fired: bool,
     /// The shared-pool 75% nudge fired for this lane.
     pub pool_nudge_fired: bool,
     /// Token-keyed coverage inventory nudges fired

@@ -212,6 +212,7 @@ fn loop_stats() -> CaptureLaneLoopStats {
         results_truncated: 0,
         token_nudge_50_fired: false,
         token_nudge_80_fired: false,
+        context_window_nudge_fired: false,
         pool_nudge_fired: false,
         coverage_token_nudge_35_fired: false,
         coverage_token_nudge_65_fired: false,
