@@ -449,10 +449,20 @@ fn workflow_keeps_hardened_shape() {
         checkouts, 3,
         "expected resolve, test-head, and test-base checkouts"
     );
+    let trigger_section = workflow
+        .split("\npermissions:\n")
+        .next()
+        .expect("permissions section missing");
     assert!(
-        workflow.contains("types: [opened, synchronize, reopened, ready_for_review]"),
-        "trigger types must include ready_for_review so undrafted PRs run attribution"
+        trigger_section.contains("types: [labeled]"),
+        "trigger types must be label-gated via types: [labeled]"
     );
+    for removed in ["opened", "synchronize", "reopened", "ready_for_review"] {
+        assert!(
+            !trigger_section.contains(removed),
+            "trigger section must not include removed PR event type: {removed}"
+        );
+    }
     for ignored in [
         "'**.md'",
         "'.github/ISSUE_TEMPLATE/**'",
@@ -466,12 +476,10 @@ fn workflow_keeps_hardened_shape() {
     }
     assert_eq!(
         workflow
-            .matches(
-                "github.event.pull_request.draft == false || github.event.action == 'ready_for_review'"
-            )
+            .matches("github.event.label.name == 'repro-attribution'")
             .count(),
         4,
-        "all four jobs must carry the draft/ready_for_review guard"
+        "all four jobs must carry the repro-attribution label guard"
     );
     assert!(
         !workflow.contains("cargo install"),

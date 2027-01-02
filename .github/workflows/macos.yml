@@ -1,9 +1,11 @@
 # macOS CI gate for the Caduceus v1.0 portability plan.
 #
-# Companion to ci.yml: same Rust gate, but on macos-latest so
-# portability regressions surface on main instead of being found by
-# users. (ci-opt demoted this from per-PR: it duplicated the Linux
-# suite serially on every PR for a non-required check.) The Linux
+# Companion to ci.yml, running on macos-latest so portability
+# regressions surface on main instead of being found by users.
+# Push-to-main runs compile-check all targets plus a scoped subset of
+# platform-sensitive test binaries (no fmt, clippy, or discovery).
+# Scheduled weekly runs and workflow_dispatch run the full Rust gate
+# (fmt, clippy, all-targets nextest, and Rust test discovery). The Linux
 # runner cannot cross-compile x86_64-apple-darwin
 # because rusqlite (bundled C) and rustls (C deps) need a darwin C
 # cross-toolchain, which rustup does not provide. macOS runners are
@@ -74,7 +76,9 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --default-toolchain 1.97 --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup component add rustfmt clippy
+          if [[ "${GITHUB_EVENT_NAME}" != push ]]; then
+            rustup component add rustfmt clippy
+          fi
       - name: install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
@@ -87,19 +91,109 @@ jobs:
           git config --global user.email "ci@caduceus.local"
           git config --global user.name "caduceus-ci"
       - name: fmt
+        if: github.event_name != 'push'
         run: cargo fmt --check
       - name: clippy
+        if: github.event_name != 'push'
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: check all targets (push)
+        if: github.event_name == 'push'
+        run: cargo check --locked --all-targets
+      - name: resolve macOS push test targets
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --no-deps --format-version 1 \
+            > "$RUNNER_TEMP/cargo-metadata.json"
+          python3 -I - "$PWD" "$RUNNER_TEMP/macos-push-targets.txt" \
+            "$RUNNER_TEMP/cargo-metadata.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1]).resolve()
+          out_path = Path(sys.argv[2])
+          prefixes = (
+              "tests/worktree/",
+              "tests/repo/",
+              "tests/runtime/",
+              "tests/executor/",
+              "tests/state/",
+              "tests/cli/",
+              "tests/architecture/",
+              "tests/integration/",
+          )
+          explicit = {
+              "migrate_to_sqlite_backend_test",
+              "migrate_to_sqlite_lock_race_test",
+              "readiness_test",
+              "repro_signature_test",
+              "process_identity_test",
+              "worker_result_test",
+              "daemon_lock_test",
+              "runtime_path_test",
+              "signal_test",
+              "cross_process_lease_test",
+              "disk_test",
+              "install_test",
+              "token_resolution_test",
+          }
+
+          metadata = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+          all_tests = []
+          selected = []
+          for pkg in metadata["packages"]:
+              for target in pkg["targets"]:
+                  if target.get("kind") != ["test"] or not target.get("test", True):
+                      continue
+                  name = target["name"]
+                  all_tests.append(name)
+                  if name.endswith(("_live_test", "_smoke_test")):
+                      continue
+                  rel = Path(target["src_path"]).resolve().relative_to(root).as_posix()
+                  if rel.startswith(prefixes) or name in explicit:
+                      selected.append(name)
+
+          missing = sorted(explicit - set(selected))
+          if missing:
+              raise SystemExit(f"Missing explicit macOS push test target(s): {', '.join(missing)}")
+          if not selected:
+              raise SystemExit("No test targets selected for macOS push")
+
+          selected = sorted(set(selected))
+          out_path.write_text("\n".join(selected) + "\n", encoding="utf-8")
+          print(f"Selected {len(selected)}/{len(all_tests)} test targets for macOS push")
+          PY
       - name: build tests
         timeout-minutes: 15
         run: |
-          cargo nextest run --no-run --locked --all-targets --profile ci
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            args=()
+            while IFS= read -r target || [ -n "$target" ]; do
+              [ -n "$target" ] && args+=(--test "$target")
+            done < "$RUNNER_TEMP/macos-push-targets.txt"
+            [ "${#args[@]}" -gt 0 ]
+            cargo nextest run --no-run --locked --profile ci "${args[@]}"
+          else
+            cargo nextest run --no-run --locked --all-targets --profile ci
+          fi
       - name: test
         id: suite
         timeout-minutes: 15
         run: |
+          set -euo pipefail
           rm -f target/nextest/ci/junit.xml
-          env -u GITHUB_TOKEN cargo nextest run --locked --all-targets --retries 2 --profile ci
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            args=()
+            while IFS= read -r target || [ -n "$target" ]; do
+              [ -n "$target" ] && args+=(--test "$target")
+            done < "$RUNNER_TEMP/macos-push-targets.txt"
+            [ "${#args[@]}" -gt 0 ]
+            env -u GITHUB_TOKEN cargo nextest run --locked --retries 2 --profile ci "${args[@]}"
+          else
+            env -u GITHUB_TOKEN cargo nextest run --locked --all-targets --retries 2 --profile ci
+          fi
       - name: summarize nextest attempts
         id: attempts
         if: always() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure')
@@ -114,11 +208,13 @@ jobs:
           retention-days: 14
           if-no-files-found: error
       - name: set up Python for Rust test discovery
+        if: github.event_name != 'push'
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: check Rust test discovery
         id: discovery
+        if: github.event_name != 'push'
         run: |
           set -euo pipefail
           unset GITHUB_TOKEN GH_TOKEN
